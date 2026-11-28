@@ -82,6 +82,7 @@
 #define SYS_rt_sigreturn 139
 
 #define SYS_sendfile 71
+#define SYS_pselect6 72
 #define SYS_ppoll 73
 #define SYS_gettid 178
 

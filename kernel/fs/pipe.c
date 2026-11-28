@@ -8,17 +8,7 @@
 #include "fs/vfs/file.h"
 #include "errno.h"
 #include "signal.h"
-
-#define PIPESIZE PGSIZE
-
-struct pipe {
-    struct spinlock lock;
-    char *data;    /* one PGSIZE buffer, allocated in pipealloc() */
-    uint nread;     // number of bytes read
-    uint nwrite;    // number of bytes written
-    int readopen;   // read fd is still open
-    int writeopen;  // write fd is still open
-};
+#include "pipe.h"
 
 int pipealloc(struct file **f0, struct file **f1) {
     struct pipe *pi;
@@ -106,7 +96,6 @@ int piperead(struct pipe *pi, uint64 addr, int n) {
     int i;
     struct proc *pr = myproc();
     char ch;
-
     acquire(&pi->lock);
     while (pi->nread == pi->nwrite && pi->writeopen) {
         if (killed(pr)) {

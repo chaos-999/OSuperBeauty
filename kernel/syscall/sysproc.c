@@ -1142,49 +1142,35 @@ static inline uint64 ppoll_calc(struct proc *p, uint64 timeout_addr) {
     return ticks + timespec_to_ticks(timeout.tv_sec, timeout.tv_nsec);
 }
 
-uint64 sys_ppoll(void) {
-    uint64 fds_addr, timeout_addr, sigmask_addr;
-    uint64 nfds;  // 修复：使用uint64而不是nfds_t
-
-    argaddr(0, &fds_addr);
-    argaddr(1, &nfds);  // 修复：直接传递uint64指针
-    argaddr(2, &timeout_addr);
-    argaddr(3, &sigmask_addr);
-
-    // Cache process pointer to avoid frequent myproc() calls
+static int poll_wait_no_fds(uint64 timeout_ticks) {
     struct proc *p = myproc();
-
-    // Fast validation path
-    if (nfds > NOFILE) return -EINVAL;
-    if (nfds == 0) return 0;
-
-    // Leverage buddy system: choose optimal allocation strategy
-    size_t fds_size = nfds * sizeof(struct pollfd);
-    struct pollfd *fds;
-
-    if (fds_size <= PGSIZE) {
-        fds = kalloc();  // Use page allocator for small sizes
-    } else {
-        fds = kmalloc(fds_size);  // Use precise allocation for larger sizes
+    for (;;) {
+        if (timeout_ticks > 0 && ticks >= timeout_ticks) return 0;
+        if (killed(p)) return -EINTR;
+        acquire(&tickslock);
+        if (timeout_ticks > 0 && ticks >= timeout_ticks) {
+            release(&tickslock);
+            return 0;
+        }
+        sleep(&ticks, &tickslock);
+        release(&tickslock);
     }
-    if (!fds) return -EFAULT;
+}
 
-    if (copyin(p->pagetable, (char *)fds, fds_addr, fds_size) < 0) {
-        kfree(fds);
-        return -EFAULT;
-    }
-
-    uint64 timeout_ticks = ppoll_calc(p, timeout_addr);
-    int ready_count = 0;
-
-    // Poll loop: sleep on pipe channels so writers can wake us directly.
-    // For non-pipe fds or if no pipe fds, fall back to short yield loops.
-    for (int attempt = 0; attempt < 2000 && ready_count == 0; attempt++) {
-        struct pipe *sleep_pipe = 0;
+static int poll_wait_ready(struct proc *p, struct pollfd *fds, nfds_t nfds,
+                           uint64 timeout_ticks) {
+    for (;;) {
+        int ready_count = 0;
 
         for (nfds_t i = 0; i < nfds; i++) {
             struct pollfd *pfd = &fds[i];
             pfd->revents = 0;
+
+            /* select() passes a full fd_set range; descriptors with no
+             * requested event are not part of the wait set and must not
+             * turn into a spurious POLLNVAL ready result. */
+            if (pfd->events == 0)
+                continue;
 
             if (pfd->fd < 0 || pfd->fd >= NOFILE || !p->ofile[pfd->fd]) {
                 pfd->revents = POLLNVAL;
@@ -1195,34 +1181,144 @@ uint64 sys_ppoll(void) {
             struct file *ff = p->ofile[pfd->fd];
             pfd->revents = ppoll_check(p, ff, pfd->events);
             if (pfd->revents) ready_count++;
-            // remember first pipe for sleep channel
-            if (!sleep_pipe && ff->f_type == FD_PIPE)
-                sleep_pipe = ff->f_pipe;
         }
 
-        if (ready_count > 0) break;
-        if (timeout_ticks > 0 && ticks >= timeout_ticks) break;
-        if (killed(p)) { kfree(fds); return -EINTR; }
+        if (ready_count > 0) return ready_count;
+        if (killed(p)) return -EINTR;
+        if (timeout_ticks > 0 && ticks >= timeout_ticks) return 0;
 
-        // Sleep on the pipe's &pi->nread channel — matches wakeup in
-        // pipewrite_kernel and pipeclose, so no timing race with writer.
-        if (sleep_pipe) {
-            acquire(&sleep_pipe->lock);
-            if (sleep_pipe->nread != sleep_pipe->nwrite || !sleep_pipe->writeopen) {
-                release(&sleep_pipe->lock);
-                continue;
-            }
-            // sleep releases lock, re-acquires on wake
-            sleep(&sleep_pipe->nread, &sleep_pipe->lock);
-            release(&sleep_pipe->lock);
-        } else {
-            yield();
+        /* Tick-driven retry: works for POLLIN/POLLOUT, multiple pipes, and
+         * finite timeouts; no lost wakeup on a single pipe channel. */
+        acquire(&tickslock);
+        if (timeout_ticks > 0 && ticks >= timeout_ticks) {
+            release(&tickslock);
+            return 0;
+        }
+        sleep(&ticks, &tickslock);
+        release(&tickslock);
+    }
+}
+
+uint64 sys_ppoll(void) {
+    uint64 fds_addr, timeout_addr, sigmask_addr;
+    uint64 nfds;
+
+    argaddr(0, &fds_addr);
+    argaddr(1, &nfds);
+    argaddr(2, &timeout_addr);
+    argaddr(3, &sigmask_addr);
+
+    struct proc *p = myproc();
+    if (nfds > NOFILE) return -EINVAL;
+    if (nfds == 0)
+        return poll_wait_no_fds(ppoll_calc(p, timeout_addr));
+
+    size_t fds_size = nfds * sizeof(struct pollfd);
+    struct pollfd *fds;
+    if (fds_size <= PGSIZE) {
+        fds = kalloc();
+    } else {
+        fds = kmalloc(fds_size);
+    }
+    if (!fds) return -EFAULT;
+
+    if (copyin(p->pagetable, (char *)fds, fds_addr, fds_size) < 0) {
+        kfree(fds);
+        return -EFAULT;
+    }
+
+    uint64 timeout_ticks = ppoll_calc(p, timeout_addr);
+    int ready_count = poll_wait_ready(p, fds, nfds, timeout_ticks);
+    int result;
+    if (ready_count < 0) {
+        result = ready_count;
+    } else if (copyout(p->pagetable, fds_addr, (char *)fds, fds_size) < 0) {
+        result = -EFAULT;
+    } else {
+        result = ready_count;
+    }
+    kfree(fds);
+    return result;
+}
+
+/*
+ * pselect6 is the syscall glibc/musl use to implement select().  RISC-V
+ * number 72 was previously missing, which made every lmbench subcommand
+ * abort with "unknown sys call 72" before doing any measurement.
+ */
+uint64 sys_pselect6(void) {
+    int nfds;
+    uint64 rfds_addr, wfds_addr, efds_addr, timeout_addr, sigmask_addr;
+
+    argint(0, &nfds);
+    argaddr(1, &rfds_addr);
+    argaddr(2, &wfds_addr);
+    argaddr(3, &efds_addr);
+    argaddr(4, &timeout_addr);
+    argaddr(5, &sigmask_addr);
+
+    if (nfds < 0 || nfds > NOFILE) return -EINVAL;
+
+    struct proc *p = myproc();
+    if (nfds == 0) return poll_wait_no_fds(ppoll_calc(p, timeout_addr));
+
+    size_t setbytes = (nfds + 7) / 8;
+    unsigned char rbuf[NOFILE / 8 + 1], wbuf[NOFILE / 8 + 1],
+                  ebuf[NOFILE / 8 + 1];
+
+    memset(rbuf, 0, sizeof(rbuf));
+    memset(wbuf, 0, sizeof(wbuf));
+    memset(ebuf, 0, sizeof(ebuf));
+    if (rfds_addr && copyin(p->pagetable, (char *)rbuf, rfds_addr, setbytes) < 0)
+        return -EFAULT;
+    if (wfds_addr && copyin(p->pagetable, (char *)wbuf, wfds_addr, setbytes) < 0)
+        return -EFAULT;
+    if (efds_addr && copyin(p->pagetable, (char *)ebuf, efds_addr, setbytes) < 0)
+        return -EFAULT;
+
+    struct pollfd *pfds = kalloc();
+    if (!pfds) return -EFAULT;
+    memset(pfds, 0, nfds * sizeof(struct pollfd));
+
+    for (int i = 0; i < nfds; i++) {
+        short events = 0;
+        if (rbuf[i / 8] & (1 << (i % 8))) events |= POLLIN;
+        if (wbuf[i / 8] & (1 << (i % 8))) events |= POLLOUT;
+        pfds[i].fd = i;
+        pfds[i].events = events;
+        pfds[i].revents = 0;
+        if (events != 0 && !p->ofile[i]) {
+            kfree(pfds);
+            return -EBADF;
         }
     }
 
-    int result = (copyout(p->pagetable, fds_addr, (char *)fds, fds_size) < 0) ? -1 : ready_count;
-    kfree(fds);
-    return result;
+    uint64 timeout_ticks = ppoll_calc(p, timeout_addr);
+    int ready = poll_wait_ready(p, pfds, nfds, timeout_ticks);
+    if (ready < 0) { kfree(pfds); return ready; }
+
+    memset(rbuf, 0, sizeof(rbuf));
+    memset(wbuf, 0, sizeof(wbuf));
+    memset(ebuf, 0, sizeof(ebuf));
+    for (int i = 0; i < nfds; i++) {
+        short re = pfds[i].revents;
+        if (re & (POLLIN | POLLHUP | POLLERR | POLLNVAL))
+            rbuf[i / 8] |= (1 << (i % 8));
+        if (re & (POLLOUT | POLLHUP | POLLERR))
+            wbuf[i / 8] |= (1 << (i % 8));
+        /* No POLLPRI-producing file type in this kernel yet. */
+    }
+    int rc = ready;
+    if (rfds_addr && copyout(p->pagetable, rfds_addr, (char *)rbuf, setbytes) < 0)
+        rc = -EFAULT;
+    if (wfds_addr && rc >= 0 &&
+        copyout(p->pagetable, wfds_addr, (char *)wbuf, setbytes) < 0)
+        rc = -EFAULT;
+    if (efds_addr && rc >= 0 &&
+        copyout(p->pagetable, efds_addr, (char *)ebuf, setbytes) < 0)
+        rc = -EFAULT;
+    kfree(pfds);
+    return rc;
 }
 
 uint64 sys_writev(void) {
