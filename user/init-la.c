@@ -49,7 +49,8 @@ static void run_libcbench_group(const char *dir, const char *script) {
     char *av[] = {"busybox", "ash", (char *)script, 0};
     int pid = fork();
     if (pid == 0) {
-        execve("busybox", av, NULL);
+        char *envp[] = {"PATH=/bin:/musl:/glibc", 0};
+        execve("busybox", av, envp);
         exit(1);
     } else if (pid > 0) {
         wait(0);
@@ -284,21 +285,27 @@ static void run_ltp_dir(const char *dir, const char *group) {
             execve((char*)ltp_tests[i], av, ev);
             exit(127);
         }
-        int killer = -1;
+        int st = 0;
         if (pid > 0) {
-            killer = fork();
-            if (killer == 0) {
-                int tmo = LTP_TIMEOUT;
-                if (strcmp(ltp_tests[i], "mem02") == 0) tmo = 240;
-                struct timespec wts = {tmo, 0};
-                nanosleep(&wts, 0);
+            int tmo = LTP_TIMEOUT;
+            if (strcmp(ltp_tests[i], "mem02") == 0) tmo = 240;
+            int done = 0;
+            for (int w = 0; w < (tmo + 5) * 10; w++) {
+                int wp = waitpid(pid, &st, 1);  /* WNOHANG */
+                if (wp == pid || wp < 0) { done = 1; break; }
+                struct timespec one = {0, 100000000};
+                nanosleep(&one, 0);
+            }
+            if (!done) {
                 kill(pid, SIGKILL);
-                exit(0);
+                for (int w = 0; w < 50; w++) {
+                    int wp = waitpid(pid, &st, 1);
+                    if (wp == pid || wp < 0) break;
+                    struct timespec ms = {0, 100000000};
+                    nanosleep(&ms, 0);
+                }
             }
         }
-        int st = 0;
-        if (pid > 0) waitpid(pid, &st, 0);
-        if (killer > 0) { kill(killer, SIGKILL); int kst; waitpid(killer, &kst, 0); }
         int pass=0, fail=0, brk=0, skip=0;
         /* Give forked grandchildren a moment to flush their output into
          * outpath before we harvest it (LTP tests report from children). */
@@ -516,7 +523,15 @@ void test_pre() {
     run_lua_group("/glibc", "lua-glibc");
     run_ltp_dir("/musl/ltp/testcases/bin", "ltp-musl");
 
-    return;
+    mkdirat(AT_FDCWD, "/bin", 0777);
+    linkat(AT_FDCWD, "/musl/busybox", AT_FDCWD, "/bin/sh", 0);
+    linkat(AT_FDCWD, "/musl/busybox", AT_FDCWD, "/bin/cp", 0);
+    mkdirat(AT_FDCWD, "/var", 0777);
+    mkdirat(AT_FDCWD, "/var/tmp", 0777);
+    int lfd = open("/var/tmp/lmbench", O_CREAT | O_RDWR, 0666);
+    if (lfd >= 0) close(lfd);
+    run_libcbench_group("/glibc", "lmbench_testcode.sh");
+    run_libcbench_group("/musl", "lmbench_testcode.sh");
 }
 
 void test_final() {

@@ -2,6 +2,8 @@
 #define __FS_PIPE_H__
 
 #include "types.h"
+#include "param.h"
+#include "platform.h"
 #include "lock/lock.h"
 
 //
@@ -11,11 +13,11 @@
 //
 struct file;
 
-#define PIPESIZE 512
+#define PIPESIZE PGSIZE
 
 struct pipe {
     struct spinlock lock;
-    char data[PIPESIZE];
+    char *data;     /* one PGSIZE buffer, allocated in pipealloc() */
     uint nread;     // number of bytes read
     uint nwrite;    // number of bytes written
     int readopen;   // read fd is still open

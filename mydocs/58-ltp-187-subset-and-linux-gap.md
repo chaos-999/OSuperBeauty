@@ -452,3 +452,63 @@ RV 多: fstatfs02 +1, getdents01 +1, munmap02 +1
 这些差异此前已用本机 Ubuntu 参照/测试二进制检查证明为浮点、测试二进制枚举
 （confstr01）和用户态 musl 差异，不是内核可修复项。NVMA=6144 之后
 libcbench-glibc/musl 的四个 pthread 压测全部通过，正式测评不再 panic。
+
+### 5.23 lmbench 标准组完成与 pselect/pipe P0 修复
+
+#### `creat07` 卡死的真正原因
+- 早期临时 init 没有 `/bin/cp`，LTP 的 `safe_cp()` 直接
+  `TBROK: Failed to copy creat07_child`，所以“快速通过”是假通过；
+- 完整 init 为了 lmbench 在 LTP 前创建了 `/bin/sh`/`/bin/cp`，`creat07` 第一次真正
+  执行，把 788KB 的 `creat07_child` 复制进基础镜像里损坏的 `/tmp`（inode 3214
+  block #0 directory corrupted），卡在 ext4；
+- 修复：`/bin/sh`、`/bin/cp`、`/var/tmp` 只在 **LTP 之后、lmbench 之前**创建。
+  这样 LTP 的 `creat07` 恢复 eval16 的快速 TBROK，lmbench 仍有完整用户态环境。
+
+#### lmbench 等待修复（P0）
+- `poll_wait_ready()` 原来会永久睡在单个 pipe 的 `nread` channel；有限 timeout
+  没有定时唤醒，等 POLLOUT 时还会丢唤醒，`bw_pipe`/benchmp 会卡在
+  `Bandwidth measurements`。
+- 改为 tick 定时唤醒重查所有 fd；支持有限/无限、多个 pipe、POLLIN/POLLOUT。
+- `nfds==0` 现在会按 timeout 睡眠，不再立即返回。
+- `pselect6` 的 `pollfd` 数组从 RV 内核栈移到 `kalloc`，避免 ~2KB 栈风险。
+- select 集合中的无效 fd 返回 `-EBADF`，不再以 POLLNVAL 置位冒充 ready。
+- `include/pipe.h` 统一 `struct pipe`（pointer data + PGSIZE），补 `platform.h`。
+- `NOFILE=256`、`NFILE=512` 保留，用于 `lat_ctx` 的 96 进程 × 2 pipe fd。
+- 去掉非标准 `ENOUGH=10000`，使用 lmbench 默认校准。
+
+#### 默认校准实测（干净 gz 镜像，无 ENOUGH）
+```
+lmbench-glibc: 29/36, sum 29.716, GROUP END
+lmbench-musl : 30/36, sum 30.876, GROUP END
+panic/assert: 0
+```
+剩余 6–7 项全部是 ``lat_ctx`` 的 `context switch 4/8/...`：xv6 的 96-pipe
+overhead 为 1374–1450µs，Linux baseline 约 33µs；`lat_ctx` 在结果 `<=0` 时
+不打印，judge 记 0。不是 syscall 失败，也不应通过改 `-s`/`ENOUGH` 拼分。
+
+#### 镜像注意
+- 官方 `/home/chaos/oscomp-testdata/*.img.gz` 新鲜解压后 `e2fsck -fn` 干净，
+  根目录无 `/tmp`；
+- `/home/chaos/oscomp-testdata/sdcard-rv.img`（4GB 解压副本）已被跑测写脏，
+  `/tmp` inode 3214 损坏，不是官方 gz；不要在直接 QEMU 中继续使用。
+
+### 5.24 官方 eval18（P0 修复后，完整 init）：Accpted 1319
+
+```
+{"verdict": "Accpted", "score": "1319", ...}
+LTP: RV 661 TPASS / LA 666 TPASS (191/191 both, 0 panic/assert)
+lmbench: LA glibc 23.0, RV glibc 24.0, LA/RV musl 0.0
+QEMU timeout 3600s: lmbench groups did not reach GROUP END
+```
+
+- 官方日志：`/tmp/opencode/official_eval_18.log`（1.2MB）
+- 串口：`/tmp/opencode/eval18_rv_serial.txt`、`eval18_la_serial.txt`
+- 官方 gz 新鲜解压镜像，submit 目录无残留镜像；跑后已清理。
+- 分组隔离验证（标准脚本、默认校准、无 ENOUGH）：
+  - LA lmbench-glibc 36/36，sum 37.87；
+  - LA lmbench-musl 35/36，sum 36.85（仅 Pagefaults 为 0）；
+  - RV lmbench-glibc 29/36，sum 29.716；RV lmbench-musl 30/36，sum 30.876。
+- 结论：lmbench 本身已能在干净镜像/标准脚本下完成；官方完整 init 的
+  3600s 预算被前置组+LTP+默认校准的 lmbench 吃满，导致 lmbench 组未收尾。
+  继续拿完整 lmbench 只能用非标准 `ENOUGH` 或进一步优化运行时间；
+  这两者需要明确取舍，不能把超时 partial 分当成完整 lmbench。

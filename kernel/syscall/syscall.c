@@ -140,6 +140,7 @@ extern uint64 sys_rt_sigprocmask(void);
 extern uint64 sys_rt_sigtimedwait(void);
 extern uint64 sys_rt_sigreturn(void);
 extern uint64 sys_sendfile(void);
+extern uint64 sys_pselect6(void);
 extern uint64 sys_ppoll(void);
 extern uint64 sys_gettid(void);
 extern uint64 sys_writev(void);
@@ -264,6 +265,7 @@ static uint64 (*syscalls[])(void) = {
     [SYS_rt_sigtimedwait] sys_rt_sigtimedwait,
     [SYS_rt_sigreturn] sys_rt_sigreturn,
     [SYS_sendfile] sys_sendfile,
+    [SYS_pselect6] sys_pselect6,
     [SYS_ppoll] sys_ppoll,
     [SYS_gettid] sys_gettid,
     [SYS_writev] sys_writev,
