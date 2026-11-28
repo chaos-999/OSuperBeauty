@@ -512,3 +512,23 @@ QEMU timeout 3600s: lmbench groups did not reach GROUP END
   3600s 预算被前置组+LTP+默认校准的 lmbench 吃满，导致 lmbench 组未收尾。
   继续拿完整 lmbench 只能用非标准 `ENOUGH` 或进一步优化运行时间；
   这两者需要明确取舍，不能把超时 partial 分当成完整 lmbench。
+
+### 5.25 eval18 监控结论：lmbench 是“套件后状态退化”，不只是超时
+
+- 官方 eval18（`/tmp/opencode/official_eval_18.log`）：
+  `Accpted 1319`，RV LTP 661、LA 666，191/191，0 panic/assert；
+  lmbench: LA glibc 23、RV glibc 24、musl 0/0；QEMU 3600s 到点被杀。
+- 隔离标准脚本（干净 la_test / fresh_rv，默认校准、无 ENOUGH）：
+  LA glibc **36/36 (37.87)**，LA musl **35/36 (36.85)**，
+  RV glibc 29/36，RV musl 30/36。
+- 监控证据：LA 在完整套件后的 `lmbench-glibc` 停在 Bandwidth >29 分钟，
+  vCPU 99% busy-spin；fresh-boot 同组能完成。
+  Post-suite 对比 fresh：
+  `Pipe latency 1,677,488µs vs 9,499µs`、
+  `fork+exit 5.0s vs 1.7s`、`fork+/bin/sh 26.8s vs 11.4s`、
+  `simple stat 27.6ms vs 8.9ms`，而 pagefault 基本不变。
+- 结论：sleep/wakeup/pipe 路径在完整基础组+LTP 后出现状态退化，疑似测试遗留的
+  活子进程/资源泄漏（或 wakeup 扫描路径被拖慢），不是 bw_pipe 代码本身；
+  fresh 状态和套件后状态的行为不同。
+- 下一步应先用 `busybox ps`/进程表诊断套件后遗留进程，再决定是否做
+  “LTP/lmbench 组后清理子进程”的修正；不能用 ENOUGH 或改测试参数掩盖。
