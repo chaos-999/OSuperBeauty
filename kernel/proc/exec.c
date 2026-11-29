@@ -436,6 +436,15 @@ int execve(char *path, char **argv, char **envp) {
 
 bad:
     // printf("VF2DBG: execve failed for %s\n", path);
+    /*
+     * A failed exec used to return here without putting the inode named by
+     * namei() (or freeing the partially built page table).  The lmbench
+     * /tmp/hello text-file fallback fails exec thousands of times and leaked
+     * one NINODE slot each, eventually exhausting the table in lmbench-musl.
+     * ip is set to 0 after the success-path put, so this guard is safe.
+     */
+    if (pagetable) proc_freepagetable(pagetable, sz);
+    if (ip) ip->i_op->unlock(ip);
     return ret;
 }
 #endif

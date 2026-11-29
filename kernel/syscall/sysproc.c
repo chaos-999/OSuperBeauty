@@ -1606,6 +1606,20 @@ uint64 sys_fstatat(void) {
     // }
     argaddr(2, &st);
     argint(3, &flags);
+    /*
+     * glibc 2.35 (RV image) uses newfstatat(fd, "", &st, AT_EMPTY_PATH) for
+     * stdio on a file descriptor; glibc 2.38 (LA) uses statx(fd, "").  Without
+     * this, the empty pathname was resolved as a real /etc/passwd path and
+     * failed, so getpwnam() returned EINVAL on RV.  fstat on the open file is
+     * exactly what statx(fd, "", ...) already returns via filestatx().
+     */
+    if (dirfd != AT_FDCWD && (flags & AT_EMPTY_PATH) && pathname[0] == '\0') {
+        struct file *f;
+        if (dirfd < 0 || dirfd >= NOFILE) return -EBADF;
+        f = myproc()->ofile[dirfd];
+        if (f == 0) return -EBADF;
+        return get_fops()->fstat(f, st);
+    }
     struct filesystem *fs = get_fs_from_path(pathname);
     if (fs->type == EXT4) {
         struct kstat kbuf;
