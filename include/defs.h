@@ -181,6 +181,7 @@ void kvminit(void);
 void kvminithart(void);
 void kvmmap(pagetable_t, uint64, uint64, uint64, uint64);
 int mappages(pagetable_t, uint64, uint64, uint64, uint64);
+int mappages_try(pagetable_t, uint64, uint64, uint64, uint64);
 pagetable_t uvmcreate(void);
 void uvmfirst(pagetable_t, uchar *, uint);
 uint64 uvmalloc(pagetable_t, uint64, uint64, int);

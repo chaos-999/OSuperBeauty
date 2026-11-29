@@ -56,10 +56,11 @@ int vmatrylazytouch(uint64 va) {
         void *pa = kalloc();
         if (pa == NULL) return 0;
         memset(pa, 0, PGSIZE);
-        if (mappages(p->pagetable, PGROUNDDOWN(va), PGSIZE, (uint64)pa,
-                     PTE_U | PTE_R | PTE_W) != 0) {
+        int hmr = mappages_try(p->pagetable, PGROUNDDOWN(va), PGSIZE, (uint64)pa,
+                               PTE_U | PTE_R | PTE_W);
+        if (hmr != 0) {
             kfree(pa);
-            return 0;
+            return hmr == -2 ? 1 : 0;
         }
         return 1;
     }
@@ -120,9 +121,12 @@ int vmatrylazytouch(uint64 va) {
      */
     if (v->prot & PROT_EXEC) perm |= PTE_X | PTE_R;
 
-    if (mappages(p->pagetable, va_aligned, PGSIZE, (uint64)pa, perm) != 0) {
+    int mr = mappages_try(p->pagetable, va_aligned, PGSIZE, (uint64)pa, perm);
+    if (mr != 0) {
         kfree(pa);
-        return 0;
+        /* -2: another thread of this process installed the page while we
+         * were filling it; the mapping is now valid, so treat as success. */
+        return mr == -2 ? 1 : 0;
     }
 
     if (strcmp(p->name, "git") == 0) {
