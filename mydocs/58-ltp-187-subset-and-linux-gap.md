@@ -597,3 +597,29 @@ panic/assert: 0；no free inode: 0；两 arch 13/13 group
 - `/tmp/opencode/eval27_rv_serial.txt`、`eval27_la_serial.txt`、`eval27_console.log`
 - `/tmp/opencode/monitor24.log`、`monitor25.log`、`monitor27.log`
 - `/tmp/opencode/regression_busybox_ltpglibc.md`、`inode_nss_audit.md`
+
+### 5.27 额外四组单组验证（sda5，2026-11-29）
+
+在 `/srv/samba/share/os-extra/`（NTFS，只新建目录，不格式化 sda5）用共享只读镜像
++ 每组一个可写 4G 副本 + QEMU `-snapshot`，minimal init 只跑
+`/glibc/<group>_testcode.sh`，每组一个 runner + 一个只读 checker。
+结果（RV，官方 gcc/glibc 脚本）：
+
+| 组 | 结果 | 根因 |
+|---|---|---|
+| iozone | 0/20 | 所有 `-t 4` 命令 `unknown sys call 194`（`shmget`），内核没有 SysV shared memory |
+| iperf | 0/6 | 无 BSD socket 层（`unknown sys call 198`）；且 `iperf3` 需要 `/dev/urandom` |
+| netperf | 0 真实（judge 4.861 是假分） | 无 socket；`netserver` 起不来；judge 把 `unknown sys call` 行误当吞吐样本 |
+| cyclictest | 0/4 | `unknown sys call 236`（sched affinity）、`199`（socketpair，hackbench）、缺 `/bin/sleep` |
+
+结论：这四组在**当前内核**上不满足基本运行需求，不能直接合入完整 init；
+尤其 netperf 的 4.861 是 judge 误解析错误行，不能当分。
+要拿这些组需要内核新增：
+
+1. SysV shm（`shmget/shmat/shmdt/shmctl`）→ iozone；
+2. `sched_setaffinity/getaffinity` + `/bin/sleep` + AF_UNIX `socketpair` → cyclictest（部分）；
+3. AF_INET/AF_UNIX socket 层（TCP/UDP）→ iperf/netperf；工作量最大，不建议短期做。
+
+因此 eval27 的 **1583** 仍是当前支持组（basic/busybox/libctest/libcbench/lua/LTP/lmbench）
+下的有效结果；四组额外测试的单组日志保存在
+`/srv/samba/share/os-extra/logs/{iozone,iperf,netperf,cyclictest}-rv.*`。
