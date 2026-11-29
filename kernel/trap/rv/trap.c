@@ -171,8 +171,10 @@ void usertrap(void) {
         syscall();
     } else if (r_scause() == 2) {
         setkilled(p);
-    } else if (r_scause() == 13 || r_scause() == 15) {
-        // Page fault: Load page fault (13) or Store/AMO page fault (15)
+    } else if (r_scause() == 12 || r_scause() == 13 || r_scause() == 15) {
+        // Page fault: Instruction (12), Load (13) or Store/AMO (15)
+        // scause 12 matters for mmap(PROT_EXEC): glibc's loader maps libc
+        // lazily and the first instruction fetch must populate the page.
         uint64 va = r_stval();
         /*
          * Watchdog against unresolvable demand-paging loops: if the exact
@@ -191,8 +193,11 @@ void usertrap(void) {
         }
         if (p->fault_cnt > 8) {
             p->fault_cnt = 0;
-            printf("PF loop pid=%d va=%lx pc=%lx -> SIGSEGV\n",
-                   p->pid, va, r_sepc());
+            if (p->fault_reports < 3) {
+                printf("PF loop pid=%d va=%lx pc=%lx -> SIGSEGV\n",
+                       p->pid, va, r_sepc());
+                p->fault_reports++;
+            }
             p->sig_pending |= (1ULL << (SIGSEGV - 1));
         } else if (!vmatrylazytouch(va)) {
             p->sig_pending |= (1ULL << (SIGSEGV - 1));

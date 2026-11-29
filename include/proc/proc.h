@@ -210,6 +210,7 @@ struct proc {
     uint64 fault_va;              // Last user page-fault va
     uint64 fault_sepc;            // ... and its pc
     int fault_cnt;                // consecutive identical faults
+    int fault_reports;            // PF-loop log lines already printed
     int pt_shared;                // Page table shared via CLONE_VM
     int tg_shared;                // Thread group shares one page table
     struct proc *leader;          // Thread group leader (owns shared sz)

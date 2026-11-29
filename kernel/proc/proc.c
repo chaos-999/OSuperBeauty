@@ -150,6 +150,7 @@ found:
     p->fault_va = 0;
     p->fault_sepc = 0;
     p->fault_cnt = 0;
+    p->fault_reports = 0;
     p->clear_child_tid = 0;
     p->robust_list_head = 0;
     p->heap_start = 0;

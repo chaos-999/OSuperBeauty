@@ -283,6 +283,45 @@ int send_signal(int pid, int sig) {
     return -ESRCH;
 }
 
+/*
+ * Linux kill(-1, sig) semantics: deliver to every process the caller may
+ * signal, except the caller itself and PID 1 (init).  LTP leaves live
+ * grandchildren reparented to init; without this they stay runnable and
+ * stretch every pipe/sleep round trip by the length of the run queue,
+ * which is what made lmbench's pipe latency jump from 9.5ms to 1.7s.
+ */
+int send_signal_all(int sig) {
+    if (!sig_valid(sig))
+        return -EINVAL;
+
+    struct proc *self = myproc();
+    struct proc *p;
+    int n = 0;
+
+    for (p = proc; p < &proc[NPROC]; p++) {
+        acquire(&p->lock);
+        if (p->state != UNUSED && p->state != ZOMBIE &&
+            p != self && p->pid != 1) {
+            /* Linux only signals processes the caller has permission for;
+             * init and the LTP runner are root, so the uid check is a
+             * no-op there but keeps unprivileged callers correct. */
+            if (self->euid == 0 || p->uid == self->uid || p->euid == self->euid ||
+                p->suid == self->euid) {
+                p->sig_pending |= (1ULL << (sig - 1));
+                if (sig == SIGKILL) {
+                    p->killed = 1;
+                    p->exit_signal = SIGKILL;
+                    if (p->state == SLEEPING)
+                        p->state = RUNNABLE;
+                }
+                n++;
+            }
+        }
+        release(&p->lock);
+    }
+    return n;
+}
+
 // 发送信号到线程
 int send_signal_thread(int tid, int sig) {
     // 在当前实现中，线程ID就是进程ID

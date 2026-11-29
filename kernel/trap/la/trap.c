@@ -76,6 +76,28 @@ int vmatrylazytouch(uint64 va) {
     }
     // printf("after judge vma\n");
 
+    /*
+     * Same fast path as the RISC-V build: if the page is already present,
+     * a fault means the PTE permissions are stale (partial mprotect, RELRO,
+     * or a PROT_NONE VMA).  Update the PTE from the VMA instead of calling
+     * mappages(), which panics on an existing mapping.  This is what glibc's
+     * loader hits when it mprotects relocated text to RX and then fetches it.
+     */
+    {
+        uint64 va_aligned = PGROUNDDOWN(va);
+        pte_t *pte = walk(p->pagetable, va_aligned, 0);
+        if (pte && (*pte & PTE_V)) {
+            if ((v->prot & (PROT_READ | PROT_WRITE | PROT_EXEC)) == 0)
+                return 0;  /* PROT_NONE: genuine fault */
+            if (v->prot & PROT_READ) *pte &= ~PTE_NR; else *pte |= PTE_NR;
+            if (v->prot & PROT_WRITE) *pte |= PTE_W; else *pte &= ~PTE_W;
+            if (v->prot & PROT_EXEC) *pte &= ~PTE_NX; else *pte |= PTE_NX;
+            *pte |= PTE_U;
+            asm volatile("invtlb 0x0,$zero,$zero");
+            return 1;
+        }
+    }
+
     void *pa = kalloc();
     if (pa == NULL) return 0;
     memset(pa, 0, PGSIZE);
@@ -283,8 +305,11 @@ void usertrap(void) {
     }
 #else
     else if ((((r_csr_estat() & CSR_ESTAT_ECODE) >> 16) == 0x1 ||
-              ((r_csr_estat() & CSR_ESTAT_ECODE) >> 16) == 0x2)) {
-        // Page fault: Load/Store page invalid -> lazy alloc
+              ((r_csr_estat() & CSR_ESTAT_ECODE) >> 16) == 0x2 ||
+              ((r_csr_estat() & CSR_ESTAT_ECODE) >> 16) == 0x3)) {
+        // Page fault: PIL/PIS/PIF (0x1/0x2/0x3) -> lazy alloc.
+        // PIF (instruction fetch) is required for mmap(PROT_EXEC): glibc's
+        // loader maps libc lazily and the first fetch must populate the page.
         uint64 va = r_csr_badv();
         if (!vmatrylazytouch(va)) {
             printf("vma lazy touch failed: badv=%lx era=%lx pid=%d tid=%d\n",

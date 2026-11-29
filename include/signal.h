@@ -101,4 +101,5 @@ void sig_restore_context(void);
 int sig_register(int signum, struct sigaction *act, struct sigaction *oldact);
 int sig_mask_change(int how, sigset_t *set, sigset_t *oldset);
 int send_signal(int pid, int sig);
+int send_signal_all(int sig);
 int send_signal_thread(int tid, int sig);

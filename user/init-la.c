@@ -267,7 +267,27 @@ static void ltp_out_path(char *buf, int n) {
     while (t > 0) buf[k++] = tmp[--t];
     buf[k++] = '.'; buf[k++] = 'o'; buf[k++] = 'u'; buf[k++] = 't'; buf[k] = 0;
 }
-static void run_ltp_dir(const char *dir, const char *group) {
+/* LTP leaves live grandchildren reparented to init (daemons, forked
+ * helpers, spinning children).  They stay runnable and stretch every
+ * pipe/wakeup round trip by the length of the run queue: LA pipe latency
+ * went from 9.5ms fresh to 1.68s after the full suite.  kill(-1, SIGKILL)
+ * stops everything except init; waitpid then drains the table. */
+static void kill_leftovers(const char *tag) {
+    int n = kill(-1, SIGKILL);
+    int reaped = 0, idle = 0;
+    for (int i = 0; i < 300 && idle < 20; i++) {
+        int st;
+        int r = waitpid(-1, &st, 1);  /* WNOHANG */
+        if (r < 0) break;             /* -ECHILD: no children left */
+        if (r > 0) { reaped++; idle = 0; continue; }
+        struct timespec ms = {0, 100000000};
+        nanosleep(&ms, 0);
+        idle++;
+    }
+    printf("cleanup %s: sent=%d reaped=%d\n", tag, n, reaped);
+}
+
+static void run_ltp_dir(const char *dir, const char *group, const char *libenv) {
     printf("#### OS COMP TEST GROUP START %s ####\n", group);
     if (chdir(dir) < 0) { printf("#### OS COMP TEST GROUP END %s ####\n", group); return; }
     for (int i = 0; i < LTP_N; i++) {
@@ -281,7 +301,7 @@ static void run_ltp_dir(const char *dir, const char *group) {
             int fd = open(outpath, O_CREAT|O_TRUNC|O_RDWR, 0644);
             if (fd >= 0) { int f2 = dup(1); (void)f2; }
             char *av[] = {(char*)ltp_tests[i], 0};
-            char *ev[] = {"LD_LIBRARY_PATH=/musl/lib", 0};
+            char *ev[] = {(char *)libenv, 0};
             execve((char*)ltp_tests[i], av, ev);
             exit(127);
         }
@@ -521,7 +541,12 @@ void test_pre() {
     run_libcbench_group("/musl", "libcbench_testcode.sh");
     run_lua_group("/musl", "lua-musl");
     run_lua_group("/glibc", "lua-glibc");
-    run_ltp_dir("/musl/ltp/testcases/bin", "ltp-musl");
+    run_ltp_dir("/musl/ltp/testcases/bin", "ltp-musl",
+                "LD_LIBRARY_PATH=/musl/lib");
+    kill_leftovers("ltp-musl");
+    run_ltp_dir("/glibc/ltp/testcases/bin", "ltp-glibc",
+                "LD_LIBRARY_PATH=/glibc/lib");
+    kill_leftovers("ltp-glibc");
 
     mkdirat(AT_FDCWD, "/bin", 0777);
     linkat(AT_FDCWD, "/musl/busybox", AT_FDCWD, "/bin/sh", 0);
