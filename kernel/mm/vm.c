@@ -701,7 +701,20 @@ int copyin(pagetable_t pagetable, char *dst, uint64 srcva, uint64 len) {
     while (len > 0) {
         va0 = PGROUNDDOWN(srcva);
         pa0 = walkaddr(pagetable, va0);
-        if (pa0 == 0) return -1;
+        if (pa0 == 0) {
+            /*
+             * User buffers can live on a lazily populated file-backed page
+             * (glibc's mmapped libc rodata contains "/etc/nsswitch.conf").
+             * copyout() already faults such pages in; copyin()/copyinstr()
+             * must too, otherwise argstr() returns -EINVAL and NSS fails
+             * before it ever opens /etc/passwd.
+             */
+            struct proc *p = myproc();
+            if (p == 0 || pagetable != p->pagetable || !vmatrylazytouch(va0))
+                return -1;
+            pa0 = walkaddr(pagetable, va0);
+            if (pa0 == 0) return -1;
+        }
         n = PGSIZE - (srcva - va0);
         if (n > len) n = len;
         memmove(dst, (void *)(pa0 + (srcva - va0)), n);
@@ -724,7 +737,13 @@ int copyinstr(pagetable_t pagetable, char *dst, uint64 srcva, uint64 max) {
     while (got_null == 0 && max > 0) {
         va0 = PGROUNDDOWN(srcva);
         pa0 = walkaddr(pagetable, va0);
-        if (pa0 == 0) return -1;
+        if (pa0 == 0) {
+            struct proc *p = myproc();
+            if (p == 0 || pagetable != p->pagetable || !vmatrylazytouch(va0))
+                return -1;
+            pa0 = walkaddr(pagetable, va0);
+            if (pa0 == 0) return -1;
+        }
         n = PGSIZE - (srcva - va0);
         if (n > max) n = max;
 
