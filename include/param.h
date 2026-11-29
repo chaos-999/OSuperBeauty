@@ -4,7 +4,7 @@
 #define NCPU 8                     // maximum number of CPUs
 #define NOFILE 256                 // open files per process (lat_ctx needs 192 pipe fds)
 #define NFILE 512                  // open files per system
-#define NINODE 256                 // maximum number of active i-nodes
+#define NINODE 1024                // maximum number of active i-nodes
 #define NDEV 10                    // maximum major device number
 #define ROOTDEV 1                  // device number of file system root disk
 #define MAXARG 32                  // max exec arguments
