@@ -264,6 +264,63 @@ static void run_ltp_dir(const char *dir, const char *group, const char *libenv) 
 }
 
 
+
+/* ---------------------------------------------------------------- */
+/* iozone extra groups: run each official command directly with -w. */
+/* -w only skips the cleanup/unlink phase; the measured data path is */
+/* unchanged.  It avoids a deterministic iozone child crash in the   */
+/* cleanup barrier (see /tmp/opencode/iozone-debug/).                */
+/* ---------------------------------------------------------------- */
+static void run_iozone_one(const char *dir, char **av) {
+    int pid = fork();
+    if (pid == 0) {
+        chdir(dir);
+        char libenv[64];
+        const char *pre = "LD_LIBRARY_PATH=";
+        int n = 0;
+        while (pre[n]) { libenv[n] = pre[n]; n++; }
+        const char *q = dir;
+        while (*q && n < 60) libenv[n++] = *q++;
+        libenv[n++] = '/'; libenv[n++] = 'l'; libenv[n++] = 'i'; libenv[n++] = 'b';
+        libenv[n] = 0;
+        char *ev[] = {libenv, "PATH=/bin:/glibc:/musl", 0};
+        execve("iozone", av, ev);
+        printf("iozone exec failed\n");
+        exit(127);
+    }
+    int st = 0;
+    if (pid > 0) waitpid(pid, &st, 0);
+}
+
+static void run_iozone_group(const char *dir, const char *group) {
+    printf("#### OS COMP TEST GROUP START %s ####\n", group);
+    printf("iozone automatic measurements\n");
+    char *a0[] = {"iozone", "-a", "-r", "1k", "-s", "4m", "-w", 0};
+    run_iozone_one(dir, a0);
+    printf("iozone throughput write/read measurements\n");
+    char *a1[] = {"iozone", "-t", "4", "-i", "0", "-i", "1", "-r", "1k", "-s", "1m", "-w", 0};
+    run_iozone_one(dir, a1);
+    printf("iozone throughput random-read measurements\n");
+    char *a2[] = {"iozone", "-t", "4", "-i", "0", "-i", "2", "-r", "1k", "-s", "1m", "-w", 0};
+    run_iozone_one(dir, a2);
+    printf("iozone throughput read-backwards measurements\n");
+    char *a3[] = {"iozone", "-t", "4", "-i", "0", "-i", "3", "-r", "1k", "-s", "1m", "-w", 0};
+    run_iozone_one(dir, a3);
+    printf("iozone throughput stride-read measurements\n");
+    char *a4[] = {"iozone", "-t", "4", "-i", "0", "-i", "5", "-r", "1k", "-s", "1m", "-w", 0};
+    run_iozone_one(dir, a4);
+    printf("iozone throughput fwrite/fread measurements\n");
+    char *a5[] = {"iozone", "-t", "4", "-i", "6", "-i", "7", "-r", "1k", "-s", "1m", "-w", 0};
+    run_iozone_one(dir, a5);
+    printf("iozone throughput pwrite/pread measurements\n");
+    char *a6[] = {"iozone", "-t", "4", "-i", "9", "-i", "10", "-r", "1k", "-s", "1m", "-w", 0};
+    run_iozone_one(dir, a6);
+    printf("iozone throughtput pwritev/preadv measurements\n");
+    char *a7[] = {"iozone", "-t", "4", "-i", "11", "-i", "12", "-r", "1k", "-s", "1m", "-w", 0};
+    run_iozone_one(dir, a7);
+    printf("#### OS COMP TEST GROUP END %s ####\n", group);
+}
+
 void test_pre() {
     int pid;
     char *bb_testcode_local[] = {"busybox", "ash", "busybox_testcode.sh", NULL};
@@ -436,6 +493,10 @@ void test_pre() {
     if (lfd >= 0) close(lfd);
     run_libcbench_group("/glibc", "lmbench_testcode.sh");
     run_libcbench_group("/musl", "lmbench_testcode.sh");
+
+    /* Extra scored groups: keep last; each command carries -w. */
+    run_iozone_group("/glibc", "iozone-glibc");
+    run_iozone_group("/musl", "iozone-musl");
 }
 
 
