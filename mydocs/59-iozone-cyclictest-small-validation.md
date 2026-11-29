@@ -191,3 +191,8 @@ cyclictest -i 1000 -t1 -p99 -D 1s -q
 - `iozone-pwrite1.log`（单进程 pwrite/pread、pwritev/preadv）
 - `cyclictest-main-final.log`
 - `cyclictest-official-fixed2.log`（早期同结果）
+
+## 6. 后续
+
+四组（RV/LA × glibc/musl）20/20 的静态构建验证见
+`mydocs/60-iozone-20of20-four-groups.md`。
