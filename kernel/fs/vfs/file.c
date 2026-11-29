@@ -209,7 +209,10 @@ int filestat(struct file *f, uint64 addr) {
         st.st_uid = 0;
         st.st_gid = 0;
         st.st_rdev = 0;
-        st.st_size = 0;
+        {
+            const char *sc = synthetic_file_content(f->f_path);
+            st.st_size = sc ? (uint64)strlen(sc) : 0;
+        }
         st.st_blksize = 4096;
         st.st_blocks = 1;
         st.st_atime_sec = 0;
@@ -242,7 +245,10 @@ int filestatx(struct file *f, uint64 addr) {
         sx.stx_nlink = 1;
         sx.stx_mode = 0x81A4;  // S_IFREG | 0644
         sx.stx_ino = 1;
-        sx.stx_size = 0;
+        {
+            const char *sc = synthetic_file_content(f->f_path);
+            sx.stx_size = sc ? (uint64)strlen(sc) : 0;
+        }
         sx.stx_blocks = 1;
         if (copyout(p->pagetable, addr, (char *)(&sx), sizeof(sx)) < 0) return -1;
         return 0;
@@ -317,6 +323,38 @@ int read_interrupt(struct file *f, uint64 addr, int n) {
 }
 
 /* Read from file f. */
+/*
+ * Shared synthetic-file table so fileread() and vfs_ext_lseek() agree on the
+ * content and its size.  glibc's NSS does fseeko(/etc/passwd, 0, SEEK_SET),
+ * which used to fail with EBADF because the synthetic file had no ext4 handle.
+ */
+const char *synthetic_file_content(const char *path) {
+    const char *content = 0;
+    if (strcmp(path, "/proc/meminfo") == 0) {
+        content = "MemTotal:         1048576 kB\n"
+                  "MemFree:           524288 kB\n"
+                  "MemAvailable:      524288 kB\n"
+                  "Buffers:                0 kB\n"
+                  "Cached:                 0 kB\n"
+                  "SwapTotal:              0 kB\n"
+                  "SwapFree:               0 kB\n";
+    } else if (strcmp(path, "/proc/version") == 0) {
+        content = "Linux version 6.6.0 (oscomp) (gcc) #1 SMP\n";
+    } else if (strcmp(path, "/proc/filesystems") == 0) {
+        content = "nodev\tsysfs\nnodev\tproc\n\text4\n";
+    } else if (strcmp(path, "/proc/mounts") == 0) {
+        content = "/dev/vda / ext4 rw,relatime 0 0\n";
+    } else if (strcmp(path, "/etc/passwd") == 0) {
+        content = "root:x:0:0:root:/root:/bin/sh\n"
+                  "nobody:x:65534:65534:nobody:/nonexistent:/bin/false\n";
+    } else if (strcmp(path, "/etc/group") == 0) {
+        content = "root:x:0:\nnogroup:x:65534:\nnobody:x:65534:\n";
+    } else if (strcmp(path, "/proc/sys/kernel/pid_max") == 0) {
+        content = "32768\n";
+    }
+    return content;
+}
+
 /* addr is a user virtual address. */
 int fileread(struct file *f, uint64 addr, int n) {
     int r = 0;
@@ -350,29 +388,7 @@ int fileread(struct file *f, uint64 addr, int n) {
          * /proc/version and friends must return content or LTP's
          * tst_memutils aborts every test with TBROK.
          */
-        const char *content = 0;
-        if (strcmp(f->f_path, "/proc/meminfo") == 0) {
-            content = "MemTotal:         1048576 kB\n"
-                      "MemFree:           524288 kB\n"
-                      "MemAvailable:      524288 kB\n"
-                      "Buffers:                0 kB\n"
-                      "Cached:                 0 kB\n"
-                      "SwapTotal:              0 kB\n"
-                      "SwapFree:               0 kB\n";
-        } else if (strcmp(f->f_path, "/proc/version") == 0) {
-            content = "Linux version 6.6.0 (oscomp) (gcc) #1 SMP\n";
-        } else if (strcmp(f->f_path, "/proc/filesystems") == 0) {
-            content = "nodev\tsysfs\nnodev\tproc\n\text4\n";
-        } else if (strcmp(f->f_path, "/proc/mounts") == 0) {
-            content = "/dev/vda / ext4 rw,relatime 0 0\n";
-        } else if (strcmp(f->f_path, "/etc/passwd") == 0) {
-            content = "root:x:0:0:root:/root:/bin/sh\n"
-                      "nobody:x:65534:65534:nobody:/nonexistent:/bin/false\n";
-        } else if (strcmp(f->f_path, "/etc/group") == 0) {
-            content = "root:x:0:\nnogroup:x:65534:\nnobody:x:65534:\n";
-        } else if (strcmp(f->f_path, "/proc/sys/kernel/pid_max") == 0) {
-            content = "32768\n";
-        }
+        const char *content = synthetic_file_content(f->f_path);
         if (content == 0) {
             return 0; /* EOF, e.g. /dev/null */
         }
