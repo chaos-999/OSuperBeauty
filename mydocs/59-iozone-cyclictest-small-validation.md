@@ -14,6 +14,7 @@
 | glibc SysV shm | 通过 | `logs/shmglibc2.log`：`shmat=0x3fdf700000`、`value=1234`、`shmctl=0` |
 | iozone `-t2 -i0 -i1 -r1k -s64k` | 通过 | `logs/iozone-main-final-t2.log`：4 个 throughput 阶段全出数，`st=0` |
 | iozone 官方写/读、random、backwards、stride、fwrite | 通过 | `logs/iozone-rv-fixed.log`，judge `16/20`，前 5 条命令全出数 |
+| iozone 官方单条 `-t4 -i0 -i1 -r1k -s1m` | 通过 | `logs/iozone-main-final-t4.log`：4 个 phase 全出数，`st=0` |
 | iozone `pwrite/pread` 单进程 | 通过 | `logs/iozone-pwrite1.log`：pwrite 149.80、pread 1092.39 kB/s |
 | iozone `pwritev/preadv` 单进程 | 通过 | 同上：writer/re-writer 均出数 |
 | cyclictest 官方二进制 `-t1 -p99 -i1000 -D1s` | 通过 | `logs/cyclictest-main-final.log`：`T: 0 ... Min 24 Act 25 Avg 273 Max 3745`，`st=0` |
@@ -93,6 +94,23 @@ pwrite/pread 第二条 phase 出现；单进程和写/读 phase 都正常。
 - 官方 iozone 组目前 **16/20**，不并入官方 init；
 - 小规模验证用 `-t2 -i0 -i1`（通过）和单进程 pwrite/pread（通过）作为证据。
 
+### 2.4 官方参数单条命令
+
+用主仓最终内核复验官方第一条命令：
+
+```
+iozone -t 4 -i 0 -i 1 -r 1k -s 1m
+
+Children see throughput for  4 initial writers = 143.92 kB/sec
+Children see throughput for  4 rewriters       = 275.92 kB/sec
+Children see throughput for  4 readers         = 774.41 kB/sec
+Children see throughput for 4 re-readers       = 696.95 kB/sec
+IOZONE_T4_DONE st=0
+```
+
+说明 4 进程、官方 1 MB 文件/1 KB 记录的路径本身是通的；
+剩余问题只在 pwrite/pread 的第二阶段。
+
 ## 3. cyclictest：libnuma constructor 读到错误的 cpumask 大小
 
 镜像里的官方 `cyclictest` 静态链接 libnuma。它在 `main()` 之前运行
@@ -168,6 +186,7 @@ cyclictest -i 1000 -t1 -p99 -D 1s -q
 
 - `shmglibc2.log`
 - `iozone-main-final-t2.log`
+- `iozone-main-final-t4.log`
 - `iozone-rv-fixed.log`（完整组 16/20）
 - `iozone-pwrite1.log`（单进程 pwrite/pread、pwritev/preadv）
 - `cyclictest-main-final.log`
