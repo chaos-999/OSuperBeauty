@@ -542,6 +542,27 @@ int64 vfs_ext_lseek(struct file *f, int64 offset, int whence) {
     // 对不支持 seek 的文件类型返回错误，而不是 panic
     if (f->f_type == FD_PIPE)
         return -ESPIPE;  // 管道不支持 lseek
+    /*
+     * Synthetic files (/etc/passwd, proc entries, /dev/null) have no ext4 handle.
+     * glibc's NSS does fseeko(fp, 0, SEEK_SET) in __nss_files_fopen(); the
+     * old -EBADF here made getpwnam("nobody") fail with ESPIPE, costing
+     * access01 ~199 TPASS on glibc.  Seek over the shared string table.
+     */
+    if (f->f_type == 9) {
+        const char *content = synthetic_file_content(f->f_path);
+        int64 size = content ? (int64)strlen(content) : 0;
+        int64 base;
+        switch (whence) {
+            case SEEK_SET: base = 0; break;
+            case SEEK_CUR: base = (int64)f->f_pos; break;
+            case SEEK_END: base = size; break;
+            default: return -EINVAL;
+        }
+        int64 pos = base + offset;
+        if (pos < 0) return -EINVAL;
+        f->f_pos = (uint64)pos;
+        return pos;
+    }
     if (f->f_type == FD_NONE || f->f_extfile == NULL)
         return -EBADF;   // 无效文件或缺少 ext4 底层结构
 
