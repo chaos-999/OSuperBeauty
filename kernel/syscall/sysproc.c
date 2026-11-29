@@ -126,7 +126,15 @@ uint64 sys_kill(void) {
     if (pid == 0)
         return send_signal(myproc()->pid, sig);
 
-    return -EINVAL;
+    /* pid == -1: Linux sends to every process the caller may signal,
+     * except itself and PID 1.  init uses this to stop LTP's live
+     * orphans before starting lmbench. */
+    if (pid == -1)
+        return send_signal_all(sig);
+
+    /* Any other negative pid means a process group we do not model;
+     * Linux reports ESRCH when the group does not exist. */
+    return -ESRCH;
 }
 
 // return how many clock tick interrupts have occurred

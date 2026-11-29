@@ -221,7 +221,10 @@ int execve(char *path, char **argv, char **envp) {
     }
 
     // Check ELF header
-    if (ip->i_op->read(ip, 0, (uint64)&elf, 0, sizeof(elf)) != sizeof(elf)) goto bad;
+    if (ip->i_op->read(ip, 0, (uint64)&elf, 0, sizeof(elf)) != sizeof(elf)) {
+        ret = -ENOEXEC;  /* short/text file: let the shell run it as a script */
+        goto bad;
+    }
 
     if (elf.magic != ELF_MAGIC) {
         // printf("VF2DBG: execve bad ELF magic for %s (magic=0x%x)\n", path, elf.magic);
@@ -515,7 +518,10 @@ int execve(char *path, char **argv, char **envp) {
         file_gid = ip->i_gid;
     }
 
-    if (ip->i_op->read(ip, 0, (uint64)&elf, 0, sizeof(elf)) != sizeof(elf)) goto bad;
+    if (ip->i_op->read(ip, 0, (uint64)&elf, 0, sizeof(elf)) != sizeof(elf)) {
+        ret = -ENOEXEC;  /* short/text file: let the shell run it as a script */
+        goto bad;
+    }
     if (elf.magic != ELF_MAGIC) {
         ret = -ENOEXEC;  // 非 ELF（脚本）：让 shell 回退到解释执行
         goto bad;
