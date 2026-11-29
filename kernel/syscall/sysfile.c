@@ -125,6 +125,21 @@ uint64 sys_pread64(void) {
     return -1;
 }
 
+uint64 sys_pwrite64(void) {
+    struct file *f;
+    int n;
+    uint64 p;
+    uint64 offset;
+
+    argaddr(1, &p);
+    argint(2, &n);
+    argaddr(3, &offset);
+    if (argfd(0, 0, &f) < 0) return -1;
+    if (n < 0) return -EINVAL;
+    if (f->f_type != FD_REG) return -1;
+    return vfs_ext_writeat(f, 1, p, n, offset);
+}
+
 uint64 sys_write(void) {
     struct file *f;
     int n;
@@ -1484,7 +1499,10 @@ uint64 sys_preadv(void) {
     cur = off;
     for (int i = 0; i < iovcnt; i++) {
         if (iov[i].iov_len == 0) continue;
-        n = get_fops()->readat(f, (uint64)iov[i].iov_base, iov[i].iov_len, cur);
+        if (f->f_type == FD_REG)
+            n = vfs_ext_readat(f, 1, (uint64)iov[i].iov_base, iov[i].iov_len, cur);
+        else
+            n = get_fops()->readat(f, (uint64)iov[i].iov_base, iov[i].iov_len, cur);
         if (n < 0) return n;
         total += n;
         cur += n;
@@ -1510,7 +1528,10 @@ uint64 sys_pwritev(void) {
     cur = off;
     for (int i = 0; i < iovcnt; i++) {
         if (iov[i].iov_len == 0) continue;
-        n = get_fops()->writeat(f, (uint64)iov[i].iov_base, iov[i].iov_len, cur);
+        if (f->f_type == FD_REG)
+            n = vfs_ext_writeat(f, 1, (uint64)iov[i].iov_base, iov[i].iov_len, cur);
+        else
+            n = get_fops()->writeat(f, (uint64)iov[i].iov_base, iov[i].iov_len, cur);
         if (n < 0) return n;
         total += n;
         cur += n;

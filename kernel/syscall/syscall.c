@@ -71,6 +71,7 @@ extern uint64 sys_exit(void);
 extern uint64 sys_wait(void);
 extern uint64 sys_read(void);
 extern uint64 sys_pread64(void);
+extern uint64 sys_pwrite64(void);
 extern uint64 sys_kill(void);
 extern uint64 sys_execve(void);
 extern uint64 sys_fstat(void);
@@ -164,6 +165,10 @@ extern uint64 sys_madvise(void);
 extern uint64 sys_preadv(void);
 extern uint64 sys_pwritev(void);
 extern uint64 sys_personality(void);
+extern uint64 sys_sched_setparam(void);
+extern uint64 sys_sched_setscheduler(void);
+extern uint64 sys_sched_getscheduler(void);
+extern uint64 sys_sched_getparam(void);
 extern uint64 sys_sched_setaffinity(void);
 extern uint64 sys_sched_getaffinity(void);
 extern uint64 sys_getrusage(void);
@@ -207,6 +212,7 @@ static uint64 (*syscalls[])(void) = {
     [SYS_pipe2] sys_pipe2,
     [SYS_read] sys_read,
     [SYS_pread64] sys_pread64,
+    [SYS_pwrite64] sys_pwrite64,
     [SYS_kill] sys_kill,
     [SYS_execve] sys_execve,
     [SYS_fstat] sys_fstat,
@@ -316,6 +322,10 @@ static uint64 (*syscalls[])(void) = {
 [SYS_preadv] sys_preadv,
     [SYS_pwritev] sys_pwritev,
     [SYS_personality] sys_personality,
+    [SYS_sched_setparam] sys_sched_setparam,
+    [SYS_sched_setscheduler] sys_sched_setscheduler,
+    [SYS_sched_getscheduler] sys_sched_getscheduler,
+    [SYS_sched_getparam] sys_sched_getparam,
     [SYS_sched_setaffinity] sys_sched_setaffinity,
     [SYS_sched_getaffinity] sys_sched_getaffinity,
     [SYS_getrusage] sys_getrusage,

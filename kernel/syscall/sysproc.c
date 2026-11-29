@@ -520,7 +520,13 @@ static void mmap_replace_range(struct proc *vo, pagetable_t pt, uint64 addr, uin
 
 
 /* ---------------- minimal SysV shared memory ---------------- */
-#define SHM_MAX_SEGS  16
+/*
+ * iozone allocates two segments per throughput run (barrier + child_stats)
+ * and only marks them IPC_RMID (the pages stay mapped), so a boot that runs
+ * the glibc and musl iozone groups needs ~28 slots.  64 leaves headroom for
+ * LTP shm tests without changing the segment lifetime rules.
+ */
+#define SHM_MAX_SEGS  64
 #define SHM_MAX_PAGES 64
 #define IPC_PRIVATE_  0
 #define IPC_CREAT_    01000
@@ -2575,20 +2581,73 @@ uint64 sys_sched_setaffinity(void) {
     return 0;
 }
 
+/*
+ * Scheduler policy/priority compatibility.  xv6 has one runnable class and no
+ * RT priorities, but static rt-tests (cyclictest) abort in check_privs() if
+ * sched_getscheduler/getparam are missing.  Report SCHED_OTHER with priority
+ * 0 and accept any policy change without actually altering the scheduler;
+ * the timer latency measurement itself uses clock_nanosleep.
+ */
+uint64 sys_sched_setparam(void) {
+    int pid;
+    uint64 param;
+    int prio;
+    argint(0, &pid);
+    argaddr(1, &param);
+    if (param && copyin(myproc()->pagetable, (char *)&prio, param, sizeof(prio)) < 0)
+        return -EFAULT;
+    return 0;
+}
+
+uint64 sys_sched_setscheduler(void) {
+    int pid, policy;
+    uint64 param;
+    argint(0, &pid);
+    argint(1, &policy);
+    argaddr(2, &param);
+    return 0;
+}
+
+uint64 sys_sched_getscheduler(void) {
+    int pid;
+    argint(0, &pid);
+    return 0;  /* SCHED_OTHER */
+}
+
+uint64 sys_sched_getparam(void) {
+    int pid;
+    uint64 param;
+    int prio = 0;
+    argint(0, &pid);
+    argaddr(1, &param);
+    if (param && copyout(myproc()->pagetable, param, (char *)&prio, sizeof(prio)) < 0)
+        return -EFAULT;
+    return 0;
+}
+
 uint64 sys_sched_getaffinity(void) {
     int pid, len;
     uint64 mask;
     char buf[256];
     int n;
+    /*
+     * Linux returns the size of the kernel cpumask in bytes (not 0), and
+     * requires the caller's buffer to be at least that large.  libnuma's
+     * static constructor derives cpumask_sz from this return value:
+     * returning 0 makes cpumask_sz 0 and aborts every static rt-test binary
+     * with "request to allocate mask for invalid number" before main().
+     * RV/asm-generic NR_CPUS fits in one 64-bit word here.
+     */
+    const int ksize = sizeof(uint64);
     argint(0, &pid);
     argint(1, &len);
     argaddr(2, &mask);
-    if (len <= 0) return -EINVAL;
+    if (len < ksize) return -EINVAL;
     memset(buf, 0, sizeof(buf));
     buf[0] = 1; /* CPU 0 only */
     n = len > (int)sizeof(buf) ? (int)sizeof(buf) : len;
     if (copyout(myproc()->pagetable, mask, buf, n) < 0) return -EFAULT;
-    return 0;
+    return ksize;
 }
 
 uint64 sys_personality(void) {
