@@ -68,9 +68,10 @@ int vmatrylazytouch(uint64 va) {
 #else
         int perm = PTE_U | PTE_MAT | PTE_P | PTE_D | PTE_W;
 #endif
-        if (mappages(p->pagetable, PGROUNDDOWN(va), PGSIZE, (uint64)pa, perm) != 0) {
+        int hmr = mappages_try(p->pagetable, PGROUNDDOWN(va), PGSIZE, (uint64)pa, perm);
+        if (hmr != 0) {
             kfree(pa);
-            return 0;
+            return hmr == -2 ? 1 : 0;
         }
         return 1;
     }
@@ -129,9 +130,11 @@ int vmatrylazytouch(uint64 va) {
     if (!(v->prot & PROT_EXEC)) perm |= PTE_NX;
 #endif
 
-    if (mappages(p->pagetable, va_aligned, PGSIZE, (uint64)pa, perm) != 0) {
+    int mr = mappages_try(p->pagetable, va_aligned, PGSIZE, (uint64)pa, perm);
+    if (mr != 0) {
         kfree(pa);
-        return 0;
+        /* -2: another thread installed the page first (same address space). */
+        return mr == -2 ? 1 : 0;
     }
     return 1;
 }

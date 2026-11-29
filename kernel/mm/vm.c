@@ -269,6 +269,30 @@ int mappages(pagetable_t pagetable, uint64 va, uint64 size, uint64 pa, uint64 pe
     return 0;
 }
 
+/*
+ * Demand-paging variant: two threads of one process can fault on the same
+ * VA.  The loser of the race must free its page and treat the page as
+ * installed instead of panicking in mappages().  Returns -2 if the PTE
+ * was already valid.
+ */
+int mappages_try(pagetable_t pagetable, uint64 va, uint64 size, uint64 pa, uint64 perm) {
+    uint64 a, last;
+    pte_t *pte;
+
+    if (size == 0) return -1;
+    a = PGROUNDDOWN(va);
+    last = PGROUNDDOWN(va + size - 1);
+    for (;;) {
+        if ((pte = walk(pagetable, a, 1)) == 0) return -1;
+        if (*pte & PTE_V) return -2;
+        *pte = PA2PTE(pa) | perm | PTE_V;
+        if (a == last) break;
+        a += PGSIZE;
+        pa += PGSIZE;
+    }
+    return 0;
+}
+
 // Remove npages of mappings starting from va. va must be
 // page-aligned. The mappings must exist.
 // Optionally free the physical memory.
