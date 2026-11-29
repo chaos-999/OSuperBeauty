@@ -29,6 +29,7 @@
 #define SYS_write 64
 #define SYS_readv 65
 #define SYS_pread64 67
+#define SYS_pwrite64 68
 #define SYS_fstat 80
 #define SYS_utimensat 88
 #define SYS_shutdown 300
@@ -118,8 +119,8 @@
 
 /* SysV shared memory and NUMA compatibility (asm-generic numbers) */
 #define SYS_shmget 194
-#define SYS_shmat 195
-#define SYS_shmctl 196
+#define SYS_shmctl 195
+#define SYS_shmat 196
 #define SYS_shmdt 197
 #define SYS_get_mempolicy 236
 #define SYS_fchownat 54
@@ -129,6 +130,10 @@
 #define SYS_preadv 69
 #define SYS_pwritev 70
 #define SYS_personality 92
+#define SYS_sched_setparam 118
+#define SYS_sched_setscheduler 119
+#define SYS_sched_getscheduler 120
+#define SYS_sched_getparam 121
 #define SYS_sched_setaffinity 122
 #define SYS_sched_getaffinity 123
 #define SYS_getrusage 165
