@@ -411,7 +411,18 @@ uint64 sys_openat(void) {
         !strcmp(path, "/proc/version") || !strcmp(path, "/proc/filesystems") ||
         !strcmp(path, "/etc/passwd") || !strcmp(path, "/etc/group") ||
         !strcmp(path, "/dev/rtc") || !strcmp(path, "/dev/rtc0") || !strcmp(path, "/dev/misc/rtc") ||
-        !strcmp(path, "/dev/null") || !strcmp(path, "/proc/sys/kernel/pid_max")) {
+        !strcmp(path, "/dev/null") || !strcmp(path, "/proc/sys/kernel/pid_max") ||
+        !strcmp(path, "/sys/devices/system/cpu/possible") ||
+        !strcmp(path, "/sys/devices/system/cpu/online") ||
+        !strcmp(path, "/sys/devices/system/cpu/present") ||
+        !strcmp(path, "/sys/devices/system/node/possible") ||
+        !strcmp(path, "/sys/devices/system/node/online") ||
+        !strcmp(path, "/sys/devices/system/cpu/cpu0/online") ||
+        !strcmp(path, "/sys/devices/system/node/node0/cpulist") ||
+        !strcmp(path, "/sys/devices/system/node/node0/meminfo") ||
+        !strcmp(path, "/sys/devices/system/node/node0/cpumap") ||
+        !strcmp(path, "/sys/devices/system/node/node0/online") ||
+        !strcmp(path, "/proc/cpuinfo") || !strcmp(path, "/proc/stat")) {
         // sdcard doesn't have these files, we have to create them, or return dummy files instead
         if ((f = filealloc()) == NULL || (fd = fdalloc2(f, 0)) < 0) {
             return -1;
@@ -821,6 +832,32 @@ uint64 sys_dup3(void) {
     return newfd;
 }
 
+
+static int sysfs_synth_getdents(struct file *f, char *buf, int len) {
+    const char *name = 0;
+    if (!strcmp(f->f_path, "/sys/devices/system/cpu")) name = "cpu0";
+    else if (!strcmp(f->f_path, "/sys/devices/system/node")) name = "node0";
+    else return -1;
+    if (f->f_pos != 0) return 0;
+    int used = 0;
+    const char *names[3] = {".", "..", name};
+    for (int i = 0; i < 3; i++) {
+        int nl = strlen(names[i]) + 1;
+        int reclen = (sizeof(struct linux_dirent64) + nl + 7) & ~7;
+        if (used + reclen > len) break;
+        struct linux_dirent64 *d = (struct linux_dirent64 *)(buf + used);
+        memset(d, 0, reclen);
+        d->d_ino = i + 1;
+        d->d_off = used + reclen;
+        d->d_reclen = reclen;
+        d->d_type = 4;  /* DT_DIR */
+        memmove(d->d_name, names[i], nl);
+        used += reclen;
+    }
+    f->f_pos = 1;
+    return used;
+}
+
 uint64 sys_getdents64(void) {
     struct file *f;
     uint64 buf;
@@ -837,6 +874,17 @@ uint64 sys_getdents64(void) {
         return -1;
     }
     uint64 nread = 0;
+    if (f && (!strcmp(f->f_path, "/sys/devices/system/cpu") ||
+              !strcmp(f->f_path, "/sys/devices/system/node"))) {
+        int n = sysfs_synth_getdents(f, kbuf, len);
+        if (n < 0) n = 0;
+        if (copyout(myproc()->pagetable, buf, kbuf, n) < 0) {
+            kfree(kbuf);
+            return -1;
+        }
+        kfree(kbuf);
+        return n;
+    }
     if ((nread = vfs_ext_getdents(f, (struct linux_dirent64 *)kbuf, len)) < 0) {
         kfree(kbuf);
         return -1;

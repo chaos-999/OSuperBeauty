@@ -518,6 +518,186 @@ static void mmap_replace_range(struct proc *vo, pagetable_t pt, uint64 addr, uin
     while (vo->vma_n > 0 && !vo->vmas[vo->vma_n - 1].valid) vo->vma_n--;
 }
 
+
+/* ---------------- minimal SysV shared memory ---------------- */
+#define SHM_MAX_SEGS  16
+#define SHM_MAX_PAGES 64
+#define IPC_PRIVATE_  0
+#define IPC_CREAT_    01000
+#define IPC_RMID_     0
+#define IPC_STAT_     2
+
+struct shmseg {
+    int used;      /* 0 free, 1 live, 2 removed-but-mapped */
+    int key;
+    int id;
+    int npages;
+    uint64 pa[SHM_MAX_PAGES];
+};
+static struct shmseg shmsegs[SHM_MAX_SEGS];
+static int next_shmid = 1;
+
+static struct shmseg *shm_find(int id) {
+    for (int i = 0; i < SHM_MAX_SEGS; i++)
+        if (shmsegs[i].used && shmsegs[i].id == id) return &shmsegs[i];
+    return 0;
+}
+
+uint64 sys_shmget(void) {
+    int key, size, flags;
+    argint(0, &key);
+    argint(1, &size);
+    argint(2, &flags);
+    if (size <= 0) return -EINVAL;
+    int np = (size + PGSIZE - 1) / PGSIZE;
+    if (np > SHM_MAX_PAGES) return -EINVAL;
+
+    if (key != IPC_PRIVATE_) {
+        for (int i = 0; i < SHM_MAX_SEGS; i++)
+            if (shmsegs[i].used && shmsegs[i].key == key)
+                return shmsegs[i].id;
+        if (!(flags & IPC_CREAT_)) return -ENOENT;
+    }
+
+    struct shmseg *seg = 0;
+    for (int i = 0; i < SHM_MAX_SEGS; i++)
+        if (!shmsegs[i].used) { seg = &shmsegs[i]; break; }
+    if (!seg) return -ENOSPC;
+
+    for (int i = 0; i < np; i++) {
+        void *pa = kalloc();
+        if (!pa) {
+            for (int j = 0; j < i; j++) kfree((void *)seg->pa[j]);
+            return -ENOMEM;
+        }
+        memset(pa, 0, PGSIZE);
+        seg->pa[i] = (uint64)pa;
+    }
+    seg->used = 1;
+    seg->key = key;
+    seg->id = next_shmid++;
+    seg->npages = np;
+    return seg->id;
+}
+
+uint64 sys_shmat(void) {
+    int shmid, flags;
+    uint64 shmaddr;
+    argint(0, &shmid);
+    argaddr(1, &shmaddr);
+    argint(2, &flags);
+    struct shmseg *seg = shm_find(shmid);
+    if (!seg) return -EINVAL;
+
+    struct proc *p = myproc();
+    struct proc *vo = proc_vma_owner(p);
+    struct vma *v = 0;
+    for (int i = 0; i < vo->vma_n; i++)
+        if (!vo->vmas[i].valid) { v = &vo->vmas[i]; break; }
+    if (!v) {
+        if (vo->vma_n >= NVMA) return -ENOMEM;
+        v = &vo->vmas[vo->vma_n++];
+    }
+
+    uint64 len = (uint64)seg->npages * PGSIZE;
+    uint64 addr = shmaddr ? PGROUNDDOWN(shmaddr)
+                          : (USTACK - 0x800000 - (uint64)((seg->id - 1) & 7) * 0x200000);
+    for (;;) {
+        int moved = 0;
+        for (int i = 0; i < vo->vma_n; i++) {
+            struct vma *vv = &vo->vmas[i];
+            if (!vv->valid) continue;
+            if (addr + len <= vv->addr || addr >= vv->addr + vv->length) continue;
+            addr = PGROUNDDOWN(vv->addr - len);
+            moved = 1;
+        }
+        if (!moved) break;
+    }
+    if (addr < PGSIZE || addr + len < addr || addr + len > MMAPEND) return -ENOMEM;
+
+    v->valid = 1;
+    v->addr = addr;
+    v->length = len;
+    v->prot = PROT_READ | PROT_WRITE;
+    v->flags = MAP_SHARED;
+    v->f = 0;
+    v->offset = 0;
+
+#ifdef LOONGARCH
+    int perm = PTE_U | PTE_MAT | PTE_P | PTE_D | PTE_W;
+#else
+    int perm = PTE_U | PTE_R | PTE_W;
+#endif
+    for (int i = 0; i < seg->npages; i++) {
+        if (mappages(p->pagetable, addr + (uint64)i * PGSIZE, PGSIZE,
+                     seg->pa[i], perm) != 0) {
+            for (int j = 0; j < i; j++)
+                uvmunmap(p->pagetable, addr + (uint64)j * PGSIZE, 1, 0);
+            v->valid = 0;
+            if (vo->vma_n > 0 && v == &vo->vmas[vo->vma_n - 1]) vo->vma_n--;
+            return -ENOMEM;
+        }
+    }
+    return addr;
+}
+
+uint64 sys_shmdt(void) {
+    uint64 addr;
+    argaddr(0, &addr);
+    addr = PGROUNDDOWN(addr);
+    struct proc *p = myproc();
+    struct proc *vo = proc_vma_owner(p);
+    for (int i = 0; i < vo->vma_n; i++) {
+        struct vma *v = &vo->vmas[i];
+        if (v->valid && v->addr == addr) {
+            vmaunmap(p->pagetable, v->addr, v->length, v);
+            v->valid = 0;
+            while (vo->vma_n > 0 && !vo->vmas[vo->vma_n - 1].valid) vo->vma_n--;
+            return 0;
+        }
+    }
+    return -EINVAL;
+}
+
+uint64 sys_shmctl(void) {
+    int shmid, cmd;
+    uint64 buf;
+    argint(0, &shmid);
+    argint(1, &cmd);
+    argaddr(2, &buf);
+    struct shmseg *seg = shm_find(shmid);
+    if (!seg) return -EINVAL;
+    if (cmd == IPC_RMID_) {
+        seg->used = 2;  /* keep pages: mappings may still exist; leak is tiny */
+        return 0;
+    }
+    if (cmd == IPC_STAT_) {
+        /* iozone does not need the fields; report a zeroed shmid_ds. */
+        char z[64];
+        memset(z, 0, sizeof(z));
+        if (buf && copyout(myproc()->pagetable, buf, z, sizeof(z)) < 0) return -EFAULT;
+        return 0;
+    }
+    return 0;
+}
+
+uint64 sys_sync(void) {
+    return 0;
+}
+
+/* libnuma probes this before it will allocate a CPU mask. */
+uint64 sys_get_mempolicy(void) {
+    /*
+     * libnuma's numa_available() treats a get_mempolicy() failure with
+     * errno==ENOSYS as "no NUMA" and falls back to a normal (non-NUMA)
+     * cyclictest run.  Returning 0 makes libnuma think NUMA is present and
+     * then numa_allocate_cpumask() fails on this image (no real sysfs CPU
+     * topology).  The original "unknown syscall" returned -1 with errno=EPERM,
+     * which is why it still tried.  Return -ENOSYS explicitly.
+     */
+    return -ENOSYS;
+}
+
 uint64 sys_mmap(void) {
     uint64 addr, sz, offset;
     int prot, flags, fd;

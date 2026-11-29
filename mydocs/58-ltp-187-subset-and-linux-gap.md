@@ -623,3 +623,35 @@ panic/assert: 0；no free inode: 0；两 arch 13/13 group
 因此 eval27 的 **1583** 仍是当前支持组（basic/busybox/libctest/libcbench/lua/LTP/lmbench）
 下的有效结果；四组额外测试的单组日志保存在
 `/srv/samba/share/os-extra/logs/{iozone,iperf,netperf,cyclictest}-rv.*`。
+
+### 5.28 SysV shm / cyclictest 小规模验证（部分通过）
+
+为了 iozone/cyclictest 增加的内核兼容层（HEAD 未合入官方 init，不影响 1583）：
+
+- SysV shm：`shmget/shmat/shmdt/shmctl`（194–197），`sync`（81）no-op，
+  `get_mempolicy`（236）返回 `-ENOSYS`（让 libnuma 走无 NUMA 路径）；
+  `/sys/devices/system/{cpu,node}` 合成目录、`/proc/cpuinfo`、`/proc/stat`、
+  `node0/meminfo|cpumap`、`cpu0/online` 等合成文件，以及合成的 sysfs `getdents`。
+- 小规模共享内存验证**通过**（RV）：
+  - `/srv/samba/share/os-extra/logs/shm2c.log`：
+    `shmget id=1`、`shmat p=0x3fdf700000`、child 读到 `1111`、写 `2222`、
+    parent 读到 `2222`、`shmdt=0`、`SHM2_DONE`；
+  - `shmkey.log`：fork 后子进程 `shmget(1234)/shmat`，父进程同 key 看到 `3333`。
+- iozone：
+  - 单进程 Auto Mode 正常（4096 kB：write 140 / rewrite 287 / read 733 / reread 764 kB/s）；
+  - 多进程 `-t 2/-t 4` 在 `Each process writes ...` 之后卡住（64KB 也卡）；
+  - 2 进程各自写 64KB 文件的简单测试通过（`file2.log`），shm 测试也通过；
+    因此不是通用 ext4 写或 shm API 问题，而是 iozone 多进程文件模式触发的
+    现有 ext4/文件并发路径，官方 iozone group 仍为 0，未合入。
+- cyclictest：
+  - 镜像里的 glibc/musl 二进制都静态链接 libnuma；启动时
+    `numa_allocate_cpumask()` 失败：
+    `request to allocate mask for invalid number: Invalid argument`；
+  - 已补 `get_mempolicy`、`/sys`、`/proc`、`/bin/sleep`、合成 `getdents`，
+    仍无法让 libnuma 初始化 `cpumask_sz`；4 个 NO_STRESS/STRESS 用例均为 0，
+    未产生任何 `T:` 延迟数据；hackbench 还缺 `socketpair`(199)。
+  - 结论：被镜像的 libnuma/测试二进制阻塞，不是单纯缺一个 syscall；
+    未合入官方 init。
+
+相关日志在 `/srv/samba/share/os-extra/logs/`（`shm2c.log`、`shmkey.log`、
+`iozone-small.log`、`iozone-small-t2.log`、`cyclictest-*.log`、`file2.log`）。

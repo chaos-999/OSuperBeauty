@@ -191,6 +191,12 @@ extern uint64 sys_splice(void);
 extern uint64 sys_symlinkat(void);
 extern uint64 sys_fsync(void);
 extern uint64 sys_fdatasync(void);
+extern uint64 sys_sync(void);
+extern uint64 sys_shmget(void);
+extern uint64 sys_shmat(void);
+extern uint64 sys_shmctl(void);
+extern uint64 sys_shmdt(void);
+extern uint64 sys_get_mempolicy(void);
 
 // An array mapping syscall numbers from syscall.h
 // to the function that handles the system call.
@@ -301,6 +307,12 @@ static uint64 (*syscalls[])(void) = {
     [SYS_symlinkat] sys_symlinkat,
     [SYS_fsync] sys_fsync,
     [SYS_fdatasync] sys_fdatasync,
+    [SYS_sync] sys_sync,
+    [SYS_shmget] sys_shmget,
+    [SYS_shmat] sys_shmat,
+    [SYS_shmctl] sys_shmctl,
+    [SYS_shmdt] sys_shmdt,
+    [SYS_get_mempolicy] sys_get_mempolicy,
 [SYS_preadv] sys_preadv,
     [SYS_pwritev] sys_pwritev,
     [SYS_personality] sys_personality,

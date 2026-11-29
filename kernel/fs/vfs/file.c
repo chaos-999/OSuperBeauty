@@ -351,6 +351,31 @@ const char *synthetic_file_content(const char *path) {
         content = "root:x:0:\nnogroup:x:65534:\nnobody:x:65534:\n";
     } else if (strcmp(path, "/proc/sys/kernel/pid_max") == 0) {
         content = "32768\n";
+    } else if (strcmp(path, "/sys/devices/system/cpu/possible") == 0 ||
+               strcmp(path, "/sys/devices/system/cpu/online") == 0 ||
+               strcmp(path, "/sys/devices/system/cpu/present") == 0 ||
+               strcmp(path, "/sys/devices/system/node/possible") == 0 ||
+               strcmp(path, "/sys/devices/system/node/online") == 0) {
+        /* libnuma / glibc sysconf only need a valid one-CPU node mask. */
+        content = "0\n";
+    } else if (strcmp(path, "/sys/devices/system/cpu/cpu0/online") == 0) {
+        content = "1\n";
+    } else if (strcmp(path, "/sys/devices/system/node/node0/cpulist") == 0) {
+        content = "0\n";
+    } else if (strcmp(path, "/sys/devices/system/node/node0/meminfo") == 0) {
+        content = "Node 0 MemTotal:       1048576 kB\n"
+                  "Node 0 MemFree:         524288 kB\n"
+                  "Node 0 MemUsed:         524288 kB\n"
+                  "Node 0 Active:                0 kB\n"
+                  "Node 0 Inactive:              0 kB\n";
+    } else if (strcmp(path, "/sys/devices/system/node/node0/cpumap") == 0) {
+        content = "00000000,00000001\n";
+    } else if (strcmp(path, "/sys/devices/system/node/node0/online") == 0) {
+        content = "1\n";
+    } else if (strcmp(path, "/proc/cpuinfo") == 0) {
+        content = "processor\t: 0\nhart\t: 0\nisa\t: rv64imafdc\n";
+    } else if (strcmp(path, "/proc/stat") == 0) {
+        content = "cpu  0 0 0 0 0 0 0 0 0 0\n";
     }
     return content;
 }
