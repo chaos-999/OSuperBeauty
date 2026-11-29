@@ -1078,16 +1078,16 @@ uint64 sys_readv(void) {
 
 uint64 sys_lseek(void) {
     struct file *f;
-    int offset;
+    uint64 offset;
     int whence;
 
     if (argfd(0, 0, &f) < 0) return -1;
-    argint(1, &offset);
+    /* lseek's off_t is 64-bit; argint() truncated 0x1ffffffff to -1. */
+    argaddr(1, &offset);
     argint(2, &whence);
 
-    int result = vfs_ext_lseek(f, offset, whence);
-    // printf("sys_lseek: fd=%p, offset=%d, whence=%d, result=%d\n", f, offset, whence, result);
-    return result;
+    int64 result = vfs_ext_lseek(f, (int64)offset, whence);
+    return (uint64)result;
 }
 
 uint64 sys_renameat2(void) {

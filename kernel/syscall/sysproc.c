@@ -1442,10 +1442,11 @@ uint64 sys_set_robust_list(void) {
 uint64 sys_prlimit64(void) {
     int pid, resource;
     uint64 newlim, oldlim;
+    struct proc *p = myproc();
     struct rlimit64 {
         uint64 rlim_cur;
         uint64 rlim_max;
-    } lim;
+    } lim, nl;
 
     argint(0, &pid);
     argint(1, &resource);
@@ -1453,6 +1454,10 @@ uint64 sys_prlimit64(void) {
     argaddr(3, &oldlim);
 
     switch (resource) {
+        case 1:  /* RLIMIT_FSIZE: per-process, glibc setrlimit uses this */
+            lim.rlim_cur = p->rlim_fsize_cur;
+            lim.rlim_max = p->rlim_fsize_max;
+            break;
         case 3:  /* RLIMIT_STACK: 8 MiB, the usual Linux default */
             lim.rlim_cur = 8 * 1024 * 1024;
             lim.rlim_max = 8 * 1024 * 1024;
@@ -1471,10 +1476,18 @@ uint64 sys_prlimit64(void) {
             break;
     }
 
-    if (oldlim && copyout(myproc()->pagetable, oldlim, (char *)&lim, sizeof(lim)) < 0)
+    if (newlim) {
+        if (copyin(p->pagetable, (char *)&nl, newlim, sizeof(nl)) < 0)
+            return -EFAULT;
+        if (resource == 1) {
+            if (nl.rlim_cur > nl.rlim_max)
+                return -EINVAL;
+            p->rlim_fsize_cur = nl.rlim_cur;
+            p->rlim_fsize_max = nl.rlim_max;
+        }
+    }
+    if (oldlim && copyout(p->pagetable, oldlim, (char *)&lim, sizeof(lim)) < 0)
         return -EFAULT;
-    /* new_limit is accepted but not enforced; no test relies on lowering it. */
-    (void)newlim;
     return 0;
 }
 

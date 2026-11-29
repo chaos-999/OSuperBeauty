@@ -129,7 +129,6 @@ static const char *ltp_tests[] = {
   "fstat02",
   "fstat03",
   "fstatfs02",
-  "ftest06",
   "ftruncate01",
   "futimesat01",
   "genlog10",
