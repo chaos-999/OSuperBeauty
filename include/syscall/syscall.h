@@ -112,8 +112,16 @@
 #define SYS_splice 76
 
 #define SYS_symlinkat 36
+#define SYS_sync 81
 #define SYS_fsync 82
 #define SYS_fdatasync 83
+
+/* SysV shared memory and NUMA compatibility (asm-generic numbers) */
+#define SYS_shmget 194
+#define SYS_shmat 195
+#define SYS_shmctl 196
+#define SYS_shmdt 197
+#define SYS_get_mempolicy 236
 #define SYS_fchownat 54
 #define SYS_fchown 55
 
