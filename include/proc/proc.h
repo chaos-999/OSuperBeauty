@@ -220,6 +220,8 @@ struct proc {
     int gid;                      // Real group ID
     int egid;                     // Effective group ID
     int sgid;                     // Saved set-group-ID
+    uint64 rlim_fsize_cur;        // RLIMIT_FSIZE soft limit
+    uint64 rlim_fsize_max;        // RLIMIT_FSIZE hard limit
 
     // Signal related
     sigset_t sig_blocked;               // Signal mask

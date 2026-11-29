@@ -40,7 +40,7 @@ int vfs_ext_is_dir(const char *path);
 int vfs_ext_dirclose(struct file *f);
 int vfs_ext_getdents(struct file *f, struct linux_dirent64 *dirp, int count);
 int vfs_ext_statx(struct file *f, struct statx *st);
-int vfs_ext_lseek(struct file *f, int offset, int whence);
+int64 vfs_ext_lseek(struct file *f, int64 offset, int whence);
 int vfs_ext_readlink(const char *path, uint64 ubuf, size_t bufsize);
 int vfs_ext_frename(const char *oldpath, const char *newpath);
 int vfs_ext_ftruncate(struct file *f, uint64 length);

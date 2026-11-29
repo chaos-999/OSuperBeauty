@@ -422,6 +422,13 @@ int filewrite(struct file *f, uint64 addr, int n) {
 #endif
     if (get_fops()->writable(f) == 0) return -1;
 
+    if (f->f_type == FD_REG) {
+        uint64 lim = myproc()->rlim_fsize_cur;
+        if (lim != (uint64)-1 &&
+            (f->f_pos >= lim || (uint64)n > lim - f->f_pos))
+            return -EFBIG;
+    }
+
     if (f->f_type == FD_INTERRUPT) return -1;
 
     if (f->f_type == FD_PIPE) {
@@ -467,6 +474,10 @@ int filewriteat(struct file *f, uint64 addr, int n, uint64 offset) {
     if (get_fops()->writable(f) == 0) return -1;
 
     if (f->f_type == FD_REG) {
+        uint64 lim = myproc()->rlim_fsize_cur;
+        if (lim != (uint64)-1 &&
+            (offset >= lim || (uint64)n > lim - offset))
+            return -EFBIG;
         r = vfs_ext_writeat(f, 0, addr, n, offset);
     } else {
         return -1;

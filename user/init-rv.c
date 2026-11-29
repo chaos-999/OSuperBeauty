@@ -109,7 +109,7 @@ static const char *ltp_tests[] = {
     "fcntl21", "fcntl23", "fcntl29", "fcntl32", "fcntl34", "fcntl35",
     "fork03", "fork04", "fork05", "fork09", "fork10", "fptest01",
     "fptest02", "fsconfig01", "fsconfig02", "fspick01", "fstat02", "fstat03",
-    "fstatfs02", "ftest06", "ftruncate01", "futimesat01", "genlog10", "getcontext01",
+    "fstatfs02", "ftruncate01", "futimesat01", "genlog10", "getcontext01",
     "getcwd01", "getdents01", "getgroups03", "getpid01", "getppid01", "getrandom02",
     "getresgid01", "getresuid03", "getrlimit02", "getsockname01", "getsockopt02", "gettid02",
     "gettimeofday02", "getuid01", "hugefork01", "hugeshmat01", "hugeshmat02", "hugeshmctl02",

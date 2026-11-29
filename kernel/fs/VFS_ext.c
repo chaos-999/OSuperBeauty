@@ -536,7 +536,7 @@ int vfs_ext_flush(struct filesystem *fs) {
     return EOK;
 }
 
-int vfs_ext_lseek(struct file *f, int offset, int whence) {
+int64 vfs_ext_lseek(struct file *f, int64 offset, int whence) {
     int r = 0;
 
     // 对不支持 seek 的文件类型返回错误，而不是 panic
@@ -546,15 +546,16 @@ int vfs_ext_lseek(struct file *f, int offset, int whence) {
         return -EBADF;   // 无效文件或缺少 ext4 底层结构
 
     struct ext4_file *file = (struct ext4_file *)f->f_extfile;
-    if (whence == SEEK_END && offset < 0) {
-        offset = -offset;
-    }
+    /* ext4_fseek() already takes a signed 64-bit offset and handles
+     * SEEK_END + negative offset as size+offset.  The old int truncation
+     * turned 0x1ffffffff into -1 and corrupted f_pos (LTP llseek01, then
+     * a bad memmove pointer panicked the LA kernel). */
     r = ext4_fseek(file, offset, whence);
     if (r != EOK) {
         return -r;
     }
     f->f_pos = file->fpos;
-    return f->f_pos;
+    return (int64)f->f_pos;
 }
 
 int vfs_ext_dirclose(struct file *f) {

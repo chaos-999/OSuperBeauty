@@ -164,6 +164,8 @@ found:
     p->gid = 0;
     p->egid = 0;
     p->sgid = 0;
+    p->rlim_fsize_cur = (uint64)-1;
+    p->rlim_fsize_max = (uint64)-1;
     p->killed = 0;  // ensure known initial state
     p->exit_signal = 0;
     p->alarm_deadline = 0;
