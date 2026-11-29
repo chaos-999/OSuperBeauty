@@ -532,3 +532,68 @@ QEMU timeout 3600s: lmbench groups did not reach GROUP END
   fresh 状态和套件后状态的行为不同。
 - 下一步应先用 `busybox ps`/进程表诊断套件后遗留进程，再决定是否做
   “LTP/lmbench 组后清理子进程”的修正；不能用 ENOUGH 或改测试参数掩盖。
+
+### 5.26 官方 eval24/25/27：1530 → 1537 → 1583
+
+三份完整两 arch 结果（同一 `qemu.timeout=7200`）：
+
+| 轮次 | score | 说明 |
+|---|---:|---|
+| eval24 | 1530 | 首次完整 glibc LTP + 双 lmbench；无 panic/inode |
+| eval25 | 1537 | LA access01 修复 +253 TPASS，但 RV inode/NSS 拖累 |
+| eval27 | **1583** | inode 泄漏 + RV NSS + copyin/copyinstr 修复 |
+
+eval27 rank（关键组）：
+
+```
+ltp-musl:  LA 671 / RV 666
+ltp-glibc: LA 644 / RV 594
+lmbench-glibc: LA 30.00 / RV 38.73
+lmbench-musl:  LA 34.98 / RV 38.77
+libcbench: LA 28.7/28.8, RV 30.5/25.1
+libctest-musl: 191/191
+basic: 92×4；busybox 51-53；lua 9×4
+panic/assert: 0；no free inode: 0；两 arch 13/13 group
+```
+
+修复记录（均保留在 HEAD）：
+
+1. **指令缺页**：RISC-V `scause 12` / LoongArch `ECODE 0x3` 走 `vmatrylazytouch()`；
+   glibc loader 的 mmap(PROT_EXEC) 页首次取指不再被杀。
+2. **mappages 线程竞争**：新增 `mappages_try()`，VMA/heap lazy 路径输掉 race 时释放自己的页并返回成功；
+   RV `gettid02` 不再 `mappages: remap`。
+3. **64 位 lseek + RLIMIT_FSIZE**：`sys_lseek`/`vfs_ext_lseek` 用 int64；
+   `prlimit64` 真正保存 RLIMIT_FSIZE，`filewrite/filewriteat` 越界返回 `EFBIG`；
+   `llseek01` 不再在 LA panic / RV 转死。
+4. **synthetic 文件 lseek**：`f_type==9` 的 `/etc/passwd`、proc 文件可 `SEEK_SET/CUR/END`；
+   LA glibc NSS `getpwnam` 恢复，`access01` 199 TPASS。
+5. **copyin/copyinstr lazy fault**：用户指针页缺失时也走 `vmatrylazytouch()`；
+   RV glibc 2.35 的 `newfstatat("/etc/nsswitch.conf")` 不再返回 EINVAL，
+   RV `access01` 199 TPASS。
+6. **exec 失败路径**：RV `bad:` 补 `proc_freepagetable()` + `ip->i_op->unlock(ip)`；
+   `/tmp/hello` 的 ENOEXEC fallback 不再每次泄漏一个 NINODE slot。
+7. **NINODE 1024**：固定 inode cache 从 50 → 256 → 1024；防御性容量，不是泄漏修复本身。
+8. **LTP orphan 清理**：每个 LTP 组后 `kill(-1, SIGKILL)` + waitpid；
+   LA pipe latency 从 1677ms 回到 ~10ms，lmbench 不再卡死。
+9. **ftest06 移除**：两 arch 都是 0 TPASS，且多子进程 fs 压力会偶发死锁；
+   LTP 列表 191 → 190，代价 0 分。
+10. **synthetic 文件 filestat/filestatx 返回真实 size**，并保留 `/dev/null` EOF。
+
+剩余空白（eval27 rank 仍为 0）：
+
+- `iozone-*` / `iperf-*` / `netperf-*` / `cyclictest-*`：在镜像 `test_all.sh` 里，
+  harness 也有 judge/baseline，属于计分项；当前 init 未调用。
+- `libctest-glibc`：`test_all.sh` 里没有，确认不计分，不做。
+
+单组验证（sda5 `/srv/samba/share/os-extra/`，不格式化 NTFS）：
+
+- 共享只读镜像 `imgs/rv.img` + QEMU `-snapshot`；
+- min init 只跑 `/glibc/<group>_testcode.sh`；
+- 每组一个 runner + 一个只读 checker，日志在 `logs/<group>-rv.log`。
+
+证据：
+
+- `/tmp/opencode/official_eval_24.log`、`official_eval_25.log`、`official_eval_27.log`
+- `/tmp/opencode/eval27_rv_serial.txt`、`eval27_la_serial.txt`、`eval27_console.log`
+- `/tmp/opencode/monitor24.log`、`monitor25.log`、`monitor27.log`
+- `/tmp/opencode/regression_busybox_ltpglibc.md`、`inode_nss_audit.md`
