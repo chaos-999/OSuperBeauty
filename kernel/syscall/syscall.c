@@ -197,6 +197,7 @@ extern uint64 sys_symlinkat(void);
 extern uint64 sys_fsync(void);
 extern uint64 sys_fdatasync(void);
 extern uint64 sys_sync(void);
+extern uint64 sys_socketpair(void);
 extern uint64 sys_shmget(void);
 extern uint64 sys_shmat(void);
 extern uint64 sys_shmctl(void);
@@ -314,6 +315,7 @@ static uint64 (*syscalls[])(void) = {
     [SYS_fsync] sys_fsync,
     [SYS_fdatasync] sys_fdatasync,
     [SYS_sync] sys_sync,
+    [SYS_socketpair] sys_socketpair,
     [SYS_shmget] sys_shmget,
     [SYS_shmat] sys_shmat,
     [SYS_shmctl] sys_shmctl,

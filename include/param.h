@@ -1,6 +1,6 @@
 #pragma once
 
-#define NPROC 256                  // maximum number of processes
+#define NPROC 512                  // maximum number of processes
 #define NCPU 8                     // maximum number of CPUs
 #define NOFILE 256                 // open files per process (lat_ctx needs 192 pipe fds)
 #define NFILE 512                  // open files per system

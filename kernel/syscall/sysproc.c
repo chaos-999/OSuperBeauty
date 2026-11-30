@@ -2620,8 +2620,19 @@ uint64 sys_sched_getparam(void) {
     int prio = 0;
     argint(0, &pid);
     argaddr(1, &param);
-    if (param && copyout(myproc()->pagetable, param, (char *)&prio, sizeof(prio)) < 0)
-        return -EFAULT;
+    if (param) {
+        /*
+         * The musl rt-tests binary keeps struct sched_param on a stack page
+         * that has not been faulted yet; copyout() returns EFAULT for a
+         * not-present page.  copyin() already goes through the VMA lazy-fault
+         * path, so touch the page (and validate the pointer) first.
+         */
+        int touch = 0;
+        if (copyin(myproc()->pagetable, (char *)&touch, param, sizeof(touch)) < 0)
+            return -EFAULT;
+        if (copyout(myproc()->pagetable, param, (char *)&prio, sizeof(prio)) < 0)
+            return -EFAULT;
+    }
     return 0;
 }
 
