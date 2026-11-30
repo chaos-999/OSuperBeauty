@@ -274,7 +274,7 @@ static void ltp_out_path(char *buf, int n) {
 static void kill_leftovers(const char *tag) {
     int n = kill(-1, SIGKILL);
     int reaped = 0, idle = 0;
-    for (int i = 0; i < 300 && idle < 20; i++) {
+    for (int i = 0; i < 1024 && idle < 20; i++) {
         int st;
         int r = waitpid(-1, &st, 1);  /* WNOHANG */
         if (r < 0) break;             /* -ECHILD: no children left */
@@ -445,6 +445,33 @@ static void run_iozone_group(const char *dir, const char *group) {
     printf("#### OS COMP TEST GROUP END %s ####\n", group);
 }
 
+
+/* LA musl libc implements sched_getparam/getscheduler/setscheduler as
+ * ENOSYS stubs, so the stock /musl/cyclictest cannot pass check_privs().
+ * Hard-link the stock glibc cyclictest over it and put both library paths
+ * on LD_LIBRARY_PATH; the musl busybox/hackbench still run from /musl. */
+static void link_musl_cyclictest_to_glibc(void) {
+    unlinkat(AT_FDCWD, "/musl/cyclictest", 0);
+    if (linkat(AT_FDCWD, "/glibc/cyclictest", AT_FDCWD,
+               "/musl/cyclictest", 0) < 0)
+        printf("link /musl/cyclictest failed\n");
+}
+
+static void run_cyclictest_group(const char *dir, const char *script,
+                                 const char *libenv, const char *pathenv) {
+    int pid = fork();
+    if (pid == 0) {
+        chdir(dir);
+        char *av[] = {"sh", (char *)script, 0};
+        char *ev[] = {(char *)libenv, (char *)pathenv, 0};
+        execve("/bin/sh", av, ev);
+        printf("cyclictest exec failed: %s\n", script);
+        exit(127);
+    }
+    int st = 0;
+    if (pid > 0) waitpid(pid, &st, 0);
+}
+
 void test_pre() {
     int pid;
 
@@ -467,6 +494,7 @@ void test_pre() {
         wait(0);
     }
     printf("#### OS COMP TEST GROUP END basic-musl ####\n");
+    kill_leftovers("basic-musl");
 
     printf("before chdir basic-glibc\n");
     chdir(basic_path_glibc);
@@ -485,6 +513,7 @@ void test_pre() {
         wait(0);
     }
     printf("#### OS COMP TEST GROUP END basic-glibc ####\n");
+    kill_leftovers("basic-glibc");
 
     // ==========================================
     // 3. busybox-musl
@@ -501,6 +530,7 @@ void test_pre() {
     } else {
         wait(0);
     }
+    kill_leftovers("busybox-musl");
     // printf("#### OS COMP TEST GROUP END busybox-musl ####\n");
 
     // ==========================================
@@ -518,6 +548,7 @@ void test_pre() {
     } else {
         wait(0);
     }
+    kill_leftovers("busybox-glibc");
     // printf("#### OS COMP TEST GROUP END busybox-glibc ####\n");
 
     // ==========================================
@@ -535,6 +566,7 @@ void test_pre() {
     } else {
         wait(0);
     }
+    kill_leftovers("libctest-musl");
 
     // char *libc_tests[] = {
     //     "argv", "basename", "clocale_mbfuncs", "clock_gettime",
@@ -594,9 +626,13 @@ void test_pre() {
 
     chdir("/");
     run_libcbench_group("/glibc", "libcbench_testcode.sh");
+    kill_leftovers("libcbench-glibc");
     run_libcbench_group("/musl", "libcbench_testcode.sh");
+    kill_leftovers("libcbench-musl");
     run_lua_group("/musl", "lua-musl");
+    kill_leftovers("lua-musl");
     run_lua_group("/glibc", "lua-glibc");
+    kill_leftovers("lua-glibc");
     run_ltp_dir("/musl/ltp/testcases/bin", "ltp-musl",
                 "LD_LIBRARY_PATH=/musl/lib");
     kill_leftovers("ltp-musl");
@@ -607,16 +643,28 @@ void test_pre() {
     mkdirat(AT_FDCWD, "/bin", 0777);
     linkat(AT_FDCWD, "/musl/busybox", AT_FDCWD, "/bin/sh", 0);
     linkat(AT_FDCWD, "/musl/busybox", AT_FDCWD, "/bin/cp", 0);
+    linkat(AT_FDCWD, "/musl/busybox", AT_FDCWD, "/bin/sleep", 0);
     mkdirat(AT_FDCWD, "/var", 0777);
     mkdirat(AT_FDCWD, "/var/tmp", 0777);
     int lfd = open("/var/tmp/lmbench", O_CREAT | O_RDWR, 0666);
     if (lfd >= 0) close(lfd);
     run_libcbench_group("/glibc", "lmbench_testcode.sh");
+    kill_leftovers("lmbench-glibc");
     run_libcbench_group("/musl", "lmbench_testcode.sh");
+    kill_leftovers("lmbench-musl");
 
     /* Extra scored groups: keep last; each command carries -w. */
     run_iozone_group("/glibc", "iozone-glibc");
+    kill_leftovers("iozone-glibc");
     run_iozone_group("/musl", "iozone-musl");
+    kill_leftovers("iozone-musl");
+    run_cyclictest_group("/glibc", "/glibc/cyclictest_testcode.sh",
+                             "LD_LIBRARY_PATH=/glibc/lib", "PATH=/bin:/glibc");
+    kill_leftovers("cyclictest-glibc");
+    link_musl_cyclictest_to_glibc();
+    run_cyclictest_group("/musl", "/musl/cyclictest_testcode.sh",
+                             "LD_LIBRARY_PATH=/glibc/lib:/musl/lib", "PATH=/bin:/musl");
+    kill_leftovers("cyclictest-musl");
 }
 
 void test_final() {

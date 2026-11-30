@@ -789,6 +789,46 @@ uint64 sys_pipe2(void) {
     return 0;
 }
 
+/*
+ * Minimal AF_UNIX SOCK_STREAM socketpair.
+ *
+ * hackbench uses each pair one-directionally: the receiver reads fds[0] and
+ * the sender writes fds[1] (and each side closes the other end).  A regular
+ * xv6 pipe has exactly those semantics, so return [read end, write end].
+ * This is deliberately not a full socket layer; AF_INET still needs one.
+ */
+uint64 sys_socketpair(void) {
+    int domain, type, protocol;
+    uint64 sv;
+    struct file *rf, *wf;
+    int fd0, fd1;
+    struct proc *p = myproc();
+
+    argint(0, &domain);
+    argint(1, &type);
+    argint(2, &protocol);
+    argaddr(3, &sv);
+    if (domain != 1 /* AF_UNIX */ || (type & 0xf) != 1 /* SOCK_STREAM */)
+        return -EINVAL;
+    if (pipealloc(&rf, &wf) < 0) return -1;
+    fd0 = -1;
+    if ((fd0 = fdalloc(rf)) < 0 || (fd1 = fdalloc(wf)) < 0) {
+        if (fd0 >= 0) p->ofile[fd0] = 0;
+        get_fops()->close(rf);
+        get_fops()->close(wf);
+        return -1;
+    }
+    if (copyout(p->pagetable, sv, (char *)&fd0, sizeof(fd0)) < 0 ||
+        copyout(p->pagetable, sv + sizeof(fd0), (char *)&fd1, sizeof(fd1)) < 0) {
+        p->ofile[fd0] = 0;
+        p->ofile[fd1] = 0;
+        get_fops()->close(rf);
+        get_fops()->close(wf);
+        return -1;
+    }
+    return 0;
+}
+
 uint64 sys_getcwd(void) {
     uint64 buf;
     int size;

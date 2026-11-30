@@ -118,6 +118,7 @@
 #define SYS_fdatasync 83
 
 /* SysV shared memory and NUMA compatibility (asm-generic numbers) */
+#define SYS_socketpair 199
 #define SYS_shmget 194
 #define SYS_shmctl 195
 #define SYS_shmat 196
