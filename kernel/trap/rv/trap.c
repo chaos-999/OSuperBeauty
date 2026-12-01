@@ -222,6 +222,23 @@ void usertrap(void) {
             p->sig_pending |= (1ULL << (SIGSEGV - 1));
         } else if (!vmatrylazytouch(va)) {
             p->sig_pending |= (1ULL << (SIGSEGV - 1));
+        } else {
+            /*
+             * A successful lazy mapping is real progress.  Reset the
+             * watchdog so legitimate mmap/munmap cycles that touch the
+             * same virtual address again (glibc malloc: mmap, first-write
+             * fault, munmap, mmap the same slot) are not mistaken for an
+             * unresolvable fault loop.  busybox du/find on RV hit this
+             * repeatedly and died after the 8th identical fault.
+             */
+            pte_t *npte = walk(p->pagetable, PGROUNDDOWN(va), 0);
+            int ok = npte && (*npte & PTE_V) && (*npte & PTE_U);
+            if (ok) {
+                if (r_scause() == 12) ok = (*npte & PTE_X) != 0;
+                else if (r_scause() == 13) ok = (*npte & PTE_R) != 0;
+                else if (r_scause() == 15) ok = (*npte & PTE_W) != 0;
+            }
+            if (ok) p->fault_cnt = 0;
         }
     } else if ((which_dev = devintr()) != 0) {
         // ok

@@ -145,6 +145,14 @@ struct file *filealloc(void) {
     return 0;
 }
 
+/* True only for pointers into the kernel's static file table.  The file
+ * table is a fixed array (not kalloc'd), so a stale ofile[] entry that
+ * points at a reused proc slot must be rejected before f_count/f_path are
+ * dereferenced. */
+int filevalid(struct file *f) {
+    return f >= ftable.file && f < ftable.file + NFILE;
+}
+
 /* Increment ref count for file f. */
 struct file *filedup(struct file *f) {
     if (f == NULL) {

@@ -128,7 +128,6 @@ int vfs_ext_statfs(struct filesystem *fs, struct statfs *buf) {
     buf->f_files = sb->inodes_count;
     buf->f_ffree = sb->free_inodes_count;
     buf->f_frsize = ext4_sb_get_block_size(sb);
-    buf->f_bavail = sb->free_inodes_count;
     buf->f_fsid.val[0] = 2;
     buf->f_flags = 0;
     buf->f_namelen = 32;

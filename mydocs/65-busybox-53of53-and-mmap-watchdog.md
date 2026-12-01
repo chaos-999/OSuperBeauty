@@ -1,0 +1,67 @@
+# final-v10: busybox 53/53 + libctest-musl 211/220（2026-12-02）
+
+本文件记录在 `final-v8-ext4fix`（1683 稳定内核）之上的最终候选。
+官方最高分仍是 WSL `final-v7-watchdog` 1705；本候选已完成隔离全量验证，
+尚待官方 harness 全量复跑。
+
+## 结果（最终树 final-v10，clean build）
+
+```text
+RV: busybox 106/106, libctest-musl 211/220, 两组 group END, no panic
+LA: busybox 106/106, libctest-musl 211/220, 两组 group END, no panic
+```
+
+libctest 剩余 9 个 0 分：
+
+```text
+static crypt / dynamic crypt / static pleval   镜像脚本未包含（结构性 3）
+pthread_cancel_points (static+dynamic)          shm_open 的 CLONE_FILES 缺口
+socket (static+dynamic)                         需要 TCP/UDP loopback
+utime (static+dynamic)                          需要 utimensat + 64 位时间
+```
+
+预期官方增益（相对 1705）：
+
+```text
+busybox:  RV glibc 51 -> 53          +2
+libctest: 191 -> 211 每架构         +20 x2 = +40
+合计约 +42 -> ~1747（lmbench 波动另计）
+```
+
+## busybox 修复
+
+- `statfs(43)` / `fstatfs(44)`：`df`。
+- 早期 `/bin/sh`、`/bin/cp`、`/bin/sleep`：job-control 测试
+  `sh -c 'sleep 5' & ./busybox kill $!`。
+- `/bin/ls`：`which ls`。
+- RV `PF loop` 看门狗：glibc malloc 的 mmap→首次写缺页→munmap→再 mmap
+  同一地址是合法循环；懒映射成功且 PTE 权限满足时清零 `fault_cnt`。
+- init 所有已知子进程等待改为 `waitpid(pid)`：避免 `wait(0)` 先回收
+  `sleep 5` 孤儿导致 busybox 组被 `kill_leftovers` 截断。
+
+## libctest-musl 修复
+
+- `statfs.f_bavail` 笔误（空闲 inode 覆盖空闲块）→ `statvfs`。
+- `/dev/null` 字符设备 → `stat`。
+- `RLIMIT_NOFILE`：`setrlimit/getrlimit` 真正生效，fd 分配按软限制，
+  fd 满返回 `EMFILE` → `rlimit_open_files`、`daemon_failure`。
+- futex：
+  - `FUTEX_WAIT` 相对超时 / `WAIT_BITSET` 绝对超时 → `ETIMEDOUT`；
+  - `FUTEX_REQUEUE` / `FUTEX_CMP_REQUEUE`（musl condvar 链式唤醒）；
+  - `FUTEX_WAKE` 不再把已 `woken` 的 waiter 计入 `nr_wake`。
+- 信号：
+  - 真正 Linux `SA_SIGINFO` rt_sigframe（siginfo + ucontext）；
+  - `rt_sigreturn` 回读用户 ucontext（pc、寄存器、sigmask）；
+  - `nanosleep/clock_nanosleep` 对 pending signal 返回 `EINTR`。
+- `get_robust_list` + 线程退出 robust-list 遍历（`FUTEX_OWNER_DIED`）。
+- `find_file()`：跳过 UNUSED/ZOMBIE、持 `p->lock`、`filevalid()` 校验，
+  消除 stale `ofile[]` 导致的 kerneltrap。
+
+## 证据
+
+```text
+/tmp/opencode/test-final-v10-bblibc/run-{rv,la}.log
+/tmp/opencode/test-final-v10-bblibc/report.out
+/tmp/opencode/final-v10/kernel-rv  69eb3bc3...
+/tmp/opencode/final-v10/kernel-la  f992625b...
+```

@@ -314,19 +314,26 @@ uint64 sys_nanosleep(void) {
     }
 
     uint64 ticks0;
+    struct proc *p = myproc();
 
     acquire(&tickslock);
     ticks0 = ticks;
     while (ticks - ticks0 < n) {
-        if (killed(myproc())) {
+        if (killed(p) || signal_pending(p)) {
+            uint64 elapsed = ticks - ticks0;
             release(&tickslock);
+            if (rem_addr != 0 && elapsed < n) {
+                uint64 left = n - elapsed;
+                uint64 tps = TIMEBASE_FREQ / TIMER_TICK_CYCLES;
+                rem.tv_sec = left / tps;
+                rem.tv_nsec = (left % tps) * (1000000000ULL / tps);
+                copyout(p->pagetable, rem_addr, (char *)&rem, sizeof(rem));
+            }
             return -EINTR;
         }
         sleep(&ticks, &tickslock);
     }
     release(&tickslock);
-
-    // TODO: calculate remaining time and write back to rem_addr
 
     return 0;
 }
@@ -1603,27 +1610,75 @@ uint64 sys_set_robust_list(void) {
     uint64 head;
     uint64 len;
     struct proc *p = myproc();
+    extern void robust_list_mark_dead(struct proc *p, uint64 head);
 
     argaddr(0, &head);
     argaddr(1, &len);
 
-    // More flexible length validation - accept common glibc values
-    // glibc may pass 24 (typical) or other values depending on version
-    if (len > 128) {  // Reject obviously invalid lengths
-        return -EINVAL;    // EINVAL
+    /* Linux: len must be exactly sizeof(struct robust_list_head) == 24. */
+    if (len != 24) {
+        return -EINVAL;
     }
 
-    // For non-zero head, validate it's in user address space
-    if (head != 0) {
-        // Simple check: ensure it's in user space range
-        if (head >= MAXVA) {
-            return -EFAULT;  // EFAULT
-        }
+    if (head >= MAXVA) {
+        return -EFAULT;
     }
 
-    // Store the robust list head pointer
+    /*
+     * musl 1.2.0 clears the robust list just before unmapping a detached
+     * thread's stack and calling exit().  The kernel's exit-time walk
+     * would then find nothing (the TCB is gone), so process the list
+     * now while it is still mapped.  This mirrors what musl 1.2.2 does
+     * in userspace.
+     */
+    if (head == 0 && p->robust_list_head) {
+        robust_list_mark_dead(p, p->robust_list_head);
+        p->robust_list_head = 0;
+        return 0;
+    }
+
     p->robust_list_head = head;
+    return 0;
+}
 
+/*
+ * get_robust_list(pid, &head, &len)
+ *
+ * musl 1.2.0 probes for this syscall at startup (check_robust()); if it
+ * returns -ENOSYS, pthread_mutexattr_setrobust() fails with ENOSYS.
+ */
+uint64 sys_get_robust_list(void) {
+    int pid;
+    uint64 headp, lenp;
+    struct proc *p = myproc();
+    extern struct proc proc[NPROC];
+
+    argint(0, &pid);
+    argaddr(1, &headp);
+    argaddr(2, &lenp);
+
+    struct proc *target = 0;
+    if (pid == 0) {
+        target = p;
+    } else {
+        for (struct proc *q = proc; q < &proc[NPROC]; q++) {
+            acquire(&q->lock);
+            if (q->state != UNUSED && (q->tid == pid || q->pid == pid)) {
+                target = q;
+                release(&q->lock);
+                break;
+            }
+            release(&q->lock);
+        }
+        if (!target) return -ESRCH;
+    }
+
+    uint64 head = target->robust_list_head;
+    uint64 len = 24;
+    if (headp && copyout(p->pagetable, headp, (char *)&head, sizeof(head)) < 0)
+        return -EFAULT;
+    if (lenp && copyout(p->pagetable, lenp, (char *)&len, sizeof(len)) < 0)
+        return -EFAULT;
     return 0;
 }
 
@@ -1664,8 +1719,8 @@ uint64 sys_prlimit64(void) {
             lim.rlim_max = NPROC;
             break;
         case 7:  /* RLIMIT_NOFILE */
-            lim.rlim_cur = NOFILE;
-            lim.rlim_max = NOFILE;
+            lim.rlim_cur = p->rlim_nofile_cur;
+            lim.rlim_max = p->rlim_nofile_max;
             break;
         default: /* unlimited */
             lim.rlim_cur = (uint64)-1;
@@ -1681,6 +1736,16 @@ uint64 sys_prlimit64(void) {
                 return -EINVAL;
             p->rlim_fsize_cur = nl.rlim_cur;
             p->rlim_fsize_max = nl.rlim_max;
+        }
+        if (resource == 7) {
+            if (nl.rlim_cur > nl.rlim_max)
+                return -EINVAL;
+            /* The fd table is fixed at NOFILE entries. */
+            uint64 nmax = nl.rlim_max > NOFILE ? NOFILE : nl.rlim_max;
+            uint64 ncur = nl.rlim_cur > NOFILE ? NOFILE : nl.rlim_cur;
+            if (ncur > nmax) ncur = nmax;
+            p->rlim_nofile_max = nmax;
+            p->rlim_nofile_cur = ncur;
         }
     }
     if (oldlim && copyout(p->pagetable, oldlim, (char *)&lim, sizeof(lim)) < 0)
@@ -2021,8 +2086,8 @@ uint64 sys_clock_nanosleep(void) {
         loop_count++;
         uint64 current_loop_time = rdtime();
 
-        // Check if process was killed
-        if (killed(myproc())) {
+        // Check if process was killed or a signal is pending
+        if (killed(myproc()) || signal_pending(myproc())) {
             // printf("[clock_nanosleep] PID=%d: process killed during sleep (loop %d)\n",
             // myproc()->pid, loop_count); Calculate remaining time if requested
             if (rem_addr != 0 && !(flags & TIMER_ABSTIME)) {
@@ -2083,7 +2148,7 @@ uint64 sys_clock_nanosleep(void) {
                 //        myproc()->pid, ticks_to_wait, start_ticks);
 
                 while (ticks - start_ticks < ticks_to_wait && rdtime() < target_time) {
-                    if (killed(myproc())) {
+                    if (killed(myproc()) || signal_pending(myproc())) {
                         // printf("[clock_nanosleep] PID=%d: killed during tick sleep\n",
                         // myproc()->pid);
                         release(&tickslock);
@@ -2136,7 +2201,7 @@ uint64 sys_clock_nanosleep(void) {
             sleep_deadline_count++;
             timer_arm(target_time);
             while (rdtime() < target_time) {
-                if (killed(sp)) {
+                if (killed(sp) || signal_pending(sp)) {
                     intr = 1;
                     break;
                 }
@@ -2156,7 +2221,7 @@ uint64 sys_clock_nanosleep(void) {
             int busy_loop_count = 0;
             while (rdtime() < target_time) {
                 busy_loop_count++;
-                if (killed(myproc())) {
+                if (killed(myproc()) || signal_pending(myproc())) {
                     // printf("[clock_nanosleep] PID=%d: killed during busy wait (loop %d)\n",
                     //        myproc()->pid, busy_loop_count);
                     // For busybox workaround, we need to handle the remainder properly
@@ -2310,25 +2375,37 @@ uint64 sys_mprotect(void) {
 }
 
 uint64 sys_futex(void) {
-    uint64 uaddr;
-    int op, val, val3 = 0;
+    uint64 uaddr, uaddr2 = 0, timeout = 0;
+    int op, val, val2 = 0, val3 = 0;
 
-    // futex(uaddr, op, val, timeout, uaddr2, val3)
+    // futex(uaddr, op, val, timeout/val2, uaddr2, val3)
     argaddr(0, &uaddr);
     argint(1, &op);
     argint(2, &val);
-    argint(5, &val3);  // bitset for WAIT_BITSET / WAKE_BITSET
+    argaddr(3, &timeout);  // timeout pointer for WAIT/WAIT_BITSET
+    argint(3, &val2);      // nr_requeue for FUTEX_REQUEUE/CMP_REQUEUE
+    argaddr(4, &uaddr2);
+    argint(5, &val3);  // bitset for WAIT_BITSET/WAKE_BITSET, cmpval for CMP_REQUEUE
 
-    // Strip FUTEX_PRIVATE_FLAG (128) and FUTEX_CLOCK_REALTIME (256)
+    /*
+     * Strip FUTEX_PRIVATE_FLAG (128) and FUTEX_CLOCK_REALTIME (256).
+     * CLOCK_REALTIME is accepted for WAIT_BITSET but not propagated: both
+     * CLOCK_REALTIME and CLOCK_MONOTONIC are rdtime()-based and start at
+     * boot in this kernel, so the absolute conversion is identical.
+     */
     op = op & 0x7F;
 
     switch (op) {
         case FUTEX_WAIT:
-            return futex_wait(uaddr, (uint32)val);
+            return futex_wait_to(uaddr, (uint32)val, timeout);
         case FUTEX_WAKE:
             return futex_wake(uaddr, val);
+        case FUTEX_REQUEUE:
+            return futex_requeue(uaddr, val, val2, uaddr2);
+        case FUTEX_CMP_REQUEUE:
+            return futex_cmp_requeue(uaddr, val, val2, uaddr2, (uint32)val3);
         case FUTEX_WAIT_BITSET:
-            return futex_wait_bitset(uaddr, (uint32)val, (uint32)val3);
+            return futex_wait_bitset_to(uaddr, (uint32)val, (uint32)val3, timeout, 1);
         case FUTEX_WAKE_BITSET:
             return futex_wake_bitset(uaddr, val, (uint32)val3);
         default:

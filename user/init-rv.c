@@ -56,7 +56,7 @@ static void run_libcbench_group(const char *dir, const char *script) {
         execve("busybox", av, envp);
         exit(1);
     } else if (pid > 0) {
-        wait(0);
+        waitpid(pid, 0, 0);
     }
 }
 
@@ -80,7 +80,7 @@ static void run_lua_group(const char *dir, const char *group) {
             exit(1);
         }
         int st = 0;
-        if (pid > 0) wait(&st);
+        if (pid > 0) waitpid(pid, &st, 0);
         printf("testcase lua %s %s\n", lua_scripts[i],
                (pid > 0 && (st & 0xff) == 0) ? "success" : "fail");
     }
@@ -360,6 +360,16 @@ static void run_cyclictest_group(const char *dir, const char *script,
 }
 
 void test_pre() {
+    /* Needed by busybox job-control test before the later lmbench setup. */
+    mkdirat(AT_FDCWD, "/bin", 0777);
+    linkat(AT_FDCWD, "/musl/busybox", AT_FDCWD, "/bin/sh", 0);
+    linkat(AT_FDCWD, "/musl/busybox", AT_FDCWD, "/bin/cp", 0);
+    linkat(AT_FDCWD, "/musl/busybox", AT_FDCWD, "/bin/sleep", 0);
+    linkat(AT_FDCWD, "/musl/busybox", AT_FDCWD, "/bin/ls", 0);
+    /* libc-test stat expects /dev/null to exist and be a character device. */
+    mkdirat(AT_FDCWD, "/dev", 0777);
+    mknod("/dev/null", 1, 3);
+
     int pid;
     char *bb_testcode_local[] = {"busybox", "ash", "busybox_testcode.sh", NULL};
 
@@ -380,7 +390,7 @@ void test_pre() {
             exec(basic_name[i], argv2);
             exit(1);
         }
-        wait(0);
+        waitpid(pid, 0, 0);
     }
     printf("#### OS COMP TEST GROUP END basic-glibc ####\n");
     kill_leftovers("basic-glibc");
@@ -397,7 +407,7 @@ void test_pre() {
             exec(basic_name[i], argv2);
             exit(1);
         }
-        wait(0);
+        waitpid(pid, 0, 0);
     }
     printf("#### OS COMP TEST GROUP END basic-musl ####\n");
     kill_leftovers("basic-musl");
@@ -417,7 +427,7 @@ void test_pre() {
         printf("init: exec busybox_testcode failed exit code%d\n",tmp);
         exit(1);
     } 
-    wait(0);
+    waitpid(pid, 0, 0);
     kill_leftovers("busybox-musl");
     //printf("#### OS COMP TEST GROUP END busybox-musl ####\n");
 
@@ -434,7 +444,7 @@ void test_pre() {
         printf("init: exec busybox_testcode failed\n");
         exit(1);
     } else {
-        wait(0);
+        waitpid(pid, 0, 0);
     }
     kill_leftovers("busybox-glibc");
     //printf("#### OS COMP TEST GROUP END busybox-glibc ####\n");
@@ -452,9 +462,10 @@ void test_pre() {
         printf("init: exec libctest_testcode failed\n");
         exit(1);
     } else {
-        wait(0);
+        waitpid(pid, 0, 0);
     }
     kill_leftovers("libctest-musl");
+
     // printf("#### OS COMP TEST GROUP START libctest-musl ####\n");
 
     // char *libc_tests[] = {
@@ -535,6 +546,7 @@ void test_pre() {
     linkat(AT_FDCWD, "/musl/busybox", AT_FDCWD, "/bin/sh", 0);
     linkat(AT_FDCWD, "/musl/busybox", AT_FDCWD, "/bin/cp", 0);
     linkat(AT_FDCWD, "/musl/busybox", AT_FDCWD, "/bin/sleep", 0);
+    linkat(AT_FDCWD, "/musl/busybox", AT_FDCWD, "/bin/ls", 0);
     mkdirat(AT_FDCWD, "/var", 0777);
     mkdirat(AT_FDCWD, "/var/tmp", 0777);
     /* The image's lmbench hello script hard-codes this build path.  Link
@@ -614,7 +626,7 @@ static void run_dir_testscripts(const char *dirpath) {
                     exit(1);
                 } else {
                     // 父进程：等待脚本执行完（串行）
-                    wait(0);
+                    waitpid(pid, 0, 0);
                 }
                 found++;
             }

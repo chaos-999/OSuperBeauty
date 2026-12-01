@@ -52,5 +52,6 @@
 /* Additional commonly used error codes */
 #define ENODATA 61 /* No data available */
 #define ENOTSUP 95 /* Not supported */
+#define ETIMEDOUT 110 /* Connection timed out */
 
 #endif /* _ERRNO_H */

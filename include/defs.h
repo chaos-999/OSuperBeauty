@@ -34,6 +34,7 @@ int exec(char *, char **);
 struct file *filealloc(void);
 void fileclose(struct file *);
 struct file *filedup(struct file *);
+int filevalid(struct file *f);
 void fileinit(void);
 int fileread(struct file *, uint64, int n);
 const char *synthetic_file_content(const char *path);
