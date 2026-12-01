@@ -75,6 +75,8 @@ extern uint64 sys_pwrite64(void);
 extern uint64 sys_kill(void);
 extern uint64 sys_execve(void);
 extern uint64 sys_fstat(void);
+extern uint64 sys_statfs(void);
+extern uint64 sys_fstatfs(void);
 extern uint64 sys_chdir(void);
 extern uint64 sys_fchmod(void);
 extern uint64 sys_fchmodat(void);
@@ -146,6 +148,7 @@ extern uint64 sys_ppoll(void);
 extern uint64 sys_gettid(void);
 extern uint64 sys_writev(void);
 extern uint64 sys_set_robust_list(void);
+extern uint64 sys_get_robust_list(void);
 extern uint64 sys_readlinkat(void);
 extern uint64 sys_clock_gettime(void);
 extern uint64 sys_clock_getres(void);
@@ -216,6 +219,8 @@ static uint64 (*syscalls[])(void) = {
     [SYS_pwrite64] sys_pwrite64,
     [SYS_kill] sys_kill,
     [SYS_execve] sys_execve,
+    [SYS_statfs] sys_statfs,
+    [SYS_fstatfs] sys_fstatfs,
     [SYS_fstat] sys_fstat,
     [SYS_chdir] sys_chdir,
     [SYS_dup] sys_dup,
@@ -283,6 +288,7 @@ static uint64 (*syscalls[])(void) = {
     [SYS_gettid] sys_gettid,
     [SYS_writev] sys_writev,
     [SYS_set_robust_list] sys_set_robust_list,
+    [SYS_get_robust_list] sys_get_robust_list,
     [SYS_readlinkat] sys_readlinkat,
     [SYS_clock_gettime] sys_clock_gettime,
     [SYS_clock_getres] sys_clock_getres,

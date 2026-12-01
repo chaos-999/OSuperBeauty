@@ -62,8 +62,9 @@ int argfd(int n, int *pfd, struct file **pf) {
 int fdalloc(struct file *f) {
     int fd;
     struct proc *p = myproc();
+    uint64 limit = p->rlim_nofile_cur > NOFILE ? NOFILE : p->rlim_nofile_cur;
 
-    for (fd = 0; fd < NOFILE; fd++) {
+    for (fd = 0; fd < limit; fd++) {
         if (p->ofile[fd] == 0) {
             p->ofile[fd] = f;
             return fd;
@@ -75,8 +76,9 @@ int fdalloc(struct file *f) {
 int fdalloc2(struct file *f, int start) {
     int fd;
     struct proc *p = myproc();
+    uint64 limit = p->rlim_nofile_cur > NOFILE ? NOFILE : p->rlim_nofile_cur;
 
-    for (fd = start; fd < NOFILE; fd++) {
+    for (fd = start; fd < limit; fd++) {
         if (p->ofile[fd] == 0) {
             p->ofile[fd] = f;
             return fd;
@@ -90,7 +92,7 @@ uint64 sys_dup(void) {
     int fd;
 
     if (argfd(0, 0, &f) < 0) return -1;
-    if ((fd = fdalloc(f)) < 0) return -1;
+    if ((fd = fdalloc(f)) < 0) return -EMFILE;
     get_fops()->dup(f);
     return fd;
 }
@@ -159,6 +161,39 @@ uint64 sys_close(void) {
     if (argfd(0, &fd, &f) < 0) return -1;
     myproc()->ofile[fd] = 0;
     get_fops()->close(f);
+    return 0;
+}
+
+uint64 sys_statfs(void) {
+    uint64 path_addr, buf_addr;
+    char path[MAXPATH];
+    argaddr(0, &path_addr);
+    argaddr(1, &buf_addr);
+    if (fetchstr(path_addr, path, sizeof(path)) < 0) return -EFAULT;
+    filesystem_t *fs = get_fs_from_path(path);
+    if (!fs || !fs->fs_op || !fs->fs_op->statfs) return -ENOENT;
+    struct statfs st;
+    memset(&st, 0, sizeof(st));
+    int r = fs->fs_op->statfs(fs, &st);
+    if (r < 0) return r;
+    if (copyout(myproc()->pagetable, buf_addr, (char *)&st, sizeof(st)) < 0) return -EFAULT;
+    return 0;
+}
+
+uint64 sys_fstatfs(void) {
+    int fd;
+    struct file *f;
+    uint64 buf_addr;
+    argaddr(1, &buf_addr);
+    if (argfd(0, &fd, &f) < 0) return -EBADF;
+    const char *path = (f && f->f_path[0]) ? f->f_path : "/";
+    filesystem_t *fs = get_fs_from_path(path);
+    if (!fs || !fs->fs_op || !fs->fs_op->statfs) return -ENOENT;
+    struct statfs st;
+    memset(&st, 0, sizeof(st));
+    int r = fs->fs_op->statfs(fs, &st);
+    if (r < 0) return r;
+    if (copyout(myproc()->pagetable, buf_addr, (char *)&st, sizeof(st)) < 0) return -EFAULT;
     return 0;
 }
 
@@ -309,14 +344,34 @@ uint64 sys_linkat(void) {
 // 只查找被某个进程打开的文件
 static struct file *find_file(const char *path) {
     extern struct proc proc[NPROC];
-    struct proc *p;
     for (int i = 0; i < NPROC; i++) {
-        p = &proc[i];
+        struct proc *p = &proc[i];
+        struct file *found = 0;
+
+        /*
+         * freeproc() does not clear p->ofile[] (a thread exit may still own
+         * file references), so an UNUSED/ZOMBIE slot can retain stale file
+         * pointers from its previous occupant.  Only scan a live process,
+         * and hold p->lock so the slot cannot be freed/reused while the
+         * table is being walked.  filevalid() rejects pointers that are not
+         * inside the kernel's fixed file table before f_count/f_path are
+         * dereferenced.
+         */
+        acquire(&p->lock);
+        if (p->state == UNUSED || p->state == ZOMBIE) {
+            release(&p->lock);
+            continue;
+        }
         for (int j = 0; j < NOFILE; j++) {
-            if (p->ofile[j] && p->ofile[j]->f_count > 0 && !strcmp(p->ofile[j]->f_path, path)) {
-                return p->ofile[j];
+            struct file *f = p->ofile[j];
+            if (f == 0 || !filevalid(f)) continue;
+            if (f->f_count > 0 && !strcmp(f->f_path, path)) {
+                found = f;
+                break;
             }
         }
+        release(&p->lock);
+        if (found) return found;
     }
     return NULL;
 }
@@ -439,8 +494,10 @@ uint64 sys_openat(void) {
         !strcmp(path, "/sys/devices/system/node/node0/online") ||
         !strcmp(path, "/proc/cpuinfo") || !strcmp(path, "/proc/stat")) {
         // sdcard doesn't have these files, we have to create them, or return dummy files instead
-        if ((f = filealloc()) == NULL || (fd = fdalloc2(f, 0)) < 0) {
-            return -1;
+        if ((f = filealloc()) == NULL) return -ENFILE;
+        if ((fd = fdalloc2(f, 0)) < 0) {
+            get_fops()->close(f);
+            return -EMFILE;
         }
         // printf("%d\n", fd);
         f->f_type = 9;

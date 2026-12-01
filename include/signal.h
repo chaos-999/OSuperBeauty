@@ -68,6 +68,15 @@ struct sig_context {
     struct trapframe saved_tf;
     sigset_t old_mask;
     struct sig_context *prev;
+    /*
+     * Linux SA_SIGINFO frame handed to the user handler.  musl/glibc
+     * handlers receive (signum, &siginfo, &ucontext); the kernel must
+     * read the (possibly modified) ucontext back on rt_sigreturn because
+     * musl's SIGCANCEL handler rewrites mcontext.pc instead of calling
+     * pthread_exit directly.  0 means "no user frame" (fallback).
+     */
+    uint64 frame_sp;   // user sp = &siginfo
+    uint64 frame_uc;   // user address of ucontext_t
 };
 
 // 进程的信号处理器表

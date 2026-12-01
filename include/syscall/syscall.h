@@ -30,6 +30,8 @@
 #define SYS_readv 65
 #define SYS_pread64 67
 #define SYS_pwrite64 68
+#define SYS_statfs 43
+#define SYS_fstatfs 44
 #define SYS_fstat 80
 #define SYS_utimensat 88
 #define SYS_shutdown 300
@@ -89,6 +91,7 @@
 
 #define SYS_writev 66
 #define SYS_set_robust_list 99
+#define SYS_get_robust_list 100
 #define SYS_futex 98
 
 #define SYS_readlinkat 78

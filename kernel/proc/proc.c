@@ -227,6 +227,8 @@ found:
     p->sgid = 0;
     p->rlim_fsize_cur = (uint64)-1;
     p->rlim_fsize_max = (uint64)-1;
+    p->rlim_nofile_cur = NOFILE;
+    p->rlim_nofile_max = NOFILE;
     p->killed = 0;  // ensure known initial state
     p->exit_signal = 0;
     p->alarm_deadline = 0;
@@ -526,6 +528,8 @@ int fork(void) {
     np->heap_start = p->heap_start;
     np->interp_start = p->interp_start;
     np->interp_end = p->interp_end;
+    np->rlim_nofile_cur = p->rlim_nofile_cur;
+    np->rlim_nofile_max = p->rlim_nofile_max;
 
     // copy saved user registers.
     *(np->trapframe) = *(p->trapframe);
@@ -609,6 +613,8 @@ int clone(unsigned long flags, void *stack, uint64 ptid, unsigned long tls, uint
         np->heap_start = p->heap_start;
         np->interp_start = p->interp_start;
         np->interp_end = p->interp_end;
+        np->rlim_nofile_cur = p->rlim_nofile_cur;
+        np->rlim_nofile_max = p->rlim_nofile_max;
         np->pt_shared = 1;
         /*
          * CLONE_VM shares the page table, so the shared TRAPFRAME slot must
@@ -790,6 +796,57 @@ void reparent(struct proc *p) {
     }
 }
 
+/*
+ * Robust futex list handling (Linux ABI).
+ *
+ *   struct robust_list_head {
+ *       struct robust_list *list;          // +0, circular through &head->list
+ *       long futex_offset;                 // +8, signed offset to the futex word
+ *       struct robust_list *list_op_pending; // +16
+ *   };
+ *
+ * Thread exit must walk the list and, for every futex word still holding
+ * this thread's tid, store FUTEX_OWNER_DIED|tid and wake a waiter.  musl
+ * 1.2.0 (the libc-test binaries) uses the kernel robust list; it clears
+ * the list (set_robust_list(NULL)) just before unmapping a detached
+ * thread's stack, so we also snapshot/walk at clear time.
+ */
+#define ROBUST_LIST_LIMIT  2048
+#define FUTEX_OWNER_DIED_  0x40000000
+
+static void robust_mark_one(struct proc *p, uint64 uaddr) {
+    uint32 val;
+    extern uint64 futex_wake(uint64 uaddr, int nr_wake);
+
+    if (uaddr < PGSIZE || uaddr >= MAXVA) return;
+    if (copyin(p->pagetable, (char *)&val, uaddr, sizeof(val)) < 0) return;
+    if (val != (uint32)p->tid) return;
+    val |= FUTEX_OWNER_DIED_;
+    if (copyout(p->pagetable, uaddr, (char *)&val, sizeof(val)) < 0) return;
+    futex_wake(uaddr, 1);
+}
+
+void robust_list_mark_dead(struct proc *p, uint64 head) {
+    uint64 entry = 0, futex_off = 0, pending = 0;
+    int limit = ROBUST_LIST_LIMIT;
+
+    if (!head || head >= MAXVA) return;
+    if (copyin(p->pagetable, (char *)&futex_off, head + 8, sizeof(futex_off)) < 0) return;
+    copyin(p->pagetable, (char *)&pending, head + 16, sizeof(pending));
+    if (copyin(p->pagetable, (char *)&entry, head, sizeof(entry)) < 0) return;
+
+    while (entry && entry != head && limit-- > 0) {
+        uint64 next;
+        if (entry < PGSIZE || entry >= MAXVA) break;
+        if (copyin(p->pagetable, (char *)&next, entry, sizeof(next)) < 0) break;
+        if (entry != pending)
+            robust_mark_one(p, entry + (int64)futex_off);
+        entry = next;
+    }
+    if (pending)
+        robust_mark_one(p, pending + (int64)futex_off);
+}
+
 // Exit the current process.  Does not return.
 // An exited process remains in the zombie state
 // until its parent calls wait().
@@ -831,6 +888,16 @@ void exit(int status) {
             if (!alive) break;
             yield();
         }
+    }
+
+    /*
+     * Robust futex list: mark held robust mutexes owner-died and wake
+     * waiters.  Do this before the VMA/stack teardown below so the user
+     * TCB is still mapped for copyin.
+     */
+    if (p->robust_list_head) {
+        robust_list_mark_dead(p, p->robust_list_head);
+        p->robust_list_head = 0;
     }
 
     // 清除 clear_child_tid 并 futex_wake（通知 pthread_join 等待者）
