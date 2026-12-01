@@ -1,0 +1,29 @@
+2026-12-01 20:49:39.102200656 rv #### OS COMP TEST GROUP START basic-glibc ####
+2026-12-01 20:49:45.112409076 rv #### OS COMP TEST GROUP START basic-musl ####
+2026-12-01 20:49:51.123160764 rv cleanup basic-musl: sent=0 reaped=0
+2026-12-01 20:49:53.127355128 rv #### OS COMP TEST GROUP START busybox-musl ####
+2026-12-01 20:51:07.240212463 rv cleanup busybox-musl: sent=0 reaped=0
+2026-12-01 20:51:09.244611559 rv #### OS COMP TEST GROUP START busybox-glibc ####
+2026-12-01 20:52:29.371412300 rv cleanup busybox-glibc: sent=0 reaped=0
+2026-12-01 20:52:31.375954983 rv #### OS COMP TEST GROUP START libctest-musl ####
+2026-12-01 20:56:09.718333993 rv cleanup libctest-musl: sent=0 reaped=0
+2026-12-01 20:56:13.725703053 rv #### OS COMP TEST GROUP START libcbench-glibc ####
+2026-12-01 20:56:57.796453943 rv cleanup libcbench-glibc: sent=0 reaped=0
+2026-12-01 20:56:59.800573595 rv #### OS COMP TEST GROUP START libcbench-musl ####
+2026-12-01 20:59:18.017476811 rv #### OS COMP TEST GROUP START lua-musl ####
+2026-12-01 20:59:22.024843816 rv #### OS COMP TEST GROUP START lua-glibc ####
+2026-12-01 20:59:28.035131959 rv #### OS COMP TEST GROUP START ltp-musl ####
+2026-12-01 21:10:41.142032451 rv #### OS COMP TEST GROUP START ltp-glibc ####
+2026-12-01 21:23:38.578959912 rv cleanup ltp-glibc: sent=5 reaped=7
+2026-12-01 21:23:40.583790050 rv #### OS COMP TEST GROUP START lmbench-glibc ####
+2026-12-01 21:32:01.444767198 rv #### OS COMP TEST GROUP START lmbench-musl ####
+2026-12-01 21:42:56.570971799 rv #### OS COMP TEST GROUP START iozone-glibc ####
+2026-12-01 21:50:43.363190349 rv #### OS COMP TEST GROUP START iozone-musl ####
+2026-12-01 21:58:26.152358204 rv cleanup iozone-musl: sent=0 reaped=0
+2026-12-01 21:58:28.156605686 rv #### OS COMP TEST GROUP START cyclictest-glibc ####
+2026-12-01 21:58:40.176953146 rv ====== kill hackbench: success ======
+2026-12-01 21:58:42.181098875 rv cleanup cyclictest-glibc: sent=259 reaped=259
+2026-12-01 21:58:44.185178597 rv #### OS COMP TEST GROUP START cyclictest-musl ####
+2026-12-01 21:59:00.211286520 rv ====== kill hackbench: success ======
+2026-12-01 21:59:06.221828906 rv #### OS COMP TEST GROUP END cyclictest-musl ####
+2026-12-01 21:59:12.233278351 rv All tests completed, shutting down system...
