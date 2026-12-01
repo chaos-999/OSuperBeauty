@@ -49,10 +49,20 @@ These are working rules for this repository and the OScourse evaluation.
 
 ## Current official state (durable handoff)
 
-Updated 2026-11-30 after official eval28. Keep this section current; it is the
-first thing a new agent should read after the rules above.
+Updated 2026-12-01 after the official WSL eval (score 1700). Keep this section
+current; it is the first thing a new agent should read after the rules above.
 
-- Official docker eval28 (fresh `.gz`, RV+LA parallel):
+- Official WSL eval 2026-12-01 (fresh `.gz`, final-v7-watchdog):
+  `Accpted`, score **1700**, wall **1h33m17s**, 26m43s left of the 7200s
+  timeout, return_code 0. RV/LA 17/17 group END, `kill hackbench: success`
+  x2, panic=0, `All tests completed`. LTP combined TPASS 1356/1360,
+  TBROK 113/116 (~678/680 pass, ~56/58 broken per arch; expected ~676/57).
+  Kernels: rv `ef59cca1...`, la `1a9366b1...` (watchdog-only; the
+  `wait()` signal_pending/EINTR patch was reverted: it caused LTP
+  TPASS 244/TBROK 183 on LA ltp-musl).
+  Evidence: WSL `/home/chaosboot/oscomp/final-v7-watchdog/os_serial_out_{rv,la}.txt`,
+  `/home/chaosboot/oscomp/eval-watchdog.log`.
+- Official docker eval28 (fresh `.gz`, RV+LA parallel, historical):
   `Accpted`, score **1656**, 15/15 groups both arches, `All tests completed`,
   panic=0, assert=0, no free inode=0.
   Evidence: `/tmp/opencode/official_eval_28.log`,
