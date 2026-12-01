@@ -2436,10 +2436,8 @@ int ext4_readlink(const char *path, char *buf, size_t bufsize, size_t *rcnt) {
     filetype = EXT4_DE_SYMLINK;
 
     EXT4_MP_LOCK(mp);
-    ext4_block_cache_write_back(mp->fs.bdev, 1);
     r = ext4_generic_open2(&f, path, O_RDONLY, filetype, NULL, NULL);
     if (r != EOK) {
-        ext4_block_cache_write_back(mp->fs.bdev, 0);
         EXT4_MP_UNLOCK(mp);
         return r;
     }
@@ -2450,8 +2448,6 @@ int ext4_readlink(const char *path, char *buf, size_t bufsize, size_t *rcnt) {
      * lstat01 hang reading a freshly-created symlink). */
     r = ext4_fread(&f, buf, bufsize, rcnt);
     ext4_fclose(&f);
-
-    ext4_block_cache_write_back(mp->fs.bdev, 0);
     return r;
 }
 

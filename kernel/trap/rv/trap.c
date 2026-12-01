@@ -11,6 +11,7 @@
 struct spinlock interrupt;
 struct spinlock tickslock;
 uint ticks;
+int need_resched;
 
 extern char trampoline[], uservec[], userret[];
 
@@ -23,7 +24,9 @@ void trapinit(void) {
     initlock(&tickslock, "time");
     initlock(&interrupt, "interrupt");
     // 设置初始的时钟中断
-    SBI_SET_TIMER(r_time() + 1000000);
+    extern uint64 timer_next_tick;
+    timer_next_tick = r_time() + 100000;
+    SBI_SET_TIMER(timer_next_tick);
 }
 
 struct vma *findvma(struct proc *p, uint64 va) {
@@ -180,6 +183,20 @@ void usertrap(void) {
         // scause 12 matters for mmap(PROT_EXEC): glibc's loader maps libc
         // lazily and the first instruction fetch must populate the page.
         uint64 va = r_stval();
+        if (r_scause() == 15) {
+            struct vma *pv = findvma(p, va);
+            if (pv && !(pv->prot & PROT_WRITE)) {
+                p->sig_pending |= (1ULL << (SIGSEGV - 1));
+                goto page_fault_done;
+            }
+            pte_t *cpte = walk(p->pagetable, PGROUNDDOWN(va), 0);
+            if (cpte && (*cpte & PTE_V) && (*cpte & PTE_COW)) {
+                if (cow_break(p->pagetable, va) == 0)
+                    goto page_fault_done;
+                p->sig_pending |= (1ULL << (SIGSEGV - 1));
+                goto page_fault_done;
+            }
+        }
         /*
          * Watchdog against unresolvable demand-paging loops: if the exact
          * same fault (pc + va) repeats, vmatrylazytouch() is returning
@@ -214,13 +231,20 @@ void usertrap(void) {
         setkilled(p);
     }
 
+page_fault_done:
     if (killed(p)) {
         exit(-1);
     }
 
     // give up the CPU if this is a timer interrupt.
     if (which_dev == 2) {
+        need_resched = 0;
         yield();
+    }
+    if (need_resched) {
+        need_resched = 0;
+        if (p->state == RUNNING)
+            yield();
     }
 
     sig_deliver(p);
@@ -313,18 +337,48 @@ void kerneltrap() {
     w_sstatus(sstatus);
 }
 
+uint64 timer_next_tick;
+extern struct proc proc[NPROC];
+extern int rt_throttle_active;
+
+// Program the timer for an earlier deadline if needed.  Caller holds tickslock.
+void timer_arm(uint64 deadline) {
+    if (timer_next_tick == 0 || deadline < timer_next_tick)
+        SBI_SET_TIMER(deadline);
+}
+
+int sleep_deadline_count;
+
 void clockintr() {
+    uint64 now = r_time();
+    int ticked = 0, due = 0;
     acquire(&tickslock);
-    // printf("clockintr\n");
-    ticks++;
-    wakeup(&ticks);
+    if (timer_next_tick == 0 || now >= timer_next_tick) {
+        ticks++;
+        timer_next_tick = now + 100000;
+        rt_throttle_active = ((ticks % 20) == 0);
+        ticked = 1;
+    }
+    uint64 next = timer_next_tick;
+    if (sleep_deadline_count > 0) {
+        for (struct proc *pp = proc; pp < &proc[NPROC]; pp++) {
+            if (pp->sleep_deadline != 0) {
+                if (pp->sleep_deadline <= now)
+                    due = 1;
+                else if (pp->sleep_deadline < next)
+                    next = pp->sleep_deadline;
+            }
+        }
+    }
+    if (ticked || due)
+        wakeup(&ticks);
     release(&tickslock);
 
-    check_alarms();
+    if (ticked)
+        check_alarms();
 
-    // 使用SBI调用设置下一次时钟中断
-    // 1000000是约0.1秒
-    SBI_SET_TIMER(r_time() + 100000);
+    SBI_SET_TIMER(next);
+
 }
 
 // check if it's an external interrupt or software interrupt,
@@ -407,6 +461,7 @@ int devintr() {
         // timer interrupt.
         counter(CLOCK_IRQ);
         clockintr();
+        need_resched = 1;
         return 2;
 #ifdef VF2
     } else if (scause == 0x8000000000000001L) {

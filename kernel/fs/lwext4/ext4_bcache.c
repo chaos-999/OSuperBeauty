@@ -158,6 +158,30 @@ struct ext4_buf *ext4_buf_lowest_lru(struct ext4_bcache *bc)
 	return RB_MIN(ext4_buf_lru, &bc->lru_root);
 }
 
+void ext4_buf_lru_insert(struct ext4_bcache *bc, struct ext4_buf *buf)
+{
+	int retry = 0;
+	if (buf->on_lru)
+		return;
+	while (RB_INSERT(ext4_buf_lru, &bc->lru_root, buf) != NULL) {
+		if (++retry > 4) {
+			printf("ext4_buf_lru_insert: duplicate lru_id %u lba=%lu\n",
+			       buf->lru_id, (unsigned long)buf->lba);
+			return;
+		}
+		buf->lru_id = ++bc->lru_ctr;
+	}
+	buf->on_lru = 1;
+}
+
+void ext4_buf_lru_remove(struct ext4_bcache *bc, struct ext4_buf *buf)
+{
+	if (buf->on_lru) {
+		RB_REMOVE(ext4_buf_lru, &bc->lru_root, buf);
+		buf->on_lru = 0;
+	}
+}
+
 void ext4_bcache_drop_buf(struct ext4_bcache *bc, struct ext4_buf *buf)
 {
 	/* Check for NULL buffer pointer */
@@ -169,8 +193,9 @@ void ext4_bcache_drop_buf(struct ext4_bcache *bc, struct ext4_buf *buf)
 		ext4_dbg(DEBUG_BCACHE, DBG_WARN "Buffer is still referenced. "
 				"lba: %" PRIu64 ", refctr: %" PRIu32 "\n",
 				buf->lba, buf->refctr);
+		return;   /* never free a referenced buffer */
 	} else
-		RB_REMOVE(ext4_buf_lru, &bc->lru_root, buf);
+		ext4_buf_lru_remove(bc, buf);
 
 	RB_REMOVE(ext4_buf_lba, &bc->lba_root, buf);
 
@@ -238,7 +263,7 @@ ext4_bcache_find_get(struct ext4_bcache *bc, struct ext4_block *b,
 			/* Assign new value to LRU id and increment LRU counter
 			 * by 1*/
 			buf->lru_id = ++bc->lru_ctr;
-			RB_REMOVE(ext4_buf_lru, &bc->lru_root, buf);
+			ext4_buf_lru_remove(bc, buf);
 			if (ext4_bcache_test_flag(buf, BC_DIRTY))
 				ext4_bcache_remove_dirty_node(bc, buf);
 
@@ -311,6 +336,13 @@ int ext4_bcache_free(struct ext4_bcache *bc, struct ext4_block *b)
 	}
 
 	/*Check if someone don't try free unreferenced block cache.*/
+	if (!buf->refctr) {
+		printf("ext4_bcache_free: double put lba=%lu buf=%p\n",
+		       (unsigned long)b->lb_id, buf);
+		b->lb_id = 0;
+		b->data = 0;
+		return -1;
+	}
 	ext4_assert(buf->refctr);
 
 	/*Just decrease reference counter*/
@@ -318,7 +350,7 @@ int ext4_bcache_free(struct ext4_bcache *bc, struct ext4_block *b)
 
 	/* We are the last one touching this buffer, do the cleanups. */
 	if (!buf->refctr) {
-		RB_INSERT(ext4_buf_lru, &bc->lru_root, buf);
+		ext4_buf_lru_insert(bc, buf);
 		/* This buffer is ready to be flushed. */
 		if (ext4_bcache_test_flag(buf, BC_DIRTY) &&
 		    ext4_bcache_test_flag(buf, BC_UPTODATE)) {

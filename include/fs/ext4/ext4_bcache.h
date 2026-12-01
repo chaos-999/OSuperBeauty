@@ -76,8 +76,8 @@ struct ext4_buf {
 	/**@brief   Data buffer.*/
 	uint8_t *data;
 
-	/**@brief   LRU priority. (unused) */
-	uint32_t lru_prio;
+	/**@brief   1 iff lru_node is currently linked in bc->lru_root. */
+	uint32_t on_lru;
 
 	/**@brief   LRU id.*/
 	uint32_t lru_id;
@@ -289,6 +289,9 @@ bool ext4_bcache_is_full(struct ext4_bcache *bc);
 }
 #endif
 
+
+void ext4_buf_lru_insert(struct ext4_bcache *bc, struct ext4_buf *buf);
+void ext4_buf_lru_remove(struct ext4_bcache *bc, struct ext4_buf *buf);
 #endif /* EXT4_BCACHE_H_ */
 
 /**

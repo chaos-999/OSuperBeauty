@@ -194,11 +194,20 @@ uint64 sys_tgkill(void) {
     argint(1, &tid);
     argint(2, &sig);
 
-    // 在当前实现中，我们没有线程组概念
-    // 简单检查tgid和tid是否一致
-    if (tgid != tid) {
-        return -EINVAL;
+    struct proc *target = 0;
+    for (struct proc *p = proc; p < &proc[NPROC]; p++) {
+        acquire(&p->lock);
+        if (p->state != UNUSED && p->tid == tid) {
+            if (p->tgid != tgid) {
+                release(&p->lock);
+                return -ESRCH;
+            }
+            target = p;
+            release(&p->lock);
+            break;
+        }
+        release(&p->lock);
     }
-
-    return send_signal_thread(tid, sig);
+    if (!target) return -ESRCH;
+    return send_signal_tid(tid, sig);
 }

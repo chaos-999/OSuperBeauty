@@ -268,6 +268,7 @@ typedef uint64 *pagetable_t;  // 512 PTEs
 #define PTE_U (1L << 4)  // user can access
 #define PTE_D (1L << 7)
 #define PTE_A (1L << 6)
+#define PTE_COW (1L << 8)  // software copy-on-write (RSW)
 
 // shift a physical address to the right place for a PTE.
 #define PA2PTE(pa) ((((uint64)pa) >> 12) << 10)
@@ -536,6 +537,7 @@ static inline void intr_off() { w_csr_crmd(r_csr_crmd() & ~CSR_CRMD_IE); }
 #define PTE_NX (1UL << 62)    // non executable
 #define PTE_NR (1L << 61)     // non readable
 #define PTE_RPLV (1UL << 63)  // restricted privilege level enable
+#define PTE_COW (1L << 9)    // software copy-on-write
 #define PTE_R 0
 #define PTE_X 0
 
@@ -543,7 +545,7 @@ static inline void intr_off() { w_csr_crmd(r_csr_crmd() & ~CSR_CRMD_IE); }
 #define PTE2PA(pte) (pte & PAMASK)
 // shift a physical address to the right place for a PTE.
 #define PA2PTE(pa) (((uint64)pa) & PAMASK)
-#define PTE_FLAGS(pte) ((pte) & 0xE0000000000001FFUL)
+#define PTE_FLAGS(pte) ((pte) & (0xE0000000000001FFUL | (1UL << 9)))
 
 // extract the three 9-bit page table indices from a virtual address.
 #define PXMASK 0x1FF  // 9 bits
