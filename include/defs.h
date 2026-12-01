@@ -105,6 +105,8 @@ void sleep(void *, struct spinlock *);
 void userinit(void);
 int wait(uint64);
 void wakeup(void *);
+void proc_rt_update(struct proc *);
+void proc_fresh_set(struct proc *, int);
 void yield(void);
 int either_copyout(int user_dst, uint64 dst, void *src, uint64 len);
 int either_copyin(void *dst, int user_src, uint64 src, uint64 len);
@@ -282,3 +284,9 @@ void ramdisk_rw(struct buf *b, int write);
 #endif
 
 #endif
+void timer_arm(uint64);
+
+int cow_break(pagetable_t, uint64);
+void page_ref_inc(uint64);
+int page_ref_dec(uint64);
+int page_ref_get(uint64);

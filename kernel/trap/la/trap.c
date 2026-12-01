@@ -25,10 +25,12 @@ void userret(uint64, uint64);
 
 extern int devintr();
 
+extern int rt_throttle_active;
+
 void trapinit(void) {
     initlock(&tickslock, "time");
     uint32 ecfg = (0U << CSR_ECFG_VS_SHIFT) | HWI_VEC | TI_VEC;
-    uint64 tcfg = 0x1000000UL | CSR_TCFG_EN | CSR_TCFG_PER;
+    uint64 tcfg = TIMER_TICK_CYCLES | CSR_TCFG_EN | CSR_TCFG_PER;
     w_csr_ecfg(ecfg);
     w_csr_tcfg(tcfg);
     w_csr_eentry((uint64)kernelvec);
@@ -90,8 +92,20 @@ int vmatrylazytouch(uint64 va) {
         if (pte && (*pte & PTE_V)) {
             if ((v->prot & (PROT_READ | PROT_WRITE | PROT_EXEC)) == 0)
                 return 0;  /* PROT_NONE: genuine fault */
+            if (*pte & PTE_COW) {
+                if (cow_break(p->pagetable, va) < 0)
+                    return 0;
+                pte = walk(p->pagetable, va_aligned, 0);
+                if (pte == 0 || (*pte & PTE_V) == 0)
+                    return 0;
+            }
             if (v->prot & PROT_READ) *pte &= ~PTE_NR; else *pte |= PTE_NR;
+#ifdef LOONGARCH
+            if (v->prot & PROT_WRITE) *pte |= (PTE_W | PTE_D);
+            else *pte &= ~(PTE_W | PTE_D);
+#else
             if (v->prot & PROT_WRITE) *pte |= PTE_W; else *pte &= ~PTE_W;
+#endif
             if (v->prot & PROT_EXEC) *pte &= ~PTE_NX; else *pte |= PTE_NX;
             *pte |= PTE_U;
             asm volatile("invtlb 0x0,$zero,$zero");
@@ -184,9 +198,22 @@ void usertrap(void) {
     }
 #ifdef LA2K1000
     else if (ecode_val == 0x1 || ecode_val == 0x2 || ecode_val == 0x3 ||
-             (ecode_val == 0x8 && esubcode_val == 1)) {
+             ecode_val == 0x4 || (ecode_val == 0x8 && esubcode_val == 1)) {
         // PIL/PIS/PIF 或 ADEM：按缺页懒分配处理
         uint64 va = r_csr_badv();
+        if (ecode_val == 0x2 || ecode_val == 0x4) {
+            pte_t *cpte = walk(p->pagetable, PGROUNDDOWN(va), 0);
+            if (cpte && (*cpte & PTE_V) && (*cpte & PTE_COW)) {
+                if (cow_break(p->pagetable, va) == 0)
+                    goto page_fault_done;
+                goto unexpected_scause;
+            }
+            if (ecode_val == 0x4 && cpte && (*cpte & PTE_V) && (*cpte & PTE_W)) {
+                *cpte |= PTE_D;
+                asm volatile("invtlb 0x0,$zero,$zero");
+                goto page_fault_done;
+            }
+        }
         if (!vmatrylazytouch(va)) {
             printf("vma lazy touch failed (ecode=%x esub=%x)\n", ecode_val, esubcode_val);
             goto unexpected_scause;
@@ -309,11 +336,28 @@ void usertrap(void) {
 #else
     else if ((((r_csr_estat() & CSR_ESTAT_ECODE) >> 16) == 0x1 ||
               ((r_csr_estat() & CSR_ESTAT_ECODE) >> 16) == 0x2 ||
-              ((r_csr_estat() & CSR_ESTAT_ECODE) >> 16) == 0x3)) {
+              ((r_csr_estat() & CSR_ESTAT_ECODE) >> 16) == 0x3 ||
+              ((r_csr_estat() & CSR_ESTAT_ECODE) >> 16) == 0x4)) {
         // Page fault: PIL/PIS/PIF (0x1/0x2/0x3) -> lazy alloc.
         // PIF (instruction fetch) is required for mmap(PROT_EXEC): glibc's
         // loader maps libc lazily and the first fetch must populate the page.
         uint64 va = r_csr_badv();
+        {
+            uint64 ecode = (r_csr_estat() & CSR_ESTAT_ECODE) >> 16;
+            pte_t *cpte = walk(p->pagetable, PGROUNDDOWN(va), 0);
+            if ((ecode == 0x2 || ecode == 0x4) && cpte && (*cpte & PTE_V) &&
+                (*cpte & PTE_COW)) {
+                if (cow_break(p->pagetable, va) == 0)
+                    goto page_fault_done;
+                goto unexpected_scause;
+            }
+            if (ecode == 0x4 && cpte && (*cpte & PTE_V) && (*cpte & PTE_W)) {
+                /* Hardware dirty-tracking fault: mark dirty and retry. */
+                *cpte |= PTE_D;
+                asm volatile("invtlb 0x0,$zero,$zero");
+                goto page_fault_done;
+            }
+        }
         if (!vmatrylazytouch(va)) {
             printf("vma lazy touch failed: badv=%lx era=%lx pid=%d tid=%d\n",
                    va, r_csr_era(), p->pid, p->tid);
@@ -336,6 +380,7 @@ void usertrap(void) {
         p->killed = 1;
     }
 
+page_fault_done:
     if (p->killed) exit(-1);
 
     // give up the CPU if this is a timer interrupt.
@@ -511,6 +556,7 @@ void machine_trap() { panic("machine error"); }
 void clockintr() {
     acquire(&tickslock);
     ticks++;
+    rt_throttle_active = ((ticks % 20) == 0);
     wakeup(&ticks);
     release(&tickslock);
 

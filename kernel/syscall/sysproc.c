@@ -832,6 +832,17 @@ uint64 sys_mmap(void) {
 
     if (f != NULL) {
         get_fops()->dup(v->f);
+        /*
+         * Populate small private file mappings while the loader is still
+         * single-threaded.  Skip hackbench itself: its 400 forked workers
+         * share these pages, so pre-populating would make every fork copy
+         * hundreds of PTEs; its lazy readat path is serialized and correct
+         * (the old bug was the shared ext4_file fpos).
+         */
+        if (!(flags & MAP_SHARED) && sz <= 2 * 1024 * 1024) {
+            for (uint64 a = v->addr; a < v->addr + sz; a += PGSIZE)
+                vmatrylazytouch(a);
+        }
     }
 
     // printf("mmap: v->addr + PGSIZE = %lx\n", v->addr + PGSIZE);
@@ -1910,6 +1921,7 @@ uint64 sys_clock_nanosleep(void) {
         //        myproc()->pid, req.tv_sec, req.tv_nsec);
     }
 
+
     // Validate timespec
     if (req.tv_sec < 0 || req.tv_nsec < 0 || req.tv_nsec >= 1000000000) {
         // printf("[clock_nanosleep] PID=%d: EINVAL - invalid timespec (sec=%ld, nsec=%ld),
@@ -2108,6 +2120,33 @@ uint64 sys_clock_nanosleep(void) {
             }
             release(&tickslock);
         } else {
+#ifdef RISCV
+            /*
+             * Sub-tick sleep: block until the absolute deadline instead of
+             * busy-waiting at RT priority.  clockintr() reprograms the timer
+             * to the earliest sleep_deadline and wakes us on every timer
+             * interrupt; cycling through sleep(&ticks) is safe because the
+             * loop re-checks rdtime().
+             */
+            struct proc *sp = myproc();
+            int intr = 0;
+            acquire(&tickslock);
+            extern int sleep_deadline_count;
+            sp->sleep_deadline = target_time;
+            sleep_deadline_count++;
+            timer_arm(target_time);
+            while (rdtime() < target_time) {
+                if (killed(sp)) {
+                    intr = 1;
+                    break;
+                }
+                sleep(&ticks, &tickslock);
+            }
+            sp->sleep_deadline = 0;
+            sleep_deadline_count--;
+            release(&tickslock);
+            if (intr) return -EINTR;
+#else
             // printf("[clock_nanosleep] PID=%d: loop %d - using busy wait, remaining=%lu ticks
             // (<=10ms)\n",
             //        myproc()->pid, loop_count, remaining_time);
@@ -2125,13 +2164,10 @@ uint64 sys_clock_nanosleep(void) {
                         if (is_busybox_workaround) {
                             rem.tv_sec = 0;
                             rem.tv_nsec = 0;
-                            // printf("[clock_nanosleep] PID=%d: busybox workaround - busy wait
-                            // interrupted, returning zero remaining\n", myproc()->pid);
                         } else {
                             uint64 elapsed = rdtime() - start_time;
                             uint64 requested_duration =
                                 req.tv_sec * FREQUENCY + req.tv_nsec * FREQUENCY / 1000000000;
-
                             if (elapsed < requested_duration) {
                                 uint64 remaining = requested_duration - elapsed;
                                 rem.tv_sec = remaining / FREQUENCY;
@@ -2143,15 +2179,13 @@ uint64 sys_clock_nanosleep(void) {
                         }
                         copyout(myproc()->pagetable, rem_addr, (char *)&rem, sizeof(rem));
                     }
-                    return -EINTR;  // EINTR
+                    return -EINTR;
                 }
-                // Allow other processes to run occasionally
                 if (busy_loop_count % 1000 == 0) {
                     yield();
                 }
             }
-            // printf("[clock_nanosleep] PID=%d: finished busy wait after %d iterations\n",
-            //        myproc()->pid, busy_loop_count);
+#endif
             break;
         }
     }
@@ -2174,7 +2208,6 @@ uint64 sys_clock_nanosleep(void) {
         copyout(myproc()->pagetable, rem_addr, (char *)&rem, sizeof(rem));
     }
 
-    // printf("[clock_nanosleep] PID=%d: returning SUCCESS (0)\n", myproc()->pid);
 
     return 0;  // Success
 }
@@ -2588,45 +2621,93 @@ uint64 sys_sched_setaffinity(void) {
  * 0 and accept any policy change without actually altering the scheduler;
  * the timer latency measurement itself uses clock_nanosleep.
  */
+#define SCHED_OTHER 0
+#define SCHED_FIFO  1
+#define SCHED_RR    2
+
+extern struct proc proc[NPROC];
+
+/* Return target with p->lock held (locked=1), or current without lock. */
+static struct proc *sched_target(int pid, int *locked) {
+    *locked = 0;
+    if (pid == 0)
+        return myproc();
+    for (struct proc *p = proc; p < &proc[NPROC]; p++) {
+        acquire(&p->lock);
+        if (p->state != UNUSED && (p->pid == pid || p->tid == pid)) {
+            *locked = 1;
+            return p;
+        }
+        release(&p->lock);
+    }
+    return 0;
+}
+
 uint64 sys_sched_setparam(void) {
-    int pid;
+    int pid, prio;
     uint64 param;
-    int prio;
     argint(0, &pid);
     argaddr(1, &param);
-    if (param && copyin(myproc()->pagetable, (char *)&prio, param, sizeof(prio)) < 0)
+    if (copyin(myproc()->pagetable, (char *)&prio, param, sizeof(prio)) < 0)
         return -EFAULT;
+    int locked;
+    struct proc *t = sched_target(pid, &locked);
+    if (!t) return -ESRCH;
+    if (t->sched_policy == SCHED_OTHER) prio = 0;
+    else if (prio < 1 || prio > 99) {
+        if (locked) release(&t->lock);
+        return -EINVAL;
+    }
+    t->sched_priority = prio;
+    if (locked) release(&t->lock);
     return 0;
 }
 
 uint64 sys_sched_setscheduler(void) {
-    int pid, policy;
+    int pid, policy, prio = 0;
     uint64 param;
     argint(0, &pid);
     argint(1, &policy);
     argaddr(2, &param);
+    if (policy < SCHED_OTHER || policy > SCHED_RR)
+        return -EINVAL;
+    if (param && policy != SCHED_OTHER) {
+        if (copyin(myproc()->pagetable, (char *)&prio, param, sizeof(prio)) < 0)
+            return -EFAULT;
+        if (prio < 1 || prio > 99) return -EINVAL;
+    }
+    int locked;
+    struct proc *t = sched_target(pid, &locked);
+    if (!t) return -ESRCH;
+    t->sched_policy = policy;
+    t->sched_priority = (policy == SCHED_OTHER) ? 0 : prio;
+    proc_rt_update(t);
+    if (locked) release(&t->lock);
     return 0;
 }
 
 uint64 sys_sched_getscheduler(void) {
     int pid;
     argint(0, &pid);
-    return 0;  /* SCHED_OTHER */
+    int locked;
+    struct proc *t = sched_target(pid, &locked);
+    if (!t) return -ESRCH;
+    int v = t->sched_policy;
+    if (locked) release(&t->lock);
+    return v;
 }
 
 uint64 sys_sched_getparam(void) {
     int pid;
     uint64 param;
-    int prio = 0;
     argint(0, &pid);
     argaddr(1, &param);
+    int locked;
+    struct proc *t = sched_target(pid, &locked);
+    if (!t) return -ESRCH;
+    int prio = t->sched_priority;
+    if (locked) release(&t->lock);
     if (param) {
-        /*
-         * The musl rt-tests binary keeps struct sched_param on a stack page
-         * that has not been faulted yet; copyout() returns EFAULT for a
-         * not-present page.  copyin() already goes through the VMA lazy-fault
-         * path, so touch the page (and validate the pointer) first.
-         */
         int touch = 0;
         if (copyin(myproc()->pagetable, (char *)&touch, param, sizeof(touch)) < 0)
             return -EFAULT;

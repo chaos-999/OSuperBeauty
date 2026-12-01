@@ -72,7 +72,7 @@ int pipewrite(struct pipe *pi, uint64 addr, int n) {
             release(&pi->lock);
             return -EPIPE;
         }
-        if (killed(pr)) {
+        if (killed(pr) || signal_pending(pr)) {
             release(&pi->lock);
             return -EINTR;
         }
@@ -101,6 +101,10 @@ int piperead(struct pipe *pi, uint64 addr, int n) {
         if (killed(pr)) {
             release(&pi->lock);
             return -1;
+        }
+        if (signal_pending(pr)) {
+            release(&pi->lock);
+            return -EINTR;
         }
         sleep(&pi->nread, &pi->lock);
     }

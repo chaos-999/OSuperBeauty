@@ -191,6 +191,13 @@ void sig_handler_entry(struct proc *p, int signum, struct sigaction *sa) {
     p->trapframe->era = (uint64)sa->sa_handler;
 #endif
 
+    /* A corrupt underflowed sp must not turn into a kernel fault at
+     * 0xfffffffffffff000 when the handler starts.  Kill with SIGSEGV. */
+    if (p->trapframe->sp < 2 * PGSIZE || p->trapframe->sp >= MAXVA) {
+        p->killed = 1;
+        p->exit_signal = SIGSEGV;
+        return;
+    }
     p->trapframe->sp -= PGSIZE;  // 为信号处理器预留栈空间
     p->trapframe->a0 = signum;
 }
@@ -248,38 +255,83 @@ void sig_restore_context(void) {
     kfree(ctx);
 }
 
+int signal_pending(struct proc *p) {
+    return (p->sig_pending & ~p->sig_blocked.__val[0]) != 0;
+}
+
+/* Linux fork/clone without CLONE_SIGHAND: child inherits a *copy* of the
+ * handler table and the blocked mask; pending signals are cleared. */
+void sig_inherit(struct proc *dst, struct proc *src) {
+    acquire(&src->sig_handlers->lock);
+    for (int i = 1; i <= MAX_SIGNALS; i++)
+        dst->sig_handlers->handlers[i] = src->sig_handlers->handlers[i];
+    release(&src->sig_handlers->lock);
+    dst->sig_blocked = src->sig_blocked;
+    dst->sig_pending = 0;
+}
+
+/* Linux exec semantics: caught signals revert to SIG_DFL, ignored signals
+ * stay ignored, and pending signal state from the old image is discarded.
+ * Without this, a child inherits the shell's SIGSEGV/SIGCHLD handlers via
+ * fork, then execs a new program whose address space does not contain the
+ * old handler code; the first fault jumps into unmapped code on LA. */
+void sig_reset_on_exec(struct proc *p) {
+    for (int i = 1; i <= MAX_SIGNALS; i++) {
+        if (p->sig_handlers->handlers[i].sa_handler != SIG_IGN) {
+            p->sig_handlers->handlers[i].sa_handler = SIG_DFL;
+            sig_emptyset(&p->sig_handlers->handlers[i].sa_mask);
+            p->sig_handlers->handlers[i].sa_flags = 0;
+            p->sig_handlers->handlers[i].sa_restorer = 0;
+        }
+    }
+    p->sig_pending = 0;
+    p->sig_context = 0;
+}
+
+static int signal_wake(struct proc *p, int sig) {
+    p->sig_pending |= (1ULL << (sig - 1));
+    if (sig == SIGKILL) {
+        p->killed = 1;
+        p->exit_signal = SIGKILL;
+    }
+    /* Any unblocked signal must interrupt a kernel sleep (futex/sem_wait,
+     * nanosleep, pipe, ...), not just SIGKILL.  pthread_cancel/tkill is a
+     * normal signal and otherwise leaves the target asleep forever. */
+    if ((sig == SIGKILL || !sig_ismember(&p->sig_blocked, sig)) &&
+        p->state == SLEEPING)
+        p->state = RUNNABLE;
+    return 0;
+}
+
 // 发送信号到进程
 int send_signal(int pid, int sig) {
-    if (!sig_valid(sig)) {
-        return -EINVAL;
-    }
-
+    if (!sig_valid(sig)) return -EINVAL;
     struct proc *p;
-
     for (p = proc; p < &proc[NPROC]; p++) {
         acquire(&p->lock);
         if (p->state != UNUSED && p->pid == pid) {
-            p->sig_pending |= (1ULL << (sig - 1));
-            /*
-             * SIGKILL must also terminate a process that is blocked in a
-             * kernel sleep (futex/sem_wait, pipe, sleep, ...).  Merely
-             * setting sig_pending is not enough: such a process may never
-             * return to user mode to run the default signal action, which
-             * made runtest.exe's kill(SIGKILL) unable to reap a hung
-             * pthread test.
-             */
-            if (sig == SIGKILL) {
-                p->killed = 1;
-                p->exit_signal = SIGKILL;
-                if (p->state == SLEEPING)
-                    p->state = RUNNABLE;
-            }
+            signal_wake(p, sig);
             release(&p->lock);
             return 0;
         }
         release(&p->lock);
     }
+    return -ESRCH;
+}
 
+// 发送信号到指定线程（pthread_cancel/tkill/tgkill 走这里）
+int send_signal_tid(int tid, int sig) {
+    if (!sig_valid(sig)) return -EINVAL;
+    struct proc *p;
+    for (p = proc; p < &proc[NPROC]; p++) {
+        acquire(&p->lock);
+        if (p->state != UNUSED && p->tid == tid) {
+            signal_wake(p, sig);
+            release(&p->lock);
+            return 0;
+        }
+        release(&p->lock);
+    }
     return -ESRCH;
 }
 
@@ -311,9 +363,10 @@ int send_signal_all(int sig) {
                 if (sig == SIGKILL) {
                     p->killed = 1;
                     p->exit_signal = SIGKILL;
-                    if (p->state == SLEEPING)
-                        p->state = RUNNABLE;
                 }
+                if ((sig == SIGKILL || !sig_ismember(&p->sig_blocked, sig)) &&
+                    p->state == SLEEPING)
+                    p->state = RUNNABLE;
                 n++;
             }
         }
@@ -324,6 +377,5 @@ int send_signal_all(int sig) {
 
 // 发送信号到线程
 int send_signal_thread(int tid, int sig) {
-    // 在当前实现中，线程ID就是进程ID
-    return send_signal(tid, sig);
+    return send_signal_tid(tid, sig);
 }

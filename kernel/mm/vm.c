@@ -123,7 +123,10 @@ void kvminithart() {
 //   12..20 -- 9 bits of level-0 index.
 //    0..11 -- 12 bits of byte offset within the page.
 pte_t *walk(pagetable_t pagetable, uint64 va, int alloc) {
-    if (va >= MAXVA) panic("walk");
+    /* A user fault can carry any stval, including non-canonical addresses
+     * produced by a bad stack pointer.  That must become SIGSEGV, never a
+     * kernel panic (LTP clone04/fstatfs02 hit this). */
+    if (va >= MAXVA) return 0;
 #ifdef RISCV
     for (int level = 2; level > 0; level--) {
         pte_t *pte = &pagetable[PX(level, va)];
@@ -300,19 +303,24 @@ void uvmunmap(pagetable_t pagetable, uint64 va, uint64 npages, int do_free) {
     uint64 a;
     pte_t *pte;
 
-    if ((va % PGSIZE) != 0) panic("uvmunmap: not aligned");
+    if ((va % PGSIZE) != 0)
+        panic("uvmunmap: not aligned");
 
     for (a = va; a < va + npages * PGSIZE; a += PGSIZE) {
-        if ((pte = walk(pagetable, a, 0)) == 0) continue;
-        if ((*pte & PTE_V) == 0) continue;
-        if (PTE_FLAGS(*pte) == PTE_V) panic("uvmunmap: not a leaf");
+        if ((pte = walk(pagetable, a, 0)) == 0)
+            continue;
+        if ((*pte & PTE_V) == 0)
+            continue;
+        if (PTE_FLAGS(*pte) == PTE_V)
+            panic("uvmunmap: not a leaf");
         if (do_free) {
-#ifdef RISCV
             uint64 pa = PTE2PA(*pte);
-#elif defined(LOONGARCH)
-            uint64 pa = PTE2PA(*pte) | DMWIN_MASK;
+            uint64 pv = pa;
+#ifdef LOONGARCH
+            pv |= DMWIN_MASK;
 #endif
-            kfree((void *)pa);
+            if (page_ref_dec(pa) == 0)
+                kfree((void *)pv);
         }
         *pte = 0;
     }
@@ -442,13 +450,21 @@ void freewalk(pagetable_t pagetable) {
             freewalk((pagetable_t)child);
             pagetable[i] = 0;
         } else if (pte & PTE_V) {
-            // Leaf page still mapped (e.g. interpreter pages) - free it
+            /*
+             * Leaf page still mapped (interpreter / VMA pages that were not
+             * covered by uvmfree's [0,sz) and USTACK ranges).  The page may
+             * be COW-shared with another process, so free it only when this
+             * was the last reference; otherwise just drop our reference.
+             */
 #ifdef RISCV
             uint64 pa = PTE2PA(pte);
+            uint64 pv = pa;
 #elif defined(LOONGARCH)
-            uint64 pa = (PTE2PA(pte) | DMWIN_MASK);
+            uint64 pa = PTE2PA(pte);
+            uint64 pv = (pa | DMWIN_MASK);
 #endif
-            kfree((void *)pa);
+            if (page_ref_dec(pa) == 0)
+                kfree((void *)pv);
             pagetable[i] = 0;
         }
     }
@@ -471,170 +487,94 @@ void uvmfree(pagetable_t pagetable, uint64 sz) {
 // returns 0 on success, -1 on failure.
 // frees any allocated pages on failure.
 
-int uvmcopy(pagetable_t old, pagetable_t new, uint64 sz) {
-    pte_t *pte;
-    uint64 pa, i;
-    uint flags;
-    char *mem;
-
-    for (i = 0; i < sz; i += PGSIZE) {
-        if ((pte = walk(old, i, 0)) == 0) {
-            continue;
-        }
-        if ((*pte & PTE_V) == 0) continue;
-#ifdef RISCV
-        pa = PTE2PA(*pte);
-#elif defined(LOONGARCH)
-        pa = PTE2PA(*pte) | DMWIN_MASK;
-#endif
-        flags = PTE_FLAGS(*pte);
-        if ((mem = kalloc()) == 0) goto err;
-        memmove(mem, (char *)pa, PGSIZE);
-#ifdef LA2K1000
-        // 2K1000: 若目标页已存在（例如预先布置的区域），直接写入现有页，避免 remap
-        pte_t *dstpte = walk(new, i, 0);
-        if (dstpte && (*dstpte & PTE_V)) {
 #ifdef LOONGARCH
-            uint64 dstpa = PTE2PA(*dstpte) | DMWIN_MASK;
+/* LoongArch: QEMU/hardware grants stores when D=1 even if W=0, and raises
+ * PME (ecode 4) when D=0.  COW must clear and restore both bits. */
+#define COW_WRITE_BITS (PTE_W | PTE_D)
 #else
-            uint64 dstpa = PTE2PA(*dstpte);
+#define COW_WRITE_BITS PTE_W
 #endif
-            memmove((void *)dstpa, mem, PGSIZE);
-            kfree(mem);
-        } else
+
+static inline void cow_flush_tlb(void) {
+#ifdef RISCV
+    sfence_vma();
+#elif defined(LOONGARCH)
+    asm volatile("invtlb 0x0,$zero,$zero");
 #endif
-        {
-            if (mappages(new, i, PGSIZE, (uint64)mem, flags) != 0) {
-                kfree(mem);
-                goto err;
-            }
+}
+
+static int cow_child_map(pagetable_t new, uint64 va, pte_t *pte, int shared) {
+    uint64 pa = PTE2PA(*pte);
+    uint64 flags = PTE_FLAGS(*pte);
+    pte_t *dst = walk(new, va, 0);
+    if (dst && (*dst & PTE_V)) {
+#ifdef LA2K1000
+        if (!shared) {
+            uint64 src = pa | DMWIN_MASK;
+            uint64 dpa = PTE2PA(*dst) | DMWIN_MASK;
+            memmove((void *)dpa, (void *)src, PGSIZE);
         }
+#endif
+        return 0;
     }
-    /*
-     * sys_mmap() only records a VMA; its pages are allocated lazily on the
-     * first fault (see vmatrylazytouch()).  The loops above copy [0, sz) and
-     * the fixed user stack, but they do not cover mmap()ed regions.  Without
-     * the loop below a fork()ed child gets brand-new zero pages for every
-     * anonymous VMA instead of a copy of the parent's data.
-     *
-     * This is especially visible with musl: musl keeps malloc state and
-     * busybox ash's parse/command state in mmap()ed memory.  After fork()
-     * those words become zero in the child, so the shell silently loses the
-     * command it was about to execute (busybox-musl prints nothing and exits
-     * 0, while busybox-glibc works because glibc happens to keep that state
-     * in brk()/stack memory).
-     *
-     * Copy only pages that are already present.  Pages that were never
-     * touched need no copy: they are zero for anonymous mappings, and
-     * file-backed VMAs still have their metadata (file + offset) copied by
-     * fork()/clone(), so they can be faulted in from the file.
-     */
+    if (shared)
+        return mappages(new, va, PGSIZE, pa, flags);
+    if (flags & (COW_WRITE_BITS | PTE_COW)) {
+        if (flags & COW_WRITE_BITS) {
+            *pte = (*pte & ~COW_WRITE_BITS) | PTE_COW;
+            cow_flush_tlb();
+        }
+        flags = (flags & ~COW_WRITE_BITS) | PTE_COW;
+    }
+    if (mappages(new, va, PGSIZE, pa, flags) != 0)
+        return -1;
+    page_ref_inc(pa);
+    return 0;
+}
+
+static int cow_map_va(pagetable_t old, pagetable_t new, uint64 va, int shared) {
+    pte_t *pte = walk(old, va, 0);
+    if (pte == 0 || (*pte & PTE_V) == 0)
+        return 0;
+    return cow_child_map(new, va, pte, shared);
+}
+
+int uvmcopy(pagetable_t old, pagetable_t new, uint64 sz) {
+    uint64 i;
+
+    for (i = 0; i < sz; i += PGSIZE)
+        if (cow_map_va(old, new, i, 0) != 0)
+            goto err;
+
     {
         struct proc *pp = proc_vma_owner(myproc());
         for (int vi = 0; vi < pp->vma_n; vi++) {
             struct vma *v = &pp->vmas[vi];
             if (!v->valid) continue;
-            for (i = v->addr; i < v->addr + v->length; i += PGSIZE) {
-                if ((pte = walk(old, i, 0)) == 0 || (*pte & PTE_V) == 0) continue;
-#ifdef RISCV
-                pa = PTE2PA(*pte);
-#elif defined(LOONGARCH)
-                pa = PTE2PA(*pte) | DMWIN_MASK;
-#endif
-                flags = PTE_FLAGS(*pte);
-                pte_t *dstpte = walk(new, i, 0);
-                if (dstpte && (*dstpte & PTE_V)) continue;
-                if (v->flags & MAP_SHARED) {
-                    /*
-                     * MAP_SHARED: the child must see the parent's writes and
-                     * vice versa.  Map the same physical page in the child
-                     * instead of making a private copy.  vmaunmap() knows not
-                     * to kfree() MAP_SHARED pages, so the frame is shared
-                     * safely (it is leaked once both mappings are gone, which
-                     * is fine for the small IPC regions involved).
-                     *
-                     * LTP's tst_test library keeps its result counters in a
-                     * MAP_SHARED tmpfile region; without this, a child-only
-                     * result (e.g. access01 "as nobody") never reached the
-                     * parent and every such test aborted with "haven't
-                     * reported results".
-                     */
-                    if (mappages(new, i, PGSIZE, pa, flags) != 0) goto err;
-                    continue;
-                }
-                if ((mem = kalloc()) == 0) goto err;
-                memmove(mem, (char *)pa, PGSIZE);
-                if (mappages(new, i, PGSIZE, (uint64)mem, flags) != 0) {
-                    kfree(mem);
+            for (i = v->addr; i < v->addr + v->length; i += PGSIZE)
+                if (cow_map_va(old, new, i, (v->flags & MAP_SHARED) != 0) != 0)
                     goto err;
-                }
-            }
         }
     }
 
     {
         struct proc *pp = myproc();
         if (pp->interp_end > pp->interp_start) {
-            for (i = pp->interp_start; i < pp->interp_end; i += PGSIZE) {
-                if ((pte = walk(old, i, 0)) == 0 || (*pte & PTE_V) == 0) continue;
-                /* The interpreter usually sits below p->sz for non-PIE
-                 * executables, so the [0, sz) loop above already copied it.
-                 * Only fill holes (needed for PIE programs whose image is
-                 * loaded near address 0 and whose ld.so lives above p->sz). */
-                pte_t *d = walk(new, i, 0);
-                if (d && (*d & PTE_V)) continue;
-#ifdef RISCV
-                pa = PTE2PA(*pte);
-#elif defined(LOONGARCH)
-                pa = PTE2PA(*pte) | DMWIN_MASK;
-#endif
-                flags = PTE_FLAGS(*pte);
-                if ((mem = kalloc()) == 0) goto err;
-                memmove(mem, (char *)pa, PGSIZE);
-                if (mappages(new, i, PGSIZE, (uint64)mem, flags) != 0) {
-                    kfree(mem);
+            for (i = pp->interp_start; i < pp->interp_end; i += PGSIZE)
+                if (cow_map_va(old, new, i, 0) != 0)
                     goto err;
-                }
-            }
         }
     }
 
     if (myproc()->pid != 1) {
-        for (i = USTACK; i < USTACK_TOP; i += PGSIZE) {
-            if ((pte = walk(old, i, 0)) == 0) panic("uvmcopy: pte should exist");
-            if ((*pte & PTE_V) == 0) continue;
-#ifdef RISCV
-            pa = PTE2PA(*pte);
-#elif defined(LOONGARCH)
-            pa = PTE2PA(*pte) | DMWIN_MASK;
-#endif
-            flags = PTE_FLAGS(*pte);
-            if ((mem = kalloc()) == 0) goto err;
-            memmove(mem, (char *)pa, PGSIZE);
-#ifdef LA2K1000
-            pte_t *dstpte2 = walk(new, i, 0);
-            if (dstpte2 && (*dstpte2 & PTE_V)) {
-#ifdef LOONGARCH
-                uint64 dstpa2 = PTE2PA(*dstpte2) | DMWIN_MASK;
-#else
-                uint64 dstpa2 = PTE2PA(*dstpte2);
-#endif
-                memmove((void *)dstpa2, mem, PGSIZE);
-                kfree(mem);
-            } else
-#endif
-            {
-                if (mappages(new, i, PGSIZE, (uint64)mem, flags) != 0) {
-                    kfree(mem);
-                    goto err;
-                }
-            }
-        }
+        for (i = USTACK; i < USTACK_TOP; i += PGSIZE)
+            if (cow_map_va(old, new, i, 0) != 0)
+                goto err;
     }
     return 0;
 
 err:
-    uvmunmap(new, 0, i / PGSIZE, 1);
+    uvmunmap(new, 0, PGROUNDUP(sz) / PGSIZE, 1);
     return -1;
 }
 
@@ -651,12 +591,47 @@ void uvmclear(pagetable_t pagetable, uint64 va) {
 // Copy from kernel to user.
 // Copy len bytes from src to virtual address dstva in a given page table.
 // Return 0 on success, -1 on error.
+int cow_break(pagetable_t pagetable, uint64 va) {
+    va = PGROUNDDOWN(va);
+    pte_t *pte = walk(pagetable, va, 0);
+    if (!pte || (*pte & PTE_V) == 0 || (*pte & PTE_COW) == 0)
+        return 0;
+
+    uint64 pa = PTE2PA(*pte);
+    uint64 flags = PTE_FLAGS(*pte);
+    if (page_ref_get(pa) == 1) {
+        *pte = (*pte | COW_WRITE_BITS) & ~PTE_COW;
+        cow_flush_tlb();
+        return 0;
+    }
+
+    char *mem = kalloc();
+    if (!mem) return -1;
+    uint64 oldva = pa;
+#ifdef LOONGARCH
+    oldva |= DMWIN_MASK;
+#endif
+    memmove(mem, (char *)oldva, PGSIZE);
+    *pte = PA2PTE((uint64)mem) | ((flags | COW_WRITE_BITS) & ~PTE_COW);
+    cow_flush_tlb();
+    if (page_ref_dec(pa) == 0)
+        kfree((void *)oldva);
+    return 0;
+}
+
 int copyout(pagetable_t pagetable, uint64 dstva, char *src, uint64 len) {
     uint64 n, va0, pa0;
     uint64 original_len = len;
 
     while (len > 0) {
         va0 = PGROUNDDOWN(dstva);
+        {
+            pte_t *cpte = walk(pagetable, va0, 0);
+            if (cpte && (*cpte & PTE_V) && (*cpte & PTE_COW)) {
+                if (cow_break(pagetable, va0) < 0)
+                    return -1;
+            }
+        }
         pa0 = walkaddr(pagetable, va0);
         if (pa0 == 0) {
             // Try lazy allocation for user pages
@@ -845,8 +820,11 @@ void vmaunmap(pagetable_t pagetable, uint64 va, uint64 nbytes, struct vma *v) {
                     get_fops()->writeat(v->f, pa, PGSIZE, v->offset + aoff);
                 }
             }
-            if (!(v->flags & MAP_SHARED))
-                kfree((void *)pa);
+            if (!(v->flags & MAP_SHARED)) {
+                uint64 phy = PTE2PA(*pte);
+                if (page_ref_dec(phy) == 0)
+                    kfree((void *)pa);
+            }
             *pte = 0;
         }
     }

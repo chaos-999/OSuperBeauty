@@ -180,10 +180,15 @@ struct proc {
     int exit_signal;       // If non-zero, killed by this signal (wait4 reports WIFSIGNALED)
     uint64 alarm_deadline; // Absolute tick when ITIMER_REAL should fire SIGALRM
     uint64 alarm_interval; // ITIMER_REAL repeat interval in ticks (0 = one-shot)
+    uint64 sleep_deadline; // RV: absolute r_time() deadline for sub-tick clock_nanosleep
     int alarm_active;      // 1 if an ITIMER_REAL alarm is pending
     int pid;               // Process ID 
     int tgid;              // Thread group ID
     int tid;               // Thread ID
+    int sched_policy;      // SCHED_OTHER/FIFO/RR
+    int sched_priority;    // 0..99
+    int fresh;             // scheduling boost for a newly exec'd/cloned task
+    int fresh_ticks;       // remaining ticks of the fresh boost
 
     // wait_lock must be held when using this:
     struct proc *parent;  // Parent process
