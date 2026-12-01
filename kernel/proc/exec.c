@@ -432,6 +432,12 @@ int execve(char *path, char **argv, char **envp) {
         uvmunmap(oldpagetable, old_interp_start,
                  (old_interp_end - old_interp_start + PGSIZE - 1) / PGSIZE, 1);
     proc_freepagetable(oldpagetable, oldsz);
+    /* A freshly exec'd program (notably the cyclictest main process) needs
+     * one scheduling turn to set SCHED_FIFO before 400 hackbench tasks can
+     * bury it; fork() children (the hackbench workers) deliberately do not
+     * get this boost, otherwise the fork loop starves its own parent. */
+    sig_reset_on_exec(p);
+    proc_fresh_set(p, 1);
     return 0;  // this ends up in a0, the first argument to main(argc, argv)
 
 bad:
@@ -765,6 +771,12 @@ int execve(char *path, char **argv, char **envp) {
         uvmunmap(oldpagetable, old_interp_start,
                  (old_interp_end - old_interp_start + PGSIZE - 1) / PGSIZE, 1);
     proc_freepagetable(oldpagetable, oldsz);
+    /* A freshly exec'd program (notably the cyclictest main process) needs
+     * one scheduling turn to set SCHED_FIFO before 400 hackbench tasks can
+     * bury it; fork() children (the hackbench workers) deliberately do not
+     * get this boost, otherwise the fork loop starves its own parent. */
+    sig_reset_on_exec(p);
+    proc_fresh_set(p, 1);
     return 0;
 
 bad:

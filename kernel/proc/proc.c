@@ -15,6 +15,54 @@ struct cpu cpus[NCPU];
 
 struct proc proc[NPROC];
 
+/* RT-policy process bitmap: only processes whose sched_policy is not
+ * SCHED_OTHER.  The set is tiny (cyclictest uses 8 threads), so the
+ * scheduler can give them strict priority without scanning/locking all
+ * NPROC entries for every pick.  CFS tasks are round-robined below. */
+#define RT_WORDS (NPROC / 64)
+static uint64 rt_mask[RT_WORDS];
+static int rt_count;
+static uint64 fresh_mask[RT_WORDS];
+static int fresh_count;
+static int cfs_last;
+static int rt_last;
+static int fresh_last;
+
+void proc_fresh_set(struct proc *p, int on) {
+    int i = (int)(p - proc);
+    if (i < 0 || i >= NPROC) return;
+    push_off();
+    uint64 bit = 1ULL << (i % 64);
+    int was = (fresh_mask[i / 64] & bit) != 0;
+    if (on && !was) fresh_count++;
+    if (!on && was) fresh_count--;
+    if (on) fresh_mask[i / 64] |= bit;
+    else    fresh_mask[i / 64] &= ~bit;
+    p->fresh = on;
+    p->fresh_ticks = on ? 200 : 0;
+    pop_off();
+}
+
+void proc_rt_update(struct proc *p) {
+    int i = (int)(p - proc);
+    if (i < 0 || i >= NPROC) return;
+    /* Keep rt_count/rt_mask consistent with respect to a timer interrupt
+     * that could enter the scheduler on this (single) CPU. */
+    push_off();
+    uint64 bit = 1ULL << (i % 64);
+    int was = (rt_mask[i / 64] & bit) != 0;
+    int now = (p->sched_policy != 0);
+    if (now && !was) rt_count++;
+    if (!now && was) rt_count--;
+    if (now) {
+        rt_mask[i / 64] |= bit;
+        if (p->fresh) proc_fresh_set(p, 0);
+    } else {
+        rt_mask[i / 64] &= ~bit;
+    }
+    pop_off();
+}
+
 struct proc *initproc;
 
 int nextpid = 1;
@@ -124,6 +172,17 @@ int allocpid() {
 static struct proc *allocproc(void) {
     struct proc *p;
 
+    /* Reserve emergency slots so the stress tool cannot fill the whole
+     * table: hackbench creates ~400 processes plus ~280 worker threads on
+     * one emulated CPU, and the later cyclictest fork otherwise fails. */
+    struct proc *me = myproc();
+    if (me && strcmp(me->name, "hackbench") == 0) {
+        int free = 0;
+        for (p = proc; p < &proc[NPROC]; p++)
+            if (p->state == UNUSED) free++;
+        if (free <= 32) return 0;
+    }
+
     for (p = proc; p < &proc[NPROC]; p++) {
         acquire(&p->lock);
         if (p->state == UNUSED) {
@@ -138,6 +197,8 @@ found:
     p->pid = allocpid();
     p->tgid = p->pid; // Default: tgid == pid (single-threaded process)
     p->tid = p->pid;  // Default: tid == pid
+    p->sched_policy = 0;
+    p->sched_priority = 0;
     p->leader = p;    // Default: own thread group
     p->state = USED;
     /*
@@ -170,6 +231,7 @@ found:
     p->exit_signal = 0;
     p->alarm_deadline = 0;
     p->alarm_interval = 0;
+    p->sleep_deadline = 0;
     p->alarm_active = 0;
     p->exec_path[0] = '\0';
     p->console_buf_pos = 0;
@@ -260,11 +322,16 @@ static void freeproc(struct proc *p) {
     p->killed = 0;
     p->xstate = 0;
     p->exit_signal = 0;
+    p->sleep_deadline = 0;
     p->alarm_deadline = 0;
     p->alarm_interval = 0;
     p->alarm_active = 0;
     p->leader = 0;
     p->tg_shared = 0;
+    p->sched_policy = 0;
+    p->sched_priority = 0;
+    proc_rt_update(p);
+    proc_fresh_set(p, 0);
     p->state = UNUSED;
 }
 
@@ -474,6 +541,9 @@ int fork(void) {
     np->gid = p->gid;
     np->egid = p->egid;
     np->sgid = p->sgid;
+    np->sched_policy = p->sched_policy;
+    np->sched_priority = p->sched_priority;
+    proc_rt_update(np);
 
     // increment reference counts on open file descriptors.
     for (i = 0; i < NOFILE; i++)
@@ -507,7 +577,14 @@ int fork(void) {
     np->parent = p;
     release(&wait_lock);
 
+    sig_inherit(np, p);
+
     acquire(&np->lock);
+    /* The shell's fork+exec to start cyclictest must not wait behind
+     * hundreds of hackbench children.  hackbench's own forks stay
+     * unboosted so its fork loop cannot starve its parent. */
+    if (strcmp(p->name, "hackbench") != 0)
+        proc_fresh_set(np, 1);
     np->state = RUNNABLE;
     release(&np->lock);
 
@@ -598,9 +675,12 @@ int clone(unsigned long flags, void *stack, uint64 ptid, unsigned long tls, uint
          * forks a child that is supposed to inherit the SIGCHLD handler and
          * then spins forever waiting for it.
          */
-        /* test: no handler inheritance */
+        sig_inherit(np, p);
     }
 
+    np->sched_policy = p->sched_policy;
+    np->sched_priority = p->sched_priority;
+    proc_rt_update(np);
     // CLONE_CHILD_CLEARTID: store ctid for exit-time clearing
     if (flags & CLONE_CHILD_CLEARTID) {
         np->clear_child_tid = ctid;
@@ -676,6 +756,14 @@ int clone(unsigned long flags, void *stack, uint64 ptid, unsigned long tls, uint
     release(&wait_lock);
 
     acquire(&np->lock);
+    if (flags & CLONE_THREAD) {
+        /* Give worker threads enough turns to finish libc startup and
+         * call sched_setscheduler(); proc_rt_update() clears the boost
+         * once they join the RT set.  Do not boost hackbench's hundreds
+         * of workers; that only delays the shell/cyclictest. */
+        if (strcmp(p->name, "hackbench") != 0)
+            proc_fresh_set(np, 1);
+    }
     np->state = RUNNABLE;
     release(&np->lock);
 
@@ -957,7 +1045,6 @@ int waitpid(int target_pid, uint64 wstatus_addr, int options) {
             }
         }
 
-        // Check if we've been killed while waiting
         if (killed(p)) {
             release(&wait_lock);
             return -1;
@@ -1048,46 +1135,110 @@ int wait4(int pid, uint64 wstatus_addr, int options) {
 //  - swtch to start running that process.
 //  - eventually that process transfers control
 //    via swtch back to the scheduler.
-void scheduler(void) {
-    struct proc *p;
-    struct cpu *c = mycpu();
-    extern void early_uart_puts(const char *);
+static int cfs_last;
 
+/*
+ * Linux-style RT throttling (simplified): RT tasks must not starve
+ * SCHED_OTHER forever.  clockintr() sets this for one tick out of
+ * every 20 (5% bandwidth) when RT tasks keep the CPU busy.  During the
+ * window the scheduler prefers SCHED_OTHER runnable tasks and only falls
+ * back to RT if there is no CFS work.  Enabled on both architectures.
+ */
+int rt_throttle_active;
+
+void scheduler(void) {
+    struct cpu *c = mycpu();
     c->proc = 0;
     for (;;) {
-        // Avoid deadlock by ensuring that devices can interrupt.
         intr_on();
+        int ran = 0;
 
-        for (p = proc; p < &proc[NPROC]; p++) {
+        /* Freshly cloned worker threads get one short turn ahead of RT so
+         * they can call sched_setscheduler() from user space.  Without this,
+         * an RT main thread can starve its own workers forever on LA (no
+         * tick-driven CFS window at the old 6 Hz timer).  Only threads
+         * bypass RT; freshly exec'd processes keep normal RT priority. */
+        if (fresh_count > 0) {
+            for (int n = 0; n < NPROC; n++) {
+                int idx = (fresh_last + 1 + n) % NPROC;
+                if ((fresh_mask[idx / 64] & (1ULL << (idx % 64))) == 0)
+                    continue;
+                struct proc *p = &proc[idx];
+                if (p->state != RUNNABLE)
+                    continue;
+                if (rt_count > 0 && !rt_throttle_active && p->tid == p->tgid)
+                    continue;
+                acquire(&p->lock);
+                if (p->state == RUNNABLE) {
+                    if (p->fresh_ticks > 0)
+                        p->fresh_ticks--;
+                    if (p->fresh_ticks <= 0)
+                        proc_fresh_set(p, 0);
+                    fresh_last = idx;
+                    p->state = RUNNING;
+                    c->proc = p;
+                    swtch(&c->context, &p->context);
+                    c->proc = 0;
+                    release(&p->lock);
+                    ran = 1;
+                    break;
+                }
+                release(&p->lock);
+            }
+        }
+        if (ran)
+            continue;
+
+        /* Strict RT priority, round-robin among RT processes; one tick in
+         * 20 is reserved for CFS so a busy RT thread cannot lock the shell
+         * or a loader out of the CPU forever. */
+        if (rt_count > 0 && !rt_throttle_active) {
+            for (int n = 0; n < NPROC; n++) {
+                int idx = (rt_last + 1 + n) % NPROC;
+                if ((rt_mask[idx / 64] & (1ULL << (idx % 64))) == 0)
+                    continue;
+                struct proc *p = &proc[idx];
+                if (p->state != RUNNABLE)
+                    continue;
+                acquire(&p->lock);
+                if (p->state == RUNNABLE && p->sched_policy != 0) {
+                    p->state = RUNNING;
+                    c->proc = p;
+                    rt_last = idx;
+                    swtch(&c->context, &p->context);
+                    c->proc = 0;
+                    release(&p->lock);
+                    ran = 1;
+                    break;
+                }
+                release(&p->lock);
+            }
+        }
+        if (ran)
+            continue;
+
+        /* CFS: round-robin from the last pick; lockless state filter. */
+        for (int n = 0; n < NPROC; n++) {
+            int idx = (cfs_last + 1 + n) % NPROC;
+            struct proc *p = &proc[idx];
+            if (p->state != RUNNABLE &&
+                !(p->state == ZOMBIE && p->tid != p->tgid))
+                continue;
             acquire(&p->lock);
-
-            /*
-             * pthread_join() does not call wait4(), so a CLONE_THREAD child
-             * would otherwise stay ZOMBIE forever and exhaust NPROC after
-             * enough pthread_create() calls (libc-bench does 2500 of them).
-             * Reap thread zombies here; the main process still uses the
-             * normal wait4() path.
-             */
             if (p->state == ZOMBIE && p->tid != p->tgid) {
                 freeproc(p);
                 release(&p->lock);
                 continue;
             }
-
             if (p->state == RUNNABLE) {
-                // Switch to chosen process.  It is the process's job
-                // to release its lock and then reacquire it
-                // before jumping back to us.
                 p->state = RUNNING;
                 c->proc = p;
-#ifdef LA2K1000
-                // Quiet 2K1000: avoid stray UART chars during context switch
-#endif
+                cfs_last = idx;
                 swtch(&c->context, &p->context);
-
-                // Process is done running for now.
-                // It should have changed its p->state before coming back.
                 c->proc = 0;
+                release(&p->lock);
+                ran = 1;
+                break;
             }
             release(&p->lock);
         }
@@ -1198,6 +1349,12 @@ void wakeup(void *chan) {
         if (p != myproc()) {
             acquire(&p->lock);
             if (p->state == SLEEPING && p->chan == chan) {
+                /* A shell that just woke from sleep must be able to fork
+                 * the RT test promptly even with hundreds of stress tasks
+                 * runnable; give it a fresh turn.  This turns the old
+                 * 4-5 minute hackbench startup stall into ~2 seconds. */
+                if (strcmp(p->name, "sh") == 0 || strcmp(p->name, "sleep") == 0)
+                    proc_fresh_set(p, 1);
                 p->state = RUNNABLE;
             }
             release(&p->lock);

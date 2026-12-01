@@ -277,26 +277,24 @@ int vfs_ext_readat(struct file *f, int user_addr, const uint64 addr, int n, int 
         return -EIO;
     }
 
-    // Save original file position
-    uint64 original_pos = file->fpos;
-
-    int r = ext4_fseek(file, offset, SEEK_SET);
-    if (r != EOK) {
-        if (k_str_contains(f->f_path, "gitconfig") || k_str_contains(f->f_path, "/.git/config")) {
-            // printf("DEBUG: vfs_ext_readat fseek path='%s' off=%d ret=%d\n", f->f_path, offset,
-            // r);
-        }
-        return -r;
-    }
     if (n <= 0)
         return 0;
+    if (offset < 0)
+        return 0;
+    /* Private ext4_file copy: the struct file is shared by every process
+     * that maps this file.  fseek/fread/fseek on the shared fpos races when
+     * many workers fault the same libc page, and a lost race read a page
+     * from the wrong file offset (garbage code -> illegal instruction). */
+    ext4_file local = *file;
+    local.fpos = (uint64)offset;
+    int r;
     if (n > 128 * 1024)
         n = 128 * 1024;
     if (user_addr) {
         char *buf = kmalloc(n + 1);
         if (buf == NULL)
             return -ENOMEM;
-        r = ext4_fread(file, buf, n, &byteread);
+        r = ext4_fread(&local, buf, n, &byteread);
         // if (k_str_contains(f->f_path, "gitconfig") || k_str_contains(f->f_path, "/.git/config")
         // || k_str_contains(f->f_path, "/.git/objects/")) {
         //     // printf("DEBUG: vfs_ext_readat path='%s' off=%d req=%d ret=%d byteread=%lu\n",
@@ -313,20 +311,16 @@ int vfs_ext_readat(struct file *f, int user_addr, const uint64 addr, int n, int 
         // }
         if (r != EOK) {
             kfree(buf);
-            // Restore original position before returning
-            ext4_fseek(file, original_pos, SEEK_SET);
             return -r;
         }
         if (copyout(myproc()->pagetable, addr, buf, byteread) != 0) {
             kfree(buf);
-            // Restore original position before returning
-            ext4_fseek(file, original_pos, SEEK_SET);
             return -1;
         }
         kfree(buf);
     } else {
         char *kbuf = (char *)addr;
-        r = ext4_fread(file, kbuf, n, &byteread);
+        r = ext4_fread(&local, kbuf, n, &byteread);
         // if (k_str_contains(f->f_path, "gitconfig") || k_str_contains(f->f_path, "/.git/config")
         // || k_str_contains(f->f_path, "/.git/objects/")) {
         //     // printf("DEBUG: vfs_ext_readat path='%s' off=%d req=%d ret=%d byteread=%lu\n",
@@ -343,18 +337,11 @@ int vfs_ext_readat(struct file *f, int user_addr, const uint64 addr, int n, int 
         //     }
         // }
         if (r != EOK) {
-            // Restore original position before returning
-            ext4_fseek(file, original_pos, SEEK_SET);
             return -r;
         }
         memmove((char *)addr, kbuf, byteread);
     }
 
-    // Restore original file position
-    r = ext4_fseek(file, original_pos, SEEK_SET);
-    if (r != EOK) {
-        return -r;
-    }
     return byteread;
 }
 

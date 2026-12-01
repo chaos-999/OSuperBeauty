@@ -11,7 +11,7 @@
  * 定时器时基与调度 tick 的换算。
  *
  * RV  : timebase 10 MHz，trap.c 每 100000 cycles 触发一次 -> 100 Hz
- * LA  : QEMU stable timer 100 MHz，TCFG 周期 0x1000000 -> 约 5.96 Hz
+ * LA  : QEMU stable timer 100 MHz，TCFG 周期 1000000 -> 100 Hz
  *
  * 不要在 syscall 里直接写死 "* 100" 或 "* 10"；统一用
  * timespec_to_ticks()，后期换真实硬件时只需要改这两个宏。
@@ -21,7 +21,7 @@
 #define TIMER_TICK_CYCLES 100000ULL
 #elif defined(LOONGARCH)
 #define TIMEBASE_FREQ 100000000ULL
-#define TIMER_TICK_CYCLES 0x1000000ULL
+#define TIMER_TICK_CYCLES 1000000ULL  /* 100 Hz at 100 MHz */
 #else
 #error "unknown architecture for TIMEBASE_FREQ"
 #endif

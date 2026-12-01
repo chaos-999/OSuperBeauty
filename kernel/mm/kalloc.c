@@ -9,11 +9,51 @@
 #include "defs.h"
 #include "buddy.h"
 
+/* COW page references: one entry per physical page (1G / 4K max). */
+#define MAX_PHYS_PAGES (1UL << 20)
+static unsigned short page_ref[MAX_PHYS_PAGES];
+static struct spinlock page_ref_lock;
+
+static inline uint64 pref_idx(uint64 pa) {
+#ifdef LOONGARCH
+    pa &= PAMASK;
+#endif
+    return (pa >> PGSHIFT) & (MAX_PHYS_PAGES - 1);
+}
+int page_ref_get(uint64 pa) {
+    acquire(&page_ref_lock);
+    int v = page_ref[pref_idx(pa)];
+    release(&page_ref_lock);
+    return v;
+}
+void page_ref_inc(uint64 pa) {
+    acquire(&page_ref_lock);
+    page_ref[pref_idx(pa)]++;
+    release(&page_ref_lock);
+}
+int page_ref_dec(uint64 pa) {
+    acquire(&page_ref_lock);
+    int v = --page_ref[pref_idx(pa)];
+    release(&page_ref_lock);
+    return v;
+}
+
 // Initialize memory allocator using buddy system
-void kinit() { buddy_init(); }
+void kinit() {
+    initlock(&page_ref_lock, "page_ref");
+    buddy_init();
+}
 
 // Allocate one page of physical memory using buddy allocator
-void *kalloc(void) { return buddy_kalloc(PGSIZE); }
+void *kalloc(void) {
+    void *r = buddy_kalloc(PGSIZE);
+    if (r) {
+        acquire(&page_ref_lock);
+        page_ref[pref_idx((uint64)r)] = 1;
+        release(&page_ref_lock);
+    }
+    return r;
+}
 
 // Free memory using buddy allocator
 void kfree(void *pa) {
