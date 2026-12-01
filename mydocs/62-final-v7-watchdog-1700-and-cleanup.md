@@ -64,6 +64,13 @@ docker run --rm -v "$PWD":/w -w /w \
   zhouzhouyi/os-contest:20260510 bash -lc 'make all -j8'
 ```
 
+归档提交：
+
+```text
+main                  d0ffb3f  docs: archive final-v7-watchdog official 1700 + evidence
+final-v7-watchdog     312f217  kernel: final-v7-watchdog source snapshot
+```
+
 ## 3. 证据文件
 
 本仓库 `mydocs/artifacts/final-v7-watchdog/`：
@@ -98,7 +105,21 @@ LTP 大量 test wrapper 不处理 `EINTR`，该内核（la 70705d26 / rv 0fc4687
 已 blacklist，**不要再用**。最终方案是 `user/init-*.c` 的 600 s
 per-case watchdog（WNOHANG 轮询，超时 SIGKILL 后继续），只在异常时兜底。
 
-## 5. 清理清单（尚未执行，需确认）
+## 5. 清理清单（2026-12-01 已执行）
+
+执行结果：
+
+```text
+本地 /          13G 可用 (91%) -> 32G 可用 (78%)，释放约 19G
+/srv            142G 可用 -> 177G 可用，释放约 35G
+WSL /           864G 可用 -> 904G 可用，释放约 40G
+/tmp/opencode   7.8G -> 154M
+Docker          删除 4 个退出/残留容器（镜像保留）
+```
+
+保留（用户确认）：WSL `final-v7-watchdog` 的 `sdcard-*.img`（8.2G）、
+`/srv` 旧 worktree 目录、testdata 的 `.gz`、最终源码与全部证据。
+下表是清理前的评估；“删”项均已按计划执行。
 
 ### 5.1 本地（/ = 147G，13G 可用，91%）
 
@@ -158,14 +179,28 @@ zhouzhouyi/os-contest:20260510   26.8G          保留（重跑/构建需要）
 netdata / homeassistant                         用户自有，不动
 ```
 
-## 6. 清理顺序（确认后执行）
+## 6. 实际执行记录（2026-12-01 09:2x）
 
-1. 确认本文件、证据、源码备份已提交（git `mydocs` + 分支 `final-v7-watchdog`）。
-2. 本地：删 `/tmp/opencode` 临时树、仓库根 `sdcard-*.img`、脏
-   `testdata/sdcard-rv.img`；`e2fsck -fn` 校验保留的 `.gz` 解压镜像。
-3. /srv：先删各 worktree 的 `sdcard-*.img`（约 36G），确认无误后再删旧目录。
-4. WSL：先删 blacklist/failed/cow/aux 目录的镜像（约 41G），
-   `final-v7-watchdog` 的 serial/eval log 保留。
-5. 最后清 docker 退出容器。
-6. 清理后核验：`df -h`、`sha256sum` 最终内核、`grep -c "All tests completed"`
-   证据文件仍存在。
+1. 归档完成：main `d0ffb3f`（文档+证据），分支 `final-v7-watchdog`
+   `312f217`（最终源码），`/srv/.../final-v7-watchdog-src` 备份。
+2. 删除前把 `/tmp/opencode` 里 12 个 git worktree 的未提交 diff 存到
+   `/srv/samba/share/os-extra/cleanup-2026-12-01/worktree-dirty/`（376K），
+   然后删除这些 worktree。
+3. 本地删除：`sched-rv-fresh.img`、iozone/perf/agent 等临时树、
+   仓库根 `sdcard-{rv,la}.img`、脏 `testdata/sdcard-rv.img`。
+4. /srv 只删 5 个 worktree 的 `sdcard-*.img`，目录与源码保留（2.4G / 31 个）。
+5. WSL 只删 v5/v7-official/v9/cow/aux 的镜像，目录和 serial 保留；
+   `final-v7-watchdog` 镜像按确认保留。
+6. Docker 删除 `v7local-{rv,la}`、`practical_shaw`、`wonderful_hodgkin`；
+   保留 `zhouzhouyi/os-contest`、netdata、homeassistant。
+7. 清理后核验：
+
+```text
+本地 /         32G 可用
+/srv           177G 可用
+WSL /          904G 可用
+testdata .gz   RV 1.1G + LA 1.1G 保留
+final kernels  ef59cca1... / 1a9366b1... 未变
+证据           serial sha256 与 WSL 原始文件一致
+qemu           本地/WSL 均无残留进程
+```
