@@ -72,7 +72,7 @@ int pipewrite(struct pipe *pi, uint64 addr, int n) {
             release(&pi->lock);
             return -EPIPE;
         }
-        if (killed(pr)) {
+        if (killed(pr) || signal_pending(pr)) {
             release(&pi->lock);
             return -EINTR;
         }
@@ -80,10 +80,17 @@ int pipewrite(struct pipe *pi, uint64 addr, int n) {
             wakeup(&pi->nread);
             sleep(&pi->nwrite, &pi->lock);
         } else {
-            char ch;
-            if (copyin(pr->pagetable, &ch, addr + i, 1) == -1) break;
-            pi->data[pi->nwrite++ % PIPESIZE] = ch;
-            i++;
+            int off = pi->nwrite % PIPESIZE;
+            int chunk = n - i;
+            int space = PIPESIZE - off;
+            int avail = pi->nread + PIPESIZE - pi->nwrite;
+            if (chunk > space) chunk = space;
+            if (chunk > avail) chunk = avail;
+            if (chunk <= 0) break;
+            if (copyin(pr->pagetable, &pi->data[off], addr + i, chunk) == -1)
+                break;
+            pi->nwrite += chunk;
+            i += chunk;
         }
     }
     wakeup(&pi->nread);
@@ -102,12 +109,25 @@ int piperead(struct pipe *pi, uint64 addr, int n) {
             release(&pi->lock);
             return -1;
         }
+        if (signal_pending(pr)) {
+            release(&pi->lock);
+            return -EINTR;
+        }
         sleep(&pi->nread, &pi->lock);
     }
-    for (i = 0; i < n; i++) {
+    for (i = 0; i < n; ) {
         if (pi->nread == pi->nwrite) break;
-        ch = pi->data[pi->nread++ % PIPESIZE];
-        if (copyout(pr->pagetable, addr + i, &ch, 1) == -1) break;
+        int off = pi->nread % PIPESIZE;
+        int chunk = n - i;
+        int space = PIPESIZE - off;
+        int avail = pi->nwrite - pi->nread;
+        if (chunk > space) chunk = space;
+        if (chunk > avail) chunk = avail;
+        if (chunk <= 0) break;
+        if (copyout(pr->pagetable, addr + i, &pi->data[off], chunk) == -1)
+            break;
+        pi->nread += chunk;
+        i += chunk;
     }
     wakeup(&pi->nwrite);
     release(&pi->lock);
@@ -138,10 +158,16 @@ int pipewrite_kernel(struct pipe *pi, uint64 addr, int n) {
             continue;
         }
 
-        // Write single byte to pipe buffer
-        char byte_to_write = ((char *)addr)[bytes_written];
-        pi->data[pi->nwrite++ % PIPESIZE] = byte_to_write;
-        bytes_written++;
+        int off = pi->nwrite % PIPESIZE;
+        int chunk = n - bytes_written;
+        int space = PIPESIZE - off;
+        int avail = pi->nread + PIPESIZE - pi->nwrite;
+        if (chunk > space) chunk = space;
+        if (chunk > avail) chunk = avail;
+        if (chunk <= 0) break;
+        memmove(&pi->data[off], (char *)addr + bytes_written, chunk);
+        pi->nwrite += chunk;
+        bytes_written += chunk;
     }
 
     // Wake up any waiting readers
@@ -163,9 +189,18 @@ int piperead_kernel(struct pipe *pi, uint64 addr, int n) {
         }
         sleep(&pi->nread, &pi->lock);
     }
-    for (i = 0; i < n; i++) {
+    for (i = 0; i < n; ) {
         if (pi->nread == pi->nwrite) break;
-        ((char *)addr)[i] = pi->data[pi->nread++ % PIPESIZE];
+        int off = pi->nread % PIPESIZE;
+        int chunk = n - i;
+        int space = PIPESIZE - off;
+        int avail = pi->nwrite - pi->nread;
+        if (chunk > space) chunk = space;
+        if (chunk > avail) chunk = avail;
+        if (chunk <= 0) break;
+        memmove((char *)addr + i, &pi->data[off], chunk);
+        pi->nread += chunk;
+        i += chunk;
     }
     wakeup(&pi->nwrite);
     release(&pi->lock);

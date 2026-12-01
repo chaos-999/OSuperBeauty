@@ -37,6 +37,7 @@ static uint64 futex_wait_common(uint64 uaddr, uint32 val, uint32 bitset) {
 
     if (bitset == 0) return -EINVAL;
 
+
     /*
      * Fast path: avoid taking the bucket lock when the value already
      * differs.  The authoritative check is repeated under the bucket lock
@@ -71,14 +72,14 @@ static uint64 futex_wait_common(uint64 uaddr, uint32 val, uint32 bitset) {
 
     list_add(&waiter.list, &bucket->waiters);
 
-    while (!waiter.woken && p->killed == 0) {
+    while (!waiter.woken && p->killed == 0 && !signal_pending(p)) {
         sleep(&waiter, &bucket->lock);
     }
 
     list_del(&waiter.list);
     release(&bucket->lock);
 
-    if (p->killed) return -EINTR;
+    if (p->killed || signal_pending(p)) return -EINTR;
     return 0;
 }
 
@@ -99,6 +100,7 @@ static uint64 futex_wake_common(uint64 uaddr, int nr_wake, uint32 bitset) {
 
     if (bitset == 0) return -EINVAL;
     if (nr_wake <= 0) return 0;
+
 
     acquire(&bucket->lock);
 

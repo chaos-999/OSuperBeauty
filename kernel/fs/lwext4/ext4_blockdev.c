@@ -197,6 +197,11 @@ int ext4_block_cache_shake(struct ext4_blockdev *bdev)
 
 		buf = ext4_buf_lowest_lru(bdev->bc);
 		ext4_assert(buf);
+		if (buf->refctr) {
+			/* LRU invariant already broken: unlink it, do not free */
+			ext4_buf_lru_remove(bdev->bc, buf);
+			continue;
+		}
 		if (ext4_bcache_test_flag(buf, BC_DIRTY)) {
 			r = ext4_block_flush_buf(bdev, buf);
 			if (r != EOK)
