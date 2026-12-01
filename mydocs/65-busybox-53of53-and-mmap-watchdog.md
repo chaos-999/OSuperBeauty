@@ -65,3 +65,29 @@ libctest: 191 -> 211 每架构         +20 x2 = +40
 /tmp/opencode/final-v10/kernel-rv  69eb3bc3...
 /tmp/opencode/final-v10/kernel-la  f992625b...
 ```
+
+## RV 两遍 scheduler A/B（已否决，不进全量）
+
+同机 A/B（`/tmp/opencode/test-v10-rvsched-all`）结果：
+
+```text
+lat_pipe 2283us
+lat_ctx 2/4/8/16/24/32/64/96 全部打印
+busybox 106/106
+libctest 211/220（与 final-v10 一致，无回归）
+```
+
+但 cyclictest 出现回归：
+
+```text
+STRESS_P8: T5/T6/T7 C:0（完全没跑）
+kill hackbench: success 之后
+#### OS COMP TEST GROUP END cyclictest-glibc #### 没有打印
+脚本卡住，1500s 超时
+```
+
+两遍 scheduler 缺少 split scheduler 的 fresh/RT 保护，hackbench 400 进程下
+会饿死 RT 线程和 shell。lmbench 的 4–6 分不值得冒全量超时风险，
+因此全量继续使用 `final-v10`（split fresh/RT/CFS scheduler）。
+
+证据：`/tmp/opencode/test-v10-rvsched-all/run-rv.log`。
