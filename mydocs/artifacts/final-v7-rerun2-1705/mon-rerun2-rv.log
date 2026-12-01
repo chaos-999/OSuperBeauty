@@ -1,0 +1,27 @@
+2026-12-01 09:41:42 rv #### OS COMP TEST GROUP START basic-glibc ####
+2026-12-01 09:41:45 rv #### OS COMP TEST GROUP START basic-musl ####
+2026-12-01 09:41:51 rv cleanup basic-musl: sent=0 reaped=0
+2026-12-01 09:41:54 rv #### OS COMP TEST GROUP START busybox-musl ####
+2026-12-01 09:43:03 rv #### OS COMP TEST GROUP START busybox-glibc ####
+2026-12-01 09:44:17 rv #### OS COMP TEST GROUP START libctest-musl ####
+2026-12-01 09:47:41 rv cleanup libctest-musl: sent=0 reaped=0
+2026-12-01 09:47:43 rv #### OS COMP TEST GROUP START libcbench-glibc ####
+2026-12-01 09:48:14 rv cleanup libcbench-glibc: sent=0 reaped=0
+2026-12-01 09:48:17 rv #### OS COMP TEST GROUP START libcbench-musl ####
+2026-12-01 09:50:26 rv #### OS COMP TEST GROUP START lua-musl ####
+2026-12-01 09:50:29 rv #### OS COMP TEST GROUP START lua-glibc ####
+2026-12-01 09:50:35 rv #### OS COMP TEST GROUP START ltp-musl ####
+2026-12-01 10:01:15 rv #### OS COMP TEST GROUP START ltp-glibc ####
+2026-12-01 10:13:31 rv #### OS COMP TEST GROUP START lmbench-glibc ####
+2026-12-01 10:37:48 rv #### OS COMP TEST GROUP START lmbench-musl ####
+2026-12-01 11:00:04 rv #### OS COMP TEST GROUP START iozone-glibc ####
+2026-12-01 11:07:29 rv #### OS COMP TEST GROUP START iozone-musl ####
+2026-12-01 11:15:01 rv cleanup iozone-musl: sent=0 reaped=0
+2026-12-01 11:15:04 rv #### OS COMP TEST GROUP START cyclictest-glibc ####
+2026-12-01 11:15:21 rv ====== kill hackbench: success ======
+2026-12-01 11:15:24 rv #### OS COMP TEST GROUP END cyclictest-glibc ####
+2026-12-01 11:15:30 rv cleanup cyclictest-glibc: sent=401 reaped=401
+2026-12-01 11:15:33 rv #### OS COMP TEST GROUP START cyclictest-musl ####
+2026-12-01 11:16:01 rv ====== kill hackbench: success ======
+2026-12-01 11:16:04 rv #### OS COMP TEST GROUP END cyclictest-musl ####
+2026-12-01 11:16:10 rv All tests completed, shutting down system...

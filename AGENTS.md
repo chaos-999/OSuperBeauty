@@ -49,10 +49,27 @@ These are working rules for this repository and the OScourse evaluation.
 
 ## Current official state (durable handoff)
 
-Updated 2026-12-01 after the official WSL eval (score 1700). Keep this section
+Updated 2026-12-01 after the WSL rerun2 (score 1705). Keep this section
 current; it is the first thing a new agent should read after the rules above.
 
-- Official WSL eval 2026-12-01 (fresh `.gz`, final-v7-watchdog):
+- Official WSL rerun2 2026-12-01 (same final-v7-watchdog kernels, fresh `.gz`):
+  `Accpted`, score **1705.17**, wall **1h35m14s**, return_code 0,
+  RV/LA 17/17 group END, `kill hackbench: success` x2, panic=0,
+  `All tests completed`. LTP combined TPASS 1351/1360, TBROK 113/117.
+  Score gain over 1700 comes mainly from RV lmbench-musl 41.48 (was 29.93);
+  RV LTP glibc is 640 (was 647). Known LA artifact: the last
+  `cyclictest-musl` STRESS_P8 has T2-T7 `C:0` (1s `-D`, 8 RT threads and
+  hackbench on one LA CPU); the phase is still success and LA cyclictest
+  rank stays 4.0/4.0, so no score impact. See
+  `mydocs/63-final-v7-rerun2-1705.md`.
+  Evidence: `mydocs/artifacts/final-v7-rerun2-1705/`,
+  WSL `/home/chaosboot/oscomp/final-v7-rerun2/`.
+- Local libctest timing (2026-12-01, local ext4, final-v7-watchdog):
+  start 11:21:38; LA libctest-musl ends 11:33:38; RV ends 11:37:55;
+  both libctest done at 11:37:55 = **16m17s**. The official init only
+  runs `libctest-musl` (libctest-glibc rank is 0, no such group), so do
+  not wait for a `libctest-glibc` end marker.
+- Official WSL eval 2026-12-01 (fresh `.gz`, final-v7-watchdog, historical 1700):
   `Accpted`, score **1700**, wall **1h33m17s**, 26m43s left of the 7200s
   timeout, return_code 0. RV/LA 17/17 group END, `kill hackbench: success`
   x2, panic=0, `All tests completed`. LTP combined TPASS 1356/1360,
