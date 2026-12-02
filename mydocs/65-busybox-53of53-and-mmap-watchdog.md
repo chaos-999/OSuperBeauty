@@ -112,3 +112,13 @@ RV busybox 106/106 + libctest 211/220，no panic
 ```
 
 内核：rv 472e6d70... / la 54d3f29b...
+
+## LTP 看门狗最终修复（final-v10f）
+
+- 普通 LTP case：stable `nanosleep(100ms)`，保证 access01 等不丢 TPASS；
+- 网络 case（sendmsg01 等 9 个）：`clock_gettime` + `sched_yield`，5s 上限，
+  避免 nanosleep 丢唤醒挂死（本来就是 0 分）；
+- `creat07`：跳过并记 FAIL[255]，避免 LA freewalk panic；
+- 本地完整 LTP-musl LA：190 case、group END、**score 677**、no panic。
+
+内核：rv 9ceaa374... / la 3ef4d8ec...
