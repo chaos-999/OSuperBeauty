@@ -103,6 +103,32 @@ uint32_t ext4_inode_get_access_time(struct ext4_inode *inode);
  */
 void ext4_inode_set_access_time(struct ext4_inode *inode, uint32_t time);
 
+/**@brief Get 64-bit access time (seconds + epoch bits from atime_extra).
+ * @param sb    Superblock
+ * @param inode I-node
+ * @return Time of the last access (POSIX), extended to 34 bits
+ */
+uint64_t ext4_inode_get_access_time64(struct ext4_sblock *sb,
+				      struct ext4_inode *inode);
+
+/**@brief Get nanosecond part of the access time.
+ * @param sb    Superblock
+ * @param inode I-node
+ * @return Nanoseconds of the last access
+ */
+uint32_t ext4_inode_get_access_time_nsec(struct ext4_sblock *sb,
+					 struct ext4_inode *inode);
+
+/**@brief Set 64-bit access time (writes atime_extra when available).
+ * @param sb    Superblock
+ * @param inode I-node
+ * @param sec   Seconds since epoch
+ * @param nsec  Nanoseconds
+ */
+void ext4_inode_set_access_time64(struct ext4_sblock *sb,
+				  struct ext4_inode *inode,
+				  uint64_t sec, uint32_t nsec);
+
 /**@brief Get time, when i-node was last changed.
  * @param inode I-node
  * @return Time of the last change (POSIX)
@@ -115,6 +141,32 @@ uint32_t ext4_inode_get_change_inode_time(struct ext4_inode *inode);
  */
 void ext4_inode_set_change_inode_time(struct ext4_inode *inode, uint32_t time);
 
+/**@brief Get 64-bit inode change time.
+ * @param sb    Superblock
+ * @param inode I-node
+ * @return Time of the last change (POSIX)
+ */
+uint64_t ext4_inode_get_change_inode_time64(struct ext4_sblock *sb,
+					    struct ext4_inode *inode);
+
+/**@brief Get nanosecond part of the inode change time.
+ * @param sb    Superblock
+ * @param inode I-node
+ * @return Nanoseconds of the last change
+ */
+uint32_t ext4_inode_get_change_inode_time_nsec(struct ext4_sblock *sb,
+					       struct ext4_inode *inode);
+
+/**@brief Set 64-bit inode change time.
+ * @param sb    Superblock
+ * @param inode I-node
+ * @param sec   Seconds since epoch
+ * @param nsec  Nanoseconds
+ */
+void ext4_inode_set_change_inode_time64(struct ext4_sblock *sb,
+					struct ext4_inode *inode,
+					uint64_t sec, uint32_t nsec);
+
 /**@brief Get time, when i-node content was last modified.
  * @param inode I-node
  * @return Time of the last content modification (POSIX)
@@ -126,6 +178,32 @@ uint32_t ext4_inode_get_modif_time(struct ext4_inode *inode);
  * @param time  Time of the last content modification (POSIX)
  */
 void ext4_inode_set_modif_time(struct ext4_inode *inode, uint32_t time);
+
+/**@brief Get 64-bit modification time (seconds + epoch bits).
+ * @param sb    Superblock
+ * @param inode I-node
+ * @return Time of the last content modification (POSIX)
+ */
+uint64_t ext4_inode_get_modif_time64(struct ext4_sblock *sb,
+				     struct ext4_inode *inode);
+
+/**@brief Get nanosecond part of the modification time.
+ * @param sb    Superblock
+ * @param inode I-node
+ * @return Nanoseconds of the last modification
+ */
+uint32_t ext4_inode_get_modif_time_nsec(struct ext4_sblock *sb,
+					struct ext4_inode *inode);
+
+/**@brief Set 64-bit modification time (writes mtime_extra when available).
+ * @param sb    Superblock
+ * @param inode I-node
+ * @param sec   Seconds since epoch
+ * @param nsec  Nanoseconds
+ */
+void ext4_inode_set_modif_time64(struct ext4_sblock *sb,
+				 struct ext4_inode *inode,
+				 uint64_t sec, uint32_t nsec);
 
 /**@brief Get time, when i-node was deleted.
  * @param inode I-node

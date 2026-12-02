@@ -2169,7 +2169,7 @@ int ext4_atime_set(const char *path, uint64_t atime) {
     if (r != EOK)
         goto Finish;
 
-    ext4_inode_set_access_time(inode_ref.inode, atime);
+    ext4_inode_set_access_time64(&mp->fs.sb, inode_ref.inode, atime, 0);
     inode_ref.dirty = true;
     r = ext4_trans_put_inode_ref(mp, &inode_ref);
 
@@ -2196,7 +2196,7 @@ int ext4_mtime_set(const char *path, uint64_t mtime) {
     if (r != EOK)
         goto Finish;
 
-    ext4_inode_set_modif_time(inode_ref.inode, mtime);
+    ext4_inode_set_modif_time64(&mp->fs.sb, inode_ref.inode, mtime, 0);
     inode_ref.dirty = true;
     r = ext4_trans_put_inode_ref(mp, &inode_ref);
 
@@ -2223,7 +2223,7 @@ int ext4_ctime_set(const char *path, uint64_t ctime) {
     if (r != EOK)
         goto Finish;
 
-    ext4_inode_set_change_inode_time(inode_ref.inode, ctime);
+    ext4_inode_set_change_inode_time64(&mp->fs.sb, inode_ref.inode, ctime, 0);
     inode_ref.dirty = true;
     r = ext4_trans_put_inode_ref(mp, &inode_ref);
 

@@ -157,6 +157,26 @@ struct sysinfo {
 
 enum procstate { UNUSED, USED, SLEEPING, RUNNABLE, RUNNING, ZOMBIE };
 
+/*
+ * Shared file-descriptor table.
+ *
+ * Linux gives every task a reference to a files_struct; threads created with
+ * CLONE_FILES (what both glibc and musl use for pthread_create) share one
+ * table, while fork() children get a private copy.  xv6 used to keep a plain
+ * ofile[] array inside struct proc, so an fd opened by a worker thread was
+ * invisible to the thread that later closed it (libc-test
+ * pthread_cancel_points shm_open scenario).
+ *
+ * `ref` counts the tasks still pointing at this table; the last one to exit
+ * closes the remaining files.  struct proc keeps `ofile` pointing at fd[] so
+ * the existing p->ofile[i] array syntax keeps working unchanged.
+ */
+struct fdtable {
+    struct spinlock lock;
+    int ref;
+    struct file *fd[NOFILE];
+};
+
 // Virtual Memory Area for mmap
 struct vma {
     uint64 addr;     // start address
@@ -202,7 +222,8 @@ struct proc {
     pagetable_t pagetable;        // User page table
     struct trapframe *trapframe;  // data page for trampoline.S
     struct context context;       // swtch() here to run process
-    struct file *ofile[NOFILE];   // Open files
+    struct fdtable *files;        // Shared fd table (CLONE_FILES), refcounted
+    struct file **ofile;          // -> files->fd (compat array view)
     struct file_vnode cwd;        // Current directory
     char exec_path[MAXPATH];     // Executable path (for /proc/self/exe)
     char name[16];                // Process name (debugging)

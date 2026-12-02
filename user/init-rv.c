@@ -183,6 +183,14 @@ static void run_ltp_dir(const char *dir, const char *group, const char *libenv) 
     int n = (int)(sizeof(ltp_tests) / sizeof(ltp_tests[0]));
     for (int i = 0; i < n; i++) {
         printf("RUN LTP CASE %s\n", ltp_tests[i]);
+        if (is_net_ltp(ltp_tests[i])) {
+            /* Socket syscalls are unimplemented (0 score) and sendmsg01 has
+             * triggered a latent LA freewalk page-table panic.  Do not run
+             * these cases; mark them failed like creat07. */
+            printf("net case skipped: no socket stack / latent LA panic\n");
+            printf("FAIL LTP CASE %s : 255\n", ltp_tests[i]);
+            continue;
+        }
         if (strcmp(ltp_tests[i], "creat07") == 0) {
             /* creat07's LTP checkpoint has been observed to either park
              * forever or hit a latent LA freewalk page-table panic.  It is
@@ -422,6 +430,9 @@ void test_pre() {
     /* libc-test stat expects /dev/null to exist and be a character device. */
     mkdirat(AT_FDCWD, "/dev", 0777);
     mknod("/dev/null", 1, 3);
+    /* libc-test shm_open() maps "/name" to "/dev/shm/name"; the image has no
+     * /dev (init creates it), so create the POSIX shm directory too. */
+    mkdirat(AT_FDCWD, "/dev/shm", 0777);
 
     int pid;
     char *bb_testcode_local[] = {"busybox", "ash", "busybox_testcode.sh", NULL};

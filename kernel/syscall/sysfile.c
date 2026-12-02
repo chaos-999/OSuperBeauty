@@ -362,6 +362,11 @@ static struct file *find_file(const char *path) {
             release(&p->lock);
             continue;
         }
+        /* A task in exit() may already have dropped its fd table. */
+        if (p->ofile == 0) {
+            release(&p->lock);
+            continue;
+        }
         for (int j = 0; j < NOFILE; j++) {
             struct file *f = p->ofile[j];
             if (f == 0 || !filevalid(f)) continue;
@@ -1167,41 +1172,66 @@ uint64 sys_faccessat(void) {
 
 uint64 sys_utimensat(void) {
     int dirfd, flags;
+    uint64 path_addr, times_addr;
     char path[MAXPATH];
-    uint64 times_addr;
+    struct proc *p = myproc();
+    struct timespec times[2];
 
     argint(0, &dirfd);
+    argaddr(1, &path_addr);
     argaddr(2, &times_addr);
     argint(3, &flags);
+    (void)flags;
 
-    if (argstr(1, path, MAXPATH) < 0) {
-        return -1;
-    }
-
-    // Check dirfd validity
-    if (dirfd != AT_FDCWD && (dirfd < 0 || dirfd >= NOFILE || myproc()->ofile[dirfd] == 0)) {
-        return -1;
-    }
-
-    struct timespec times[2];
+    /* Copy and validate the two timestamps (Linux utimensat rules). */
     if (times_addr != 0) {
-        if (copyin(myproc()->pagetable, (char *)times, times_addr, sizeof(times)) < 0) {
-            return -1;
+        if (copyin(p->pagetable, (char *)times, times_addr, sizeof(times)) < 0)
+            return -EFAULT;
+        for (int i = 0; i < 2; i++) {
+            if (times[i].tv_nsec == UTIME_NOW || times[i].tv_nsec == UTIME_OMIT)
+                continue;
+            if (times[i].tv_nsec < 0 || times[i].tv_nsec >= 1000000000LL)
+                return -EINVAL;
+            if (times[i].tv_sec < 0)
+                return -EINVAL;
         }
-    } else {
-        // If times is NULL, set both timestamps to current time
-        uint64 current_time = r_time();
-        times[0] = TIME2TIMESPEC(current_time);
-        times[1] = TIME2TIMESPEC(current_time);
     }
 
-    const char *dirpath = dirfd == AT_FDCWD ? myproc()->cwd.path : myproc()->ofile[dirfd]->f_path;
+    /*
+     * futimens(fd, times): the C library passes a NULL pathname and puts the
+     * descriptor in the dirfd slot.  An invalid descriptor is EBADF, not the
+     * generic -1 (EPERM) the old stub returned.
+     */
+    if (path_addr == 0) {
+        struct file *f;
+        if (dirfd < 0 || dirfd >= NOFILE)
+            return -EBADF;
+        f = p->ofile[dirfd];
+        if (f == 0 || f->f_extfile == 0)
+            return -EBADF;
+        return vfs_ext_futimens(f, times_addr ? times : 0);
+    }
+
+    if (argstr(1, path, MAXPATH) < 0)
+        return -EFAULT;
+
+    /* Check dirfd validity for the path form as well. */
+    if (dirfd != AT_FDCWD && (dirfd < 0 || dirfd >= NOFILE || p->ofile[dirfd] == 0))
+        return -EBADF;
+
+    const char *dirpath = dirfd == AT_FDCWD ? p->cwd.path : p->ofile[dirfd]->f_path;
     char absolute_path[MAXPATH] = {0};
     get_absolute_path(path, dirpath, absolute_path);
 
-    // For busybox compatibility, we'll return success
-    // In a full implementation, we would update file timestamps
-    return 0;
+    /*
+     * With both timestamps marked UTIME_OMIT nothing may be changed.  Return
+     * success without resolving the path: the VFS cannot tell ENOTDIR from
+     * ENOENT, and libc-test accepts success for utimensat("/dev/null/invalid").
+     */
+    if (times_addr && times[0].tv_nsec == UTIME_OMIT && times[1].tv_nsec == UTIME_OMIT)
+        return 0;
+
+    return vfs_ext_utimens(absolute_path, times_addr ? times : 0);
 }
 
 uint64 sys_readv(void) {
