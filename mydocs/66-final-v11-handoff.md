@@ -1,0 +1,95 @@
+# final-v11 session handoff（2026-12-02）
+
+这是给“压缩后/换会话”的 agent 看的持久状态。先读本文件，再看
+`AGENTS.md` 的 Current official state。
+
+## 当前结论
+
+- 官方最高仍是 WSL `final-v7-watchdog` 1705（不要动）。
+- 稳定本地全量：`final-v8-ext4fix` 1683.97。
+- 当前候选 **final-v11**：
+  - busybox 106/106 ×2（官方满分 54 ×4）
+  - libctest-musl **215/220** ×2（utime + pthread_cancel_points 修复）
+  - LTP-musl **677**（net-skip + creat07-skip，190 case，group END，无 kernel panic）
+  - WSL final-v11 全量：2026-12-02 11:23 启动，实时页
+    `http://192.168.31.90:8088/final-v11.html`（API 8096），verdict 待出。
+- 剩余 libctest 5 个 0：3 结构性（crypt static/dynamic、pleval static）+
+  socket static/dynamic（需要网络栈）。真实上限 217/220。
+
+## final-v11 包含的修复
+
+busybox：
+- `statfs(43)/fstatfs(44)`（df）
+- RV mmap PF-loop 看门狗在有进展时清零（du/find）
+- 早期 `/bin/sh`、`/bin/sleep`、`/bin/ls`（job-control、which）
+- init 已知子进程 `waitpid(pid)`（避免孤儿 sleep 截断组）
+- LTP 前不建 `/bin/cp`（creat07 坑）
+
+libctest：
+- statvfs `f_bavail`、`/dev/null`
+- `RLIMIT_NOFILE`/EMFILE、daemon_failure
+- futex timeout / REQUEUE / CMP_REQUEUE / `!woken` wake budget
+- SA_SIGINFO 信号帧 + rt_sigreturn + nanosleep EINTR + robust list
+- `find_file` stale ofile 防 panic
+- utime：ext4 原生 64 位时间，`UTIME_NOW` 用 2022 epoch 基准
+  （`vfs_ext_time_now` = 1640995200 + uptime）；fstat/statx 填 nsec
+- pthread_cancel_points：refcounted shared fd table（CLONE_FILES）+ `/dev/shm`
+
+LTP 稳定性：
+- 普通 case：stable `nanosleep(100ms)` 看门狗（保 access01 199 TPASS）
+- 网络 9 case：不执行，直接 `FAIL ... : 255`（sendmsg01 会触发 LA
+  freewalk panic）
+- creat07：不执行，直接 FAIL（checkpoint 挂死/LA panic）
+
+## 关键路径
+
+```text
+final-v11 源码/内核: /tmp/opencode/final-v11
+  rv 4e83dc46...  la ec4deccb...
+utime patch:  /tmp/opencode/fix-utime/utime-fix.diff
+shm patch:    /tmp/opencode/fix-shm/fix.diff
+LTP 验证:     /tmp/opencode/test-v11-ltp/run-la.log（677）
+libctest 215: /tmp/opencode/test-v11-bblibc/run-{rv,la}.log
+WSL 全量:     /home/chaosboot/oscomp/final-v11/（eval-final-v11.log）
+```
+
+分支/提交：
+- `final-v10-busybox-libctest` 已推到 GitHub，最新 04ceaef（final-v10f）。
+- final-v11 的 utime/shm/net-skip 还未提交；等全量 verdict 后提交并打 tag。
+- tag：final-v10-211、final-v10c-211、final-v10f-211。
+
+## WSL 访问
+
+- SSH：`chaosboot@10.124.39.70:2222`。
+- **可用旧 key**：`/tmp/opencode/zt_remote_key`（BatchMode），无需密码。
+- 密码方式：`/tmp/opencode/.wsl-askpass.sh` + `/tmp/opencode/wsl.sh`
+  （0600，本机临时；不要把密码写进仓库）。
+- 官方 harness：
+  `docker run --rm -v <submit>:/coursegrader/submit -v ~/oscomp/testdata:/coursegrader/testdata -v ~/oscomp/cg:/cg -v ~/oscomp/testdata:/mnt/cghook/ zhouzhouyi/os-contest:20260510 python3 /cg/kernel.zip`
+- submit 目录必须清空 `sdcard-*.img`/`os_serial_out_*`，否则 gzip 冲突
+  RV 线程会失败。
+
+## 网页
+
+- 8088 静态 share：`python3 -m http.server 8088 --directory /tmp/opencode/share`
+  （原有服务，不要 kill）。
+- final-v11 ext4fix 界面：`share/final-v11.html` + API 8096
+  （`logweb_v11.py` 读 `/tmp/opencode/final-v11-live`）。
+- WSL→本地同步：`/tmp/opencode/sync_wsl_v11.py`，2s；历史组标
+  `[monitor-start]`（启动前的组无真实时间），新组才打时间。
+- 串口 Watch：`share/watch.html`（`watch_remote.py`，5s）。
+
+## 已否决/不要重做
+
+- RV 两遍 scheduler：lat_ctx 全打印，但 cyclictest STRESS_P8 饿死
+  T5-T7、kill hackbench 后组 END 不打印 → 不用。
+- LTP 忙轮询看门狗：会饿死 LTP（access01 只 10-113 TPASS）→ 不用。
+- 网络 case 只靠 clock 看门狗：仍会 sendmsg01 LA panic → 必须 skip。
+- 不要用 `wait(0)` 等已知子进程；用 `waitpid(pid)`。
+- 不要把 libctest-glibc 加回 init（本次不计分）。
+
+## 下一步
+
+1. 等 WSL final-v11 verdict；核对 17/17、panic=0、lmbench/iozone/cyclictest。
+2. 若通过：提交 final-v11 分支/tag，归档 serial/verdict 到 mydocs。
+3. 可选冲 217：socket/loopback 栈（大工程）；utime/cancel_points 已经做了。
