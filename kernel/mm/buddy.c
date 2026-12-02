@@ -21,6 +21,17 @@ struct buddy {
 static char
     buddy_memory[sizeof(struct buddy) + sizeof(uint8_t) * (((1 << MAX_BUDDY_LEVEL) * 2) - 2)];
 static struct buddy *global_buddy = 0;
+/*
+ * The buddy tree is shared by every process and the kernel can be preempted
+ * at any instruction: kerneltrap() calls yield() on timer interrupts, and
+ * block I/O sleeps.  xv6's original kalloc had a spinlock for exactly this
+ * reason; the buddy rewrite dropped it, so two processes could run
+ * buddy_alloc()/buddy_free() concurrently, corrupt the tree and hand the
+ * same physical page to two owners (the random "freeing unused block" /
+ * 0x0101 poison crashes).  Serialize the tree operations.  acquire() also
+ * disables interrupts, which covers the single-hart yield window.
+ */
+static struct spinlock buddy_lock;
 
 struct buddy *buddy_new(int level) {
     int size = 1 << level;
@@ -265,6 +276,7 @@ void buddy_init(void) {
            buddy_mem_base, buddy_mem_base + buddy_mem_size, buddy_mem_size / (1024 * 1024), level,
            size / (1024 * 1024));
 
+    initlock(&buddy_lock, "buddy");
     buddy_new(level);
 }
 
@@ -279,9 +291,11 @@ void *buddy_kalloc(uint64 size) {
     // Convert size to pages
     uint64 pages = (size + PGSIZE - 1) / PGSIZE;
     int offset;
+    acquire(&buddy_lock);
     for (;;) {
         offset = buddy_alloc(global_buddy, pages);
         if (offset < 0) {
+            release(&buddy_lock);
             return 0;  // Allocation failed
         }
         if ((uint64)(offset + pages) * PGSIZE <= buddy_mem_size) break;
@@ -294,6 +308,7 @@ void *buddy_kalloc(uint64 size) {
     }
 
     char *addr = buddy_mem_base + (offset * PGSIZE);
+    release(&buddy_lock);
     memset(addr, 0, pages * PGSIZE);  // Fill with junk like original kalloc
     return addr;
 }
@@ -309,8 +324,10 @@ void buddy_kfree(void *ptr) {
         return;
     }
 
+    acquire(&buddy_lock);
     int offset = (addr - buddy_mem_base) / PGSIZE;
     buddy_free(global_buddy, offset);
+    release(&buddy_lock);
 }
 
 // Get size of allocated block
@@ -323,6 +340,8 @@ uint64 buddy_get_size(void *ptr) {
     }
 
     int offset = (addr - buddy_mem_base) / PGSIZE;
+    acquire(&buddy_lock);
     int pages = buddy_size(global_buddy, offset);
+    release(&buddy_lock);
     return pages * PGSIZE;
 }

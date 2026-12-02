@@ -156,13 +156,29 @@ struct proc *myproc(void) {
 
 int allocpid() {
     int pid;
+    int used;
 
     acquire(&pid_lock);
-    pid = nextpid;
-    nextpid = nextpid + 1;
+    /*
+     * Linux wraps PIDs at /proc/sys/kernel/pid_max (32768 here) and skips
+     * PIDs still in use.  The old allocator only incremented nextpid, so a
+     * long-running guest eventually handed out PIDs > 32768; LTP getpid01
+     * (which forks 100 children late in the glibc LTP group) then failed
+     * with "getpid() returns out of range".  Keep PID 1 reserved for init.
+     */
+    for (int tries = 0; tries < 32768; tries++) {
+        pid = nextpid;
+        nextpid++;
+        if (nextpid >= 32768) nextpid = 2;
+        if (pid < 1) continue;   /* keep 1 for the initial init process */
+        used = 0;
+        for (struct proc *pp = proc; pp < &proc[NPROC]; pp++) {
+            if (pp->state != UNUSED && pp->pid == pid) { used = 1; break; }
+        }
+        if (!used) { release(&pid_lock); return pid; }
+    }
     release(&pid_lock);
-
-    return pid;
+    return -1;
 }
 
 /*

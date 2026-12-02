@@ -49,24 +49,32 @@ These are working rules for this repository and the OScourse evaluation.
 
 ## Current official state (durable handoff)
 
-Updated 2026-12-02 12:50（final-v11 官方 1767.9）。**先读 `mydocs/67-final-v11-1767-official.md` 和 `mydocs/66-final-v11-handoff.md`。**
+Updated 2026-12-02 16:05（final-v13 本地全量）。**先读 `mydocs/68-buddy-allocator-race.md`、`mydocs/67-final-v11-1767-official.md`、`mydocs/66-final-v11-handoff.md`。**
 
-- **官方最高：WSL `final-v11` 1767.8986**（2026-12-02，17/17，panic 0，1h12m31s）；
-  历史 1705。
-- 稳定本地全量：`final-v8-ext4fix` 1683.97。
-- final-v11 内核：rv `4e83dc46` / la `ec4deccb`。
-  - busybox 54×4；libctest-musl 215×2；LTP 542/650/675/677。
-  - 唯一异常：`ltp-glibc-rv 542`（1705 640）；未影响 Accerted/总分，
-    下轮可单独复跑 glibc-rv LTP。
-- 分支 `final-v11-1767`、tag `final-v11-1767`（源码+内核+归档）；
-  `final-v10-busybox-libctest` 保留 final-v10f 历史。
+- **官方最高：WSL `final-v11` 1767.8986**（2026-12-02，17/17，panic 0，1h12m31s）；历史 1705。
+- **本地最新：`final-v13` Accpted 1737.6443**（2026-12-02，17/17，panic 0，
+  buddy 警告 0，1h21m46s；rv `16cd95cc` / la `06783344`）。
+  - v13 = v11 + PID 回绕（`allocpid` 到 32768 回绕、跳过在用 PID、init 保持 1）
+    + buddy 分配器自旋锁。
+  - LTP 649/651/668/678（v11 542/650/675/677；getpid01 四组全 100，
+    0 out-of-range）。`kill11` 在 RV 仍随机 0/5，LA 稳定 8。
+  - 本地 lmbench 32.66/36.80/28.84/37.65，低于 WSL 官方 44.22/40.11/45.21/37.30：
+    本地 lat_ctx `ovr≈1257us`（WSL 441us），RV 小 size 被减成负数不打印，
+    属本地 QEMU 速度限制，不是内核回归（v8 本地 RV glibc 34.19 同理）。
+  - 证据 `mydocs/artifacts/final-v13-local-1737/`。
+- final-v12（仅 PID 回绕）本地全量在 RV `lmbench-glibc → lat_sig prot` panic：
+  `sig_cleanup` 踩到 `0x0101…` 毒化页；根因 buddy 分配器无锁 +
+  `kerneltrap` 在 timer 中断里 `yield()`，同一物理页被分配给两个 owner。
+  v13 已修复，详见 `mydocs/68-buddy-allocator-race.md`。
+- 分支 `final-v11-1767`/tag 保留官方 1767.9；`final-v13-buddy-lock`/tag 存 v13。
 - WSL：`chaosboot@10.124.39.70:2222`；用 `/tmp/opencode/zt_remote_key`
   （BatchMode），不要把密码写进仓库。全量前 submit 目录清掉
-  `sdcard-*.img` / `os_serial_out_*`。
-- 网页：8088 原有静态 share（不要 kill）；final-v11 ext4fix 界面
-  `share/final-v11.html` + 8096 API；`watch.html` 串口副入口。
+  `sdcard-*.img` / `os_serial_out_*`；`/dev/shm` 只留一个 submit 树，否则
+  gzip 会 `No space left on device`。
+- 网页：8088 原有静态 share（不要 kill）；v13 `share/final-v13.html` + 8098；
+  v11 `share/final-v11.html` + 8096；v12 失败记录 `share/final-v12.html` + 8097。
 - 已否决：RV 两遍 scheduler（cyclictest 饿死）、LTP 忙轮询看门狗
   （饿死 access01）、网络 case 真跑（sendmsg01 LA panic，必须 skip）、
-  libctest-glibc（不计分）。
-- 剩余可冲：socket/loopback 栈（libctest 217、iperf/netperf）；glibc-rv LTP
-  异常复跑。
+  libctest-glibc（不计分）、lmbench ENOUGH/calibration 覆盖。
+- 剩余可冲：WSL 恢复后跑 v13 官方（LTP 已 +100，预期 ~1867）；socket/loopback
+  栈（libctest 217、iperf/netperf）；lat_ctx 只能靠真实降低管道/调度开销。
