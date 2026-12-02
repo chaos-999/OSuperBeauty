@@ -49,32 +49,33 @@ These are working rules for this repository and the OScourse evaluation.
 
 ## Current official state (durable handoff)
 
-Updated 2026-12-02 16:05（final-v13 本地全量）。**先读 `mydocs/68-buddy-allocator-race.md`、`mydocs/67-final-v11-1767-official.md`、`mydocs/66-final-v11-handoff.md`。**
+Updated 2026-12-02 20:35（final-v14 本地 1757.2）。**先读 `mydocs/69-pipe-wakeup-latctx.md`、`mydocs/68-buddy-allocator-race.md`、`mydocs/67-final-v11-1767-official.md`、`mydocs/66-final-v11-handoff.md`。**
 
 - **官方最高：WSL `final-v11` 1767.8986**（2026-12-02，17/17，panic 0，1h12m31s）；历史 1705。
-- **本地最新：`final-v13` Accpted 1737.6443**（2026-12-02，17/17，panic 0，
-  buddy 警告 0，1h21m46s；rv `16cd95cc` / la `06783344`）。
-  - v13 = v11 + PID 回绕（`allocpid` 到 32768 回绕、跳过在用 PID、init 保持 1）
-    + buddy 分配器自旋锁。
-  - LTP 649/651/668/678（v11 542/650/675/677；getpid01 四组全 100，
-    0 out-of-range）。`kill11` 在 RV 仍随机 0/5，LA 稳定 8。
-  - 本地 lmbench 32.66/36.80/28.84/37.65，低于 WSL 官方 44.22/40.11/45.21/37.30：
-    本地 lat_ctx `ovr≈1257us`（WSL 441us），RV 小 size 被减成负数不打印，
-    属本地 QEMU 速度限制，不是内核回归（v8 本地 RV glibc 34.19 同理）。
-  - 证据 `mydocs/artifacts/final-v13-local-1737/`。
-- final-v12（仅 PID 回绕）本地全量在 RV `lmbench-glibc → lat_sig prot` panic：
-  `sig_cleanup` 踩到 `0x0101…` 毒化页；根因 buddy 分配器无锁 +
-  `kerneltrap` 在 timer 中断里 `yield()`，同一物理页被分配给两个 owner。
-  v13 已修复，详见 `mydocs/68-buddy-allocator-race.md`。
-- 分支 `final-v11-1767`/tag 保留官方 1767.9；`final-v13-buddy-lock`/tag 存 v13。
+- **本地最新：`final-v14` Accpted 1757.1997**（2026-12-02，17/17，panic 0，
+  buddy 警告 0，1h14m37s；rv `a2a6b890` / la `7f3c3422`）。
+  - v14 = v13 + **pipe wakeup 修复**：`struct pipe` 的 rwait/wwait 计数 +
+    `wakeup_one()` 定向唤醒；不再无条件扫 NPROC=512。
+  - 效果：PIPE 一对 syscall 1257→91us，lat_ctx ovr 1257→118us，
+    lmbench RV 32.66/28.84 → 40.85/40.24，总分 +19.56 vs v13。
+  - LTP 646/651/670/671（getpid01 四组仍 100）。
+- 本地历史：v13 1737.6443（PID 回绕 + buddy 锁），v12 失败（lmbench
+  sig_cleanup，buddy 竞态），v11 官方 1767.8986。
+- **遗留随机 bug**：低频 ext4/VFS panic，现场是
+  `ext4_fs_get_block_group_ref(fs=0)`（stval=0x24）和
+  `scause=0xc` 跳到用户地址；v13/v14 都会偶发，不是 pipe 改动。
+  诊断守卫 + busybox 循环见 `/tmp/opencode/test-bb-diag`，
+  抓到 caller 后再修。第一次 v14 全量因此失败，第二次通过。
+- 分支 `final-v14-pipe-wakeup`/tag 存 v14；`final-v13-buddy-lock` 存 v13；
+  `final-v11-1767` 保留官方 1767.9。
 - WSL：`chaosboot@10.124.39.70:2222`；用 `/tmp/opencode/zt_remote_key`
   （BatchMode），不要把密码写进仓库。全量前 submit 目录清掉
-  `sdcard-*.img` / `os_serial_out_*`；`/dev/shm` 只留一个 submit 树，否则
-  gzip 会 `No space left on device`。
-- 网页：8088 原有静态 share（不要 kill）；v13 `share/final-v13.html` + 8098；
-  v11 `share/final-v11.html` + 8096；v12 失败记录 `share/final-v12.html` + 8097。
-- 已否决：RV 两遍 scheduler（cyclictest 饿死）、LTP 忙轮询看门狗
-  （饿死 access01）、网络 case 真跑（sendmsg01 LA panic，必须 skip）、
-  libctest-glibc（不计分）、lmbench ENOUGH/calibration 覆盖。
-- 剩余可冲：WSL 恢复后跑 v13 官方（LTP 已 +100，预期 ~1867）；socket/loopback
-  栈（libctest 217、iperf/netperf）；lat_ctx 只能靠真实降低管道/调度开销。
+  `sdcard-*.img` / `os_serial_out_*`；`/dev/shm` 只留一个 submit 树。
+- 网页：8088 原有静态 share（不要 kill）；v14 `share/final-v14.html` + 8099；
+  v13 `share/final-v13.html` + 8098；v11 `share/final-v11.html` + 8096；
+  v12 失败记录 `share/final-v12.html` + 8097。
+- 已否决：RV 两遍 scheduler、LTP 忙轮询看门狗、网络 case 真跑、
+  libctest-glibc、lmbench ENOUGH/calibration 覆盖。
+- 剩余可冲：WSL 恢复后跑 v14 官方（v11 1767.9 + LTP log 收益 ~9.4 +
+  pipe/lmbench 收益，预期 ~1780+）；socket/loopback 栈；ext4 随机 panic
+  的 root cause。

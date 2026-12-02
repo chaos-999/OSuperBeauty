@@ -106,6 +106,7 @@ void sleep(void *, struct spinlock *);
 void userinit(void);
 int wait(uint64);
 void wakeup(void *);
+void wakeup_one(struct proc *, void *);
 void proc_rt_update(struct proc *);
 void proc_fresh_set(struct proc *, int);
 void yield(void);

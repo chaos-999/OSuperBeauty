@@ -77,8 +77,15 @@ int pipewrite(struct pipe *pi, uint64 addr, int n) {
             return -EINTR;
         }
         if (pi->nwrite == pi->nread + PIPESIZE) {
-            wakeup(&pi->nread);
+            if (pi->rwait == 1 && pi->rwaiter)
+                wakeup_one(pi->rwaiter, &pi->nread);
+            else if (pi->rwait)
+                wakeup(&pi->nread);
+            pi->wwait++;
+            pi->wwaiter = pr;
             sleep(&pi->nwrite, &pi->lock);
+            pi->wwait--;
+            if (pi->wwaiter == pr) pi->wwaiter = 0;
         } else {
             int off = pi->nwrite % PIPESIZE;
             int chunk = n - i;
@@ -93,7 +100,10 @@ int pipewrite(struct pipe *pi, uint64 addr, int n) {
             i += chunk;
         }
     }
-    wakeup(&pi->nread);
+    if (pi->rwait == 1 && pi->rwaiter)
+        wakeup_one(pi->rwaiter, &pi->nread);
+    else if (pi->rwait)
+        wakeup(&pi->nread);
     release(&pi->lock);
 
     return i;
@@ -113,7 +123,11 @@ int piperead(struct pipe *pi, uint64 addr, int n) {
             release(&pi->lock);
             return -EINTR;
         }
+        pi->rwait++;
+        pi->rwaiter = pr;
         sleep(&pi->nread, &pi->lock);
+        pi->rwait--;
+        if (pi->rwaiter == pr) pi->rwaiter = 0;
     }
     for (i = 0; i < n; ) {
         if (pi->nread == pi->nwrite) break;
@@ -129,7 +143,10 @@ int piperead(struct pipe *pi, uint64 addr, int n) {
         pi->nread += chunk;
         i += chunk;
     }
-    wakeup(&pi->nwrite);
+    if (pi->wwait == 1 && pi->wwaiter)
+        wakeup_one(pi->wwaiter, &pi->nwrite);
+    else if (pi->wwait)
+        wakeup(&pi->nwrite);
     release(&pi->lock);
     return i;
 }
@@ -153,8 +170,15 @@ int pipewrite_kernel(struct pipe *pi, uint64 addr, int n) {
 
         // Wait if pipe buffer is full
         if (pi->nwrite == pi->nread + PIPESIZE) {
-            wakeup(&pi->nread);
+            if (pi->rwait == 1 && pi->rwaiter)
+                wakeup_one(pi->rwaiter, &pi->nread);
+            else if (pi->rwait)
+                wakeup(&pi->nread);
+            pi->wwait++;
+            pi->wwaiter = current_proc;
             sleep(&pi->nwrite, &pi->lock);
+            pi->wwait--;
+            if (pi->wwaiter == current_proc) pi->wwaiter = 0;
             continue;
         }
 
@@ -171,7 +195,10 @@ int pipewrite_kernel(struct pipe *pi, uint64 addr, int n) {
     }
 
     // Wake up any waiting readers
-    wakeup(&pi->nread);
+    if (pi->rwait == 1 && pi->rwaiter)
+        wakeup_one(pi->rwaiter, &pi->nread);
+    else if (pi->rwait)
+        wakeup(&pi->nread);
     release(&pi->lock);
 
     return bytes_written;
@@ -187,7 +214,11 @@ int piperead_kernel(struct pipe *pi, uint64 addr, int n) {
             release(&pi->lock);
             return -1;
         }
+        pi->rwait++;
+        pi->rwaiter = p;
         sleep(&pi->nread, &pi->lock);
+        pi->rwait--;
+        if (pi->rwaiter == p) pi->rwaiter = 0;
     }
     for (i = 0; i < n; ) {
         if (pi->nread == pi->nwrite) break;
@@ -202,7 +233,10 @@ int piperead_kernel(struct pipe *pi, uint64 addr, int n) {
         pi->nread += chunk;
         i += chunk;
     }
-    wakeup(&pi->nwrite);
+    if (pi->wwait == 1 && pi->wwaiter)
+        wakeup_one(pi->wwaiter, &pi->nwrite);
+    else if (pi->wwait)
+        wakeup(&pi->nwrite);
     release(&pi->lock);
     return i;
 }

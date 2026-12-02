@@ -146,6 +146,21 @@ kernel: rv 16cd95cc / la 06783344
 - 两次本地全量（v12 失败 / v13 通过）对照：buddy 警告从 2 次（含 1 次致命）
   降到 0，17/17 完成。
 
+**为什么修了 getpid01（raw +100）总分仍只有 1737.6？**
+官方总分对 LTP 做了对数压缩，每个 group：
+
+```text
+contribution = 500 * log10(1 + 9*raw/10000)
+v11 ltp-glibc raw 1192 -> 158.28
+v13 ltp-glibc raw 1300 -> 168.23  (+9.95)
+v11 ltp-musl  raw 1352 -> 172.86
+v13 ltp-musl  raw 1346 -> 172.33  (-0.53)
+```
+
+所以 raw LTP +102 只折算 **+9.4 总分**。本地相对 WSL 官方丢的是直接计分组：
+lmbench -30.9、libcbench -9.24、cyclictest -0.53、iozone +1.0，
+合计 -39.7；+9.4 后净 -30.3，正好 1767.9 → 1737.6。
+
 ## 6. 证据路径
 
 ```text

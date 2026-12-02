@@ -12,6 +12,7 @@
 // as file.h might need to know about struct pipe.
 //
 struct file;
+struct proc;
 
 #define PIPESIZE PGSIZE
 
@@ -22,6 +23,10 @@ struct pipe {
     uint nwrite;    // number of bytes written
     int readopen;   // read fd is still open
     int writeopen;  // write fd is still open
+    int rwait;      // readers currently sleeping on nread
+    int wwait;      // writers currently sleeping on nwrite
+    struct proc *rwaiter;  // the single reader sleeper, if rwait == 1
+    struct proc *wwaiter;  // the single writer sleeper, if wwait == 1
 };
 
 // Functions exported from pipe.c
