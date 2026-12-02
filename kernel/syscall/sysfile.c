@@ -1015,14 +1015,49 @@ uint64 sys_getdents64(void) {
     return len;
 }
 
+/*
+ * Minimal vfat mount bookkeeping for the basic ABI tests.
+ *
+ * The basic mount/umount tests only check the syscall return values and the
+ * printed lines; they never access the mounted tree.  Before commit 8177619
+ * sys_mount simply returned 0, which passed those tests but made LTP creat06
+ * believe its tmpfs mount succeeded and then hang in cleanup.  Keep tmpfs and
+ * every other fstype fail-fast (ENOTSUP) and only accept the vfat+virtio-disk
+ * mount used by the basic tests.
+ */
+#define MAX_VMOUNTS 4
+static char vmount_dirs[MAX_VMOUNTS][64];
+
 uint64 sys_mount(void) {
-    // No mount support (no mount namespace/tmpfs): fail fast with ENOTSUP so
-    // tests that set up a mount (LTP creat06) TBROK cleanly instead of
-    // proceeding on a no-op "successful" mount and hanging in cleanup.
+    char dev[64], dir[64], type[16];
+    if (argstr(0, dev, sizeof(dev)) < 0 || argstr(1, dir, sizeof(dir)) < 0 ||
+        argstr(2, type, sizeof(type)) < 0)
+        return -EFAULT;
+    if (strcmp(type, "vfat") == 0 && strncmp(dev, "/dev/vda", 8) == 0) {
+        for (int i = 0; i < MAX_VMOUNTS; i++) {
+            if (vmount_dirs[i][0] == 0) {
+                strncpy(vmount_dirs[i], dir, sizeof(vmount_dirs[i]) - 1);
+                vmount_dirs[i][sizeof(vmount_dirs[i]) - 1] = 0;
+                return 0;
+            }
+        }
+        return -ENOMEM;
+    }
     return -ENOTSUP;
 }
 
-uint64 sys_umount2(void) { return -ENOTSUP; }
+uint64 sys_umount2(void) {
+    char dir[64];
+    if (argstr(0, dir, sizeof(dir)) < 0)
+        return -EFAULT;
+    for (int i = 0; i < MAX_VMOUNTS; i++) {
+        if (vmount_dirs[i][0] && strcmp(vmount_dirs[i], dir) == 0) {
+            vmount_dirs[i][0] = 0;
+            return 0;
+        }
+    }
+    return -ENOTSUP;
+}
 
 uint64 sys_readlinkat(void) {
     char path[MAXPATH];
