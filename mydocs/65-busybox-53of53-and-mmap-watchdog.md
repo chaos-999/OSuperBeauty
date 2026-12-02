@@ -91,3 +91,24 @@ kill hackbench: success 之后
 因此全量继续使用 `final-v10`（split fresh/RT/CFS scheduler）。
 
 证据：`/tmp/opencode/test-v10-rvsched-all/run-rv.log`。
+
+## 全量超时修复（final-v10c）
+
+第一次全量 1249 分：QEMU 7200s 超时，`console_log` 显示 RV/LA 都停在
+`RUN LTP CASE creat07`。creat07 的 checkpoint 卡住后，LTP runner 的
+`nanosleep` 看门狗也不返回（ct7 单测在 init 第 80 次 `sleep(1)` 偶发卡住）。
+
+修复：
+
+- LTP 每 case 看门狗改为 **`uptime()` 忙轮询**（75s），不依赖 sleep 唤醒；
+- LTP 前不再创建 `/bin/cp`（保留 `/bin/sh`、`/bin/sleep`、`/bin/ls`）。
+
+验证：
+
+```text
+LTP-musl LA 完整组：190 case，group END，creat07 FAIL[255] 1 秒退出，
+                    组耗时 273s，no panic
+RV busybox 106/106 + libctest 211/220，no panic
+```
+
+内核：rv 472e6d70... / la 54d3f29b...

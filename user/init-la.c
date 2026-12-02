@@ -309,19 +309,20 @@ static void run_ltp_dir(const char *dir, const char *group, const char *libenv) 
             int tmo = LTP_TIMEOUT;
             if (strcmp(ltp_tests[i], "mem02") == 0) tmo = 240;
             int done = 0;
-            for (int w = 0; w < (tmo + 5) * 10; w++) {
+            /* Poll without sleeping: a child stuck in creat07's checkpoint
+             * could make sys_sleep()/sys_nanosleep() hang in the watchdog,
+             * which turned one bad LTP case into a 2-hour full-run timeout. */
+            int deadline = uptime() + tmo;
+            while (uptime() < deadline) {
                 int wp = waitpid(pid, &st, 1);  /* WNOHANG */
                 if (wp == pid || wp < 0) { done = 1; break; }
-                struct timespec one = {0, 100000000};
-                nanosleep(&one, 0);
             }
             if (!done) {
                 kill(pid, SIGKILL);
-                for (int w = 0; w < 50; w++) {
+                int kill_deadline = uptime() + 5;
+                while (uptime() < kill_deadline) {
                     int wp = waitpid(pid, &st, 1);
                     if (wp == pid || wp < 0) break;
-                    struct timespec ms = {0, 100000000};
-                    nanosleep(&ms, 0);
                 }
             }
         }
@@ -498,9 +499,11 @@ void test_pre() {
     /* Needed by busybox job-control test before the later lmbench setup. */
     mkdirat(AT_FDCWD, "/bin", 0777);
     linkat(AT_FDCWD, "/musl/busybox", AT_FDCWD, "/bin/sh", 0);
-    linkat(AT_FDCWD, "/musl/busybox", AT_FDCWD, "/bin/cp", 0);
     linkat(AT_FDCWD, "/musl/busybox", AT_FDCWD, "/bin/sleep", 0);
     linkat(AT_FDCWD, "/musl/busybox", AT_FDCWD, "/bin/ls", 0);
+    /* /bin/cp is intentionally NOT created here: LTP creat07 hangs when
+     * /bin/cp exists before the LTP group (see AGENTS.md).  It is linked
+     * later in the lmbench setup, after LTP. */
     /* libc-test stat expects /dev/null to exist and be a character device. */
     mkdirat(AT_FDCWD, "/dev", 0777);
     mknod("/dev/null", 1, 3);
