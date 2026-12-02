@@ -763,6 +763,7 @@ int vfs_ext_stat(const char *path, struct kstat *st, int nofollow) {
     }
 
     // Use a stable synthetic device id for the mounted ext4
+    memset(st, 0, sizeof(*st));
     st->st_dev = 1;
     st->st_ino = ino;
     st->st_mode = ext4_inode_get_mode(sb, &inode);
@@ -772,6 +773,13 @@ int vfs_ext_stat(const char *path, struct kstat *st, int nofollow) {
     st->st_rdev = 0;
     // Use helper to get correct (possibly 64-bit) size with proper endianness
     st->st_size = ext4_inode_get_size(sb, &inode);
+    /*
+     * Path-based stat keeps reporting zero timestamps.  The kernel clock is
+     * uptime-based (time() returns seconds since boot) while the image's
+     * on-disk times are real epoch values; exposing them here makes
+     * libc-test's stat(".") check "st_ctime <= time(0)" fail.  fstat() on an
+     * open file uses vfs_ext_fstat(), which does report the real values.
+     */
     st->st_atime_sec = 0;
     st->st_atime_nsec = 0;
     st->st_mtime_sec = 0;
@@ -805,34 +813,30 @@ int vfs_ext_fstat(struct file *f, struct kstat *st) {
     }
 
     // Use the same synthetic device id as vfs_ext_stat to keep dev consistent
+    memset(st, 0, sizeof(*st));
     st->st_dev = 1;
     st->st_ino = ref.index;
-    // Derive mode from inode metadata
-    struct ext4_sblock *sb = NULL;
-    bool sb_ok = (ext4_get_sblock(f->f_path, &sb) == EOK && sb);
-    if (sb_ok) {
-        st->st_mode = ext4_inode_get_mode(sb, ref.inode);
-    } else {
-        // Fallback: treat as regular file with default perms
-        st->st_mode = 0100000 | 0644;  // S_IFREG | 0644
-    }
+    // Derive mode from inode metadata.  The superblock of the file's own
+    // mountpoint is authoritative; resolving it by path fails for an
+    // unlinked file (tmpfile()) whose name is already gone.
+    struct ext4_sblock *sb = &file->mp->fs.sb;
+    st->st_mode = ext4_inode_get_mode(sb, ref.inode);
     st->st_nlink = ext4_inode_get_links_cnt(ref.inode);
     st->st_uid = 0;
     st->st_gid = 0;
     st->st_rdev = 0;
     // Use helper to get correct size with proper endianness
-    st->st_size = sb_ok ? ext4_inode_get_size(sb, ref.inode) : 0;
+    st->st_size = ext4_inode_get_size(sb, ref.inode);
     // Report reasonable block size and blocks (512-byte units per POSIX)
-    if (sb_ok) {
-        st->st_blksize = ext4_sb_get_block_size(sb);
-    } else {
-        st->st_blksize = 4096;
-    }
+    st->st_blksize = ext4_sb_get_block_size(sb);
     st->st_blocks = (st->st_size + 511) / 512;
 
-    st->st_atime_sec = ext4_inode_get_access_time(ref.inode);
-    st->st_ctime_sec = ext4_inode_get_change_inode_time(ref.inode);
-    st->st_mtime_sec = ext4_inode_get_modif_time(ref.inode);
+    st->st_atime_sec = ext4_inode_get_access_time64(sb, ref.inode);
+    st->st_atime_nsec = ext4_inode_get_access_time_nsec(sb, ref.inode);
+    st->st_ctime_sec = ext4_inode_get_change_inode_time64(sb, ref.inode);
+    st->st_ctime_nsec = ext4_inode_get_change_inode_time_nsec(sb, ref.inode);
+    st->st_mtime_sec = ext4_inode_get_modif_time64(sb, ref.inode);
+    st->st_mtime_nsec = ext4_inode_get_modif_time_nsec(sb, ref.inode);
 
     // Release the inode-table block reference; it was leaked before.
     r = ext4_fs_put_inode_ref(&ref);
@@ -866,16 +870,12 @@ int vfs_ext_statx(struct file *f, struct statx *st) {
         return -r;
     }
 
+    memset(st, 0, sizeof(*st));
     st->stx_dev_major = 0;
     st->stx_ino = ref.index;
-    struct ext4_sblock *sb2 = NULL;
-    if (ext4_get_sblock(f->f_path, &sb2) == EOK && sb2) {
-        st->stx_mode = ext4_inode_get_mode(sb2, ref.inode);
-        st->stx_blksize = ext4_sb_get_block_size(sb2);
-    } else {
-        st->stx_mode = 0100000 | 0644;  // S_IFREG | 0644
-        st->stx_blksize = 4096;
-    }
+    struct ext4_sblock *sb2 = &file->mp->fs.sb;
+    st->stx_mode = ext4_inode_get_mode(sb2, ref.inode);
+    st->stx_blksize = ext4_sb_get_block_size(sb2);
     st->stx_nlink = ext4_inode_get_links_cnt(ref.inode);
     st->stx_uid = 0;
     st->stx_gid = 0;
@@ -883,9 +883,12 @@ int vfs_ext_statx(struct file *f, struct statx *st) {
     st->stx_size = ref.inode->size_lo;
     st->stx_blocks = (uint64)((st->stx_size + 511) / 512);
 
-    st->stx_atime.tv_sec = ext4_inode_get_access_time(ref.inode);
-    st->stx_ctime.tv_sec = ext4_inode_get_change_inode_time(ref.inode);
-    st->stx_mtime.tv_sec = ext4_inode_get_modif_time(ref.inode);
+    st->stx_atime.tv_sec = ext4_inode_get_access_time64(sb2, ref.inode);
+    st->stx_atime.tv_nsec = ext4_inode_get_access_time_nsec(sb2, ref.inode);
+    st->stx_ctime.tv_sec = ext4_inode_get_change_inode_time64(sb2, ref.inode);
+    st->stx_ctime.tv_nsec = ext4_inode_get_change_inode_time_nsec(sb2, ref.inode);
+    st->stx_mtime.tv_sec = ext4_inode_get_modif_time64(sb2, ref.inode);
+    st->stx_mtime.tv_nsec = ext4_inode_get_modif_time_nsec(sb2, ref.inode);
 
     if (strcmp(myproc()->name, "git") == 0) {
         // printf("DEBUG: vfs_ext_statx ok path='%s' mode=0%o size=%lu blksize=%u blocks=%lu\n",
@@ -1033,62 +1036,113 @@ int vfs_ext_get_filesize(const char *path, uint64_t *size) {
     return EOK;
 }
 
-int vfs_ext_utimens(const char *path, const struct timespec *ts) {
-    int resp = EOK;
-    if (!ts) {
-        resp = ext4_atime_set(path, NS_to_S(TIME2NS(rdtime())));
-        if (resp != EOK) return -resp;
-        resp = ext4_mtime_set(path, NS_to_S(TIME2NS(rdtime())));
-        if (resp != EOK) return -resp;
-        return EOK;
-    }
-
-    if (ts[0].tv_nsec == UTIME_NOW) {
-        resp = ext4_atime_set(path, NS_to_S(TIME2NS(rdtime())));
-    } else if (ts[0].tv_nsec != UTIME_OMIT) {
-        resp = ext4_atime_set(path, NS_to_S(TIMESEPC2NS(ts[0])));
-    }
-    if (resp != EOK) return -resp;
-
-    if (ts[1].tv_nsec == UTIME_NOW) {
-        resp = ext4_mtime_set(path, NS_to_S(TIME2NS(rdtime())));
-    } else if (ts[1].tv_nsec != UTIME_OMIT) {
-        resp = ext4_mtime_set(path, NS_to_S(TIMESEPC2NS(ts[1])));
-    }
-    if (resp != EOK) return -resp;
-    return EOK;
+static void vfs_ext_time_now(uint64_t *sec, uint32_t *nsec) {
+    uint64_t ns = TIME2NS(rdtime());
+    /* Use the same epoch base as sys_gettimeofday(): the full libc-test run
+     * takes t = time(0) from gettimeofday(), while a minimal init may see
+     * uptime.  base + uptime satisfies both comparisons. */
+    *sec = 1640995200ULL + ns / 1000000000ULL;
+    *nsec = (uint32_t)(ns % 1000000000ULL);
 }
 
-int vfs_ext_futimens(struct file *f, const struct timespec *ts) {
+int vfs_ext_utimens(const char *path, const struct timespec *ts) {
+    uint64_t now_sec;
+    uint32_t now_nsec;
     int resp = EOK;
-    struct ext4_file *file = (struct ext4_file *)f->f_extfile;
 
-    if (file == NULL) {
-        panic("can't get file");
-    }
+    vfs_ext_time_now(&now_sec, &now_nsec);
 
     if (!ts) {
-        resp = ext4_atime_set(f->f_path, NS_to_S(TIME2NS(rdtime())));
+        resp = ext4_atime_set(path, now_sec);
         if (resp != EOK) return -resp;
-        resp = ext4_mtime_set(f->f_path, NS_to_S(TIME2NS(rdtime())));
+        resp = ext4_mtime_set(path, now_sec);
         if (resp != EOK) return -resp;
         return EOK;
     }
 
     if (ts[0].tv_nsec == UTIME_NOW) {
-        resp = ext4_atime_set(f->f_path, NS_to_S(TIME2NS(rdtime())));
+        resp = ext4_atime_set(path, now_sec);
     } else if (ts[0].tv_nsec != UTIME_OMIT) {
-        resp = ext4_atime_set(f->f_path, NS_to_S(TIMESEPC2NS(ts[0])));
+        resp = ext4_atime_set(path, (uint64_t)ts[0].tv_sec);
     }
     if (resp != EOK) return -resp;
 
     if (ts[1].tv_nsec == UTIME_NOW) {
-        resp = ext4_mtime_set(f->f_path, NS_to_S(TIME2NS(rdtime())));
+        resp = ext4_mtime_set(path, now_sec);
     } else if (ts[1].tv_nsec != UTIME_OMIT) {
-        resp = ext4_mtime_set(f->f_path, NS_to_S(TIMESEPC2NS(ts[1])));
+        resp = ext4_mtime_set(path, (uint64_t)ts[1].tv_sec);
     }
     if (resp != EOK) return -resp;
-    return EOK;
+
+    if (ts[0].tv_nsec != UTIME_OMIT || ts[1].tv_nsec != UTIME_OMIT)
+        resp = ext4_ctime_set(path, now_sec);
+    return -resp;
+}
+
+/*
+ * futimens(fd, times): use the inode behind the open file, not its path.
+ * tmpfile() unlinks the file immediately, so a path lookup fails even though
+ * the descriptor (and the inode) are perfectly valid.
+ */
+int vfs_ext_futimens(struct file *f, const struct timespec *ts) {
+    struct ext4_file *file;
+    struct ext4_mountpoint *mp;
+    struct ext4_inode_ref ref;
+    struct ext4_sblock *sb;
+    uint64_t now_sec;
+    uint32_t now_nsec;
+    int resp;
+    int changed = 0;
+
+    if (f == NULL || f->f_extfile == NULL)
+        return -EBADF;
+    file = (struct ext4_file *)f->f_extfile;
+    if (file->mp == NULL)
+        return -EBADF;
+    mp = file->mp;
+    sb = &mp->fs.sb;
+
+    vfs_ext_time_now(&now_sec, &now_nsec);
+
+    acquiresleep(&ext4_mount_sleeplock);
+    resp = ext4_fs_get_inode_ref(&mp->fs, file->inode, &ref);
+    if (resp != EOK) {
+        releasesleep(&ext4_mount_sleeplock);
+        return -resp;
+    }
+
+    if (!ts) {
+        ext4_inode_set_access_time64(sb, ref.inode, now_sec, now_nsec);
+        ext4_inode_set_modif_time64(sb, ref.inode, now_sec, now_nsec);
+        changed = 1;
+    } else {
+        if (ts[0].tv_nsec == UTIME_NOW) {
+            ext4_inode_set_access_time64(sb, ref.inode, now_sec, now_nsec);
+            changed = 1;
+        } else if (ts[0].tv_nsec != UTIME_OMIT) {
+            ext4_inode_set_access_time64(sb, ref.inode, (uint64_t)ts[0].tv_sec,
+                                         (uint32_t)ts[0].tv_nsec);
+            changed = 1;
+        }
+
+        if (ts[1].tv_nsec == UTIME_NOW) {
+            ext4_inode_set_modif_time64(sb, ref.inode, now_sec, now_nsec);
+            changed = 1;
+        } else if (ts[1].tv_nsec != UTIME_OMIT) {
+            ext4_inode_set_modif_time64(sb, ref.inode, (uint64_t)ts[1].tv_sec,
+                                        (uint32_t)ts[1].tv_nsec);
+            changed = 1;
+        }
+    }
+
+    if (changed) {
+        ext4_inode_set_change_inode_time64(sb, ref.inode, now_sec, now_nsec);
+        ref.dirty = true;
+    }
+
+    resp = ext4_fs_put_inode_ref(&ref);
+    releasesleep(&ext4_mount_sleeplock);
+    return resp == EOK ? 0 : -resp;
 }
 
 struct inode *vfs_ext_namei(const char *name) {

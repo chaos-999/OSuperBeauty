@@ -163,6 +163,139 @@ void ext4_inode_set_modif_time(struct ext4_inode *inode, uint32_t time)
 	inode->modification_time = to_le32(time);
 }
 
+/*
+ * ext4 stores the upper epoch bits and the nanoseconds of a timestamp in the
+ * "extra" inode field (atime_extra/mtime_extra/ctime_extra):
+ *     bits 0..1  : bits 32..33 of the seconds value
+ *     bits 2..31 : nanoseconds
+ * The extra fields only exist when the on-disk inode is larger than the old
+ * 128-byte inode and i_extra_isize covers them.
+ */
+#define EXT4_TIME_EXTRA_CTIME_OFF 4
+#define EXT4_TIME_EXTRA_MTIME_OFF 8
+#define EXT4_TIME_EXTRA_ATIME_OFF 12
+
+static bool ext4_inode_extra_time_ok(struct ext4_sblock *sb,
+				     struct ext4_inode *inode, uint16_t off)
+{
+	uint16_t inode_size = ext4_get16(sb, inode_size);
+	uint16_t extra_isize;
+
+	if (inode_size <= EXT4_GOOD_OLD_INODE_SIZE)
+		return false;
+
+	extra_isize = to_le16(inode->extra_isize);
+	return extra_isize >= (uint16_t)(off + 4);
+}
+
+static uint64_t ext4_inode_extra_time_get(struct ext4_sblock *sb,
+					  struct ext4_inode *inode,
+					  uint32_t low, uint32_t extra,
+					  uint16_t off)
+{
+	uint64_t sec = to_le32(low);
+
+	if (ext4_inode_extra_time_ok(sb, inode, off))
+		sec |= ((uint64_t)(to_le32(extra) & 3)) << 32;
+
+	return sec;
+}
+
+static uint32_t ext4_inode_extra_time_nsec(struct ext4_sblock *sb,
+					   struct ext4_inode *inode,
+					   uint32_t extra, uint16_t off)
+{
+	if (!ext4_inode_extra_time_ok(sb, inode, off))
+		return 0;
+
+	return to_le32(extra) >> 2;
+}
+
+static void ext4_inode_extra_time_set(struct ext4_sblock *sb,
+				      struct ext4_inode *inode,
+				      uint32_t *low, uint32_t *extra,
+				      uint64_t sec, uint32_t nsec,
+				      uint16_t off)
+{
+	*low = to_le32((uint32_t)sec);
+
+	if (ext4_inode_extra_time_ok(sb, inode, off))
+		*extra = to_le32((((uint64_t)nsec & 0x3FFFFFFFULL) << 2) |
+				 ((sec >> 32) & 3));
+}
+
+uint64_t ext4_inode_get_access_time64(struct ext4_sblock *sb,
+				      struct ext4_inode *inode)
+{
+	return ext4_inode_extra_time_get(sb, inode, inode->access_time,
+					 inode->atime_extra,
+					 EXT4_TIME_EXTRA_ATIME_OFF);
+}
+
+uint32_t ext4_inode_get_access_time_nsec(struct ext4_sblock *sb,
+					 struct ext4_inode *inode)
+{
+	return ext4_inode_extra_time_nsec(sb, inode, inode->atime_extra,
+					  EXT4_TIME_EXTRA_ATIME_OFF);
+}
+
+void ext4_inode_set_access_time64(struct ext4_sblock *sb,
+				  struct ext4_inode *inode,
+				  uint64_t sec, uint32_t nsec)
+{
+	ext4_inode_extra_time_set(sb, inode, &inode->access_time,
+				  &inode->atime_extra, sec, nsec,
+				  EXT4_TIME_EXTRA_ATIME_OFF);
+}
+
+uint64_t ext4_inode_get_change_inode_time64(struct ext4_sblock *sb,
+					    struct ext4_inode *inode)
+{
+	return ext4_inode_extra_time_get(sb, inode, inode->change_inode_time,
+					 inode->ctime_extra,
+					 EXT4_TIME_EXTRA_CTIME_OFF);
+}
+
+uint32_t ext4_inode_get_change_inode_time_nsec(struct ext4_sblock *sb,
+					       struct ext4_inode *inode)
+{
+	return ext4_inode_extra_time_nsec(sb, inode, inode->ctime_extra,
+					  EXT4_TIME_EXTRA_CTIME_OFF);
+}
+
+void ext4_inode_set_change_inode_time64(struct ext4_sblock *sb,
+					struct ext4_inode *inode,
+					uint64_t sec, uint32_t nsec)
+{
+	ext4_inode_extra_time_set(sb, inode, &inode->change_inode_time,
+				  &inode->ctime_extra, sec, nsec,
+				  EXT4_TIME_EXTRA_CTIME_OFF);
+}
+
+uint64_t ext4_inode_get_modif_time64(struct ext4_sblock *sb,
+				     struct ext4_inode *inode)
+{
+	return ext4_inode_extra_time_get(sb, inode, inode->modification_time,
+					 inode->mtime_extra,
+					 EXT4_TIME_EXTRA_MTIME_OFF);
+}
+
+uint32_t ext4_inode_get_modif_time_nsec(struct ext4_sblock *sb,
+					struct ext4_inode *inode)
+{
+	return ext4_inode_extra_time_nsec(sb, inode, inode->mtime_extra,
+					  EXT4_TIME_EXTRA_MTIME_OFF);
+}
+
+void ext4_inode_set_modif_time64(struct ext4_sblock *sb,
+				 struct ext4_inode *inode,
+				 uint64_t sec, uint32_t nsec)
+{
+	ext4_inode_extra_time_set(sb, inode, &inode->modification_time,
+				  &inode->mtime_extra, sec, nsec,
+				  EXT4_TIME_EXTRA_MTIME_OFF);
+}
+
 uint32_t ext4_inode_get_del_time(struct ext4_inode *inode)
 {
 	return to_le32(inode->deletion_time);

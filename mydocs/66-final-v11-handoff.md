@@ -3,9 +3,21 @@
 这是给“压缩后/换会话”的 agent 看的持久状态。先读本文件，再看
 `AGENTS.md` 的 Current official state。
 
+## 最终结果（2026-12-02 12:35，WSL 官方）
+
+```text
+Accpted 1767.8986 · 1h12m31s · 17/17 · panic 0
+rv 4e83dc46 / la ec4deccb
+历史最高：1705 -> 1767.9
+```
+
+唯一异常：`ltp-glibc-rv 542`（1705 是 640）；同轮其他 LTP 650/675/677。
+未影响 Accpted/总分；下一轮可单独复跑确认是波动还是 glibc LTP 回归。
+证据：`mydocs/artifacts/final-v11-1767/`。
+
 ## 当前结论
 
-- 官方最高仍是 WSL `final-v7-watchdog` 1705（不要动）。
+- 官方最高：WSL `final-v11` **1767.8986**（2026-12-02，17/17，panic 0）。
 - 稳定本地全量：`final-v8-ext4fix` 1683.97。
 - 当前候选 **final-v11**：
   - busybox 106/106 ×2（官方满分 54 ×4）

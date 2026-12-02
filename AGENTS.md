@@ -49,26 +49,24 @@ These are working rules for this repository and the OScourse evaluation.
 
 ## Current official state (durable handoff)
 
-Updated 2026-12-02 11:35（final-v11 session）。**先读 `mydocs/66-final-v11-handoff.md` 获取完整状态、命令、证据路径和已否决方案。**
+Updated 2026-12-02 12:50（final-v11 官方 1767.9）。**先读 `mydocs/67-final-v11-1767-official.md` 和 `mydocs/66-final-v11-handoff.md`。**
 
-- 官方最高：WSL `final-v7-watchdog` **1705**（不要动）。
-- 稳定本地全量：`final-v8-ext4fix` **1683.97**。
-- 当前候选 **final-v11**（rv `4e83dc46` / la `ec4deccb`）：
-  - busybox 106/106 ×2 = 官方满分 54 ×4
-  - libctest-musl 215/220 ×2（utime + pthread_cancel_points 已修；剩余 3 个结构性 + socket 2）
-  - LTP-musl 677（net-skip + creat07-skip，190 case，无 kernel panic）
-  - WSL 官方全量 2026-12-02 11:23 启动；实时页
-    `http://192.168.31.90:8088/final-v11.html`（API 8096）；verdict 待出。
-- 分支 `final-v10-busybox-libctest` 最新 `04ceaef`（final-v10f）已推 GitHub；
-  final-v11 的 utime/shm/net-skip 尚未提交，等全量 verdict 后再提交/tag。
+- **官方最高：WSL `final-v11` 1767.8986**（2026-12-02，17/17，panic 0，1h12m31s）；
+  历史 1705。
+- 稳定本地全量：`final-v8-ext4fix` 1683.97。
+- final-v11 内核：rv `4e83dc46` / la `ec4deccb`。
+  - busybox 54×4；libctest-musl 215×2；LTP 542/650/675/677。
+  - 唯一异常：`ltp-glibc-rv 542`（1705 640）；未影响 Accerted/总分，
+    下轮可单独复跑 glibc-rv LTP。
+- 分支 `final-v11-1767`、tag `final-v11-1767`（源码+内核+归档）；
+  `final-v10-busybox-libctest` 保留 final-v10f 历史。
 - WSL：`chaosboot@10.124.39.70:2222`；用 `/tmp/opencode/zt_remote_key`
-  （BatchMode）即可，不要把密码写进仓库。每次全量前 submit 目录必须清掉
-  `sdcard-*.img` / `os_serial_out_*`，否则 gzip 冲突会让 RV 线程失败。
-- 网页：8088 是原有静态 share（不要 kill）；final-v11 用 ext4fix 界面
-  `share/final-v11.html` + 8096 API（`logweb_v11.py` 读
-  `/tmp/opencode/final-v11-live`，由 `sync_wsl_v11.py` 2s 同步）；
-  `watch.html` 是串口 Watch 副入口。
-- 已否决/不要重做：RV 两遍 scheduler（cyclictest STRESS_P8 饿死）、
-  LTP 忙轮询看门狗（饿死 access01）、网络 case 真跑（sendmsg01 LA panic，
-  必须 skip）、libctest-glibc（本次不计分）。
-- 下一步：等 verdict；归档；提交 final-v11/tag；可选 socket/loopback 栈冲 217。
+  （BatchMode），不要把密码写进仓库。全量前 submit 目录清掉
+  `sdcard-*.img` / `os_serial_out_*`。
+- 网页：8088 原有静态 share（不要 kill）；final-v11 ext4fix 界面
+  `share/final-v11.html` + 8096 API；`watch.html` 串口副入口。
+- 已否决：RV 两遍 scheduler（cyclictest 饿死）、LTP 忙轮询看门狗
+  （饿死 access01）、网络 case 真跑（sendmsg01 LA panic，必须 skip）、
+  libctest-glibc（不计分）。
+- 剩余可冲：socket/loopback 栈（libctest 217、iperf/netperf）；glibc-rv LTP
+  异常复跑。

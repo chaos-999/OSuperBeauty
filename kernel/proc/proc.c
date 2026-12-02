@@ -165,6 +165,55 @@ int allocpid() {
     return pid;
 }
 
+/*
+ * Drop one reference to p's file-descriptor table.
+ *
+ * Threads share the table (CLONE_FILES), so a thread exit must NOT close the
+ * fds: it only decrements `ref`.  The last task holding the table closes the
+ * remaining files and frees the page, exactly like Linux exit_files().
+ *
+ * Sets p->files/p->ofile to NULL so a later freeproc() (or a recycled proc
+ * slot) can never double-put or dereference a freed table.
+ */
+static void fdtable_put(struct proc *p) {
+    struct fdtable *t = p->files;
+    int i;
+
+    if (t == 0) return;
+    p->files = 0;
+    p->ofile = 0;
+
+    acquire(&t->lock);
+    t->ref--;
+    if (t->ref > 0) {
+        release(&t->lock);
+        return;
+    }
+    release(&t->lock);
+
+    for (i = 0; i < NOFILE; i++) {
+        if (t->fd[i]) {
+            struct file *f = t->fd[i];
+            t->fd[i] = 0;
+            get_fops()->close(f);
+        }
+    }
+    kfree(t);
+}
+
+/* Allocate a private, empty fd table for a newly allocated proc. */
+static int fdtable_alloc(struct proc *p) {
+    p->files = (struct fdtable *)kalloc();
+    if (p->files == 0) {
+        p->ofile = 0;
+        return -1;
+    }
+    initlock(&p->files->lock, "fdtab");
+    p->files->ref = 1;
+    p->ofile = p->files->fd;
+    return 0;
+}
+
 // Look in the process table for an UNUSED proc.
 // If found, initialize state required to run in the kernel,
 // and return with p->lock held.
@@ -238,12 +287,22 @@ found:
     p->exec_path[0] = '\0';
     p->console_buf_pos = 0;
     memset(p->console_buf, 0, sizeof(p->console_buf));
-    for (int i = 0; i < NOFILE; i++) {
-        p->ofile[i] = 0;
-    }
+    /* A recycled slot must not keep the previous owner's fd table pointer. */
+    p->files = 0;
+    p->ofile = 0;
 
     // signal init
     sig_init(p);
+
+    /*
+     * Allocate the fd table after sig_init(): the failure path below calls
+     * freeproc(), which needs a valid signal-handler table to clean up.
+     */
+    if (fdtable_alloc(p) < 0) {
+        freeproc(p);
+        release(&p->lock);
+        return 0;
+    }
 
     // Allocate a trapframe page.
     if ((p->trapframe = (struct trapframe *)kalloc()) == 0) {
@@ -289,6 +348,13 @@ found:
 static void freeproc(struct proc *p) {
     if (p->trapframe) kfree((void *)p->trapframe);
     p->trapframe = 0;
+
+    /*
+     * Normally exit() already dropped this task's fd-table reference.  This
+     * covers procs freed without reaching exit() (fork/clone failure paths)
+     * and is a no-op otherwise.
+     */
+    fdtable_put(p);
 
     // Clean up VMA mappings
     if (!p->pt_shared) {
@@ -707,14 +773,19 @@ int clone(unsigned long flags, void *stack, uint64 ptid, unsigned long tls, uint
             }
         }
     } else {
-        // Share file descriptor table - just copy pointers
-        for (i = 0; i < NOFILE; i++) {
-            np->ofile[i] = p->ofile[i];
-            if (p->ofile[i]) {
-                // Increment reference count using dup instead of hold
-                get_fops()->dup(p->ofile[i]);
-            }
-        }
+        /*
+         * CLONE_FILES: share the table itself, not a copy of the pointers.
+         * Both tasks then see fds opened by the other after the clone (POSIX
+         * thread semantics).  allocproc() gave np a private empty table; drop
+         * that page and take a reference on the parent's table instead.
+         */
+        struct fdtable *fresh = np->files;
+        acquire(&p->files->lock);
+        p->files->ref++;
+        release(&p->files->lock);
+        np->files = p->files;
+        np->ofile = p->files->fd;
+        kfree(fresh);
     }
 
     /*
@@ -915,17 +986,15 @@ void exit(int status) {
         p->clear_child_tid = 0;
     }
 
+    /*
+     * Drop this task's reference to the fd table.  For a thread this only
+     * decrements ref: the fds stay open for the other threads.  The last
+     * task out closes the remaining files (Linux exit_files semantics).
+     */
+    fdtable_put(p);
+
     if (!is_thread) {
         // === 主线程/进程退出：清理全部资源 ===
-            // Close all open files.
-        for (int fd = 0; fd < NOFILE; fd++) {
-            if (p->ofile[fd]) {
-                struct file *f = p->ofile[fd];
-                get_fops()->close(f);
-                p->ofile[fd] = 0;
-            }
-        }
-
         // 如果页表不是共享的（CLONE_VM），清理 VMA
         if (!p->pt_shared) {
             int nv = 0;
