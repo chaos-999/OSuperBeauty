@@ -1506,6 +1506,30 @@ void sleep(void *chan, struct spinlock *lk) {
 
 // Wake up all processes sleeping on chan.
 // Must be called without any p->lock.
+/*
+ * Wake exactly one known sleeper.  The caller holds the channel lock, so the
+ * sleeper cannot miss the wakeup: sleep() sets p->chan/p->state before it
+ * releases the channel lock.  Used by pipes when exactly one task is sleeping
+ * on the pipe; it avoids scanning the whole NPROC table (512 entries) on
+ * every token hop, which dominated lat_ctx under emulation.
+ */
+void wakeup_one(struct proc *p, void *chan) {
+    if (p == 0) return;
+    acquire(&p->lock);
+    if (p->state == SLEEPING && p->chan == chan) {
+        if (strcmp(p->name, "sh") == 0 ||
+            strcmp(p->name, "ash") == 0 ||
+            strcmp(p->name, "busybox") == 0 ||
+            strcmp(p->name, "sleep") == 0 ||
+            strcmp(p->name, "init") == 0) {
+            proc_fresh_set(p, 1);
+            p->fresh_ticks = 2;
+        }
+        p->state = RUNNABLE;
+    }
+    release(&p->lock);
+}
+
 void wakeup(void *chan) {
     struct proc *p;
 

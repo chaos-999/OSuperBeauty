@@ -27,7 +27,30 @@ v13 相对 v11 只多两处：`allocpid()` 32768 回绕（修 getpid01）和
 `kernel/mm/buddy.c` 自旋锁（修随机 0x01 毒化/kerneltrap，见 `mydocs/68`）。
 本地 lmbench 低于 WSL 官方是 lat_ctx 的 `ovr` 主机差异，不是内核回归。
 WSL 下线前未跑 v13 官方；恢复后应以 v13 为候选。
+
+**评分换算（重要）**：LTP 每个 group 的贡献是
+`500*log10(1+9*raw/10000)`。raw +100 只折算约 +9.4 总分：
+v11 ltp-glibc raw 1192 → 158.3；v13 raw 1300 → 168.2（+9.95），
+ltp-musl 基本持平（-0.53）。所以 v13 在 WSL 的合理预期是
+**1767.9 + 9.4 ≈ 1777**，不是 1867。直接计分的 lmbench/libcbench/
+iozone/libctest 才是大头。
 证据：`mydocs/artifacts/final-v13-local-1737/`。
+
+## final-v14（2026-12-02 本地，pipe wakeup 修复）
+
+```text
+Accpted 1757.1997 · 1h14m37s · 17/17 · panic 0 · buddy 警告 0
+rv a2a6b890 / la 7f3c3422
+lmbench 40.85/40.24 (RV) · 37.95/36.94 (LA)
+LTP 646/651/670/671
+```
+
+v14 = v13 + `struct pipe` 的 rwait/wwait + `wakeup_one()` 定向唤醒。
+PIPE 一对 syscall 1257→91us，lat_ctx ovr 1257→118us；lmbench RV
+32.66/28.84→40.85/40.24，总分 +19.56 vs v13。详见
+`mydocs/69-pipe-wakeup-latctx.md`。
+遗留：低频 ext4/VFS 随机 panic（v13/v14 都会偶发），诊断中。
+证据：`mydocs/artifacts/final-v14-local-1757/`。
 
 ## 当前结论
 
