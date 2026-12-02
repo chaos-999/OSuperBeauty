@@ -102,3 +102,4 @@ entry("fsync");
 entry("fdatasync");
 entry("fchownat");
 entry("fchown");
+entry("sched_yield");
