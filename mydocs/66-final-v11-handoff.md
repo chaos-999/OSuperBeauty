@@ -15,6 +15,20 @@ rv 4e83dc46 / la ec4deccb
 未影响 Accpted/总分；下一轮可单独复跑确认是波动还是 glibc LTP 回归。
 证据：`mydocs/artifacts/final-v11-1767/`。
 
+## final-v13（2026-12-02 本地，PID 回绕 + buddy 锁）
+
+```text
+Accpted 1737.6443 · 1h21m46s · 17/17 · panic 0 · buddy 警告 0
+rv 16cd95cc / la 06783344
+LTP 649/651/668/678（getpid01 四组全 100；v11 为 542/650/675/677）
+```
+
+v13 相对 v11 只多两处：`allocpid()` 32768 回绕（修 getpid01）和
+`kernel/mm/buddy.c` 自旋锁（修随机 0x01 毒化/kerneltrap，见 `mydocs/68`）。
+本地 lmbench 低于 WSL 官方是 lat_ctx 的 `ovr` 主机差异，不是内核回归。
+WSL 下线前未跑 v13 官方；恢复后应以 v13 为候选。
+证据：`mydocs/artifacts/final-v13-local-1737/`。
+
 ## 当前结论
 
 - 官方最高：WSL `final-v11` **1767.8986**（2026-12-02，17/17，panic 0）。
