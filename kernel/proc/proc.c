@@ -286,6 +286,25 @@ found:
     p->interp_end = 0;
     p->pt_shared = 0;
     p->tg_shared = 0;
+    p->stop_signal = 0;
+    p->stop_reported = 0;
+    p->cont_reported = 0;
+    p->vfork_done = 0;
+    p->utime = 0;
+    p->stime = 0;
+    p->cutime = 0;
+    p->cstime = 0;
+    p->itimer_iv[0] = 0;
+    p->itimer_iv[1] = 0;
+    p->itimer_iv[2] = 0;
+    p->did_exec = 0;
+    p->pdeathsig = 0;
+    p->dumpable = 1;
+    p->no_new_privs = 0;
+    p->thp_disable = 0;
+    p->mb_private_reg = 0;
+    p->mb_global_reg = 0;
+    p->mb_sync_reg = 0;
     p->uid = 0;
     p->euid = 0;
     p->suid = 0;
@@ -913,6 +932,24 @@ int clone(unsigned long flags, void *stack, uint64 ptid, unsigned long tls, uint
     np->state = RUNNABLE;
     release(&np->lock);
 
+    /*
+     * CLONE_VFORK: the parent must not return to user space until the
+     * child has exec'd a new image or exited.  Both libcs implement
+     * system()/posix_spawn() with clone(CLONE_VM|CLONE_VFORK): without
+     * this the parent runs on the child's (shared) stack while the child
+     * is still between clone and execve, which corrupts the parent and
+     * made LTP access02's system("./file_x") fail.
+     */
+    if (flags & CLONE_VFORK) {
+        acquire(&wait_lock);
+        while (!np->vfork_done) {
+            if (p->killed) break;
+            sleep(np, &wait_lock);
+        }
+        release(&wait_lock);
+        if (p->killed) return -1;
+    }
+
     return pid;
 }
 
@@ -926,6 +963,12 @@ void reparent(struct proc *p) {
         if (pp->tid != pp->tgid) continue;
         if (pp->parent == p) {
             pp->parent = initproc;
+            /* PR_SET_PDEATHSIG: the child gets the signal when its parent
+             * (this task) exits. */
+            if (pp->pdeathsig > 0 && pp->pdeathsig <= MAX_SIGNALS) {
+                pp->sig_pending |= (1ULL << (pp->pdeathsig - 1));
+                if (pp->state == SLEEPING) pp->state = RUNNABLE;
+            }
             wakeup(initproc);
         }
     }
@@ -1083,10 +1126,16 @@ void exit(int status) {
     if (!is_thread) {
         // Give any children to init.
         reparent(p);
+        /* Reaped CPU time is accounted to the parent only at wait4(), but
+         * a vfork parent that never calls wait4() still needs the wake. */
     }
 
     // Parent might be sleeping in wait().
     wakeup(p->parent);
+
+    /* CLONE_VFORK child: unblock the parent even if it never wait()s. */
+    p->vfork_done = 1;
+    wakeup(p);
 
     // Send SIGCHLD to parent (ignored by default, caught by sigtimedwait)
     if (p->parent && p->parent->state != UNUSED) {
@@ -1281,58 +1330,89 @@ static int wait_sig_core(int sig) {
     }
 }
 
+/* Linux wait4 pid filtering: pid>0 exact child, pid==0 same process
+ * group, pid==-1 any child, pid<-1 the process group -pid.  Threads are
+ * reaped by the scheduler, not wait4. */
+static int wait_child_match(struct proc *pp, struct proc *p, int pid) {
+    if (pp->parent != p) return 0;
+    if (pp->tid != pp->tgid) return 0;
+    if (pid == -1) return 1;
+    if (pid == 0) return pp->pgrp == p->pgrp;
+    if (pid > 0) return pp->pid == pid;
+    return (long)pp->pgrp == -(long)pid;
+}
+
 // Wait for a specific child process to exit (wait4 implementation)
-// Based on the provided reference implementation
 int wait4(int pid, uint64 wstatus_addr, int options) {
     struct proc *pp;
-    int havekids, found_pid;
+    int havekids;
     struct proc *p = myproc();
+    const int valid = WNOHANG | WUNTRACED | WCONTINUED | __WNOTHREAD | __WALL | __WCLONE;
+
+    if (options & ~valid) return -EINVAL;
+    /* Linux PID_MAX_LIMIT: a process group id above it is invalid. */
+    if (pid < -1 && -(long)pid > 0x400000L) return -ESRCH;
 
     acquire(&wait_lock);
 
     for (;;) {
         havekids = 0;
-        found_pid = 0;
 
         for (pp = proc; pp < &proc[NPROC]; pp++) {
-            /* skip threads: they are reaped by the scheduler, not wait4 */
-            if (pp->tid != pp->tgid) continue;
-            if (pp->parent == p) {
-                acquire(&pp->lock);
-                havekids = 1;
+            if (!wait_child_match(pp, p, pid)) continue;
 
-                if (pid != -1 && pp->pid != pid) {
-                    release(&pp->lock);
-                    continue;
-                }
-                if ((options & WNOHANG) && pp->state != ZOMBIE) {
-                    found_pid = 0;
-                    release(&pp->lock);
-                    continue;
-                }
+            acquire(&pp->lock);
+            /* The parent may have changed between the scan and the lock. */
+            if (pp->parent != p) {
+                release(&pp->lock);
+                continue;
+            }
+            havekids = 1;
 
-                if (pp->state == ZOMBIE) {
-                    found_pid = pp->pid;
-                    // 不修改 pp->xstate，用局部变量打包退出状态
-                    // Linux wait4 约定：内核返回原始 xstate，用户空间 WEXITSTATUS 提取
-                    // 被信号杀死（如 SIGPIPE）时，wait status 低 7 位是信号号，
-                    // WIFSIGNALED(status) 为真；否则正常退出 status = (code & 0xff) << 8。
-                    int status_word = pp->exit_signal
-                        ? (pp->exit_signal | (wait_sig_core(pp->exit_signal) ? 0x80 : 0))
-                        : ((pp->xstate & 0xff) << 8);
-                    if (wstatus_addr != 0 && copyout(p->pagetable, wstatus_addr,
-                                                     (char *)&status_word, sizeof(status_word)) < 0) {
-                        release(&pp->lock);
-                        release(&wait_lock);
-                        return -1;
-                    }
-                    freeproc(pp);
+            int status = -1;
+            if (pp->state == ZOMBIE) {
+                status = pp->exit_signal
+                    ? (pp->exit_signal | (wait_sig_core(pp->exit_signal) ? 0x80 : 0))
+                    : ((pp->xstate & 0xff) << 8);
+                int rpid = pp->pid;
+                if (wstatus_addr != 0 &&
+                    copyout(p->pagetable, wstatus_addr, (char *)&status, sizeof(status)) < 0) {
                     release(&pp->lock);
                     release(&wait_lock);
-                    return found_pid;
+                    return -EFAULT;
+                }
+                /* Linux charges the reaped child's CPU time to the parent. */
+                p->cutime += pp->utime + pp->cutime;
+                p->cstime += pp->stime + pp->cstime;
+                freeproc(pp);
+                release(&pp->lock);
+                release(&wait_lock);
+                return rpid;
+            }
+
+            /* Job-control events (only when the caller asked for them). */
+            if ((options & WUNTRACED) && pp->state == STOPPED && !pp->stop_reported) {
+                pp->stop_reported = 1;
+                status = (pp->stop_signal << 8) | 0x7f;
+            } else if ((options & WCONTINUED) && pp->cont_reported) {
+                pp->cont_reported = 0;
+                status = 0xffff;
+            }
+
+            if (status != -1) {
+                int rpid = pp->pid;
+                if (wstatus_addr != 0 &&
+                    copyout(p->pagetable, wstatus_addr, (char *)&status, sizeof(status)) < 0) {
+                    release(&pp->lock);
+                    release(&wait_lock);
+                    return -EFAULT;
                 }
                 release(&pp->lock);
+                release(&wait_lock);
+                return rpid;
             }
+
+            release(&pp->lock);
         }
 
         if (!havekids) {
@@ -1340,7 +1420,6 @@ int wait4(int pid, uint64 wstatus_addr, int options) {
             return -ECHILD;
         }
 
-        // If WNOHANG is set and no children are ready, return 0
         if (options & WNOHANG) {
             release(&wait_lock);
             return 0;
@@ -1352,6 +1431,177 @@ int wait4(int pid, uint64 wstatus_addr, int options) {
         }
 
         sleep(p, &wait_lock);
+    }
+}
+
+/* Fill the 128-byte Linux siginfo_t for a SIGCHLD event. */
+static void waitid_siginfo(char *si, int code, int pid, int status, uint64 ut, uint64 st) {
+    memset(si, 0, 128);
+    *(int *)(si + 0) = SIGCHLD;   /* si_signo */
+    *(int *)(si + 4) = 0;         /* si_errno */
+    *(int *)(si + 8) = code;      /* si_code */
+    *(int *)(si + 16) = pid;      /* si_pid */
+    *(int *)(si + 20) = 0;        /* si_uid */
+    *(int *)(si + 24) = status;   /* si_status */
+    *(uint64 *)(si + 32) = ut * 1000000ULL / 100; /* si_utime */
+    *(uint64 *)(si + 40) = st * 1000000ULL / 100; /* si_stime */
+}
+
+static int waitid_match(struct proc *pp, struct proc *p, int idtype, int id) {
+    if (pp->parent != p) return 0;
+    if (pp->tid != pp->tgid) return 0;
+    if (idtype == P_ALL) return 1;
+    if (idtype == P_PID) return pp->pid == id;
+    if (idtype == P_PGID) {
+        int pg = id == 0 ? p->pgrp : id;
+        return pp->pgrp == pg;
+    }
+    return 0;
+}
+
+/*
+ * waitid(2).  Shares the job-control state with wait4(): WEXITED zombies,
+ * WSTOPPED stop events and WCONTINUED continue events are reported through
+ * the standard siginfo_t, and WNOWAIT leaves the event queued.
+ */
+int waitid(int idtype, int id, uint64 infop, int options) {
+    struct proc *pp;
+    struct proc *p = myproc();
+    const int valid = WNOHANG | WEXITED | WSTOPPED | WCONTINUED | WNOWAIT |
+                      __WNOTHREAD | __WALL | __WCLONE;
+
+    if (options & ~valid) return -EINVAL;
+    if (!(options & (WEXITED | WSTOPPED | WCONTINUED))) return -EINVAL;
+    if (idtype < P_ALL || idtype > P_PGID) return -EINVAL;
+    if (idtype == P_PID && id <= 0) return -EINVAL;
+    if (idtype == P_PGID && id < 0) return -EINVAL;
+
+    acquire(&wait_lock);
+    for (;;) {
+        int havekids = 0;
+
+        for (pp = proc; pp < &proc[NPROC]; pp++) {
+            if (!waitid_match(pp, p, idtype, id)) continue;
+
+            acquire(&pp->lock);
+            if (pp->parent != p) {
+                release(&pp->lock);
+                continue;
+            }
+            havekids = 1;
+
+            char si[128];
+            int code = 0, status = 0, rpid = pp->pid;
+            uint64 ut = pp->utime, st = pp->stime;
+
+            if (pp->state == ZOMBIE && (options & WEXITED)) {
+                if (pp->exit_signal) {
+                    code = wait_sig_core(pp->exit_signal) ? 3 /* CLD_DUMPED */
+                                                          : 2 /* CLD_KILLED */;
+                    status = pp->exit_signal;
+                } else {
+                    code = 1; /* CLD_EXITED */
+                    status = pp->xstate & 0xff;
+                }
+                waitid_siginfo(si, code, rpid, status, ut, st);
+                if (!(options & WNOWAIT)) {
+                    p->cutime += pp->utime + pp->cutime;
+                    p->cstime += pp->stime + pp->cstime;
+                    freeproc(pp);
+                }
+            } else if (pp->state == STOPPED && (options & WSTOPPED) &&
+                       !pp->stop_reported) {
+                waitid_siginfo(si, 5 /* CLD_STOPPED */, rpid, pp->stop_signal, ut, st);
+                if (!(options & WNOWAIT)) pp->stop_reported = 1;
+            } else if ((options & WCONTINUED) && pp->cont_reported) {
+                waitid_siginfo(si, 6 /* CLD_CONTINUED */, rpid, SIGCONT, ut, st);
+                if (!(options & WNOWAIT)) pp->cont_reported = 0;
+            } else {
+                release(&pp->lock);
+                continue;
+            }
+
+            int rc = 0;
+            if (infop &&
+                copyout(p->pagetable, infop, si, sizeof(si)) < 0)
+                rc = -EFAULT;
+            release(&pp->lock);
+            release(&wait_lock);
+            return rc;
+        }
+
+        if (!havekids) {
+            release(&wait_lock);
+            return -ECHILD;
+        }
+
+        if (options & WNOHANG) {
+            char si[128];
+            waitid_siginfo(si, 0, 0, 0, 0, 0);
+            if (infop &&
+                copyout(p->pagetable, infop, si, sizeof(si)) < 0) {
+                release(&wait_lock);
+                return -EFAULT;
+            }
+            release(&wait_lock);
+            return 0;
+        }
+
+        if (killed(p)) {
+            release(&wait_lock);
+            return -EINTR;
+        }
+
+        sleep(p, &wait_lock);
+    }
+}
+
+/*
+ * Stop this task for job control.  Linux keeps a stopped task off every
+ * run queue until SIGCONT (or SIGKILL) arrives; the parent is notified so
+ * waitpid(WUNTRACED) can report the event.  Called from sig_deliver() with
+ * no locks held.
+ */
+void proc_stop(struct proc *p, int sig) {
+    struct proc *par;
+
+    acquire(&p->lock);
+    if (p->state == ZOMBIE || p->killed) {
+        release(&p->lock);
+        return;
+    }
+    p->stop_signal = sig;
+    p->stop_reported = 0;
+    p->cont_reported = 0;
+    p->state = STOPPED;
+    par = p->parent;
+    release(&p->lock);
+
+    if (par) {
+        acquire(&wait_lock);
+        wakeup(par);
+        release(&wait_lock);
+    }
+
+    acquire(&p->lock);
+    while (p->state == STOPPED && !p->killed)
+        sched();
+    release(&p->lock);
+
+    if (p->killed) exit(-1);
+}
+
+/* Wake the parent so a waitpid() sleeper rescans after a stop/continue. */
+void proc_wake_parent(struct proc *p) {
+    struct proc *par;
+
+    acquire(&p->lock);
+    par = p->parent;
+    release(&p->lock);
+    if (par) {
+        acquire(&wait_lock);
+        wakeup(par);
+        release(&wait_lock);
     }
 }
 
@@ -1722,7 +1972,8 @@ int either_copyin(void *dst, int user_src, uint64 src, uint64 len) {
 // No lock to avoid wedging a stuck machine further.
 void procdump(void) {
     static char *states[] = {[UNUSED] "unused",   [USED] "used",      [SLEEPING] "sleep ",
-                             [RUNNABLE] "runble", [RUNNING] "run   ", [ZOMBIE] "zombie"};
+                             [RUNNABLE] "runble", [RUNNING] "run   ", [ZOMBIE] "zombie",
+                             [STOPPED] "stop  "};
     struct proc *p;
     char *state;
 

@@ -159,14 +159,16 @@ void sig_default_action(struct proc *p, int signum) {
             break;
 
         case SIGCONT:
-            // 继续执行（如果之前被停止）
+            /* signal_wake()已经唤醒 STOPPED 任务；这里无需额外动作。 */
             break;
 
         case SIGSTOP:
         case SIGTSTP:
         case SIGTTIN:
         case SIGTTOU:
-            // 停止进程（暂不实现）
+            /* Linux job control: SIG_DFL stop signals suspend the task
+             * until SIGCONT.  waitpid(WUNTRACED) must see the event. */
+            proc_stop(p, signum);
             break;
 
         default:
@@ -563,11 +565,28 @@ void sig_reset_on_exec(struct proc *p) {
     p->sig_context = 0;
 }
 
+/* Returns 1 when a stopped task was resumed, so the caller can wake its
+ * parent (waitpid WCONTINUED) after dropping p->lock. */
 static int signal_wake(struct proc *p, int sig) {
+    int resumed = 0;
+
     p->sig_pending |= (1ULL << (sig - 1));
     if (sig == SIGKILL) {
         p->killed = 1;
         p->exit_signal = SIGKILL;
+    }
+    if (p->state == STOPPED) {
+        if (sig == SIGKILL) {
+            p->state = RUNNABLE;
+            resumed = 1;
+        } else if (sig == SIGCONT) {
+            /* Linux consumes the stop; the parent gets one WCONTINUED. */
+            p->stop_signal = 0;
+            p->stop_reported = 0;
+            p->cont_reported = 1;
+            p->state = RUNNABLE;
+            resumed = 1;
+        }
     }
     /* Any unblocked signal must interrupt a kernel sleep (futex/sem_wait,
      * nanosleep, pipe, ...), not just SIGKILL.  pthread_cancel/tkill is a
@@ -575,7 +594,7 @@ static int signal_wake(struct proc *p, int sig) {
     if ((sig == SIGKILL || !sig_ismember(&p->sig_blocked, sig)) &&
         p->state == SLEEPING)
         p->state = RUNNABLE;
-    return 0;
+    return resumed;
 }
 
 // 发送信号到进程
@@ -585,8 +604,9 @@ int send_signal(int pid, int sig) {
     for (p = proc; p < &proc[NPROC]; p++) {
         acquire(&p->lock);
         if (p->state != UNUSED && p->pid == pid) {
-            signal_wake(p, sig);
+            int notify = signal_wake(p, sig);
             release(&p->lock);
+            if (notify) proc_wake_parent(p);
             return 0;
         }
         release(&p->lock);
@@ -601,8 +621,9 @@ int send_signal_tid(int tid, int sig) {
     for (p = proc; p < &proc[NPROC]; p++) {
         acquire(&p->lock);
         if (p->state != UNUSED && p->tid == tid) {
-            signal_wake(p, sig);
+            int notify = signal_wake(p, sig);
             release(&p->lock);
+            if (notify) proc_wake_parent(p);
             return 0;
         }
         release(&p->lock);
@@ -634,15 +655,11 @@ int send_signal_all(int sig) {
              * no-op there but keeps unprivileged callers correct. */
             if (self->euid == 0 || p->uid == self->uid || p->euid == self->euid ||
                 p->suid == self->euid) {
-                p->sig_pending |= (1ULL << (sig - 1));
-                if (sig == SIGKILL) {
-                    p->killed = 1;
-                    p->exit_signal = SIGKILL;
-                }
-                if ((sig == SIGKILL || !sig_ismember(&p->sig_blocked, sig)) &&
-                    p->state == SLEEPING)
-                    p->state = RUNNABLE;
+                int notify = signal_wake(p, sig);
                 n++;
+                release(&p->lock);
+                if (notify) proc_wake_parent(p);
+                continue;
             }
         }
         release(&p->lock);

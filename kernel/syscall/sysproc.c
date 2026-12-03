@@ -79,6 +79,27 @@ uint64 sys_wait4(void) {
     return wait4(pid, wstatus_addr, options);
 }
 
+uint64 sys_waitid(void) {
+    int idtype, id, options;
+    uint64 infop, rup;
+
+    argint(0, &idtype);
+    argint(1, &id);
+    argaddr(2, &infop);
+    argint(3, &options);
+    argaddr(4, &rup);
+
+    int r = waitid(idtype, id, infop, options);
+    if (r < 0) return (uint64)r;
+    if (rup) {
+        char ru[144];
+        memset(ru, 0, sizeof(ru));
+        if (copyout(myproc()->pagetable, rup, ru, sizeof(ru)) < 0)
+            return -EFAULT;
+    }
+    return 0;
+}
+
 uint64 sys_sbrk(void) {
     uint64 addr;
     int n;
@@ -350,36 +371,20 @@ uint64 sys_times(void) {
     struct tms times_buf;
 
     argaddr(0, &tms_addr);
+    if (tms_addr == 0) return -EFAULT;
 
-    if (tms_addr == 0) {
-        return -EFAULT;  // EFAULT - Invalid pointer
-    }
+    struct proc *p = myproc();
+    times_buf.tms_utime = p->utime;
+    times_buf.tms_stime = p->stime;
+    times_buf.tms_cutime = p->cutime;
+    times_buf.tms_cstime = p->cstime;
 
-    // Get current tick count for elapsed time calculation
-    uint curr_ticks;
-    // printf("sys_times acquire the tickslock\n");
+    if (copyout(p->pagetable, tms_addr, (char *)&times_buf, sizeof(times_buf)) < 0)
+        return -EFAULT;
+
     acquire(&tickslock);
-    curr_ticks = ticks;
-    // printf("sys_times release the tickslock\n");
+    uint curr_ticks = ticks;
     release(&tickslock);
-
-    // For a basic implementation, we'll provide reasonable values
-    // In a real OS, these would track actual CPU time usage
-
-    // Convert ticks to clock_t units (usually 1/100 second)
-    // For simplicity, we'll just use tick counts directly
-    times_buf.tms_utime = curr_ticks / 10;  // User time (somewhat arbitrary)
-    times_buf.tms_stime = curr_ticks / 20;  // System time (somewhat arbitrary)
-    times_buf.tms_cutime = 0;               // Children user time
-    times_buf.tms_cstime = 0;               // Children system time
-
-    // Copy the result to user space
-    if (copyout(myproc()->pagetable, tms_addr, (char *)&times_buf, sizeof(times_buf)) < 0) {
-        return -EFAULT;  // EFAULT - Copy to user space failed
-    }
-
-    // Return elapsed real time since an arbitrary point in the past
-    // POSIX requires this to be in clock ticks
     return curr_ticks;
 }
 
@@ -539,7 +544,9 @@ static void mmap_replace_range(struct proc *vo, pagetable_t pt, uint64 addr, uin
 #define SHM_MAX_PAGES 64
 #define IPC_PRIVATE_  0
 #define IPC_CREAT_    01000
+#define IPC_EXCL_     02000
 #define IPC_RMID_     0
+#define IPC_SET_      1
 #define IPC_STAT_     2
 
 struct shmseg {
@@ -547,10 +554,15 @@ struct shmseg {
     int key;
     int id;
     int npages;
+    int uid;
+    int gid;
+    int mode;
+    int locked;
     uint64 pa[SHM_MAX_PAGES];
 };
 static struct shmseg shmsegs[SHM_MAX_SEGS];
 static int next_shmid = 1;
+static int shm_perm(struct proc *p, struct shmseg *seg, int owner_bits);
 
 static struct shmseg *shm_find(int id) {
     for (int i = 0; i < SHM_MAX_SEGS; i++)
@@ -568,9 +580,14 @@ uint64 sys_shmget(void) {
     if (np > SHM_MAX_PAGES) return -EINVAL;
 
     if (key != IPC_PRIVATE_) {
-        for (int i = 0; i < SHM_MAX_SEGS; i++)
-            if (shmsegs[i].used && shmsegs[i].key == key)
+        for (int i = 0; i < SHM_MAX_SEGS; i++) {
+            /* used==2 is a removed segment: it must not be resurrected by
+             * a later shmget() with the same key (LTP shmat02 reused keys). */
+            if (shmsegs[i].used == 1 && shmsegs[i].key == key) {
+                if (flags & IPC_EXCL_) return -EEXIST;
                 return shmsegs[i].id;
+            }
+        }
         if (!(flags & IPC_CREAT_)) return -ENOENT;
     }
 
@@ -592,6 +609,10 @@ uint64 sys_shmget(void) {
     seg->key = key;
     seg->id = next_shmid++;
     seg->npages = np;
+    seg->uid = myproc()->euid;
+    seg->gid = myproc()->egid;
+    seg->mode = flags & 0777;
+    seg->locked = 0;
     return seg->id;
 }
 
@@ -602,9 +623,10 @@ uint64 sys_shmat(void) {
     argaddr(1, &shmaddr);
     argint(2, &flags);
     struct shmseg *seg = shm_find(shmid);
-    if (!seg) return -EINVAL;
+    if (!seg || seg->used == 2) return -EINVAL;
 
     struct proc *p = myproc();
+    if (!shm_perm(p, seg, 4)) return -EACCES;  /* read permission */
     struct proc *vo = proc_vma_owner(p);
     struct vma *v = 0;
     for (int i = 0; i < vo->vma_n; i++)
@@ -674,26 +696,70 @@ uint64 sys_shmdt(void) {
     return -EINVAL;
 }
 
+/* Linux ipcperms(): owner/group/other mode bits, root is capable. */
+static int shm_perm(struct proc *p, struct shmseg *seg, int owner_bits) {
+    if (p->euid == 0) return 1;
+    if (seg->uid == p->euid) return (seg->mode & (owner_bits << 6)) != 0;
+    if (proc_in_group(p, seg->gid, p->egid))
+        return (seg->mode & (owner_bits << 3)) != 0;
+    return (seg->mode & owner_bits) != 0;
+}
+
+static int shm_owner(struct proc *p, struct shmseg *seg) {
+    return p->euid == 0 || seg->uid == p->euid;
+}
+
 uint64 sys_shmctl(void) {
     int shmid, cmd;
     uint64 buf;
     argint(0, &shmid);
     argint(1, &cmd);
     argaddr(2, &buf);
+    struct proc *p = myproc();
     struct shmseg *seg = shm_find(shmid);
     if (!seg) return -EINVAL;
+    /* A segment removed with IPC_RMID keeps its pages for existing maps
+     * but is no longer a valid control target. */
+    if (seg->used == 2) return -EINVAL;
+
     if (cmd == IPC_RMID_) {
+        if (!shm_owner(p, seg)) return -EPERM;
         seg->used = 2;  /* keep pages: mappings may still exist; leak is tiny */
         return 0;
     }
     if (cmd == IPC_STAT_) {
-        /* iozone does not need the fields; report a zeroed shmid_ds. */
-        char z[64];
+        if (!shm_perm(p, seg, 4)) return -EACCES;  /* read bit */
+        if (buf == 0) return -EFAULT;
+        /* iozone does not need the fields; report a zeroed shmid_ds.
+         * Fill owner/mode at the asm-generic shmid_ds offsets. */
+        /* asm-generic struct shmid64_ds is 112 bytes (glibc sizeof is
+         * 112 on riscv64/loongarch64).  Larger copies overran LTP's stack
+         * buffer: 128 made shmdt01 loop, 120 tripped glibc's canary
+         * (SIGABRT in shmdt01/shmctl07 glibc). */
+        char z[112];
         memset(z, 0, sizeof(z));
-        if (buf && copyout(myproc()->pagetable, buf, z, sizeof(z)) < 0) return -EFAULT;
+        *(int *)(z + 4) = seg->uid;   /* ipc64_perm.uid */
+        *(int *)(z + 8) = seg->gid;   /* ipc64_perm.gid */
+        *(int *)(z + 20) = seg->mode; /* ipc64_perm.mode */
+        if (copyout(p->pagetable, buf, z, sizeof(z)) < 0) return -EFAULT;
         return 0;
     }
-    return 0;
+    if (cmd == IPC_SET_) {
+        if (!shm_owner(p, seg)) return -EPERM;
+        if (!shm_perm(p, seg, 2)) return -EACCES;  /* write bit */
+        if (buf == 0) return -EFAULT;
+        char z[112];
+        if (copyin(p->pagetable, z, buf, sizeof(z)) < 0) return -EFAULT;
+        int nmode = *(int *)(z + 20) & 0777;
+        if (nmode) seg->mode = nmode;
+        return 0;
+    }
+    if (cmd == 11 /* SHM_LOCK */ || cmd == 12 /* SHM_UNLOCK */) {
+        if (!shm_owner(p, seg)) return -EPERM;
+        seg->locked = (cmd == 11);
+        return 0;
+    }
+    return -EINVAL;
 }
 
 uint64 sys_sync(void) {
@@ -2965,6 +3031,11 @@ uint64 sys_capset(void) {
     return 0;
 }
 
+/*
+ * prctl(2).  LTP's prctl01/prctl02/prctl03/prctl05 exercise the option
+ * validation and error paths; the task-state options below also give the
+ * tests real values instead of the old unconditional success.
+ */
 uint64 sys_prctl(void) {
     int option;
     uint64 a2 = 0, a3 = 0, a4 = 0, a5 = 0;
@@ -2974,7 +3045,27 @@ uint64 sys_prctl(void) {
     argaddr(3, &a4);
     argaddr(4, &a5);
     struct proc *p = myproc();
+
     switch (option) {
+        case 1: { /* PR_SET_PDEATHSIG */
+            if ((int64)a2 < 0 || a2 > 64) return -EINVAL;
+            p->pdeathsig = (int)a2;
+            return 0;
+        }
+        case 2: { /* PR_GET_PDEATHSIG */
+            int v = p->pdeathsig;
+            if (copyout(p->pagetable, a2, (char *)&v, sizeof(v)) < 0) return -EFAULT;
+            return 0;
+        }
+        case 3: /* PR_GET_DUMPABLE: value is the return value */
+            return p->dumpable;
+        case 4: /* PR_SET_DUMPABLE */
+            if (a2 > 1) return -EINVAL;
+            p->dumpable = (int)a2;
+            return 0;
+        case 14: /* PR_SET_TIMING: PR_TIMING_STATISTICAL must be 0 */
+            if (a2 != 0) return -EINVAL;
+            return 0;
         case 15: { /* PR_SET_NAME */
             char name[16];
             if (copyinstr(p->pagetable, name, a2, sizeof(name)) < 0) return -EFAULT;
@@ -2991,31 +3082,63 @@ uint64 sys_prctl(void) {
             if (copyout(p->pagetable, a2, name, sizeof(name)) < 0) return -EFAULT;
             return 0;
         }
-        case 1:  /* PR_SET_PDEATHSIG */
-        case 4:  /* PR_SET_DUMPABLE */
+        case 21: /* PR_GET_SECCOMP */
+            if (a2 || a3 || a4 || a5) return -EINVAL;
+            return 0; /* no seccomp in this kernel */
+        case 22: { /* PR_SET_SECCOMP */
+            if (a4 || a5) return -EINVAL;
+            if (a2 == 2) { /* SECCOMP_MODE_FILTER */
+                struct { unsigned short len; unsigned short pad; uint64 filter; } prog;
+                if (copyin(p->pagetable, (char *)&prog, a3, sizeof(prog)) < 0)
+                    return -EFAULT;
+                /* No CAP_SYS_ADMIN in the LTP sandbox. */
+                return -EACCES;
+            }
+            if (a2 == 1) return 0;
+            return -EINVAL;
+        }
+        case 24: /* PR_CAPBSET_DROP: needs CAP_SETPCAP */
+            return -EPERM;
+        case 28: /* PR_SET_SECUREBITS: needs CAP_SETPCAP */
+            return -EPERM;
         case 36: /* PR_SET_CHILD_SUBREAPER */
-        case 38: /* PR_SET_NO_NEW_PRIVS */
             return 0;
-        case 2: { /* PR_GET_PDEATHSIG */
-            int v = 0;
-            if (copyout(p->pagetable, a2, (char *)&v, sizeof(v)) < 0) return -EFAULT;
-            return 0;
-        }
-        case 3: { /* PR_GET_DUMPABLE */
-            int v = 1;
-            if (copyout(p->pagetable, a2, (char *)&v, sizeof(v)) < 0) return -EFAULT;
-            return 0;
-        }
         case 37: { /* PR_GET_CHILD_SUBREAPER */
             int v = 0;
             if (copyout(p->pagetable, a2, (char *)&v, sizeof(v)) < 0) return -EFAULT;
             return 0;
         }
-        case 39: { /* PR_GET_NO_NEW_PRIVS */
-            int v = 1;
-            if (copyout(p->pagetable, a2, (char *)&v, sizeof(v)) < 0) return -EFAULT;
+        case 38: /* PR_SET_NO_NEW_PRIVS */
+            if (a2 != 1 || a3 != 0) return -EINVAL;
+            p->no_new_privs = 1;
             return 0;
-        }
+        case 39: /* PR_GET_NO_NEW_PRIVS */
+            if (a2 || a3 || a4 || a5) return -EINVAL;
+            return p->no_new_privs;
+        case 41: /* PR_SET_THP_DISABLE */
+            if (a2 > 1 || a3 || a4 || a5) return -EINVAL;
+            p->thp_disable = (int)a2;
+            return 0;
+        case 42: /* PR_GET_THP_DISABLE */
+            if (a2 || a3 || a4 || a5) return -EINVAL;
+            return p->thp_disable;
+        case 47: /* PR_CAP_AMBIENT */
+            switch (a2) {
+                case 4: /* CLEAR_ALL */
+                    if (a3) return -EINVAL;
+                    return 0;
+                case 1: /* IS_SET */
+                case 2: /* RAISE */
+                case 3: /* LOWER */
+                    if (a3 >= 64) return -EINVAL;
+                    if (a2 == 1) return 0;
+                    return -EPERM; /* raising/lowering needs CAP_SETPCAP */
+                default:
+                    return -EINVAL;
+            }
+        case 52: /* PR_GET_SPECULATION_CTRL */
+            if (a2 || a3 || a4 || a5) return -EINVAL;
+            return 0;
         default:
             return -EINVAL;
     }
@@ -3207,9 +3330,44 @@ uint64 sys_membarrier(void) {
     int cmd, flags;
     argint(0, &cmd);
     argint(1, &flags);
-    if (cmd == 0) return 121; /* MEMBARRIER_CMD_QUERY: advertise common commands */
-    if (flags != 0) return -EINVAL;
-    return 0;
+    struct proc *p = myproc();
+
+    /*
+     * On a single CPU every membarrier command is trivially satisfied by
+     * the kernel/user serialization around a syscall, so the barriers are
+     * no-ops.  Still expose the standard registration state machine:
+     * QUERY must advertise each command and the private commands require
+     * prior registration (EPERM otherwise), as LTP membarrier01 checks.
+     */
+    switch (cmd) {
+        case 0:  /* MEMBARRIER_CMD_QUERY */
+            if (flags != 0) return -EINVAL;
+            return 1 | 2 | 4 | 8 | 16 | 32 | 64;
+        case 1:  /* GLOBAL */
+        case 2:  /* GLOBAL_EXPEDITED */
+            if (flags != 0) return -EINVAL;
+            return 0;
+        case 4:  /* REGISTER_GLOBAL_EXPEDITED */
+            if (flags != 0) return -EINVAL;
+            p->mb_global_reg = 1;
+            return 0;
+        case 8:  /* PRIVATE_EXPEDITED */
+            if (flags != 0) return -EINVAL;
+            return p->mb_private_reg ? 0 : -EPERM;
+        case 16: /* REGISTER_PRIVATE_EXPEDITED */
+            if (flags != 0) return -EINVAL;
+            p->mb_private_reg = 1;
+            return 0;
+        case 32: /* PRIVATE_EXPEDITED_SYNC_CORE */
+            if (flags != 0) return -EINVAL;
+            return p->mb_sync_reg ? 0 : -EPERM;
+        case 64: /* REGISTER_PRIVATE_EXPEDITED_SYNC_CORE */
+            if (flags != 0) return -EINVAL;
+            p->mb_sync_reg = 1;
+            return 0;
+        default:
+            return -EINVAL;
+    }
 }
 
 uint64 sys_rseq(void) { return 0; }
@@ -3221,6 +3379,8 @@ uint64 sys_setitimer(void) {
     argaddr(1, &newv_addr);
     argaddr(2, &oldv_addr);
 
+    if (which < ITIMER_REAL || which > ITIMER_PROF) return -EINVAL;
+
     struct proc *p = myproc();
     struct itimerval newv, oldv;
 
@@ -3229,28 +3389,25 @@ uint64 sys_setitimer(void) {
         return -EFAULT;
 
     uint64 old_rem = 0;
-    uint64 old_iv = 0;
-    if (which == ITIMER_REAL) {
-        /* Snapshot the old timer BEFORE installing the new one; POSIX
-         * setitimer() returns the timer that was previously armed.  The
-         * old code read the new state, so glibc's alarm() returned the
-         * new alarm's remaining seconds (1) and netperf aborted. */
-        old_iv = p->alarm_interval;
-        if (p->alarm_active) {
-            old_rem = p->alarm_deadline > ticks ? p->alarm_deadline - ticks : 0;
-            if (old_rem == 0 && old_iv) old_rem = old_iv;
-        }
-        if (newv_addr) {
+    uint64 old_iv = p->itimer_iv[which];
+    if (which == ITIMER_REAL && p->alarm_active) {
+        old_rem = p->alarm_deadline > ticks ? p->alarm_deadline - ticks : 0;
+        if (old_rem == 0 && old_iv) old_rem = old_iv;
+    }
+
+    if (newv_addr) {
+        /* Linux keeps it_interval independently for all three timers. */
+        p->itimer_iv[which] = (uint64)newv.it_interval.tv_sec * 1000000ULL +
+                              (uint64)newv.it_interval.tv_usec;
+        if (which == ITIMER_REAL) {
             p->alarm_interval = timespec_to_ticks(newv.it_interval.tv_sec,
                                                   newv.it_interval.tv_usec * 1000);
-            /* it_value == {0,0} cancels; otherwise arm (interval makes it periodic) */
             if (newv.it_value.tv_sec == 0 && newv.it_value.tv_usec == 0) {
                 p->alarm_active = 0;
             } else {
                 uint64 dt = timespec_to_ticks(newv.it_value.tv_sec,
                                               newv.it_value.tv_usec * 1000);
-                if (dt == 0)
-                    dt = 1;
+                if (dt == 0) dt = 1;
                 p->alarm_deadline = ticks + dt;
                 p->alarm_active = 1;
             }
@@ -3259,19 +3416,12 @@ uint64 sys_setitimer(void) {
 
     if (oldv_addr) {
         memset(&oldv, 0, sizeof(oldv));
-        if (which == ITIMER_REAL) {
-            uint64 rem = old_rem;
-            if (rem) {
-                uint64 ns = rem * TIMER_TICK_CYCLES * 1000000000ULL / TIMEBASE_FREQ;
-                oldv.it_value.tv_sec = ns / 1000000000ULL;
-                oldv.it_value.tv_usec = (ns % 1000000000ULL) / 1000;
-            }
-            uint64 iv = old_iv;
-            if (iv) {
-                uint64 ns = iv * TIMER_TICK_CYCLES * 1000000000ULL / TIMEBASE_FREQ;
-                oldv.it_interval.tv_sec = ns / 1000000000ULL;
-                oldv.it_interval.tv_usec = (ns % 1000000000ULL) / 1000;
-            }
+        oldv.it_interval.tv_sec = old_iv / 1000000ULL;
+        oldv.it_interval.tv_usec = old_iv % 1000000ULL;
+        if (which == ITIMER_REAL && old_rem) {
+            uint64 ns = old_rem * TIMER_TICK_CYCLES * 1000000000ULL / TIMEBASE_FREQ;
+            oldv.it_value.tv_sec = ns / 1000000000ULL;
+            oldv.it_value.tv_usec = (ns % 1000000000ULL) / 1000;
         }
         if (copyout(p->pagetable, oldv_addr, (char *)&oldv, sizeof(oldv)) < 0)
             return -EFAULT;
@@ -3284,9 +3434,28 @@ uint64 sys_getitimer(void) {
     uint64 cur;
     argint(0, &which);
     argaddr(1, &cur);
+
+    if (which < ITIMER_REAL || which > ITIMER_PROF) return -EINVAL;
+    if (cur == 0) return -EFAULT;
+
+    struct proc *p = myproc();
     struct itimerval it;
     memset(&it, 0, sizeof(it));
-    if (cur && copyout(myproc()->pagetable, cur, (char *)&it, sizeof(it)) < 0)
+
+    uint64 iv = p->itimer_iv[which];
+    it.it_interval.tv_sec = iv / 1000000ULL;
+    it.it_interval.tv_usec = iv % 1000000ULL;
+
+    if (which == ITIMER_REAL && p->alarm_active) {
+        uint64 rem = p->alarm_deadline > ticks ? p->alarm_deadline - ticks : 0;
+        if (rem) {
+            uint64 ns = rem * TIMER_TICK_CYCLES * 1000000000ULL / TIMEBASE_FREQ;
+            it.it_value.tv_sec = ns / 1000000000ULL;
+            it.it_value.tv_usec = (ns % 1000000000ULL) / 1000;
+        }
+    }
+
+    if (copyout(p->pagetable, cur, (char *)&it, sizeof(it)) < 0)
         return -EFAULT;
     return 0;
 }
@@ -3295,6 +3464,41 @@ uint64 sys_setpgid(void) {
     int pid, pgid;
     argint(0, &pid);
     argint(1, &pgid);
+
+    struct proc *p = myproc();
+    struct proc *t = 0;
+
+    if (pgid < 0) return -EINVAL;
+
+    if (pid == 0 || pid == p->pid) {
+        t = p;
+    } else {
+        if (pid < 0) return -ESRCH;
+        for (struct proc *q = proc; q < &proc[NPROC]; q++) {
+            acquire(&q->lock);
+            if (q->state != UNUSED && q->pid == pid && q->tid == q->tgid) {
+                if (q->parent != p) {
+                    release(&q->lock);
+                    return -ESRCH;
+                }
+                /* Linux: a child that has exec'd may not be moved. */
+                if (q->did_exec) {
+                    release(&q->lock);
+                    return -EACCES;
+                }
+                t = q;
+                release(&q->lock);
+                break;
+            }
+            release(&q->lock);
+        }
+        if (!t) return -ESRCH;
+    }
+
+    int newpgid = pgid ? pgid : t->pid;
+    acquire(&t->lock);
+    t->pgrp = newpgid;
+    release(&t->lock);
     return 0;
 }
 

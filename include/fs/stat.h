@@ -6,6 +6,18 @@
 #define T_CHR 4     // 字符设备
 #define T_BLK 5
 #define T_UNKNOWN 6
+#define T_FIFO 7
+#define T_SOCK 8
+
+/* Linux file-type bits used by mknod(2)/mkfifo(3). */
+#define S_IFMT 0170000
+#define S_IFIFO 0010000
+#define S_IFCHR 0020000
+#define S_IFDIR 0040000
+#define S_IFBLK 0060000
+#define S_IFREG 0100000
+#define S_IFLNK 0120000
+#define S_IFSOCK 0140000
 
 #ifndef _STAT_H_
 #define _STAT_H_
