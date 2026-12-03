@@ -1171,7 +1171,7 @@ int vfs_ext_getdents(struct file *f, struct linux_dirent64 *dirp, int count) {
      * indicator), so use the VFS "removed" mark set by unlinkat() before
      * the path actually disappears at close time (LTP getdents02 case 4).
      */
-    if (f->removed)
+    if (ext4_file_is_orphan(f->f_extfile))
         return -ENOENT;
     {
         struct ext4_dir *dir = (struct ext4_dir *)f->f_extfile;

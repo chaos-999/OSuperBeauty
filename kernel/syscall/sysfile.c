@@ -2516,7 +2516,6 @@ uint64 sys_pwritev(void) {
         if ((uint64)iov[i].iov_len > 0x7ffff000ULL - sum) return -EINVAL;
         sum += (uint64)iov[i].iov_len;
     }
-    }
     cur = off;
     for (int i = 0; i < iovcnt; i++) {
         uint64 len = (uint64)iov[i].iov_len;
