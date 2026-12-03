@@ -536,6 +536,23 @@ int signal_pending(struct proc *p) {
     return (p->sig_pending & ~p->sig_blocked.__val[0]) != 0;
 }
 
+/* Like signal_pending() but matches Linux's "ignored signals don't interrupt
+ * a blocking syscall" rule: a pending SIGCHLD whose disposition is SIG_DFL
+ * (whose default action is ignore) or SIG_IGN must not cause EINTR.  Sleeping
+ * threads whose sibling exits otherwise wake up early. */
+int signal_pending_interruptible(struct proc *p) {
+    uint64 pend = p->sig_pending & ~p->sig_blocked.__val[0];
+    if (!pend) return 0;
+    uint64 chld = 1ULL << (SIGCHLD - 1);
+    if (pend == chld) {
+        acquire(&p->sig_handlers->lock);
+        sig_handler_t h = p->sig_handlers->handlers[SIGCHLD].sa_handler;
+        release(&p->sig_handlers->lock);
+        if (h == SIG_DFL || h == SIG_IGN) return 0;
+    }
+    return 1;
+}
+
 /* Linux fork/clone without CLONE_SIGHAND: child inherits a *copy* of the
  * handler table and the blocked mask; pending signals are cleared. */
 void sig_inherit(struct proc *dst, struct proc *src) {

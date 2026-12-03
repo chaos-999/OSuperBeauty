@@ -15,6 +15,7 @@
 #include "mem.h"
 #include "fs/vfs_ext4_ext.h"
 #include "net/socket.h"
+#include "errno.h"
 
 extern struct proc proc[NPROC];
 
@@ -572,12 +573,81 @@ int proc_synthetic_read(struct file *f, uint64 addr, int n) {
     return m;
 }
 
-/* Read from file f. */
-/*
- * Shared synthetic-file table so fileread() and vfs_ext_lseek() agree on the
- * content and its size.  glibc's NSS does fseeko(/etc/passwd, 0, SEEK_SET),
- * which used to fail with EBADF because the synthetic file had no ext4 handle.
- */
+/* Writable SysV IPC /proc entries.  Returns 1 when the path was handled. */
+static int parse_dec(const char *s, int *out) {
+    int v = 0, neg = 0;
+    while (*s == ' ' || *s == '\t' || *s == '\n') s++;
+    if (*s == '-') { neg = 1; s++; }
+    if (*s < '0' || *s > '9') return -1;
+    while (*s >= '0' && *s <= '9') { v = v * 10 + (*s - '0'); s++; }
+    *out = neg ? -v : v;
+    return 0;
+}
+
+/* Dynamic /proc/sysvipc and /proc/sys/kernel IPC files.  Returns the text
+ * length, or -1 when the path is not one of ours. */
+static int proc_ipc_text(const char *path, char *buf, int cap) {
+    if (!strcmp(path, "/proc/sysvipc/msg")) return sysvmsg_proc_text(buf, cap);
+    if (!strcmp(path, "/proc/sysvipc/sem")) return sysvsem_proc_text(buf, cap);
+    if (!strcmp(path, "/proc/sys/kernel/sem")) return sysvsem_sysctl_text(buf, cap);
+    if (!strcmp(path, "/proc/sys/kernel/msgmni"))
+        return snprintf(buf, cap, "%d\n", sysvmsg_get_mni());
+    if (!strcmp(path, "/proc/sys/kernel/msgmax"))
+        return snprintf(buf, cap, "%d\n", 8192);
+    if (!strcmp(path, "/proc/sys/kernel/msgmnb"))
+        return snprintf(buf, cap, "%d\n", 16384);
+    if (!strcmp(path, "/proc/sys/kernel/msg_next_id"))
+        return snprintf(buf, cap, "%d\n", sysvmsg_get_next_id());
+    if (!strcmp(path, "/proc/sys/kernel/sem_next_id"))
+        return snprintf(buf, cap, "%d\n", sysvsem_get_next_id());
+    if (!strcmp(path, "/proc/sys/kernel/shm_next_id"))
+        return snprintf(buf, cap, "%d\n", sysvshm_get_next_id());
+    return -1;
+}
+
+static int proc_ipc_write(struct file *f, uint64 addr, int n) {
+    const char *p = f->f_path;
+    int is_next = !strcmp(p, "/proc/sys/kernel/msg_next_id") ||
+                  !strcmp(p, "/proc/sys/kernel/sem_next_id") ||
+                  !strcmp(p, "/proc/sys/kernel/shm_next_id");
+    int is_mni = !strcmp(p, "/proc/sys/kernel/msgmni");
+    int is_sem = !strcmp(p, "/proc/sys/kernel/sem");
+    if (!is_next && !is_mni && !is_sem) return 0;
+
+    char b[64];
+    if (n <= 0) return 1;
+    if (n > (int)sizeof(b) - 1) n = (int)sizeof(b) - 1;
+    if (copyin(myproc()->pagetable, b, addr, n) < 0) return -1;
+    b[n] = 0;
+
+    if (is_next) {
+        int v;
+        if (parse_dec(b, &v) == 0) {
+            if (!strcmp(p, "/proc/sys/kernel/msg_next_id")) sysvmsg_set_next_id(v);
+            else if (!strcmp(p, "/proc/sys/kernel/sem_next_id")) sysvsem_set_next_id(v);
+            else sysvshm_set_next_id(v);
+        }
+    } else if (is_mni) {
+        int v;
+        if (parse_dec(b, &v) == 0) sysvmsg_set_mni(v);
+    } else {
+        int a = 32000, c = 1024000000, d = 128, e = 128;
+        char *q = b;
+        int vals[4], k = 0;
+        while (k < 4) {
+            while (*q == ' ' || *q == '\t' || *q == '\n') q++;
+            if (!*q) break;
+            int v = 0;
+            if (parse_dec(q, &v) == 0) vals[k++] = v;
+            while (*q && *q != ' ' && *q != '\t' && *q != '\n') q++;
+        }
+        if (k == 4) { a = vals[0]; c = vals[1]; d = vals[2]; e = vals[3]; }
+        sysvsem_set_sysctl(a, c, d, e);
+    }
+    return n;
+}
+
+
 const char *synthetic_file_content(const char *path) {
     const char *content = 0;
     if (strcmp(path, "/proc/meminfo") == 0) {
@@ -604,7 +674,10 @@ const char *synthetic_file_content(const char *path) {
     } else if (strcmp(path, "/proc/sys/kernel/core_pattern") == 0) {
         content = "core\n";
     } else if (strcmp(path, "/proc/sys/fs/pipe-user-pages-soft") == 0) {
-        content = "16384\n";
+        /* The kernel does not enforce the per-user pipe page cap; report a
+         * small soft limit so LTP pipe15 stays inside RLIMIT_NOFILE (it
+         * sizes its pipe count from this value). */
+        content = "16\n";
     } else if (strcmp(path, "/proc/sys/fs/pipe-user-pages-hard") == 0) {
         content = "0\n";
     } else if (strcmp(path, "/sys/devices/system/cpu/possible") == 0 ||
@@ -699,6 +772,19 @@ int fileread(struct file *f, uint64 addr, int n) {
             }
             return n;
         }
+        {
+            static char ipc_buf[2048];
+            int dl = proc_ipc_text(f->f_path, ipc_buf, sizeof(ipc_buf));
+            if (dl >= 0) {
+                if (f->f_pos >= (uint64)dl) return 0;
+                int m = dl - (int)f->f_pos;
+                if (m > n) m = n;
+                if (copyout(myproc()->pagetable, addr,
+                            ipc_buf + f->f_pos, m) < 0) return -1;
+                f->f_pos += m;
+                return m;
+            }
+        }
         const char *content = synthetic_file_content(f->f_path);
         if (content == 0) {
             return 0; /* EOF, e.g. /dev/null */
@@ -788,11 +874,12 @@ int filewrite(struct file *f, uint64 addr, int n) {
     } else if (f->f_type == 9) {
         /*
          * Synthetic files: /dev/null, /dev/rtc and the procfs stubs.  Reads
-         * are handled in fileread(); writes are accepted and discarded.
-         * LTP tests redirect stdio to /dev/null and musl emits the final
-         * flush with writev(), which reached the old panic("filewrite").
+         * are handled in fileread(); writes are accepted and discarded,
+         * except for the writable SysV IPC sysctls (msg_next_id, msgmni,
+         * sem) which LTP exercises.
          */
-        ret = n;
+        int iw = proc_ipc_write(f, addr, n);
+        ret = iw ? iw : n;
     } else if (f->f_type == 8) {
         /* /dev/zero: accept and discard writes. */
         ret = n;

@@ -114,5 +114,6 @@ int send_signal_all(int sig);
 int send_signal_thread(int tid, int sig);
 int send_signal_tid(int tid, int sig);
 int signal_pending(struct proc *p);
+int signal_pending_interruptible(struct proc *p);
 void sig_inherit(struct proc *dst, struct proc *src);
 void sig_reset_on_exec(struct proc *p);
