@@ -1020,7 +1020,7 @@ uint64 sys_mmap(void) {
         if (!vo->vmas[i].valid) { v = &vo->vmas[i]; break; }
     }
     if (!v) {
-        if (vo->vma_n >= NVMA) panic("mmap: no free vma");
+        if (vo->vma_n >= NVMA) return -ENOMEM;
         v = &vo->vmas[vo->vma_n];
         vo->vma_n++;
     }
