@@ -2288,29 +2288,47 @@ uint64 sys_pwritev(void) {
     uint64 iov_addr, off;
     int iovcnt, n;
     struct iovec iov[64];
-    uint64 total = 0, cur;
+    uint64 total = 0, cur, sum = 0;
 
-    if (argfd(0, 0, &f) < 0) return -1;
+    if (argfd(0, 0, &f) < 0) return -EBADF;
     argaddr(1, &iov_addr);
     argint(2, &iovcnt);
     argaddr(3, &off);
     if (iovcnt <= 0 || iovcnt > 64) return -EINVAL;
+    /* Linux rejects a negative file offset before touching user memory. */
+    if ((int64)off < 0) return -EINVAL;
+    /* pwritev(2) is not defined on pipes/sockets (LTP expects ESPIPE). */
+    if (f->f_type == FD_PIPE || f->f_type == FD_SOCKET) return -ESPIPE;
+    if (!get_fops()->writable(f)) return -EBADF;
     if (copyin(myproc()->pagetable, (char *)iov, iov_addr, sizeof(struct iovec) * iovcnt) < 0)
         return -EFAULT;
+    /* A total length above SSIZE_MAX is EINVAL on Linux.  The huge LTP
+     * iov_len (SIZE_MAX) shows up as a negative int in our 32-bit kernel
+     * iovec length; catch it before it can reach kmalloc as n+1 == 0. */
+    for (int i = 0; i < iovcnt; i++) {
+        if (iov[i].iov_len < 0) return -EINVAL;
+        if (sum > (uint64)0x7fffffffffffffffULL - (uint64)iov[i].iov_len)
+            return -EINVAL;
+        sum += (uint64)iov[i].iov_len;
+    }
     cur = off;
     for (int i = 0; i < iovcnt; i++) {
-        if (iov[i].iov_len == 0) continue;
+        uint64 len = (uint64)iov[i].iov_len;
+        if (len == 0) continue;
+        /* Linux caps one write to MAX_RW_COUNT; the VFS path is int-sized
+         * so never let a valid 64-bit iov_len wrap it negative. */
+        if (len > 0x7ffff000ULL) len = 0x7ffff000ULL;
         if (f->f_type == FD_REG)
-            n = vfs_ext_writeat(f, 1, (uint64)iov[i].iov_base, iov[i].iov_len, cur);
+            n = vfs_ext_writeat(f, 1, (uint64)iov[i].iov_base, (int)len, cur);
         else if (f->f_type == FD_MEMFD)
             n = memfd_write((struct memfd *)f->private_data,
-                            (uint64)iov[i].iov_base, iov[i].iov_len, cur, 1);
+                            (uint64)iov[i].iov_base, (int)len, cur, 1);
         else
-            n = get_fops()->writeat(f, (uint64)iov[i].iov_base, iov[i].iov_len, cur);
-        if (n < 0) return n;
+            n = get_fops()->writeat(f, (uint64)iov[i].iov_base, (int)len, cur);
+        if (n < 0) return total > 0 ? total : n;
         total += n;
         cur += n;
-        if ((uint64)n < iov[i].iov_len) break;
+        if ((uint64)n < len) break;
     }
     return total;
 }

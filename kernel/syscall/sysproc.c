@@ -1827,8 +1827,12 @@ uint64 sys_writev(void) {
         return -EBADF;
     }
 
-    if (iovcnt <= 0 || iovcnt > IOV_MAX) {  // IOV_MAX 通常为 1024
+    if (iovcnt < 0 || iovcnt > IOV_MAX) {  // IOV_MAX 通常为 1024
         return -EINVAL;
+    }
+    /* Linux: writev(fd, iov, 0) succeeds without touching iov. */
+    if (iovcnt == 0) {
+        return 0;
     }
 
     if (!get_fops()->writable(f)) {
@@ -1864,12 +1868,21 @@ uint64 sys_writev(void) {
             kfree(iov);
             return -EFAULT;  // 无效的缓冲区指针
         }
+        /* A 32-bit negative length is Linux's >SSIZE_MAX iovec (LTP
+         * writev01 passes SIZE_MAX); reject it instead of writing the
+         * following iovecs and reporting a bogus partial success. */
+        if (iov[i].iov_len < 0) {
+            kfree(iov);
+            return -EINVAL;
+        }
 
         // 写入当前缓冲区
         int written = get_fops()->write(f, (uint64)iov[i].iov_base, iov[i].iov_len);
         if (written < 0) {
             kfree(iov);
-            return total_written > 0 ? total_written : -1;
+            /* Preserve the negative errno (EFAULT/EINVAL/...) so the
+             * userland sees the same errno as Linux (LTP writev02). */
+            return total_written > 0 ? total_written : written;
         }
 
         total_written += written;
