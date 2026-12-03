@@ -736,6 +736,134 @@ int vfs_ext_rm(const char *path) {
     return -r;
 }
 
+/* Resolve the inode number (and type) of the name itself, without following
+ * a final symlink.  Used by unlink/rename so the decision is inode based,
+ * not path based (the path can be reused by a new file at any time). */
+int vfs_ext_lstat_ino(const char *path, uint32_t *ino, int *isdir) {
+    struct ext4_inode inode;
+    uint32 ino2 = 0;
+    struct ext4_sblock *sb = NULL;
+
+    if (path == NULL || ino == NULL)
+        return -EINVAL;
+    int r = ext4_raw_inode_fill(path, &ino2, &inode);
+    if (r != EOK)
+        return -r;
+    r = ext4_get_sblock(path, &sb);
+    if (r != EOK || sb == NULL)
+        return -ENOENT;
+    *ino = ino2;
+    if (isdir)
+        *isdir = (ext4_inode_type(sb, &inode) == EXT4_INODE_MODE_DIRECTORY);
+    return 0;
+}
+
+/* Remove a regular-file name but keep its inode allocated (open handles). */
+int vfs_ext_rm_keep(const char *path) {
+    int r = ext4_fremove_keep(path);
+    return r == EOK ? 0 : -r;
+}
+
+/*
+ * Atomic POSIX unlink for a regular file:
+ *   - remove the directory entry
+ *   - mark every open descriptor of that inode as an orphan
+ *   - if no descriptor is open, free the inode right away
+ * All of it happens under the ext4 mount lock, so no open()/close()/
+ * allocation can interleave between the name removal and the inode free.
+ */
+int vfs_ext_unlink_file_atomic(const char *path) {
+    uint32_t ino = 0;
+    int r;
+
+    acquiresleep(&ext4_mount_sleeplock);
+    r = ext4_fremove_keep_locked(path, &ino);
+    if (r == EOK) {
+        int n = ext4_mark_orphans_by_ino(ino);
+        if (n == 0 && ext4_file_ino_open_count(ino) == 0) {
+            int fr = ext4_inode_orphan_free_locked(ino);
+            /* EINVAL: the file still has another hard link; no free is
+             * needed.  The directory entry is already gone either way. */
+            if (fr != EOK && fr != EINVAL) {
+                static int reported;
+                if (!reported) {
+                    reported = 1;
+                    printf("EXT4 ORPHAN FREE FAIL ino=%u rc=%d\n", ino, fr);
+                }
+            }
+        }
+    }
+    releasesleep(&ext4_mount_sleeplock);
+    return r == EOK ? 0 : -r;
+}
+
+/*
+ * Remove an existing rename() target.  A target that still has open
+ * descriptors keeps its inode (link count 0) until the last close, otherwise
+ * rename over it would free the inode under the open fd.  Directories keep
+ * the old path (no open-dir orphan support yet).
+ */
+int vfs_ext_rm_target_atomic(const char *path) {
+    uint32_t ino = 0;
+    int r;
+
+    acquiresleep(&ext4_mount_sleeplock);
+    r = ext4_fremove_keep_locked(path, &ino);
+    if (r == EOK) {
+        int n = ext4_mark_orphans_by_ino(ino);
+        if (n == 0 && ext4_file_ino_open_count(ino) == 0) {
+            int fr = ext4_inode_orphan_free_locked(ino);
+            if (fr != EOK && fr != EINVAL) {
+                static int reported;
+                if (!reported) {
+                    reported = 1;
+                    printf("EXT4 ORPHAN FREE FAIL target ino=%u rc=%d\n",
+                           ino, fr);
+                }
+            }
+        }
+    }
+    releasesleep(&ext4_mount_sleeplock);
+    if (r == EISDIR)
+        return vfs_ext_rm(path);
+    return r == EOK ? 0 : -r;
+}
+
+/* Close a descriptor whose name was already unlinked.  The handle slot is
+ * invalidated under the ext4 lock; if it was the last handle of the inode,
+ * the orphan inode is truncated and freed. */
+int vfs_ext_orphan_close(struct file *f) {
+    struct ext4_file *file = (struct ext4_file *)f->f_extfile;
+    uint32_t ino;
+    int r = 0;
+
+    if (file == NULL)
+        return 0;
+    ino = file->inode;
+
+    acquiresleep(&ext4_mount_sleeplock);
+    if (ext4_file_live(file)) {
+        if (!ext4_ptr_ok(file->mp))
+            r = -EIO;
+        else
+            ext4_fclose(file);
+        free_ext4_file(file);
+    } else {
+        /* Slot already invalidated by a racing close; just clear the fd. */
+        free_ext4_file(file);
+    }
+    f->f_extfile = NULL;
+    if (ext4_file_ino_open_count(ino) == 0) {
+        int rr = ext4_inode_orphan_free_locked(ino);
+        /* EINVAL: hardlinked inode still has links; ENOENT/EFSCORRUPTED:
+         * nothing to free.  Neither is an error for close(2). */
+        if (rr != EOK && rr != EINVAL && rr != ENOENT && r == 0)
+            r = -EIO;
+    }
+    releasesleep(&ext4_mount_sleeplock);
+    return r;
+}
+
 /*
  * Follow one symlink.  ext4 stores the target verbatim; a relative target is
  * resolved against the directory containing the link, not against the
@@ -911,7 +1039,7 @@ int vfs_ext_fstat(struct file *f, struct kstat *st) {
 int vfs_ext_statx(struct file *f, struct statx *st) {
     struct ext4_file *file = (struct ext4_file *)f->f_extfile;
     struct ext4_inode_ref ref;
-    if (file == NULL) {
+    if (file == NULL || file->mp == NULL) {
         return -EBADF;  // 非 ext4 文件或无底层结构
     }
 
@@ -1355,9 +1483,83 @@ int vfs_ext_readlink(const char *path, uint64 ubuf, size_t bufsize) {
     return (int)readbytes;
 }
 
+/*
+ * fchmod/fchown must operate on the inode behind the descriptor, not on
+ * f_path: the name may already be unlinked (orphan inode) or may now refer
+ * to a different file after rename(2).  This mirrors vfs_ext_futimens() and
+ * makes chmod/chown on an unlinked-open file work like Linux.
+ */
+int vfs_ext_fchmod(struct file *f, uint32_t mode) {
+    struct ext4_file *file;
+    struct ext4_inode_ref ref;
+    struct ext4_sblock *sb;
+    struct ext4_mountpoint *mp;
+    int r;
+
+    if (f == NULL || f->f_extfile == NULL)
+        return -EBADF;
+    file = (struct ext4_file *)f->f_extfile;
+    if (file->mp == NULL)
+        return -EBADF;
+    mp = file->mp;
+    sb = &mp->fs.sb;
+
+    acquiresleep(&ext4_mount_sleeplock);
+    r = ext4_fs_get_inode_ref(&mp->fs, file->inode, &ref);
+    if (r != EOK) {
+        releasesleep(&ext4_mount_sleeplock);
+        return -r;
+    }
+    uint32_t orig = ext4_inode_get_mode(sb, ref.inode);
+    orig &= ~0xFFFu;
+    orig |= mode & 0xFFFu;
+    ext4_inode_set_mode(sb, ref.inode, orig);
+    ref.dirty = true;
+    r = ext4_fs_put_inode_ref(&ref);
+    releasesleep(&ext4_mount_sleeplock);
+    return r == EOK ? 0 : -r;
+}
+
+int vfs_ext_fchown(struct file *f, uint32_t uid, uint32_t gid) {
+    struct ext4_file *file;
+    struct ext4_inode_ref ref;
+    struct ext4_sblock *sb;
+    struct ext4_mountpoint *mp;
+    int r;
+
+    if (f == NULL || f->f_extfile == NULL)
+        return -EBADF;
+    file = (struct ext4_file *)f->f_extfile;
+    if (file->mp == NULL)
+        return -EBADF;
+    mp = file->mp;
+    sb = &mp->fs.sb;
+
+    acquiresleep(&ext4_mount_sleeplock);
+    r = ext4_fs_get_inode_ref(&mp->fs, file->inode, &ref);
+    if (r != EOK) {
+        releasesleep(&ext4_mount_sleeplock);
+        return -r;
+    }
+    if (uid != (uint32_t)-1)
+        ext4_inode_set_uid(ref.inode, uid);
+    if (gid != (uint32_t)-1)
+        ext4_inode_set_gid(ref.inode, gid);
+    if (uid != (uint32_t)-1 || gid != (uint32_t)-1) {
+        uint32_t m = ext4_inode_get_mode(sb, ref.inode);
+        m &= ~(0x800u | 0x400u); /* S_ISUID | S_ISGID */
+        ext4_inode_set_mode(sb, ref.inode, m);
+        ref.dirty = true;
+    }
+    r = ext4_fs_put_inode_ref(&ref);
+    releasesleep(&ext4_mount_sleeplock);
+    return r == EOK ? 0 : -r;
+}
+
 int vfs_ext_ftruncate(struct file *f, uint64 length) {
     struct ext4_file *file = (struct ext4_file *)f->f_extfile;
-    if (file == NULL) return -1;
+    if (file == NULL || file->mp == NULL || !ext4_file_live(file))
+        return -EBADF;
     int r = ext4_ftruncate(file, length);
     if (r != EOK) return -1;
     if (length < f->f_pos) {

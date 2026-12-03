@@ -47,8 +47,18 @@
 int ext4_trans_set_block_dirty(struct ext4_buf *buf)
 {
 	int r = EOK;
+	if (buf == NULL)
+		return EIO;
 #if CONFIG_JOURNALING_ENABLE
-	struct ext4_fs *fs = buf->bc->bdev->fs;
+	struct ext4_fs *fs;
+
+	/* A stale ext4_buf (or a dropped cache) must not be dereferenced
+	 * through buf->bc->bdev->fs: this is one of the paths that used to
+	 * turn a buffer lifetime bug into a whole-kernel panic. */
+	if (buf->bc == NULL || buf->bc->bdev == NULL ||
+	    buf->bc->bdev->fs == NULL)
+		return EIO;
+	fs = buf->bc->bdev->fs;
 	struct ext4_block block = {
 		.lb_id = buf->lba,
 		.data = buf->data,
@@ -68,6 +78,8 @@ int ext4_trans_block_get_noread(struct ext4_blockdev *bdev,
 			  struct ext4_block *b,
 			  uint64_t lba)
 {
+	if (bdev == NULL || bdev->bdif == NULL || b == NULL)
+		return EIO;
 	int r = ext4_block_get_noread(bdev, b, lba);
 	if (r != EOK)
 		return r;
@@ -79,6 +91,8 @@ int ext4_trans_block_get(struct ext4_blockdev *bdev,
 		   struct ext4_block *b,
 		   uint64_t lba)
 {
+	if (bdev == NULL || bdev->bdif == NULL || b == NULL)
+		return EIO;
 	int r = ext4_block_get(bdev, b, lba);
 	if (r != EOK)
 		return r;

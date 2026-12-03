@@ -42,6 +42,7 @@
 #include <fs/ext4/ext4_types.h>
 
 #include <fs/ext4/ext4.h>
+#include <fs/ext4/ext4_bitmap.h>
 #include <fs/ext4/ext4_block_group.h>
 #include <fs/ext4/ext4_blockdev.h>
 #include <fs/ext4/ext4_dir.h>
@@ -1339,10 +1340,11 @@ int ext4_cache_flush(const char *path) {
     return ret;
 }
 
-int ext4_fremove(const char *path) {
+static int ext4_fremove_impl(const char *path, bool keep_orphan,
+                             uint32_t *ino_out, bool lock_held) {
     ext4_file f;
     uint32_t parent_inode;
-    uint32_t child_inode;
+    uint32_t child_inode = 0;
     uint32_t name_off;
     bool is_goal;
     int r;
@@ -1351,18 +1353,19 @@ int ext4_fremove(const char *path) {
     struct ext4_inode_ref parent;
     struct ext4_mountpoint *mp = ext4_get_mount(path);
 
+    if (ino_out)
+        *ino_out = 0;
     if (!mp)
         return ENOENT;
 
     if (mp->fs.read_only)
         return EROFS;
 
-    EXT4_MP_LOCK(mp);
+    if (!lock_held)
+        EXT4_MP_LOCK(mp);
     r = ext4_generic_open2(&f, path, O_RDONLY, EXT4_DE_UNKNOWN, &parent_inode, &name_off);
-    if (r != EOK) {
-        EXT4_MP_UNLOCK(mp);
-        return r;
-    }
+    if (r != EOK)
+        goto out;
 
     child_inode = f.inode;
     ext4_fclose(&f);
@@ -1372,8 +1375,7 @@ int ext4_fremove(const char *path) {
     r = ext4_fs_get_inode_ref(&mp->fs, parent_inode, &parent);
     if (r != EOK) {
         ext4_trans_abort(mp);
-        EXT4_MP_UNLOCK(mp);
-        return r;
+        goto out;
     }
 
     /*We have file to delete. Load it.*/
@@ -1381,20 +1383,21 @@ int ext4_fremove(const char *path) {
     if (r != EOK) {
         ext4_fs_put_inode_ref(&parent);
         ext4_trans_abort(mp);
-        EXT4_MP_UNLOCK(mp);
-        return r;
+        goto out;
     }
     /* We do not allow opening files here. */
     if (ext4_inode_type(&mp->fs.sb, child.inode) == EXT4_INODE_MODE_DIRECTORY) {
         ext4_fs_put_inode_ref(&parent);
         ext4_fs_put_inode_ref(&child);
         ext4_trans_abort(mp);
-        EXT4_MP_UNLOCK(mp);
-        return r;
+        r = EISDIR;
+        goto out;
     }
 
-    /*Link count will be zero, the inode should be freed. */
-    if (ext4_inode_get_links_cnt(child.inode) == 1) {
+    /* A keep_orphan removal leaves the inode (and its blocks) allocated so
+     * that an already-open file descriptor stays valid; the last close
+     * frees it through ext4_inode_orphan_free_locked(). */
+    if (!keep_orphan && ext4_inode_get_links_cnt(child.inode) == 1) {
         ext4_block_cache_write_back(mp->fs.bdev, 1);
         r = ext4_trunc_inode(mp, child.index, 0);
         if (r != EOK) {
@@ -1404,8 +1407,7 @@ int ext4_fremove(const char *path) {
             ext4_fs_put_inode_ref(&parent);
             ext4_fs_put_inode_ref(&child);
             ext4_trans_abort(mp);
-            EXT4_MP_UNLOCK(mp);
-            return r;
+            goto out;
         }
         ext4_block_cache_write_back(mp->fs.bdev, 0);
     }
@@ -1424,9 +1426,11 @@ int ext4_fremove(const char *path) {
     if (!ext4_inode_get_links_cnt(child.inode)) {
         ext4_inode_set_del_time(child.inode, -1L);
 
-        r = ext4_fs_free_inode(&child);
-        if (r != EOK)
-            goto Finish;
+        if (!keep_orphan) {
+            r = ext4_fs_free_inode(&child);
+            if (r != EOK)
+                goto Finish;
+        }
     }
 
 Finish:
@@ -1438,9 +1442,114 @@ Finish:
     else
         ext4_trans_stop(mp);
 
-    EXT4_MP_UNLOCK(mp);
+out:
+    if (r == EOK && ino_out)
+        *ino_out = child_inode;
+    if (!lock_held)
+        EXT4_MP_UNLOCK(mp);
     return r;
 }
+
+int ext4_fremove(const char *path) {
+    return ext4_fremove_impl(path, false, NULL, false);
+}
+
+int ext4_fremove_keep(const char *path) {
+    return ext4_fremove_impl(path, true, NULL, false);
+}
+
+int ext4_fremove_keep_locked(const char *path, uint32_t *ino_out) {
+    return ext4_fremove_impl(path, true, ino_out, true);
+}
+
+int ext4_inode_orphan_free_locked(uint32_t index) {
+    struct ext4_mountpoint *mp = NULL;
+    struct ext4_fs *fs;
+    struct ext4_sblock *sb;
+    struct ext4_inode_ref ref;
+    uint32_t ipg, bgid, bit;
+    struct ext4_block_group_ref bg_ref;
+    struct ext4_block b;
+    ext4_fsblk_t bmp_blk;
+    int r;
+
+    /* Caller holds EXT4_MP_LOCK (the VFS close/unlink serialises the
+     * last-close decision and this free under ext4_mount_sleeplock). */
+    for (size_t i = 0; i < CONFIG_EXT4_MOUNTPOINTS_COUNT; ++i) {
+        if (s_mp[i].mounted) {
+            mp = &s_mp[i];
+            break;
+        }
+    }
+    if (mp == NULL)
+        return ENOENT;
+    if (mp->fs.read_only)
+        return EROFS;
+
+    fs = &mp->fs;
+    sb = &fs->sb;
+    ipg = ext4_get32(sb, inodes_per_group);
+    if (index == 0 || ipg == 0 || index > ext4_get32(sb, inodes_count))
+        return EINVAL;
+
+    /* Idempotent: a racing double last-close must not free a reused inode. */
+    bgid = (index - 1) / ipg;
+    bit = (index - 1) % ipg;
+    r = ext4_fs_get_block_group_ref(fs, bgid, &bg_ref);
+    if (r != EOK)
+        return r;
+    bmp_blk = ext4_bg_get_inode_bitmap(bg_ref.block_group, sb);
+    r = ext4_trans_block_get(fs->bdev, &b, bmp_blk);
+    if (r == EOK) {
+        bool allocated = ext4_bmap_is_bit_set(b.data, bit);
+        ext4_block_set(fs->bdev, &b);
+        ext4_fs_put_block_group_ref(&bg_ref);
+        if (!allocated)
+            return EOK;
+    } else {
+        ext4_fs_put_block_group_ref(&bg_ref);
+        return r;
+    }
+
+    ext4_trans_start(mp);
+    r = ext4_fs_get_inode_ref(fs, index, &ref);
+    if (r != EOK) {
+        ext4_trans_abort(mp);
+        return r;
+    }
+
+    uint32_t itype = ext4_inode_type(sb, ref.inode);
+    if (ext4_inode_get_links_cnt(ref.inode) != 0 ||
+        itype == EXT4_INODE_MODE_DIRECTORY) {
+        ext4_fs_put_inode_ref(&ref);
+        ext4_trans_abort(mp);
+        return EINVAL;
+    }
+
+    if (itype == EXT4_INODE_MODE_FILE ||
+        itype == EXT4_INODE_MODE_SOFTLINK) {
+        ext4_block_cache_write_back(fs->bdev, 1);
+        r = ext4_trunc_inode(mp, index, 0);
+        ext4_block_cache_write_back(fs->bdev, 0);
+    } else {
+        /* Device/FIFO/socket inodes have no data blocks to release. */
+        r = EOK;
+    }
+    if (r == EOK) {
+        ext4_inode_set_del_time(ref.inode, -1L);
+        ref.dirty = true;
+        r = ext4_fs_free_inode(&ref);
+    }
+
+    ext4_fs_put_inode_ref(&ref);
+    if (r != EOK)
+        ext4_trans_abort(mp);
+    else
+        ext4_trans_stop(mp);
+
+    return r;
+}
+
 
 int ext4_fopen(ext4_file *file, const char *path, const char *flags) {
     struct ext4_mountpoint *mp = ext4_get_mount(path);
@@ -2752,6 +2861,9 @@ int ext4_dir_rm(const char *path) {
     bool is_goal;
     bool dir_end;
 
+    memset(&act, 0, sizeof(act));
+    memset(&child, 0, sizeof(child));
+
     if (!mp)
         return ENOENT;
 
@@ -2906,12 +3018,14 @@ int ext4_dir_rm(const char *path) {
     if (r == EOK && !depth) {
         /*Load parent.*/
         struct ext4_inode_ref parent;
+        memset(&parent, 0, sizeof(parent));
         r = ext4_fs_get_inode_ref(&f.mp->fs, inode_up, &parent);
         if (r != EOK)
             goto Finish;
         r = ext4_fs_get_inode_ref(&f.mp->fs, inode_current, &act);
         if (r != EOK) {
-            ext4_fs_put_inode_ref(&act);
+            /* __ext4_fs_get_inode_ref() already cleared act; putting it
+             * here used to release a stale block on the pre-init code. */
             goto Finish;
         }
 
@@ -3038,6 +3152,21 @@ const ext4_direntry *ext4_dir_entry_next(ext4_dir *dir) {
 
     r = ext4_fs_get_inode_ref(&dir->f.mp->fs, dir->f.inode, &dir_inode);
     if (r != EOK) {
+        goto Finish;
+    }
+
+    /*
+     * A directory that was rmdir()'d while this handle stayed open has
+     * link count 0 and/or its inode may already have been reused for a
+     * different type.  Serving its (now foreign) data as dirents is a
+     * use-after-free of the inode.  Treat it as end-of-directory; the
+     * check runs under the mount lock, so the inode cannot change
+     * between here and the iterator below.
+     */
+    if (ext4_inode_get_links_cnt(dir_inode.inode) == 0 ||
+        ext4_inode_type(&dir->f.mp->fs.sb, dir_inode.inode) !=
+            EXT4_INODE_MODE_DIRECTORY) {
+        ext4_fs_put_inode_ref(&dir_inode);
         goto Finish;
     }
 

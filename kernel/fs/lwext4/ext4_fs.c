@@ -571,6 +571,23 @@ static bool ext4_fs_verify_bg_csum(struct ext4_sblock *sb,
 int ext4_fs_get_block_group_ref(struct ext4_fs *fs, uint32_t bgid,
 				struct ext4_block_group_ref *ref)
 {
+	if (ref == NULL)
+		return EINVAL;
+
+	/*
+	 * Initialise the whole reference before any error return.  A caller
+	 * that still runs ext4_fs_put_block_group_ref() on the failed lookup
+	 * then releases nothing instead of following a stack-garbage block
+	 * pointer into ext4_bcache_free().
+	 */
+	ref->block.buf = NULL;
+	ref->block.data = NULL;
+	ref->block.lb_id = 0;
+	ref->block_group = NULL;
+	ref->fs = NULL;
+	ref->index = 0;
+	ref->dirty = false;
+
 	/*
 	 * A stale/destroyed mount or an inode_ref that was never initialized
 	 * can reach here with fs == NULL.  Dereferencing &fs->sb then faults at
@@ -578,7 +595,7 @@ int ext4_fs_get_block_group_ref(struct ext4_fs *fs, uint32_t bgid,
 	 * leave a one-time breadcrumb with the caller so the lifetime bug can
 	 * be traced.
 	 */
-	if (fs == NULL || fs->bdev == NULL) {
+	if (fs == NULL || fs->bdev == NULL || fs->bdev->bdif == NULL) {
 		static int reported;
 		if (!reported) {
 			reported = 1;
@@ -591,6 +608,16 @@ int ext4_fs_get_block_group_ref(struct ext4_fs *fs, uint32_t bgid,
 	/* Compute number of descriptors, that fits in one data block */
 	uint32_t block_size = ext4_sb_get_block_size(&fs->sb);
 	uint32_t dsc_cnt = block_size / ext4_sb_get_desc_size(&fs->sb);
+	uint32_t blocks_per_group = ext4_get32(&fs->sb, blocks_per_group);
+	uint64_t blocks_count = ext4_sb_get_blocks_cnt(&fs->sb);
+	uint32_t groups = 0;
+
+	if (dsc_cnt == 0 || blocks_per_group == 0)
+		return EIO;
+	groups = (uint32_t)((blocks_count + blocks_per_group - 1) /
+			    blocks_per_group);
+	if (bgid >= groups)
+		return EINVAL;
 
 	/* Block group descriptor table starts at the next block after
 	 * superblock */
@@ -652,6 +679,16 @@ int ext4_fs_get_block_group_ref(struct ext4_fs *fs, uint32_t bgid,
 
 int ext4_fs_put_block_group_ref(struct ext4_block_group_ref *ref)
 {
+	if (ref == NULL)
+		return EOK;
+
+	/* Never loaded (or already put): nothing to release. */
+	if (ref->fs == NULL || ref->block.buf == NULL ||
+	    ref->block.lb_id == 0) {
+		ref->dirty = false;
+		return EOK;
+	}
+
 	/* Check if reference modified */
 	if (ref->dirty) {
 		/* Compute new checksum of block group */
@@ -665,7 +702,13 @@ int ext4_fs_put_block_group_ref(struct ext4_block_group_ref *ref)
 	}
 
 	/* Put back block, that contains block group descriptor */
-	return ext4_block_set(ref->fs->bdev, &ref->block);
+	int rc = ext4_block_set(ref->fs->bdev, &ref->block);
+
+	/* A second put must be a no-op even if the block was reused. */
+	ref->block_group = NULL;
+	ref->dirty = false;
+
+	return rc;
 }
 
 #if CONFIG_META_CSUM_ENABLE
@@ -739,6 +782,9 @@ __ext4_fs_get_inode_ref(struct ext4_fs *fs, uint32_t index,
 			struct ext4_inode_ref *ref,
 			bool initialized)
 {
+	if (ref == NULL)
+		return EINVAL;
+
 	/* Make a failed lookup safe: callers still hold an inode_ref on
 	 * their stack and ext4_fs_put_inode_ref() must not see random fields. */
 	ref->fs = fs;
@@ -748,8 +794,30 @@ __ext4_fs_get_inode_ref(struct ext4_fs *fs, uint32_t index,
 	ref->block.lb_id = 0;
 	ref->dirty = false;
 
+	/*
+	 * This is the first place that dereferences fs->sb.  A stale
+	 * inode_ref (fs == NULL) used to fault here before the block-group
+	 * guard in ext4_fs_get_block_group_ref() could reject it.  Reject
+	 * the same lifetime errors here instead of panicking.
+	 */
+	if (fs == NULL || fs->bdev == NULL || fs->bdev->bdif == NULL) {
+		static int reported;
+		if (!reported) {
+			reported = 1;
+			printf("EXT4 INODE REF BAD FS index=%u caller=%p fs=%p\n",
+			       index, __builtin_return_address(0), fs);
+		}
+		return EIO;
+	}
+
 	/* Compute number of i-nodes, that fits in one data block */
 	uint32_t inodes_per_group = ext4_get32(&fs->sb, inodes_per_group);
+	uint32_t inodes_count = ext4_get32(&fs->sb, inodes_count);
+
+	/* Inode 0 does not exist; a zero/corrupt superblock field must not
+	 * cause a divide-by-zero or an out-of-range inode table lookup. */
+	if (index == 0 || inodes_per_group == 0 || index > inodes_count)
+		return EINVAL;
 
 	/*
 	 * Inode numbers are 1-based, but it is simpler to work with 0-based
@@ -819,7 +887,8 @@ int ext4_fs_get_inode_ref(struct ext4_fs *fs, uint32_t index,
 int ext4_fs_put_inode_ref(struct ext4_inode_ref *ref)
 {
 	/* A failed __ext4_fs_get_inode_ref() leaves no block to release. */
-	if (ref == NULL || ref->fs == NULL || ref->block.buf == NULL)
+	if (ref == NULL || ref->fs == NULL || ref->block.buf == NULL ||
+	    ref->block.lb_id == 0)
 		return EOK;
 
 	/* Check if reference modified */
@@ -834,7 +903,13 @@ int ext4_fs_put_inode_ref(struct ext4_inode_ref *ref)
     // }
 
 	/* Put back block, that contains i-node */
-	return ext4_block_set(ref->fs->bdev, &ref->block);
+	int rc = ext4_block_set(ref->fs->bdev, &ref->block);
+
+	/* A second put of this stack reference must not reach the cache. */
+	ref->inode = NULL;
+	ref->dirty = false;
+
+	return rc;
 }
 
 void ext4_fs_inode_blocks_init(struct ext4_fs *fs,
@@ -892,7 +967,13 @@ int ext4_fs_alloc_inode(struct ext4_fs *fs, struct ext4_inode_ref *inode_ref,
 {
 	/* Check if newly allocated i-node will be a directory */
 	bool is_dir;
-	uint16_t inode_size = ext4_get16(&fs->sb, inode_size);
+	uint16_t inode_size;
+
+	if (fs == NULL || fs->bdev == NULL || inode_ref == NULL)
+		return EIO;
+	inode_size = ext4_get16(&fs->sb, inode_size);
+	if (inode_size == 0)
+		return EIO;
 
 	is_dir = (filetype == EXT4_DE_DIR);
 
@@ -967,10 +1048,15 @@ int ext4_fs_alloc_inode(struct ext4_fs *fs, struct ext4_inode_ref *inode_ref,
 
 int ext4_fs_free_inode(struct ext4_inode_ref *inode_ref)
 {
-	struct ext4_fs *fs = inode_ref->fs;
+	struct ext4_fs *fs;
 	uint32_t offset;
 	uint32_t suboff;
 	int rc;
+
+	if (inode_ref == NULL || inode_ref->fs == NULL ||
+	    inode_ref->fs->bdev == NULL || inode_ref->inode == NULL)
+		return EIO;
+	fs = inode_ref->fs;
 #if CONFIG_EXTENT_ENABLE && CONFIG_EXTENTS_ENABLE
 	/* For extents must be data block destroyed by other way */
 	if ((ext4_sb_feature_incom(&fs->sb, EXT4_FINCOM_EXTENTS)) &&
@@ -1212,10 +1298,15 @@ static int ext4_fs_release_inode_block(struct ext4_inode_ref *inode_ref,
 
 int ext4_fs_truncate_inode(struct ext4_inode_ref *inode_ref, uint64_t new_size)
 {
-	struct ext4_sblock *sb = &inode_ref->fs->sb;
+	struct ext4_sblock *sb;
 	uint32_t i;
 	int r;
 	bool v;
+
+	if (inode_ref == NULL || inode_ref->fs == NULL ||
+	    inode_ref->fs->bdev == NULL || inode_ref->inode == NULL)
+		return EIO;
+	sb = &inode_ref->fs->sb;
 
 	/* Check flags, if i-node can be truncated */
 	if (!ext4_inode_can_truncate(sb, inode_ref->inode))

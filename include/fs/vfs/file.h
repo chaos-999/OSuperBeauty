@@ -59,9 +59,6 @@ struct file {
     struct socket *f_socket; /* FD_SOCKET */
     void *f_extfile;      /* For EXT4 ext_dir || ext_file */
     char f_path[MAXPATH]; /* 文件路径 */
-
-    uint32 removed; /* when calling sys_unlinkat, mark as removed; when file ref is 0, REMOVE it in
-                       generic_fileclose */
 };
 
 struct devsw {
@@ -106,6 +103,9 @@ int ext4_file_slot(void *p);
 int ext4_file_live(void *p);
 int ext4_dir_slot(void *p);
 int ext4_is_dir_handle(void *p);
+int ext4_file_ino_open_count(uint32_t ino);
+int ext4_mark_orphans_by_ino(uint32_t ino);
+int ext4_file_is_orphan(void *p);
 int ext4_file_refs(void *p);
 int ext4_ptr_ok(void *p);
 void free_ext4_dir(struct ext4_dir *dir);

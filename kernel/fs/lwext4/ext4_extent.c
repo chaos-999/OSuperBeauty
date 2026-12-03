@@ -1455,8 +1455,21 @@ again:
 
 			ret = ext4_find_extent(
 			    inode_ref, to_le32(newext->first_block), ppath, 0);
-			if (ret != EOK)
+			if (ret != EOK) {
+				/*
+				 * ext4_find_extent() drops the refs of the
+				 * old array and frees it on failure (it also
+				 * sets *ppath = NULL).  The local `path` is
+				 * stale at this point; the old code fell
+				 * through to out: and called
+				 * ext4_ext_drop_refs() on freed memory,
+				 * which is a use-after-free that ends up
+				 * putting random ext4_buf pointers into the
+				 * block cache.
+				 */
+				path = NULL;
 				goto out;
+			}
 
 			path = *ppath;
 			/*
@@ -1895,9 +1908,33 @@ static int ext4_ext_split_extent_at(struct ext4_inode_ref *inode_ref,
 out:
 	return err;
 restore_extent_len:
-	ex->block_count = to_le16(ee_len);
-	err = ext4_ext_dirty(inode_ref, *ppath + depth);
-	return err;
+	/*
+	 * ext4_ext_insert_extent() drops every path reference on failure
+	 * (and frees the path array itself if ext4_find_extent() fails).
+	 * The saved `ex` pointer and `*ppath` are therefore not safe to
+	 * touch here.  Re-read the extent tree and only restore the length
+	 * if the original (left) extent is still present; if the split was
+	 * already applied, leave the tree alone and propagate the error.
+	 */
+	{
+		struct ext4_extent_path *rpath = NULL;
+		struct ext4_extent *rex;
+		int32_t rdepth;
+
+		if (ext4_find_extent(inode_ref, ee_block, &rpath, 0) != EOK)
+			return err;
+		if (rpath == NULL)
+			return err;
+		rdepth = ext_depth(inode_ref->inode);
+		rex = rpath[rdepth].extent;
+		if (rex != NULL && to_le32(rex->first_block) < ee_block) {
+			rex->block_count = to_le16(ee_len);
+			err = ext4_ext_dirty(inode_ref, rpath + rdepth);
+		}
+		ext4_ext_drop_refs(inode_ref, rpath, 0);
+		ext4_free(rpath);
+		return err;
+	}
 }
 
 static int ext4_ext_convert_to_initialized(struct ext4_inode_ref *inode_ref,

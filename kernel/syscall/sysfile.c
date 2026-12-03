@@ -474,75 +474,55 @@ uint64 sys_linkat(void) {
     return 0;
 }
 
-// 只查找被某个进程打开的文件
-static struct file *find_file(const char *path) {
-    extern struct proc proc[NPROC];
-    for (int i = 0; i < NPROC; i++) {
-        struct proc *p = &proc[i];
-        struct file *found = 0;
-
-        /*
-         * freeproc() does not clear p->ofile[] (a thread exit may still own
-         * file references), so an UNUSED/ZOMBIE slot can retain stale file
-         * pointers from its previous occupant.  Only scan a live process,
-         * and hold p->lock so the slot cannot be freed/reused while the
-         * table is being walked.  filevalid() rejects pointers that are not
-         * inside the kernel's fixed file table before f_count/f_path are
-         * dereferenced.
-         */
-        acquire(&p->lock);
-        if (p->state == UNUSED || p->state == ZOMBIE) {
-            release(&p->lock);
-            continue;
-        }
-        /* A task in exit() may already have dropped its fd table. */
-        if (p->ofile == 0) {
-            release(&p->lock);
-            continue;
-        }
-        for (int j = 0; j < NOFILE; j++) {
-            struct file *f = p->ofile[j];
-            if (f == 0 || !filevalid(f)) continue;
-            if (f->f_count > 0 && !strcmp(f->f_path, path)) {
-                found = f;
-                break;
-            }
-        }
-        release(&p->lock);
-        if (found) return found;
-    }
-    return NULL;
-}
-
 uint64 sys_unlinkat(void) {
     char path[MAXPATH];
     int dirfd, flags;
-    // uint off;
     argint(0, &dirfd);
     argint(2, &flags);
-    if (argstr(1, path, MAXPATH) < 0) return -1;
+    if (argstr(1, path, MAXPATH) < 0)
+        return -EFAULT;
 
-    // 检查 dirfd 的有效性
-    if (dirfd != AT_FDCWD && (dirfd < 0 || dirfd >= NOFILE || myproc()->ofile[dirfd] == 0)) {
-        return -1;
-    }
+    /* 检查 dirfd 的有效性 */
+    if (dirfd != AT_FDCWD &&
+        (dirfd < 0 || dirfd >= NOFILE || myproc()->ofile[dirfd] == 0))
+        return -EBADF;
+    if (flags & ~AT_REMOVEDIR)
+        return -EINVAL;
 
     struct filesystem *fs = get_fs_from_path(path);
-    if (fs == NULL) {
-        return -1;
-    }
+    if (fs == NULL)
+        return -ENOENT;
 
     if (fs->type == EXT4) {
         const char *dirpath =
             dirfd == AT_FDCWD ? myproc()->cwd.path : myproc()->ofile[dirfd]->f_path;
         char absolute_path[MAXPATH] = {0};
         get_absolute_path(path, dirpath, absolute_path);
-        struct file *f = find_file(absolute_path);
-        if (f) {
-            f->removed = 1;
-        } else if (vfs_ext_rm(absolute_path) < 0) {
-            return -1;
+
+        /*
+         * POSIX: unlink removes the directory entry immediately; an open
+         * descriptor keeps the inode alive until its last close.  The old
+         * code matched open files by f_path and deferred the whole unlink
+         * to close(fd).  After rename(2) that path belongs to the renamed
+         * file, so close() could unlink a completely different file that
+         * was created at the old name.  Decide by inode instead, under the
+         * ext4 lock (vfs_ext_unlink_file_atomic).
+         */
+        uint32_t ino = 0;
+        int isdir = 0;
+        if (vfs_ext_lstat_ino(absolute_path, &ino, &isdir) == 0) {
+            if (isdir) {
+                if (!(flags & AT_REMOVEDIR))
+                    return -EISDIR;
+            } else {
+                if (flags & AT_REMOVEDIR)
+                    return -ENOTDIR;
+                return (uint64)vfs_ext_unlink_file_atomic(absolute_path);
+            }
         }
+        int rr = vfs_ext_rm(absolute_path);
+        if (rr < 0)
+            return (uint64)rr;
     }
     return 0;
 }
@@ -1985,8 +1965,9 @@ uint64 sys_renameat2(void) {
         // If target file exists and flags don't prevent overwriting, delete it first
         if (flags == 0) {
             // For flags=0, we should allow overwriting (standard rename behavior)
-            // First try to delete the target file if it exists
-            vfs_ext_rm(newpath_abs);  // Ignore errors, file might not exist
+            // First remove the target.  If it is open, keep its inode alive
+            // until the last descriptor closes (see vfs_ext_rm_target_atomic).
+            vfs_ext_rm_target_atomic(newpath_abs);  // Ignore errors, file might not exist
         }
 
         int ret = vfs_ext_frename(oldpath_abs, newpath_abs);
@@ -2191,7 +2172,9 @@ uint64 sys_fchmod(void) {
     if (f->f_type != FD_REG && f->f_type != FD_DEVICE)
         return 0;
 
-    return chmod_path(f->f_path, mode);
+    if (f->f_extfile == NULL)
+        return 0;
+    return vfs_ext_fchmod(f, (uint32_t)mode);
 }
 
 uint64 sys_fchmodat(void) {
@@ -2244,7 +2227,9 @@ uint64 sys_fchown(void) {
     if (f->f_type != FD_REG && f->f_type != FD_DEVICE)
         return 0;
 
-    return chown_path(f->f_path, owner, group);
+    if (f->f_extfile == NULL)
+        return 0;
+    return vfs_ext_fchown(f, (uint32_t)owner, (uint32_t)group);
 }
 
 uint64 sys_fchownat(void) {
