@@ -176,6 +176,9 @@ struct fdtable {
     struct spinlock lock;
     int ref;
     struct file *fd[NOFILE];
+    /* Per-descriptor FD_CLOEXEC flag (Linux keeps this in the fd table,
+     * not in struct file: dup() shares the open file but clears the flag). */
+    uint8 cloexec[NOFILE];
 };
 
 // Virtual Memory Area for mmap

@@ -7,6 +7,9 @@
 #define AF_UNIX 1
 #define SOCK_STREAM 1
 #define SOCK_DGRAM 2
+/* Linux socket(2)/accept4(2) type flags. */
+#define SOCK_NONBLOCK 0x800
+#define SOCK_CLOEXEC  0x80000
 
 #define SOCK_MAX 64
 #define SOCKBUF_N 40
