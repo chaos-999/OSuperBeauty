@@ -29,6 +29,7 @@ These are working rules for this repository and the OScourse evaluation.
 ## Agent workflow
 
 - The lead agent owns all source/init/kernel changes and the final merge.
+- Every sub-agent prompt must explicitly grant permission to spawn its own sub-agents (grandchildren) as needed, with disjoint private trees/logs/CPU and no overlap with the parent's files or conclusions; the parent converges their evidence. If the runtime has no subagent tool, use background shells / multiple containers instead.
 - Sub-agents may run independent read-only checks or isolated QEMU jobs, each writing its own log path; they must not edit the same `init-*.c`/kernel concurrently.
 - On a new failure, start multiple independent debug directions (redundancy is allowed) before choosing a fix: protocol/syscall, filesystem, scheduler/resource, userland/test binary.
 - The lead must inspect the sub-agent's live log/result before trusting its conclusion.
