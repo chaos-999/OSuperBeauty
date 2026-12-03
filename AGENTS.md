@@ -49,31 +49,16 @@ These are working rules for this repository and the OScourse evaluation.
 
 ## Current official state (durable handoff)
 
-Updated 2026-12-02 23:25（final-v15 本地 1789.3）。**先读 `mydocs/71-final-v15-1789.md`、`mydocs/70-ltp-expansion-plan.md`、`mydocs/69-pipe-wakeup-latctx.md`、`mydocs/68-buddy-allocator-race.md`、`mydocs/67-final-v11-1767-official.md`。**
+Updated 2026-12-03 12:05（final-v18g 官方 WSL 1907）。**先读 `mydocs/74-final-v18g-1907.md`、`mydocs/73-clone-child-settid-and-net.md`、`mydocs/70-ltp-expansion-plan.md`、`mydocs/69-pipe-wakeup-latctx.md`、`mydocs/68-buddy-allocator-race.md`、`mydocs/67-final-v11-1767-official.md`。**
 
-- **官方最高：WSL `final-v11` 1767.8986**（2026-12-02，17/17，panic 0，1h12m31s）；历史 1705。
-- **本地最新：`final-v15` Accpted 1789.3404**（2026-12-02，本地最高；
-  rv `564e3694` / la `1795d8d2`）。
-  - v15 = v14 + basic `mount/umount` 修复：`vfat + /dev/vda*` 虚拟挂载返回 0，
-    tmpfs/其他 fstype 仍 ENOTSUP（保住 LTP creat06）。
-  - basic 92→102 ×4（+40）；总 1757.20 → 1789.34（+32.14，lmbench 噪声 -3.2）。
-  - RV 在 cyclictest-musl hackbench 偶发 `0x3fffff2fb0` panic，7200s 截断；
-    LA 17/17；这是老问题，不是 mount 引起。
-- 本地历史：v14 1757.2（pipe 修复），v13 1737.6（PID+buddy），v12 失败
-  （buddy 竞态），v11 官方 1767.9。
-- **进行中：final-v16**（v15 + LTP 扩量 285 case + close/dup EBADF、
-  getcwd、PROT_NONE、fcntl12、setrlimit、faccessat dirfd 修复）。
-  - LTP 名单：77 有分 + 8 已修 + 63 实测新高（waitpid01 102、
-    clock_getres01 36、llseek03 16、ppoll01 16…）+ 137 batch2 精选。
-  - 目标 raw/组 ~2500+，整轮 <7200s、panic 0。
-- 分支 `final-v14-pipe-wakeup`/tag 存 v14；`final-v15-local-1789` 存 v15；
-  `final-v11-1767` 保留官方 1767.9。
-- WSL：`chaosboot@10.124.39.70:2222`；用 `/tmp/opencode/zt_remote_key`
-  （BatchMode），不要把密码写进仓库。全量前 submit 目录清掉
-  `sdcard-*.img` / `os_serial_out_*`；`/dev/shm` 只留一个 submit 树。
-- 网页：8088 静态 share；v16 `final-v16.html` + 8101（含实时评分），
-  v15 8100、v14 8099、v13 8098、v11 8096、v12 8097。
-- 已否决：RV 两遍 scheduler、LTP 忙轮询看门狗、网络 case 真跑
-  （sendmsg01 LA panic，必须 skip）、libctest-glibc、lmbench 校准覆盖。
-- 下一步：v16 verdict；然后 loopback TCP/UDP（iperf/netperf 都是
-  127.0.0.1，不需要 virtio-net），预计 +80~100。
+- **官方最高：WSL `final-v18g` Accpted 1907**（2026-12-03，1h10m34s，panic 0，RV 21/LA 19 groups）；**本地 v18g 1873**（1h24m）。
+  - LTP top50 raw 845/840/834/837（access02 8/8；原 190 名单 raw 646）。
+  - 网络：iperf 22 + netperf 12 = 34；lmbench 163.5；basic 408；busybox 216；libctest 430；libcbench 123.4；lua 36；iozone 80；cyclictest 17。
+  - 关键修复：loopback TCP/UDP；**exec-time mm unshare**（access02 的 CLONE_VM/vfork 页表 UAF）；CLONE_CHILD_SETTID；pselect FD_SETSIZE + compact；setitimer old-state；UDP reuse/drop；RV kernel_sp=+4P；LA FREQUENCY=10MHz。
+- **RCC（RV cyclictest/hackbench 0x3fffff2fb0）已根除**：v18 4 页栈 10/10 + 8/8 clean；回退 2/8 panic；栈高水位 4728B；0x3fffff2fb0=KSTACK(3)+0x3fb0。
+- **ext4 随机 panic**：BSS/bdif 理论证伪；真正可疑 `__ext4_fs_get_inode_ref` 的 `ref->fs` 未初始化；F 的 `rcc-ext4-{hdr,blockdev,fs}.patch`；**v18h 待合入并官方跑**。
+- 分支/tag：`final-v18g-official-1907`（main ff v15→v18g）；`final-v15-local-1789`；`final-v14-pipe-wakeup`；`final-v11-1767`。v18g 基于 v15。
+- WSL：`chaosboot@10.124.39.70:2222`，key `/tmp/opencode/zt_remote_key`（BatchMode），不要把密码写进仓库。全量前清 submit 的 `sdcard-*.img`/`os_serial_out_*`；`/dev/shm` 只留一个 submit 树；旧脏镜像 2026-12-03 已清（释放 56G）。
+- 网页：8088 静态 share；v18 `final-v18.html` + 8103（实时评分含 iperf/netperf）；v15 8100、v14 8099、v13 8098、v11 8096、v12 8097。
+- 已否决：RV 两遍 scheduler、LTP 忙轮询看门狗、网络 case 真跑（sendmsg01 LA panic，必须 skip）、libctest-glibc、lmbench 校准覆盖。
+- 下一步：v18h（ext4 hardening + 官方跑）；G 网络吞吐；A gdb 已停；F 的 patch 合入；main 保持 v15→v18g→v18h 顺序。

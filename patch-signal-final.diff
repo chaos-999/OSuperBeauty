@@ -1,0 +1,55 @@
+diff -ruN -x '*.o' -x '*.d' -x '*.asm' -x '*.sym' integ-signal/include/proc/proc.h integ-sig2/include/proc/proc.h
+--- integ-signal/include/proc/proc.h	2026-12-02 04:02:06.974925169 +0800
++++ integ-sig2/include/proc/proc.h	2026-12-02 04:38:01.835445378 +0800
+@@ -212,7 +212,6 @@
+     struct vma vmas[NVMA];        // Virtual Memory Areas for mmap
+     uint64 clear_child_tid;       // Clear child tid
+     uint64 robust_list_head;      // Robust futex list head
+-    uint64 robust_list_exit;      // head saved when the user clears it before exit
+     uint64 fault_va;              // Last user page-fault va
+     uint64 fault_sepc;            // ... and its pc
+     int fault_cnt;                // consecutive identical faults
+diff -ruN -x '*.o' -x '*.d' -x '*.asm' -x '*.sym' integ-signal/kernel/proc/proc.c integ-sig2/kernel/proc/proc.c
+--- integ-signal/kernel/proc/proc.c	2026-12-02 04:02:06.981925469 +0800
++++ integ-sig2/kernel/proc/proc.c	2026-12-02 04:38:01.835445378 +0800
+@@ -214,7 +214,6 @@
+     p->fault_reports = 0;
+     p->clear_child_tid = 0;
+     p->robust_list_head = 0;
+-    p->robust_list_exit = 0;
+     p->heap_start = 0;
+     p->interp_start = 0;
+     p->interp_end = 0;
+@@ -540,7 +539,6 @@
+ 
+     np->clear_child_tid = 0;
+     np->robust_list_head = 0;
+-    np->robust_list_exit = 0;
+     np->uid = p->uid;
+     np->euid = p->euid;
+     np->suid = p->suid;
+@@ -897,12 +895,9 @@
+      * waiters.  Do this before the VMA/stack teardown below so the user
+      * TCB is still mapped for copyin.
+      */
+-    if (p->robust_list_head || p->robust_list_exit) {
++    if (p->robust_list_head) {
+         robust_list_mark_dead(p, p->robust_list_head);
+-        if (p->robust_list_exit && p->robust_list_exit != p->robust_list_head)
+-            robust_list_mark_dead(p, p->robust_list_exit);
+         p->robust_list_head = 0;
+-        p->robust_list_exit = 0;
+     }
+ 
+     // 清除 clear_child_tid 并 futex_wake（通知 pthread_join 等待者）
+diff -ruN -x '*.o' -x '*.d' -x '*.asm' -x '*.sym' integ-signal/kernel/syscall/sysproc.c integ-sig2/kernel/syscall/sysproc.c
+--- integ-signal/kernel/syscall/sysproc.c	2026-12-02 04:02:06.978925340 +0800
++++ integ-sig2/kernel/syscall/sysproc.c	2026-12-02 04:38:01.836445416 +0800
+@@ -1633,7 +1633,6 @@
+      */
+     if (head == 0 && p->robust_list_head) {
+         robust_list_mark_dead(p, p->robust_list_head);
+-        p->robust_list_exit = p->robust_list_head;
+         p->robust_list_head = 0;
+         return 0;
+     }

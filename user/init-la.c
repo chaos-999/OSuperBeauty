@@ -62,196 +62,13 @@ static int has_sub(const char *s, const char *t) {
     return 0;
 }
 static const char *ltp_tests[] = {
-  "abort01",
-  "access01",
-  "alarm07",
-  "atof01",
-  "brk01",
-  "chdir04",
-  "chmod01",
-  "chmod03",
-  "chown03",
-  "chown05",
-  "chroot04",
-  "clone01",
-  "clone02",
-  "clone03",
-  "clone04",
-  "clone06",
-  "clone09",
-  "clone301",
-  "close01",
-  "close02",
-  "confstr01",
-  "creat01",
-  "creat07",
-  "creat08",
-  "creat09",
-  "dup02",
-  "dup04",
-  "dup202",
-  "dup206",
-  "fchdir01",
-  "fchdir02",
-  "fchdir03",
-  "fchmod01",
-  "fchmod02",
-  "fchmod04",
-  "fchmodat01",
-  "fchmodat02",
-  "fchown01",
-  "fcntl01",
-  "fcntl02",
-  "fcntl04",
-  "fcntl05",
-  "fcntl08",
-  "fcntl10",
-  "fcntl12",
-  "fcntl13",
-  "fcntl17",
-  "fcntl19",
-  "fcntl21",
-  "fcntl23",
-  "fcntl29",
-  "fcntl32",
-  "fcntl34",
-  "fcntl35",
-  "fork03",
-  "fork04",
-  "fork05",
-  "fork09",
-  "fork10",
-  "fptest01",
-  "fptest02",
-  "fsconfig01",
-  "fsconfig02",
-  "fspick01",
-  "fstat02",
-  "fstat03",
-  "fstatfs02",
-  "ftruncate01",
-  "futimesat01",
-  "genlog10",
-  "getcontext01",
-  "getcwd01",
-  "getdents01",
-  "getgroups03",
-  "getpid01",
-  "getppid01",
-  "getrandom02",
-  "getresgid01",
-  "getresuid03",
-  "getrlimit02",
-  "getsockname01",
-  "getsockopt02",
-  "gettid02",
-  "gettimeofday02",
-  "getuid01",
-  "hugefork01",
-  "hugeshmat01",
-  "hugeshmat02",
-  "hugeshmctl02",
-  "hugeshmdt01",
-  "input06",
-  "kill07",
-  "kill11",
-  "kill12",
-  "kill13",
-  "ksm04",
-  "leapsec01",
-  "link02",
-  "link05",
-  "llseek01",
-  "lseek01",
-  "lstat01",
-  "mallopt01",
-  "mem02",
-  "mincore02",
-  "mkdir09",
-  "mknod04",
-  "mknod05",
-  "mknod08",
-  "mknod09",
-  "mmap03",
-  "mmap04",
-  "mmap08",
-  "mmap09",
-  "mmap13",
-  "mmap15",
-  "mmap16",
-  "mmap17",
-  "mmapstress01",
-  "mmapstress03",
-  "mountns02",
-  "mprotect01",
-  "mprotect02",
-  "msgctl02",
-  "msgctl05",
-  "msgctl06",
-  "msgget02",
-  "msgget03",
-  "munmap02",
-  "nanosleep02",
-  "newuname01",
-  "nice02",
-  "open02",
-  "open03",
-  "open11",
-  "open12",
-  "open14",
-  "page02",
-  "pause03",
-  "pipe04",
-  "pipe07",
-  "pipe09",
-  "pipe11",
-  "pipe13",
-  "prctl01",
-  "prctl02",
-  "prctl03",
-  "proc01",
-  "pwrite01",
-  "pwrite03",
-  "pwrite04",
-  "read03",
-  "readahead02",
-  "readdir01",
-  "readlink01",
-  "recvfrom01",
-  "recvmsg02",
-  "recvmsg03",
-  "rename01",
-  "rename03",
-  "rename08",
-  "rename11",
-  "rename13",
-  "sbrk03",
-  "semctl04",
-  "semctl07",
-  "semget01",
-  "semget02",
-  "semget05",
-  "semop03",
-  "sendmsg01",
-  "sendmsg03",
-  "sendto02",
-  "symlink01",
-  "setgroups01",
-  "setitimer01",
-  "setitimer02",
-  "setpgid03",
-  "setregid01",
-  "setregid02",
-  "setregid03",
-  "setresgid01",
-  "setresgid03",
-  "setresuid03",
-  "setreuid02",
-  "setreuid04",
-  "setreuid07",
-  "setrlimit02",
-  "setrlimit05",
-  "setsockopt03"
+    "access01", "getpid01", "pipe11", "confstr01", "chmod01", "waitpid01", "clock_getres01", "setregid03",
+    "setregid02", "gettid02", "fchmod01", "llseek03", "clock_gettime02", "setregid04", "access02", "readv01",
+    "chown05", "fcntl02", "writev07", "clock_nanosleep01", "fchmodat01", "creat01", "fcntl02_64", "fstat02_64",
+    "ppoll01", "fstat02", "dup202", "setregid01", "getcwd01", "setreuid02", "fcntl05", "mallopt01",
+    "fcntl05_64", "llseek01", "fcntl15", "tgkill03", "setresgid03", "dup204", "clock_nanosleep04", "getrandom02",
+    "lseek01", "chmod03", "fcntl15_64", "waitpid09", "abs01", "dup203", "statx02", "creat08",
+    "kill03", "chdir04",
 };
 #define LTP_N (int)(sizeof(ltp_tests)/sizeof(ltp_tests[0]))
 #define LTP_TIMEOUT 75
@@ -286,6 +103,24 @@ static void kill_leftovers(const char *tag) {
     printf("cleanup %s: sent=%d reaped=%d\n", tag, n, reaped);
 }
 
+/* Kill live grandchildren between LTP cases.  The old loop only reaped
+ * children that had already exited; waitpid01/ppoll01 leave live children
+ * behind and enough of them fill the 128-entry proc table, after which the
+ * next case (access02 in the musl group) spins forever in the kernel. */
+static void reap_case_children(void) {
+    kill(-1, SIGKILL);
+    for (int i = 0; i < 200; i++) {
+        int st;
+        int r = waitpid(-1, &st, 1);
+        if (r < 0) break;
+        if (r == 0) {
+            struct timespec ms = {0, 1000000};
+            nanosleep(&ms, 0);
+            continue;
+        }
+    }
+}
+
 static int is_net_ltp(const char *n) {
     static const char *net[] = {
         "getsockname01", "getsockopt02", "recvfrom01", "recvmsg02",
@@ -300,7 +135,16 @@ static int is_net_ltp(const char *n) {
 static void run_ltp_dir(const char *dir, const char *group, const char *libenv) {
     printf("#### OS COMP TEST GROUP START %s ####\n", group);
     if (chdir(dir) < 0) { printf("#### OS COMP TEST GROUP END %s ####\n", group); return; }
+    struct timespec gstart, gnow;
+    clock_gettime(1, &gstart);
     for (int i = 0; i < LTP_N; i++) {
+        clock_gettime(1, &gnow);
+        if (gnow.tv_sec - gstart.tv_sec >= 1800) {
+            printf("LTP GROUP DEADLINE after %d cases\n", i);
+            break;
+        }
+        struct timespec c0, c1;
+        clock_gettime(1, &c0);
         printf("RUN LTP CASE %s\n", ltp_tests[i]);
         if (is_net_ltp(ltp_tests[i])) {
             /* Socket syscalls are unimplemented (0 score) and sendmsg01 has
@@ -352,13 +196,18 @@ static void run_ltp_dir(const char *dir, const char *group, const char *libenv) 
                     sched_yield();
                 }
             } else {
-                /* Normal cases: sleep between polls.  A tight waitpid loop
-                 * slows the test's forked children enough to corrupt
-                 * access01/alarm07 results. */
-                for (int w = 0; w < (tmo + 5) * 10; w++) {
+                /* Normal cases: poll with a wall-clock limit.  The old
+                 * fixed iteration count assumed 100 ms sleeps, which is
+                 * wrong on LA (clock ran 10x fast); use the monotonic
+                 * clock so a 30s timeout is 30s on both architectures. */
+                struct timespec wstart, wnow;
+                clock_gettime(1, &wstart);
+                for (;;) {
                     int wp = waitpid(pid, &st, 1);
                     if (wp == pid || wp < 0) { done = 1; break; }
-                    struct timespec one = {0, 100000000};
+                    clock_gettime(1, &wnow);
+                    if (wnow.tv_sec - wstart.tv_sec >= tmo) break;
+                    struct timespec one = {0, 50000000};  /* 50 ms */
                     nanosleep(&one, 0);
                 }
             }
@@ -375,10 +224,14 @@ static void run_ltp_dir(const char *dir, const char *group, const char *libenv) 
                         sched_yield();
                     }
                 } else {
-                    for (int w = 0; w < 50; w++) {
+                    struct timespec kstart, know;
+                    clock_gettime(1, &kstart);
+                    for (;;) {
                         int wp = waitpid(pid, &st, 1);
                         if (wp == pid || wp < 0) break;
-                        struct timespec ms = {0, 100000000};
+                        clock_gettime(1, &know);
+                        if (know.tv_sec - kstart.tv_sec >= 2) break;
+                        struct timespec ms = {0, 50000000};
                         nanosleep(&ms, 0);
                     }
                 }
@@ -407,15 +260,15 @@ static void run_ltp_dir(const char *dir, const char *group, const char *libenv) 
             close(fd);
         }
         printf("Summary:\npassed   %d\nfailed   %d\nbroken   %d\nskipped  %d\nwarnings 0\n\n", pass, fail, brk, skip);
+        clock_gettime(1, &c1);
+        long cms = (c1.tv_sec - c0.tv_sec) * 1000 + (c1.tv_nsec - c0.tv_nsec) / 1000000;
+        printf("LTP RESULT %s pass=%d fail=%d brk=%d skip=%d ms=%ld\n",
+               ltp_tests[i], pass, fail, brk, skip, cms);
         printf("FAIL LTP CASE %s : %d\n", ltp_tests[i], st & 0xff);
         /* Reap orphaned grandchildren reparented to init (pid 1): LTP tests
          * leave processes behind and without this the 128-entry proc table
          * fills up, fork() starts failing and later cases report 0 results. */
-        {
-            int rst;
-            while (waitpid(-1, &rst, 1) > 0)
-                ;
-        }
+        reap_case_children();
     }
     chdir("/");
     printf("#### OS COMP TEST GROUP END %s ####\n", group);
@@ -551,6 +404,95 @@ static void run_cyclictest_group(const char *dir, const char *script,
             }
         }
     }
+}
+
+static char *sh_find(char *hay, const char *needle) {
+    int nl = strlen(needle);
+    for (char *p = hay; *p; p++) {
+        int i = 0;
+        while (i < nl && p[i] == needle[i]) i++;
+        if (i == nl) return p;
+    }
+    return 0;
+}
+
+static void sh_exec_group(const char *dir, const char *script, int patch_daemon,
+                          const char *tag) {
+    char buf[4096];
+    char bb[64], env[128];
+    int fd, n;
+
+    if (chdir(dir) < 0) {
+        printf("net group: chdir %s failed\n", dir);
+        return;
+    }
+    mkdirat(AT_FDCWD, "/tmp", 0777);
+
+    if (patch_daemon) {
+        fd = open(script, 0);
+        if (fd < 0) {
+            printf("net group: open %s failed\n", script);
+            return;
+        }
+        n = read(fd, buf, sizeof(buf) - 1);
+        close(fd);
+        if (n <= 0) return;
+        buf[n] = 0;
+        char *p = sh_find(buf, " -D");
+        if (p) {
+            char out[4096];
+            int pre = (int)(p - buf);
+            for (int i = 0; i < pre; i++) out[i] = buf[i];
+            const char *rep = " &\n./busybox sleep 1";
+            int rl = strlen(rep);
+            for (int i = 0; i < rl; i++) out[pre + i] = rep[i];
+            int tail = pre + 3;
+            int j = 0;
+            while (buf[tail + j]) { out[pre + rl + j] = buf[tail + j]; j++; }
+            out[pre + rl + j] = 0;
+            for (int i = 0; i <= (int)strlen(out); i++) buf[i] = out[i];
+        }
+        fd = open("/tmp/net_run.sh", O_CREAT | O_TRUNC | O_WRONLY, 0755);
+        if (fd < 0) return;
+        write(fd, buf, strlen(buf));
+        close(fd);
+        script = "/tmp/net_run.sh";
+    }
+
+    int dl = strlen(dir);
+    for (int i = 0; i < dl; i++) bb[i] = dir[i];
+    const char *bbn = "/busybox";
+    int k = 0;
+    while (bbn[k]) { bb[dl + k] = bbn[k]; k++; }
+    bb[dl + k] = 0;
+
+    const char *pre = "LD_LIBRARY_PATH=";
+    k = 0; while (pre[k]) { env[k] = pre[k]; k++; }
+    for (int i = 0; i < dl; i++) env[k++] = dir[i];
+    const char *suf = "/lib";
+    for (int i = 0; suf[i]; i++) env[k++] = suf[i];
+    env[k] = 0;
+
+    int pid = fork();
+    if (pid == 0) {
+        char *av[] = {"sh", (char *)script, 0};
+        char *ev[] = {env, "PATH=/glibc:/musl:/bin", 0};
+        execve(bb, av, ev);
+        printf("net group: busybox exec failed\n");
+        exit(1);
+    }
+    wait(0);
+    if (patch_daemon == 2)
+        printf("#### OS COMP TEST GROUP END %s ####\n", tag);
+    kill_leftovers(tag);
+}
+
+static void run_iperf_group(const char *dir, const char *tag) {
+    sh_exec_group(dir, "iperf_testcode.sh", 1, tag);
+}
+
+static void run_netperf_group(const char *dir, const char *tag) {
+    sh_exec_group(dir, "netperf_testcode.sh", 0, tag);
 }
 
 void test_pre() {
@@ -736,6 +678,11 @@ void test_pre() {
     run_ltp_dir("/glibc/ltp/testcases/bin", "ltp-glibc",
                 "LD_LIBRARY_PATH=/glibc/lib");
     kill_leftovers("ltp-glibc");
+
+    run_iperf_group("/glibc", "iperf-glibc");
+    run_iperf_group("/musl", "iperf-musl");
+    run_netperf_group("/glibc", "netperf-glibc");
+    run_netperf_group("/musl", "netperf-musl");
 
     mkdirat(AT_FDCWD, "/bin", 0777);
     linkat(AT_FDCWD, "/musl/busybox", AT_FDCWD, "/bin/sh", 0);

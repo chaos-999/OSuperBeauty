@@ -155,3 +155,21 @@
 #define SYS_setsid 157
 #define SYS_umask 166
 #define SYS_msync 227
+
+// Additional LTP compatibility syscalls
+#define SYS_fchdir 50
+#define SYS_mincore 232
+
+// IPv4 loopback sockets
+#define SYS_socket 198
+#define SYS_bind 200
+#define SYS_listen 201
+#define SYS_accept 202
+#define SYS_connect 203
+#define SYS_getsockname 204
+#define SYS_getpeername 205
+#define SYS_sendto 206
+#define SYS_recvfrom 207
+#define SYS_setsockopt 208
+#define SYS_getsockopt 209
+#define SYS_sock_shutdown 210

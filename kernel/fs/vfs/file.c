@@ -11,6 +11,7 @@
 
 #include "proc/proc.h"
 #include "fs/vfs_ext4_ext.h"
+#include "net/socket.h"
 
 #ifdef LOONGARCH
 #include "dev/pci/pci.h"
@@ -131,6 +132,7 @@ struct file *filealloc(void) {
             f->f_pos = 0;
             f->f_major = 0;
             f->f_pipe = 0;
+            f->f_socket = 0;
             f->f_extfile = 0;
             f->private_data = 0;
             f->f_ip = 0;
@@ -180,11 +182,14 @@ void fileclose(struct file *f) {
     f->f_type = FD_NONE;
     f->f_extfile = 0;
     f->f_pipe = 0;
+    f->f_socket = 0;
     f->removed = 0;
     release(&ftable.lock);
 
     if (ff.f_type == FD_PIPE) {
         pipeclose(ff.f_pipe, get_fops()->writable(&ff));
+    } else if (ff.f_type == FD_SOCKET) {
+        socket_close(ff.f_socket);
     } else if (ff.f_type == FD_REG || ff.f_type == FD_DEVICE) {
         /*
          *file中需要得到filesystem的类型
@@ -409,6 +414,8 @@ int fileread(struct file *f, uint64 addr, int n) {
 
     if (f->f_type == FD_PIPE) {
         r = piperead(f->f_pipe, addr, n);
+    } else if (f->f_type == FD_SOCKET) {
+        r = socket_read(f->f_socket, addr, n);
     } else if (f->f_type == FD_DEVICE) {
         if (f->f_major < 0 || f->f_major >= NDEV || !devsw[f->f_major].read) return -1;
         r = devsw[f->f_major].read(1, addr, n);
@@ -421,6 +428,24 @@ int fileread(struct file *f, uint64 addr, int n) {
          * /proc/version and friends must return content or LTP's
          * tst_memutils aborts every test with TBROK.
          */
+        if (!strcmp(f->f_path, "/dev/urandom") || !strcmp(f->f_path, "/dev/random")) {
+            static uint64 rng = 0x9e3779b97f4a7c15ULL;
+            char rbuf[256];
+            int left = n;
+            while (left > 0) {
+                int chunk = left > (int)sizeof(rbuf) ? (int)sizeof(rbuf) : left;
+                for (int i = 0; i < chunk; i++) {
+                    rng ^= rng << 13;
+                    rng ^= rng >> 7;
+                    rng ^= rng << 17;
+                    rbuf[i] = (char)(rng >> 24);
+                }
+                if (copyout(myproc()->pagetable, addr + (n - left), rbuf, chunk) < 0)
+                    return -1;
+                left -= chunk;
+            }
+            return n;
+        }
         const char *content = synthetic_file_content(f->f_path);
         if (content == 0) {
             return 0; /* EOF, e.g. /dev/null */
@@ -482,6 +507,8 @@ int filewrite(struct file *f, uint64 addr, int n) {
 
     if (f->f_type == FD_PIPE) {
         ret = pipewrite(f->f_pipe, addr, n);
+    } else if (f->f_type == FD_SOCKET) {
+        ret = socket_write(f->f_socket, addr, n);
     } else if (f->f_type == FD_DEVICE) {
         // printf("filewrite: device write, major=%d, NDEV=%d\n", f->f_major, NDEV);
         if (f->f_major < 0 || f->f_major >= NDEV) {
@@ -571,6 +598,7 @@ struct file_operations file_ops = {
 struct file_operations *get_fops() { return &file_ops; }
 
 void fileinit(void) {
+    socket_init();
     initlock(&ftable.lock, "ftable");
     initlock(&ext4_dir_table.lock, "ext4_dir_table");
     initlock(&ext4_file_table.lock, "ext4_file_table");

@@ -1,0 +1,90 @@
+#pragma once
+
+#include "types.h"
+#include "lock/lock.h"
+
+#define AF_INET 2
+#define SOCK_STREAM 1
+#define SOCK_DGRAM 2
+
+#define SOCK_MAX 64
+#define SOCKBUF_N 40
+#define SOCKBUF_SIZE 65536
+#define UDPQ_N 128
+#define UDPQ_DATA 4096
+#define BIND_MAX 256
+#define EPHEMERAL_BASE 40000
+
+struct sockaddr_in {
+    uint16 sin_family;
+    uint16 sin_port;
+    uint32 sin_addr;
+    char sin_zero[8];
+};
+
+struct sockbuf {
+    struct spinlock lock;
+    char data[SOCKBUF_SIZE];
+    uint32 r;
+    uint32 w;
+    int closed;
+};
+
+struct udp_pkt {
+    int len;
+    uint32 src_addr;
+    uint16 src_port;
+    char data[UDPQ_DATA];
+    struct udp_pkt *next;
+};
+
+struct socket {
+    int used;
+    int type;     /* SOCK_STREAM / SOCK_DGRAM */
+    int state;    /* 0 free, 1 unbound, 2 bound, 3 listening, 4 connected */
+    uint32 laddr;
+    uint32 raddr;
+    uint16 lport;
+    uint16 rport;
+    int bound;
+    int nonblock;
+    int peer_connected;
+    int reuseaddr;
+
+    /* Stream ring buffers: write into tx, read from rx. */
+    struct sockbuf *rx;
+    struct sockbuf *tx;
+    struct socket *peer;
+
+    /* Listening socket accept queue. */
+    struct socket *accept_q;
+    struct socket *accept_next;
+
+    /* Datagram receive queue. */
+    struct udp_pkt *qhead;
+    struct udp_pkt *qtail;
+    int qlen;
+
+    struct spinlock lock;
+};
+
+void socket_init(void);
+struct socket *socket_alloc(int type);
+void socket_close(struct socket *s);
+int socket_read(struct socket *s, uint64 addr, int n);
+int socket_write(struct socket *s, uint64 addr, int n);
+int socket_poll(struct socket *s, short events);
+int socket_nonblock(struct socket *s, int on);
+
+uint64 sys_socket(void);
+uint64 sys_bind(void);
+uint64 sys_listen(void);
+uint64 sys_accept(void);
+uint64 sys_connect(void);
+uint64 sys_getsockname(void);
+uint64 sys_getpeername(void);
+uint64 sys_sendto(void);
+uint64 sys_recvfrom(void);
+uint64 sys_setsockopt(void);
+uint64 sys_getsockopt(void);
+uint64 sys_sock_shutdown(void);

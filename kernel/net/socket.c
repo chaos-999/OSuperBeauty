@@ -1,0 +1,921 @@
+/*
+ * Minimal IPv4 loopback socket layer.
+ *
+ * iperf3 and netperf both use a TCP control connection even for their UDP
+ * tests, so this implements a real (but loopback-only) TCP byte stream and
+ * a UDP datagram queue.  There is no NIC, routing, ARP or IP header: both
+ * endpoints live in this kernel and are connected through in-kernel ring
+ * buffers.  Addresses are always 127.0.0.1.
+ */
+#include "types.h"
+#include "platform.h"
+#include "param.h"
+#include "defs.h"
+#include "lock/lock.h"
+#include "proc/proc.h"
+#include "fs/vfs/file.h"
+#include "fs/fcntl.h"
+#include "poll.h"
+#include "errno.h"
+#include "net/socket.h"
+
+#ifndef EAFNOSUPPORT
+#define EAFNOSUPPORT 97
+#endif
+#ifndef EADDRINUSE
+#define EADDRINUSE 98
+#endif
+#ifndef EADDRNOTAVAIL
+#define EADDRNOTAVAIL 99
+#endif
+#ifndef ENOTCONN
+#define ENOTCONN 107
+#endif
+#ifndef ECONNREFUSED
+#define ECONNREFUSED 111
+#endif
+#ifndef EMSGSIZE
+#define EMSGSIZE 90
+#endif
+#ifndef EOPNOTSUPP
+#define EOPNOTSUPP 95
+#endif
+#ifndef EDESTADDRREQ
+#define EDESTADDRREQ 89
+#endif
+#ifndef EPROTONOSUPPORT
+#define EPROTONOSUPPORT 93
+#endif
+
+#define INADDR_LOOPBACK 0x0100007Fu  /* 127.0.0.1 in network byte order */
+
+#define SO_REUSEADDR 2
+#define SO_ERROR 4
+#define SO_SNDBUF 7
+#define SO_RCVBUF 8
+
+struct binding {
+    uint16 port;
+    int type;
+    struct socket *s;
+};
+
+static struct socket sock_pool[SOCK_MAX];
+static struct sockbuf sb_pool[SOCKBUF_N];
+static int sb_used[SOCKBUF_N];
+static struct binding bind_tab[BIND_MAX];
+static struct udp_pkt udp_pool[UDPQ_N];
+static int udp_used[UDPQ_N];
+static struct spinlock socklock;
+static int sock_inited;
+static uint16 next_eph = EPHEMERAL_BASE;
+
+void socket_init(void) {
+    if (sock_inited) return;
+    sock_inited = 1;
+    initlock(&socklock, "sock");
+    memset(sock_pool, 0, sizeof(sock_pool));
+    memset(sb_used, 0, sizeof(sb_used));
+    memset(bind_tab, 0, sizeof(bind_tab));
+    memset(udp_used, 0, sizeof(udp_used));
+}
+
+static uint16 ntohs16(uint16 x) { return (uint16)((x >> 8) | (x << 8)); }
+static uint16 htons16(uint16 x) { return ntohs16(x); }
+
+static struct sockbuf *sb_alloc(void) {
+    struct sockbuf *sb = 0;
+    acquire(&socklock);
+    for (int i = 0; i < SOCKBUF_N; i++) {
+        if (!sb_used[i]) {
+            sb_used[i] = 1;
+            sb = &sb_pool[i];
+            break;
+        }
+    }
+    release(&socklock);
+    if (!sb) return 0;
+    sb->r = 0;
+    sb->w = 0;
+    sb->closed = 0;
+    initlock(&sb->lock, "sockbuf");
+    return sb;
+}
+
+static void sb_free(struct sockbuf *sb) {
+    if (!sb) return;
+    acquire(&socklock);
+    for (int i = 0; i < SOCKBUF_N; i++) {
+        if (sb == &sb_pool[i]) {
+            sb_used[i] = 0;
+            break;
+        }
+    }
+    release(&socklock);
+}
+
+static struct udp_pkt *udp_alloc(void) {
+    struct udp_pkt *p = 0;
+    acquire(&socklock);
+    for (int i = 0; i < UDPQ_N; i++) {
+        if (!udp_used[i]) {
+            udp_used[i] = 1;
+            p = &udp_pool[i];
+            break;
+        }
+    }
+    release(&socklock);
+    if (p) {
+        p->len = 0;
+        p->next = 0;
+    }
+    return p;
+}
+
+static void udp_free(struct udp_pkt *p) {
+    if (!p) return;
+    acquire(&socklock);
+    for (int i = 0; i < UDPQ_N; i++) {
+        if (p == &udp_pool[i]) {
+            udp_used[i] = 0;
+            break;
+        }
+    }
+    release(&socklock);
+}
+
+struct socket *socket_alloc(int type) {
+    struct socket *s = 0;
+    socket_init();
+    acquire(&socklock);
+    for (int i = 0; i < SOCK_MAX; i++) {
+        if (!sock_pool[i].used) {
+            s = &sock_pool[i];
+            break;
+        }
+    }
+    if (s) {
+        memset(s, 0, sizeof(*s));
+        initlock(&s->lock, "socket");
+        s->used = 1;
+        s->type = type;
+        s->state = 1;
+    }
+    release(&socklock);
+    return s;
+}
+
+static int bind_socket(struct socket *s, uint16 port, int type) {
+    if (port == 0) return -EINVAL;
+    acquire(&socklock);
+    for (int i = 0; i < BIND_MAX; i++) {
+        if (bind_tab[i].s && bind_tab[i].port == port && bind_tab[i].type == type) {
+            /* Linux allows several UDP sockets on one port when both set
+             * SO_REUSEADDR.  iperf3 relies on this: the connected data
+             * socket and the next-test listener share port 5001. */
+            if (type == SOCK_DGRAM && bind_tab[i].s->reuseaddr && s->reuseaddr)
+                continue;
+            release(&socklock);
+            return -EADDRINUSE;
+        }
+    }
+    for (int i = 0; i < BIND_MAX; i++) {
+        if (!bind_tab[i].s) {
+            bind_tab[i].s = s;
+            bind_tab[i].port = port;
+            bind_tab[i].type = type;
+            s->lport = port;
+            s->laddr = INADDR_LOOPBACK;
+            s->bound = 1;
+            release(&socklock);
+            return 0;
+        }
+    }
+    release(&socklock);
+    return -EADDRINUSE;
+}
+
+static void unbind_socket(struct socket *s) {
+    acquire(&socklock);
+    for (int i = 0; i < BIND_MAX; i++) {
+        if (bind_tab[i].s == s) {
+            bind_tab[i].s = 0;
+            bind_tab[i].port = 0;
+        }
+    }
+    release(&socklock);
+}
+
+static struct socket *find_binding(uint16 port, int type) {
+    struct socket *s = 0;
+    acquire(&socklock);
+    for (int i = 0; i < BIND_MAX; i++) {
+        if (bind_tab[i].s && bind_tab[i].port == port && bind_tab[i].type == type &&
+            bind_tab[i].s->used) {
+            s = bind_tab[i].s;
+            break;
+        }
+    }
+    release(&socklock);
+    return s;
+}
+
+/*
+ * UDP demux: prefer a socket connected to the sender (the data socket),
+ * otherwise the first unconnected listener.  This mirrors Linux's
+ * connected-UDP-socket lookup and lets iperf3 keep a listener bound to the
+ * same port as the active data socket.
+ */
+static struct socket *find_udp_dst(uint16 port, uint32 src_addr, uint16 src_port) {
+    struct socket *listener = 0;
+    struct socket *connected = 0;
+    acquire(&socklock);
+    for (int i = 0; i < BIND_MAX; i++) {
+        struct socket *s = bind_tab[i].s;
+        if (!s || !s->used || bind_tab[i].port != port || bind_tab[i].type != SOCK_DGRAM)
+            continue;
+        if (s->peer_connected && s->rport == src_port && s->raddr == src_addr) {
+            connected = s;
+            break;
+        }
+        if (!listener && !s->peer_connected)
+            listener = s;
+    }
+    release(&socklock);
+    return connected ? connected : listener;
+}
+
+static uint16 alloc_ephemeral(int type) {
+    for (int tries = 0; tries < 20000; tries++) {
+        uint16 p = next_eph++;
+        if (p < EPHEMERAL_BASE) {
+            p = EPHEMERAL_BASE;
+            next_eph = EPHEMERAL_BASE + 1;
+        }
+        int used = 0;
+        acquire(&socklock);
+        for (int i = 0; i < BIND_MAX; i++) {
+            if (bind_tab[i].s && bind_tab[i].port == p && bind_tab[i].type == type) {
+                used = 1;
+                break;
+            }
+        }
+        release(&socklock);
+        if (!used) return p;
+    }
+    return 0;
+}
+
+static int ensure_bound(struct socket *s) {
+    if (s->bound) return 0;
+    uint16 p = alloc_ephemeral(s->type);
+    if (!p) return -EADDRINUSE;
+    return bind_socket(s, p, s->type);
+}
+
+/* ---------------- stream ring buffers ---------------- */
+
+static int sb_write(struct sockbuf *sb, const char *p, int n, int nonblock) {
+    int total = 0;
+    while (n > 0) {
+        acquire(&sb->lock);
+        while (sb->w - sb->r == SOCKBUF_SIZE) {
+            if (sb->closed || nonblock) {
+                release(&sb->lock);
+                return total > 0 ? total : (sb->closed ? -EPIPE : -EAGAIN);
+            }
+            sleep(&sb->r, &sb->lock);
+        }
+        uint32 space = SOCKBUF_SIZE - (sb->w - sb->r);
+        uint32 chunk = (uint32)n < space ? (uint32)n : space;
+        uint32 pos = sb->w % SOCKBUF_SIZE;
+        uint32 first = SOCKBUF_SIZE - pos;
+        if (first > chunk) first = chunk;
+        memmove(sb->data + pos, p, first);
+        if (chunk > first) memmove(sb->data, p + first, chunk - first);
+        sb->w += chunk;
+        wakeup(&sb->w);
+        release(&sb->lock);
+        total += (int)chunk;
+        p += chunk;
+        n -= (int)chunk;
+    }
+    return total;
+}
+
+static int sb_read(struct sockbuf *sb, char *p, int n, int nonblock) {
+    int total = 0;
+    while (n > 0) {
+        acquire(&sb->lock);
+        while (sb->r == sb->w) {
+            if (sb->closed) {
+                release(&sb->lock);
+                return total > 0 ? total : 0;
+            }
+            if (nonblock) {
+                release(&sb->lock);
+                return total > 0 ? total : -EAGAIN;
+            }
+            sleep(&sb->w, &sb->lock);
+        }
+        uint32 avail = sb->w - sb->r;
+        uint32 chunk = (uint32)n < avail ? (uint32)n : avail;
+        uint32 pos = sb->r % SOCKBUF_SIZE;
+        uint32 first = SOCKBUF_SIZE - pos;
+        if (first > chunk) first = chunk;
+        memmove(p, sb->data + pos, first);
+        if (chunk > first) memmove(p + first, sb->data, chunk - first);
+        sb->r += chunk;
+        wakeup(&sb->r);
+        int drained = (sb->r == sb->w);
+        release(&sb->lock);
+        total += (int)chunk;
+        p += chunk;
+        n -= (int)chunk;
+        /* A stream read returns as soon as some data is available; it must
+         * not wait for the caller's full buffer to be filled. */
+        if (drained) break;
+    }
+    return total;
+}
+
+static int sb_write_user(struct sockbuf *sb, uint64 uaddr, int n, int nonblock) {
+    char tmp[1024];
+    int total = 0;
+    struct proc *p = myproc();
+    while (n > 0) {
+        int chunk = n > (int)sizeof(tmp) ? (int)sizeof(tmp) : n;
+        if (copyin(p->pagetable, tmp, uaddr + total, chunk) < 0) {
+            return total > 0 ? total : -EFAULT;
+        }
+        int r = sb_write(sb, tmp, chunk, nonblock);
+        if (r < 0) return total > 0 ? total : r;
+        total += r;
+        n -= r;
+        if (r < chunk) break;
+    }
+    return total;
+}
+
+static int sb_read_user(struct sockbuf *sb, uint64 uaddr, int n, int nonblock) {
+    char tmp[1024];
+    int total = 0;
+    struct proc *p = myproc();
+    while (n > 0) {
+        int chunk = n > (int)sizeof(tmp) ? (int)sizeof(tmp) : n;
+        int r = sb_read(sb, tmp, chunk, nonblock);
+        if (r < 0) return total > 0 ? total : r;
+        if (r == 0) return total;
+        if (copyout(p->pagetable, uaddr + total, tmp, r) < 0) {
+            return total > 0 ? total : -EFAULT;
+        }
+        total += r;
+        n -= r;
+        if (r < chunk) break;
+    }
+    return total;
+}
+
+/* ---------------- UDP queues ---------------- */
+
+static int udp_send(struct socket *s, uint32 daddr, uint16 dport, uint64 uaddr,
+                    int n, int flags) {
+    (void)flags;
+    if (n < 0) return -EINVAL;
+    if (n > UDPQ_DATA) n = UDPQ_DATA;  /* iperf/netperf datagrams are small */
+    struct socket *dst = find_udp_dst(dport,
+                                      s->bound ? s->laddr : INADDR_LOOPBACK,
+                                      s->bound ? s->lport : 0);
+    /* UDP is connectionless: a missing peer is not an error. */
+    if (!dst) return n;
+    /* Drop instead of failing when the receiver queue or the shared packet
+     * pool is full.  A real UDP stack does the same; returning ENOMEM here
+     * made iperf3's control reply fail while the data queue was full. */
+    acquire(&dst->lock);
+    int full = (dst->qlen >= 64);
+    release(&dst->lock);
+    if (full) return n;
+    struct udp_pkt *pkt = udp_alloc();
+    if (!pkt) return n;
+    if (copyin(myproc()->pagetable, pkt->data, uaddr, n) < 0) {
+        udp_free(pkt);
+        return -EFAULT;
+    }
+    pkt->len = n;
+    pkt->src_addr = s->bound ? s->laddr : INADDR_LOOPBACK;
+    pkt->src_port = s->bound ? s->lport : 0;
+    pkt->next = 0;
+
+    acquire(&dst->lock);
+    if (dst->qtail) dst->qtail->next = pkt;
+    else dst->qhead = pkt;
+    dst->qtail = pkt;
+    dst->qlen++;
+    wakeup(&dst->qlen);
+    release(&dst->lock);
+    (void)daddr;
+    return n;
+}
+
+static int udp_recv(struct socket *s, uint64 uaddr, int n, int nonblock,
+                    uint64 addr, uint64 addrlen_ptr) {
+    struct proc *p = myproc();
+    acquire(&s->lock);
+    while (!s->qhead) {
+        if (nonblock) {
+            release(&s->lock);
+            return -EAGAIN;
+        }
+        if (s->state == 0) {
+            release(&s->lock);
+            return 0;
+        }
+        sleep(&s->qlen, &s->lock);
+    }
+    struct udp_pkt *pkt = s->qhead;
+    s->qhead = pkt->next;
+    if (!s->qhead) s->qtail = 0;
+    s->qlen--;
+    release(&s->lock);
+
+    int copy = pkt->len < n ? pkt->len : n;
+    if (copy > 0 && copyout(p->pagetable, uaddr, pkt->data, copy) < 0) {
+        udp_free(pkt);
+        return -EFAULT;
+    }
+    if (addr) {
+        struct sockaddr_in sin;
+        memset(&sin, 0, sizeof(sin));
+        sin.sin_family = AF_INET;
+        sin.sin_port = htons16(pkt->src_port);
+        sin.sin_addr = pkt->src_addr ? pkt->src_addr : INADDR_LOOPBACK;
+        if (copyout(p->pagetable, addr, (char *)&sin, sizeof(sin)) < 0) {
+            udp_free(pkt);
+            return -EFAULT;
+        }
+        if (addrlen_ptr) {
+            int alen = sizeof(sin);
+            copyout(p->pagetable, addrlen_ptr, (char *)&alen, sizeof(alen));
+        }
+    }
+    int len = pkt->len;
+    udp_free(pkt);
+    return copy < len ? copy : len;
+}
+
+/* ---------------- socket lifecycle ---------------- */
+
+void socket_close(struct socket *s) {
+    if (!s || !s->used) return;
+    if (s->type == SOCK_STREAM) {
+        if (s->tx) {
+            acquire(&s->tx->lock);
+            s->tx->closed = 1;
+            wakeup(&s->tx->w);
+            wakeup(&s->tx->r);
+            release(&s->tx->lock);
+        }
+        if (s->rx) {
+            acquire(&s->rx->lock);
+            s->rx->closed = 1;
+            wakeup(&s->rx->w);
+            wakeup(&s->rx->r);
+            release(&s->rx->lock);
+        }
+        if (s->peer) {
+            s->peer->peer = 0;
+            wakeup(&s->peer->lock);
+        }
+        sb_free(s->tx);
+        sb_free(s->rx);
+        s->tx = s->rx = 0;
+    } else {
+        acquire(&s->lock);
+        struct udp_pkt *p = s->qhead;
+        s->qhead = s->qtail = 0;
+        s->qlen = 0;
+        wakeup(&s->qlen);
+        release(&s->lock);
+        while (p) {
+            struct udp_pkt *n = p->next;
+            udp_free(p);
+            p = n;
+        }
+    }
+    if (s->bound) unbind_socket(s);
+    acquire(&socklock);
+    s->used = 0;
+    s->state = 0;
+    s->bound = 0;
+    release(&socklock);
+}
+
+int socket_read(struct socket *s, uint64 addr, int n) {
+    if (!s || !s->used) return -EBADF;
+    if (s->type == SOCK_DGRAM) return udp_recv(s, addr, n, s->nonblock, 0, 0);
+    if (s->state != 4 || !s->rx) return -ENOTCONN;
+    return sb_read_user(s->rx, addr, n, s->nonblock);
+}
+
+int socket_write(struct socket *s, uint64 addr, int n) {
+    if (!s || !s->used) return -EBADF;
+    if (s->type == SOCK_DGRAM) {
+        if (!s->peer_connected) return -EDESTADDRREQ;
+        return udp_send(s, s->raddr, s->rport, addr, n, 0);
+    }
+    if (s->state != 4 || !s->tx) return -ENOTCONN;
+    return sb_write_user(s->tx, addr, n, s->nonblock);
+}
+
+int socket_poll(struct socket *s, short events) {
+    int rev = 0;
+    if (!s || !s->used) return POLLERR;
+    if (events & POLLIN) {
+        if (s->type == SOCK_DGRAM) {
+            acquire(&s->lock);
+            if (s->qlen > 0) rev |= POLLIN;
+            release(&s->lock);
+        } else if (s->state == 3) {
+            acquire(&s->lock);
+            if (s->accept_q) rev |= POLLIN;
+            release(&s->lock);
+        } else if (s->rx) {
+            acquire(&s->rx->lock);
+            if (s->rx->r != s->rx->w || s->rx->closed) rev |= POLLIN;
+            release(&s->rx->lock);
+        }
+    }
+    if (events & POLLOUT) {
+        if (s->type == SOCK_DGRAM) {
+            rev |= POLLOUT;
+        } else if (s->tx) {
+            acquire(&s->tx->lock);
+            if (s->tx->w - s->tx->r < SOCKBUF_SIZE) rev |= POLLOUT;
+            release(&s->tx->lock);
+        }
+    }
+    return rev;
+}
+
+int socket_nonblock(struct socket *s, int on) {
+    if (!s) return -1;
+    s->nonblock = on ? 1 : 0;
+    return 0;
+}
+
+/* ---------------- syscall helpers ---------------- */
+
+static int get_sock(uint64 fdarg, struct socket **sp, struct file **fp) {
+    int fd;
+    struct file *f;
+    if (argfd((int)fdarg, &fd, &f) < 0) return -EBADF;
+    if (f->f_type != FD_SOCKET || !f->f_socket) return -EBADF;
+    if (sp) *sp = f->f_socket;
+    if (fp) *fp = f;
+    return 0;
+}
+
+static int copyin_sockaddr(uint64 uaddr, int alen, struct sockaddr_in *sin) {
+    if (uaddr == 0 || alen < (int)sizeof(struct sockaddr_in)) return -EINVAL;
+    if (copyin(myproc()->pagetable, (char *)sin, uaddr, sizeof(*sin)) < 0)
+        return -EFAULT;
+    if (sin->sin_family != AF_INET) return -EAFNOSUPPORT;
+    return 0;
+}
+
+static int fill_sockaddr(struct socket *s, uint64 addr, uint64 addrlen_ptr, int peer) {
+    struct proc *p = myproc();
+    struct sockaddr_in sin;
+    memset(&sin, 0, sizeof(sin));
+    sin.sin_family = AF_INET;
+    sin.sin_addr = INADDR_LOOPBACK;
+    sin.sin_port = htons16(peer ? s->rport : s->lport);
+    if (copyout(p->pagetable, addr, (char *)&sin, sizeof(sin)) < 0) return -EFAULT;
+    if (addrlen_ptr) {
+        int alen = sizeof(sin);
+        if (copyout(p->pagetable, addrlen_ptr, (char *)&alen, sizeof(alen)) < 0)
+            return -EFAULT;
+    }
+    return 0;
+}
+
+uint64 sys_socket(void) {
+    int domain, type, protocol;
+    argint(0, &domain);
+    argint(1, &type);
+    argint(2, &protocol);
+    if (domain != AF_INET) return -EAFNOSUPPORT;
+    int base = type & 0xf;
+    if (base != SOCK_STREAM && base != SOCK_DGRAM) return -EINVAL;
+    if (base == SOCK_STREAM && protocol != 0 && protocol != 6) return -EPROTONOSUPPORT;
+    if (base == SOCK_DGRAM && protocol != 0 && protocol != 17) return -EPROTONOSUPPORT;
+
+    struct socket *s = socket_alloc(base);
+    if (!s) return -ENFILE;
+    if (type & O_NONBLOCK) s->nonblock = 1;
+
+    struct file *f = filealloc();
+    if (!f) {
+        socket_close(s);
+        return -ENFILE;
+    }
+    f->f_type = FD_SOCKET;
+    f->f_socket = s;
+    f->f_flags = O_RDWR;
+    int fd = fdalloc(f);
+    if (fd < 0) {
+        fileclose(f);
+        return -EMFILE;
+    }
+    return fd;
+}
+
+uint64 sys_bind(void) {
+    struct socket *s;
+    int r = get_sock(0, &s, 0);
+    if (r < 0) return r;
+    uint64 addr;
+    int alen;
+    argaddr(1, &addr);
+    argint(2, &alen);
+    struct sockaddr_in sin;
+    r = copyin_sockaddr(addr, alen, &sin);
+    if (r < 0) return r;
+    uint16 port = ntohs16(sin.sin_port);
+    /* bind(port 0): let the kernel pick an ephemeral port, then
+     * getsockname() must report it.  iperf3's UDP server relies on this. */
+    if (port == 0) return ensure_bound(s);
+    return bind_socket(s, port, s->type);
+}
+
+uint64 sys_listen(void) {
+    struct socket *s;
+    int r = get_sock(0, &s, 0);
+    if (r < 0) return r;
+    int backlog;
+    argint(1, &backlog);
+    (void)backlog;
+    if (s->type != SOCK_STREAM) return -EOPNOTSUPP;
+    if (!s->bound) return -EINVAL;
+    s->state = 3;
+    return 0;
+}
+
+uint64 sys_accept(void) {
+    struct socket *ls;
+    int r = get_sock(0, &ls, 0);
+    if (r < 0) return r;
+    if (ls->type != SOCK_STREAM || ls->state != 3) return -EINVAL;
+    uint64 uaddr, ualen;
+    argaddr(1, &uaddr);
+    argaddr(2, &ualen);
+
+    struct socket *srv = 0;
+    for (;;) {
+        acquire(&ls->lock);
+        if (ls->accept_q) {
+            srv = ls->accept_q;
+            ls->accept_q = srv->accept_next;
+            srv->accept_next = 0;
+            release(&ls->lock);
+            break;
+        }
+        if (!ls->used) {
+            release(&ls->lock);
+            return -EINVAL;
+        }
+        if (ls->nonblock) {
+            release(&ls->lock);
+            return -EAGAIN;
+        }
+        sleep(&ls->accept_q, &ls->lock);
+        release(&ls->lock);
+    }
+
+    struct file *f = filealloc();
+    if (!f) {
+        socket_close(srv);
+        return -ENFILE;
+    }
+    f->f_type = FD_SOCKET;
+    f->f_socket = srv;
+    f->f_flags = O_RDWR;
+    int fd = fdalloc(f);
+    if (fd < 0) {
+        fileclose(f);
+        return -EMFILE;
+    }
+    if (uaddr) fill_sockaddr(srv, uaddr, ualen, 1);
+    return fd;
+}
+
+uint64 sys_connect(void) {
+    struct socket *s;
+    int r = get_sock(0, &s, 0);
+    if (r < 0) return r;
+    uint64 addr;
+    int alen;
+    argaddr(1, &addr);
+    argint(2, &alen);
+    struct sockaddr_in sin;
+    r = copyin_sockaddr(addr, alen, &sin);
+    if (r < 0) return r;
+    uint16 port = ntohs16(sin.sin_port);
+
+    if (s->type == SOCK_DGRAM) {
+        if (!s->bound) {
+            r = ensure_bound(s);
+            if (r < 0) return r;
+        }
+        s->raddr = INADDR_LOOPBACK;
+        s->rport = port;
+        s->peer_connected = 1;
+        return 0;
+    }
+
+    struct socket *ls = find_binding(port, SOCK_STREAM);
+    if (!ls || ls->state != 3) return -ECONNREFUSED;
+    if (!s->bound) {
+        r = ensure_bound(s);
+        if (r < 0) return r;
+    }
+    struct socket *srv = socket_alloc(SOCK_STREAM);
+    if (!srv) return -ENFILE;
+    struct sockbuf *ab = sb_alloc();
+    struct sockbuf *ba = sb_alloc();
+    if (!ab || !ba) {
+        if (ab) sb_free(ab);
+        if (ba) sb_free(ba);
+        socket_close(srv);
+        return -ENOMEM;
+    }
+    s->tx = ab;
+    s->rx = ba;
+    srv->tx = ba;
+    srv->rx = ab;
+    s->peer = srv;
+    srv->peer = s;
+    s->state = 4;
+    srv->state = 4;
+    srv->laddr = INADDR_LOOPBACK;
+    srv->lport = ls->lport;
+    srv->raddr = INADDR_LOOPBACK;
+    srv->rport = s->lport;
+    srv->bound = 1;
+    s->raddr = INADDR_LOOPBACK;
+    s->rport = port;
+
+    acquire(&ls->lock);
+    srv->accept_next = 0;
+    if (ls->accept_q) {
+        struct socket *q = ls->accept_q;
+        while (q->accept_next) q = q->accept_next;
+        q->accept_next = srv;
+    } else {
+        ls->accept_q = srv;
+    }
+    wakeup(&ls->accept_q);
+    release(&ls->lock);
+    return 0;
+}
+
+uint64 sys_getsockname(void) {
+    struct socket *s;
+    int r = get_sock(0, &s, 0);
+    if (r < 0) return r;
+    uint64 addr, alen;
+    argaddr(1, &addr);
+    argaddr(2, &alen);
+    if (addr == 0) return -EINVAL;
+    return fill_sockaddr(s, addr, alen, 0);
+}
+
+uint64 sys_getpeername(void) {
+    struct socket *s;
+    int r = get_sock(0, &s, 0);
+    if (r < 0) return r;
+    if (s->type == SOCK_STREAM && s->state != 4) return -ENOTCONN;
+    if (s->type == SOCK_DGRAM && !s->peer_connected) return -ENOTCONN;
+    uint64 addr, alen;
+    argaddr(1, &addr);
+    argaddr(2, &alen);
+    if (addr == 0) return -EINVAL;
+    return fill_sockaddr(s, addr, alen, 1);
+}
+
+uint64 sys_sendto(void) {
+    struct socket *s;
+    int r = get_sock(0, &s, 0);
+    if (r < 0) return r;
+    uint64 buf, uaddr;
+    int len, flags, alen;
+    argaddr(1, &buf);
+    argint(2, &len);
+    argint(3, &flags);
+    argaddr(4, &uaddr);
+    argint(5, &alen);
+    (void)flags;
+
+    if (s->type == SOCK_STREAM) {
+        if (s->state != 4 || !s->tx) return -ENOTCONN;
+        return sb_write_user(s->tx, buf, len, s->nonblock);
+    }
+
+    struct sockaddr_in sin;
+    if (uaddr) {
+        r = copyin_sockaddr(uaddr, alen, &sin);
+        if (r < 0) return r;
+    } else if (s->peer_connected) {
+        sin.sin_family = AF_INET;
+        sin.sin_addr = s->raddr;
+        sin.sin_port = htons16(s->rport);
+    } else {
+        return -EDESTADDRREQ;
+    }
+    if (!s->bound) {
+        r = ensure_bound(s);
+        if (r < 0) return r;
+    }
+    return udp_send(s, INADDR_LOOPBACK, ntohs16(sin.sin_port), buf, len, flags);
+}
+
+uint64 sys_recvfrom(void) {
+    struct socket *s;
+    int r = get_sock(0, &s, 0);
+    if (r < 0) return r;
+    uint64 buf, uaddr, ualen;
+    int len, flags;
+    argaddr(1, &buf);
+    argint(2, &len);
+    argint(3, &flags);
+    argaddr(4, &uaddr);
+    argaddr(5, &ualen);
+
+    if (s->type == SOCK_STREAM) {
+        if (s->state != 4 || !s->rx) return -ENOTCONN;
+        int n = sb_read_user(s->rx, buf, len, s->nonblock);
+        if (n >= 0 && uaddr) fill_sockaddr(s, uaddr, ualen, 1);
+        return n;
+    }
+    return udp_recv(s, buf, len, s->nonblock, uaddr, ualen);
+}
+
+uint64 sys_setsockopt(void) {
+    struct socket *s;
+    int r = get_sock(0, &s, 0);
+    if (r < 0) return r;
+    int level, optname;
+    argint(1, &level);
+    argint(2, &optname);
+    /* SO_REUSEADDR is the one option the UDP listener rotation needs. */
+    if (level == 1 /* SOL_SOCKET */ && optname == SO_REUSEADDR)
+        s->reuseaddr = 1;
+    return 0;
+}
+
+uint64 sys_getsockopt(void) {
+    struct socket *s;
+    int r = get_sock(0, &s, 0);
+    if (r < 0) return r;
+    int level, optname;
+    uint64 optval, optlen_ptr;
+    argint(1, &level);
+    argint(2, &optname);
+    argaddr(3, &optval);
+    argaddr(4, &optlen_ptr);
+    (void)level;
+    int val = 0;
+    if (optname == SO_SNDBUF || optname == SO_RCVBUF) val = SOCKBUF_SIZE;
+    if (optval && copyout(myproc()->pagetable, optval, (char *)&val, sizeof(val)) < 0)
+        return -EFAULT;
+    if (optlen_ptr) {
+        int l = sizeof(val);
+        if (copyout(myproc()->pagetable, optlen_ptr, (char *)&l, sizeof(l)) < 0)
+            return -EFAULT;
+    }
+    return 0;
+}
+
+uint64 sys_sock_shutdown(void) {
+    struct socket *s;
+    int r = get_sock(0, &s, 0);
+    if (r < 0) return r;
+    int how;
+    argint(1, &how);
+    if (s->type == SOCK_STREAM) {
+        if (s->tx && (how == 1 || how == 2)) {
+            acquire(&s->tx->lock);
+            s->tx->closed = 1;
+            wakeup(&s->tx->w);
+            wakeup(&s->tx->r);
+            release(&s->tx->lock);
+        }
+        if (s->rx && (how == 0 || how == 2)) {
+            acquire(&s->rx->lock);
+            s->rx->closed = 1;
+            wakeup(&s->rx->r);
+            release(&s->rx->lock);
+        }
+    }
+    return 0;
+}

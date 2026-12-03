@@ -199,6 +199,7 @@ int execve(char *path, char **argv, char **envp) {
     int has_interp = 0;
     pagetable_t pagetable = 0, oldpagetable;
     struct proc *p = myproc();
+    int was_shared = p->pt_shared;
     int has_setuid = 0, has_setgid = 0;
     uint file_uid = 0, file_gid = 0;
 
@@ -428,10 +429,26 @@ int execve(char *path, char **argv, char **envp) {
 
     release(&p->lock);
 
-    if (old_interp_end > old_interp_start)
-        uvmunmap(oldpagetable, old_interp_start,
-                 (old_interp_end - old_interp_start + PGSIZE - 1) / PGSIZE, 1);
-    proc_freepagetable(oldpagetable, oldsz);
+    /*
+     * exec-time mm unshare.  A CLONE_VM child (musl posix_spawn/vfork)
+     * shares the parent's page table; the old table belongs to the peer,
+     * not to this process.  Freeing it here freed the parent's page table
+     * and made its wait4/userret run on a stale satp (silent trap loop,
+     * the access02 hang).  Only free the old table when it was private.
+     */
+    if (!was_shared) {
+        if (old_interp_end > old_interp_start)
+            uvmunmap(oldpagetable, old_interp_start,
+                     (old_interp_end - old_interp_start + PGSIZE - 1) / PGSIZE, 1);
+        proc_freepagetable(oldpagetable, oldsz);
+    }
+    /* The new image is private now: reset the CLONE_VM/VMA/TID state. */
+    p->pt_shared = 0;
+    p->tg_shared = 0;
+    p->leader = p;
+    p->vma_n = 0;
+    p->clear_child_tid = 0;
+    p->robust_list_head = 0;
     /* A freshly exec'd program (notably the cyclictest main process) needs
      * one scheduling turn to set SCHED_FIFO before 400 hackbench tasks can
      * bury it; fork() children (the hackbench workers) deliberately do not
@@ -514,6 +531,7 @@ int execve(char *path, char **argv, char **envp) {
     int has_interp = 0;
     pagetable_t pagetable = 0, oldpagetable;
     struct proc *p = myproc();
+    int was_shared = p->pt_shared;
     int has_setuid = 0, has_setgid = 0;
     uint file_uid = 0, file_gid = 0;
 
@@ -767,10 +785,26 @@ int execve(char *path, char **argv, char **envp) {
 
     release(&p->lock);
 
-    if (old_interp_end > old_interp_start)
-        uvmunmap(oldpagetable, old_interp_start,
-                 (old_interp_end - old_interp_start + PGSIZE - 1) / PGSIZE, 1);
-    proc_freepagetable(oldpagetable, oldsz);
+    /*
+     * exec-time mm unshare.  A CLONE_VM child (musl posix_spawn/vfork)
+     * shares the parent's page table; the old table belongs to the peer,
+     * not to this process.  Freeing it here freed the parent's page table
+     * and made its wait4/userret run on a stale satp (silent trap loop,
+     * the access02 hang).  Only free the old table when it was private.
+     */
+    if (!was_shared) {
+        if (old_interp_end > old_interp_start)
+            uvmunmap(oldpagetable, old_interp_start,
+                     (old_interp_end - old_interp_start + PGSIZE - 1) / PGSIZE, 1);
+        proc_freepagetable(oldpagetable, oldsz);
+    }
+    /* The new image is private now: reset the CLONE_VM/VMA/TID state. */
+    p->pt_shared = 0;
+    p->tg_shared = 0;
+    p->leader = p;
+    p->vma_n = 0;
+    p->clear_child_tid = 0;
+    p->robust_list_head = 0;
     /* A freshly exec'd program (notably the cyclictest main process) needs
      * one scheduling turn to set SCHED_FIFO before 400 hackbench tasks can
      * bury it; fork() children (the hackbench workers) deliberately do not

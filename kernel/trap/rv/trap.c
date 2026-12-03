@@ -47,6 +47,8 @@ struct vma *findvma(struct proc *p, uint64 va) {
 int vmatrylazytouch(uint64 va) {
     struct proc *p = myproc();
     struct vma *v = findvma(p, va);
+    if (v && (v->prot & (PROT_READ | PROT_WRITE | PROT_EXEC)) == 0)
+        return 0;   /* PROT_NONE: genuine fault, never map it */
     // printf("here1\n");
     if (v == 0) {
         /*
@@ -302,7 +304,7 @@ void usertrapret(void) {
     // set up trapframe values that uservec will need when
     // the process next traps into the kernel.
     p->trapframe->kernel_satp = r_satp();          // kernel page table
-    p->trapframe->kernel_sp = p->kstack + PGSIZE;  // process's kernel stack
+    p->trapframe->kernel_sp = p->kstack + 4 * PGSIZE;  // 4-page kernel stack (match LA)
     p->trapframe->kernel_trap = (uint64)usertrap;
     p->trapframe->kernel_hartid = r_tp();  // hartid for cpuid()
 
