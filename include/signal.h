@@ -40,6 +40,15 @@
 #define SIGSYS 31
 #define SIGUNUSED 31
 
+/* POSIX sigevent notification kinds (Linux values). */
+#define SIGEV_SIGNAL 0
+#define SIGEV_NONE 1
+#define SIGEV_THREAD 2
+#define SIGEV_THREAD_ID 4
+
+/* siginfo si_code for a POSIX message queue notification. */
+#define SI_MESGQ (-3)
+
 // sigprocmask操作
 #define SIG_BLOCK 0
 #define SIG_UNBLOCK 1
@@ -113,6 +122,12 @@ int send_signal(int pid, int sig);
 int send_signal_all(int sig);
 int send_signal_thread(int tid, int sig);
 int send_signal_tid(int tid, int sig);
+/*
+ * POSIX mqueue notification: deliver `sig` with an SI_MESGQ siginfo payload
+ * (sigval + sender pid/uid).  Only one payload per signal is retained, which
+ * matches non-realtime signal queueing.
+ */
+int send_signal_mesgq(int pid, int sig, uint64 value, int spid, int suid);
 int signal_pending(struct proc *p);
 int signal_pending_interruptible(struct proc *p);
 void sig_inherit(struct proc *dst, struct proc *src);

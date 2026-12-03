@@ -1475,8 +1475,12 @@ static int ext4_fs_get_inode_dblk_idx_internal(struct ext4_inode_ref *inode_ref,
 {
 	struct ext4_fs *fs = inode_ref->fs;
 
-	/* For empty file is situation simple */
-	if (ext4_inode_get_size(&fs->sb, inode_ref->inode) == 0) {
+	/* For an empty file there is no data block to look up.  With
+	 * extent_create this used to return a bogus block 0 before the
+	 * allocation code ran, so writes into a just-truncated file went to
+	 * physical block 0 (SEEK_DATA/lseek11). */
+	if (ext4_inode_get_size(&fs->sb, inode_ref->inode) == 0 &&
+	    !extent_create) {
 		*fblock = 0;
 		return EOK;
 	}

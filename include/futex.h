@@ -11,6 +11,8 @@
 #define FUTEX_CMP_REQUEUE 4
 #define FUTEX_WAIT_BITSET 9
 #define FUTEX_WAKE_BITSET 10
+#define FUTEX_32 2
+#define FUTEX_WAITV_MAX 128
 #define FUTEX_BITSET_MATCH_ANY 0xffffffffU
 #define FUTEX_PRIVATE_FLAG 0x80
 #define FUTEX_CLOCK_REALTIME 0x100
@@ -48,3 +50,14 @@ uint64 futex_wait_bitset_to(uint64 uaddr, uint32 val, uint32 bitset, uint64 time
                             int absolute);
 uint64 futex_requeue(uint64 uaddr, int nr_wake, int nr_requeue, uint64 uaddr2);
 uint64 futex_cmp_requeue(uint64 uaddr, int nr_wake, int nr_requeue, uint64 uaddr2, uint32 cmpval);
+
+/* futex_waitv(2) user ABI (asm-generic 449).  val/uaddr are 64-bit, flags
+ * selects FUTEX_32 (the only supported width) and FUTEX_PRIVATE_FLAG. */
+struct futex_waitv_user {
+    uint64 val;
+    uint64 uaddr;
+    uint32 flags;
+    uint32 reserved;
+};
+uint64 futex_waitv(uint64 waiters, uint32 nr_futexes, uint32 flags, uint64 timeout_uaddr,
+                   int clockid);

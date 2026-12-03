@@ -8,6 +8,7 @@
 #include "lib/elf.h"
 #include "fs/vfs/inode.h"
 #include "fs/vfs_ext4_ext.h"
+#include "fanotify.h"
 #include "fs/vfs/ops.h"
 #include "errno.h"
 
@@ -229,6 +230,7 @@ int execve(char *path, char **argv, char **envp) {
         if (vfs_ext_stat(path, &eks, 0) == 0 && (eks.st_mode & 0111) == 0)
             return -EACCES;
     }
+    fanotify_exec_event(path);
     ip->i_op->lock(ip);
 
     // 检查文件的setuid/setgid位
