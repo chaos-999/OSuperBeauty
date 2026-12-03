@@ -90,6 +90,46 @@ uint64 sys_rt_sigprocmask(void) {
     return 0;
 }
 
+// rt_sigsuspend(mask, sigsetsize): atomically install mask and sleep until a
+// deliverable signal arrives.  Always returns -EINTR; the pending signal is
+// delivered on the trap-return path with the temporary mask in effect, and
+// sig_deliver() rewrites the saved context so rt_sigreturn restores the
+// caller's original mask (POSIX semantics).
+uint64 sys_rt_sigsuspend(void) {
+    uint64 set_addr, size;
+    sigset_t set, old;
+    struct proc *p = myproc();
+
+    argaddr(0, &set_addr);
+    argaddr(1, &size);
+
+    if (size != sizeof(sigset_t)) return -EINVAL;
+    if (set_addr == 0) return -EFAULT;
+    if (copyin(p->pagetable, (char *)&set, set_addr, sizeof(set)) < 0) return -EFAULT;
+    set.__val[0] &= ~((1ULL << (SIGKILL - 1)) | (1ULL << (SIGSTOP - 1)));
+
+    old = p->sig_blocked;
+    p->sig_blocked = set;
+
+    while (!p->killed && !signal_pending(p)) {
+        acquire(&tickslock);
+        if (!p->killed && !signal_pending(p))
+            sleep(&ticks, &tickslock);
+        release(&tickslock);
+    }
+
+    if (p->killed) {
+        p->sig_blocked = old;
+        return -EINTR;
+    }
+
+    /* Leave the temporary mask installed so the trap-return sig_deliver()
+     * can run the handler; it will restore `old` on sigreturn. */
+    p->sig_suspend_mask = old;
+    p->sig_suspend_restore = 1;
+    return -EINTR;
+}
+
 // rt_sigtimedwait系统调用
 uint64 sys_rt_sigtimedwait(void) {
     uint64 set_ptr, info_ptr, ts_ptr;
@@ -183,6 +223,9 @@ uint64 sys_tkill(void) {
     argint(0, &tid);
     argint(1, &sig);
 
+    /* Linux do_tkill(): a negative thread id is an invalid argument. */
+    if (tid < 0)
+        return -EINVAL;
     return send_signal_thread(tid, sig);
 }
 
@@ -193,6 +236,10 @@ uint64 sys_tgkill(void) {
     argint(0, &tgid);
     argint(1, &tid);
     argint(2, &sig);
+
+    /* Linux tgkill(): EINVAL for negative tgid or tid (man 2 tgkill). */
+    if (tgid < 0 || tid < 0)
+        return -EINVAL;
 
     struct proc *target = 0;
     for (struct proc *p = proc; p < &proc[NPROC]; p++) {

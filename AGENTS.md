@@ -49,16 +49,18 @@ These are working rules for this repository and the OScourse evaluation.
 
 ## Current official state (durable handoff)
 
-Updated 2026-12-03 13:40（final-v18i 本地 1881）。**先读 `mydocs/76-final-v18i-1881.md`、`mydocs/75-final-v18h-1904.md`、`mydocs/74-final-v18g-1907.md`、`mydocs/73-clone-child-settid-and-net.md`、`mydocs/70-ltp-expansion-plan.md`。**
+Updated 2026-12-03 20:12（final-v19 本地 2148 / 规范化 judge 2175.55）。**先读 `mydocs/77-final-v19-2148-2175.md`、`mydocs/76-final-v18i-1881.md`、`mydocs/75-final-v18h-1904.md`、`mydocs/74-final-v18g-1907.md`。**
 
-- **官方最高：WSL `final-v18g` Accpted 1907**（12-03，1h10m34s，panic 0，RV 21/LA 19）。**`final-v18h` 官方 1904**（ext4 hardening，1h11m24s，panic 0，LTP raw 完全一致，仅 iperf-musl-rv 4 vs 5 和 cyclictest 抖动）。
-- **最终提交：`final-v18i` 本地 1881**（1h12m，panic 0，21/19 组）：v18h 的 ext4 hardening + G 的网络吞吐 patch。本地比 v18g 本地 1873 高 8 分，netperf-glibc-rv 3.0→4.903；WSL 已下线，**v18i 没有官方 verdict**，恢复 WSL 后优先补跑（预期 1906-1912）。
-  - LTP top50 raw 844/847/704/836（v18h 官方 845/840/834/837；LA musl 本地受并行调试影响）。
-  - 网络：iperf 22 不变；netperf musl-rv 仍 3.0（UDP_STREAM 启动 flake），glibc-rv 4.903。
-  - ext4 守卫（BD CORRUPT / NULL FS）在所有全量中 0 触发。
-- **关键修复**：access02 的 exec-time mm unshare（CLONE_VM/vfork 页表 UAF）；LTP top50；loopback TCP/UDP；CLONE_CHILD_SETTID；pselect FD_SETSIZE + compact；setitimer old-state；UDP reuse/drop；RV kernel_sp=+4P（RCC 根除）；LA FREQUENCY=10MHz；ext4 `ref->fs` 初始化 + bd canary；memmove 32B + O(1) socket wakeup + sockbuf refcount。
-- 分支/tag：`final-v18i-local-1881`、`final-v18h-official-1904`、`final-v18g-official-1907`、`final-v15-local-1789`、`final-v14-pipe-wakeup`、`final-v11-1767`。main 顺序 v15→v18g→v18h→v18i。
-- **WSL 已下线**（用户要求不再派任务）。旧脏镜像 2026-12-03 已清（释放 56G）。
-- 网页：8088 静态 share；v18 `final-v18.html` + 8103（实时评分含 iperf/netperf）；v15 8100、v14 8099、v13 8098、v11 8096、v12 8097。
-- 已否决：RV 两遍 scheduler、LTP 忙轮询看门狗、网络 case 真跑（sendmsg01 LA panic，必须 skip）、libctest-glibc、lmbench 校准覆盖；LTP 扩到 318（低产出、吃预算）。
-- 下一步：WSL 恢复则补 v18i 官方；否则保持 v18i。UDP_STREAM 启动 flake / TCP_CRR 仍是已知网络残留（floor 1.0，不影响下限）。
+- **官方最高：WSL `final-v18g` Accpted 1907**（12-03，1h10m，panic 0）；WSL 已下线，v18i/v19 没有官方 verdict。
+- **最终提交：`final-v19`**（v18i + 15 路 agent patch + 277 LTP）。
+  - 真实本地 harness：**Accpted 2148**（18:37:20→20:08:23，panic 0，21/19 组，LTP RESULT 554 行，deadline 0）。
+  - 同一串口应用 init `print_ltp_line` 规范化后重跑官方 judge：**2175.55**。
+  - LTP raw（规范化）：musl 2074/2074=4148（337.58）；glibc 2093/2091=4184（339.06）；合计 676.64。
+  - 旧格式 glibc judge 只认 `\x1b[1;32mTPASS: \x1b[0m`，glibc 的 `TPASS\x1b[0m  :` 被漏计 316/315；init 只改输出格式，不新增/篡改 TPASS。
+- **v19 patch 集**：S1 waitpid/tgkill、S2 creds/access/creat08、S3 ppoll/clock_nanosleep、S4 fcntl/locks + LA s8、S5 SysV sem + glibc semtimedop NULL、S6 SysV msg、S7 memfd/openat2/handle、C1 /proc+pgrp、N1 socket EINTR、X1 getdents64 panic + VFS 槽泄漏；v18i 的 ext4 hardening + 网络吞吐保留。
+- LTP 277 = top50 + B1 实测 44 + B2 LA 196（去重/去 panic）+ features；LA per-case 900s、组 deadline 12000 guest。
+- 分支/tag：`final-v19-local-2148-norm2175`、`final-v18i-local-1881`、`final-v18h-official-1904`、`final-v18g-official-1907`、`final-v15-local-1789`。main 顺序 v15→v18g→v18h→v18i→v19。
+- **已知残留**：`pwritev02/pwritev02_64` panic（writev kalloc），永久排除；`writev02`/`fallocate03`/`autogroup01` hang；ext4 随机 panic 未复现但根因未证；UDP_STREAM 启动 flake / TCP_CRR fail 仍是网络 floor。
+- **WSL 已下线**（用户要求不再派任务）。磁盘 18G free（88%），D1 监控 PID 3385030；8088 静态 share + 8103 实时评分。
+- 网页：`final-v19.html`（2148/2175.55）、`final-v18i.html`、`index.html`；8103 API。
+- 下一步：WSL 恢复则补 v19 官方（预期 2175.55）；否则保持 v19。不要重跑 2148 旧格式，不要加 pwritev02 族。

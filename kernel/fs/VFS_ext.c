@@ -571,22 +571,34 @@ int vfs_ext_dirclose(struct file *f) {
         // Handle special system files without ext4 backing
         return 0;
     }
+    /*
+     * The slot tables, not f_path, identify the handle type.  A directory
+     * that was renamed while open used to be dispatched to the file close
+     * path (or a file to the dir path), freeing nothing and leaking the
+     * slot.  Free whichever table really owns this pointer.
+     */
+    int is_dir = (ext4_dir_slot(dir) >= 0);
     if (!ext4_file_live(dir) || !ext4_ptr_ok(dir->f.mp)) {
         /* Already closed through another reference (mp == 0); calling
          * ext4_fclose() again hits ext4_assert(mp) whose failure path is an
          * infinite loop.  Release the slot if it is still marked valid. */
-        if (ext4_dir_slot(dir) >= 0)
+        if (is_dir)
             free_ext4_dir(dir);
+        else if (ext4_file_slot(dir) >= 0)
+            free_ext4_file((struct ext4_file *)dir);
         f->f_extfile = NULL;
         return 0;
     }
-    ext4_ev_log(4, ext4_dir_slot(dir), f->f_path);
-    int r = ext4_dir_close(dir);
+    ext4_ev_log(is_dir ? 4 : 2, is_dir ? ext4_dir_slot(dir) : ext4_file_slot(dir), f->f_path);
+    int r = is_dir ? ext4_dir_close(dir) : ext4_fclose((struct ext4_file *)dir);
     if (r != EOK) {
         printf("vfs_ext_dirclose: cannot close directory\n");
         return -1;
     }
-    free_ext4_dir(dir);
+    if (is_dir)
+        free_ext4_dir(dir);
+    else
+        free_ext4_file((struct ext4_file *)dir);
     f->f_extfile = NULL;
     return 0;
 }
@@ -597,24 +609,29 @@ int vfs_ext_fclose(struct file *f) {
         // Handle special system files without ext4 backing
         return 0;
     }
+    /* See vfs_ext_dirclose(): the owning slot table decides the free path. */
+    int is_dir = (ext4_dir_slot(file) >= 0);
     if (!ext4_file_live(file) || !ext4_ptr_ok(file->mp)) {
         /* Stale or already-closed handle: ext4_fclose() would hit
          * ext4_assert(file->mp), whose failure path is an infinite loop
          * (seen at readlink01/readahead02).  Release the slot if still
          * marked valid. */
-        if (ext4_file_slot(file) >= 0)
-            free_ext4_file(file);
-        else if (ext4_dir_slot(file) >= 0)
+        if (is_dir)
             free_ext4_dir((struct ext4_dir *)file);
+        else if (ext4_file_slot(file) >= 0)
+            free_ext4_file(file);
         f->f_extfile = NULL;
         return 0;
     }
-    ext4_ev_log(2, ext4_file_slot(file), f->f_path);
-    int r = ext4_fclose(file);
+    ext4_ev_log(is_dir ? 4 : 2, is_dir ? ext4_dir_slot(file) : ext4_file_slot(file), f->f_path);
+    int r = is_dir ? ext4_dir_close((struct ext4_dir *)file) : ext4_fclose(file);
     if (r != EOK) {
         return -1;
     }
-    free_ext4_file(file);
+    if (is_dir)
+        free_ext4_dir((struct ext4_dir *)file);
+    else
+        free_ext4_file(file);
     f->f_extfile = NULL;
     return 0;
 }
@@ -719,6 +736,47 @@ int vfs_ext_rm(const char *path) {
     return -r;
 }
 
+/*
+ * Follow one symlink.  ext4 stores the target verbatim; a relative target is
+ * resolved against the directory containing the link, not against the
+ * filesystem root.  The old vfs_ext_stat() replaced the whole path with the
+ * target, so stat/access("dir/link") where link -> "file" looked for
+ * "/file" and returned ENOENT (LTP access02's symlink cases).
+ */
+static int resolve_link_once(const char *linkpath, char *out, int outsz) {
+    char tgt[MAXPATH];
+    size_t rcnt = 0;
+    int r = ext4_readlink(linkpath, tgt, sizeof(tgt) - 1, &rcnt);
+    if (r != 0)
+        return r;
+    if (rcnt >= (size_t)outsz)
+        return -ENAMETOOLONG;
+    tgt[rcnt] = '\0';
+
+    if (tgt[0] == '/') {
+        strncpy(out, tgt, outsz - 1);
+        out[outsz - 1] = '\0';
+        return 0;
+    }
+
+    int slash = -1;
+    for (int i = 0; linkpath[i]; i++)
+        if (linkpath[i] == '/')
+            slash = i;
+    if (slash >= 0) {
+        /* Prefix with the link's directory (slash itself included). */
+        if (slash + 1 + (int)rcnt >= outsz)
+            return -ENAMETOOLONG;
+        memmove(out, linkpath, slash);
+        out[slash] = '/';
+        memmove(out + slash + 1, tgt, rcnt + 1);
+    } else {
+        strncpy(out, tgt, outsz - 1);
+        out[outsz - 1] = '\0';
+    }
+    return 0;
+}
+
 int vfs_ext_stat(const char *path, struct kstat *st, int nofollow) {
     struct ext4_inode inode;
     uint32 ino = 0;
@@ -734,10 +792,8 @@ int vfs_ext_stat(const char *path, struct kstat *st, int nofollow) {
     if (!nofollow) {
         for (int depth = 0; depth < 8; depth++) {
             char link_tgt[MAXPATH];
-            size_t rcnt = 0;
-            int sr = ext4_readlink(resolved_stat, link_tgt, MAXPATH - 1, &rcnt);
+            int sr = resolve_link_once(resolved_stat, link_tgt, MAXPATH);
             if (sr != 0) break;
-            link_tgt[rcnt] = '\0';
             strncpy(resolved_stat, link_tgt, MAXPATH - 1);
             resolved_stat[MAXPATH - 1] = '\0';
         }
@@ -911,8 +967,11 @@ int vfs_ext_getdents(struct file *f, struct linux_dirent64 *dirp, int count) {
     int totlen = 0;
 
     /* make integer count */
-    if (count == 0) {
+    if (count < (int)sizeof(struct linux_dirent64)) {
         return -EINVAL;
+    }
+    if (f == NULL) {
+        return -EBADF;
     }
     // printf("%s\n", f->f_path);
     if (f->f_type == 8 || f->f_type == 9) {
@@ -920,6 +979,14 @@ int vfs_ext_getdents(struct file *f, struct linux_dirent64 *dirp, int count) {
     }
     if (!strcmp(f->f_path, "/glibc/ltp/testcases/bin")) {
         return 0;
+    }
+    /*
+     * Only handles that live in ext4_dir_table may be walked with
+     * ext4_dir_entry_next().  A regular file or any other fd type must get
+     * ENOTDIR (Linux), never a type-confused directory iterator.
+     */
+    if (f->f_extfile == NULL || !ext4_is_dir_handle(f->f_extfile)) {
+        return -ENOTDIR;
     }
     d = dirp;
     while (1) {
@@ -937,6 +1004,10 @@ int vfs_ext_getdents(struct file *f, struct linux_dirent64 *dirp, int count) {
         // Align to 8 bytes like Linux
         int aligned = (reclen + 7) & ~7;
         if (totlen + aligned > count) {
+            /* Linux returns EINVAL when not even the first entry fits;
+             * otherwise it is a normal short read. */
+            if (totlen == 0)
+                return -EINVAL;
             break;
         }
         // Name and terminating NUL

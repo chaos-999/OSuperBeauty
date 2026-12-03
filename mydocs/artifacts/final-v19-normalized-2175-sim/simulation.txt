@@ -1,0 +1,9 @@
+Source: final-v19-official-2148/os_serial_out_{rv,la}.txt
+Transform: same print_ltp_line normalization added to user/init-{rv,la}.c
+  (move ':' inside the ANSI color reset for TPASS/TFAIL/TBROK/TCONF/TWARN).
+Judge sums after transform:
+  ltp-musl-rv 2074, ltp-musl-la 2074 -> raw 4148 -> 337.577
+  ltp-glibc-rv 2093, ltp-glibc-la 2091 -> raw 4184 -> 339.059
+  LTP total 676.636 (old format 649.083, +27.553)
+Official local harness with old init: Accpted 2148.
+Normalized judge total: 2175.55.

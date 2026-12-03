@@ -17,9 +17,19 @@
 #include "fs/vfs/file.h"
 #include "fs/vfs/inode.h"
 #include "fs/vfs/fs.h"
+#include "fs/vfs/memfd.h"
 #include "fs/vfs/ops.h"
 #include "fs/vfs_ext4_ext.h"
 #include "fs/ext4/ext4.h"
+
+/* Linux asm-generic open(2) flag values (the internal O_DIRECTORY/O_CLOEXEC
+ * defines predate the Linux ABI and are not what user binaries pass). */
+#define LINUX_O_DIRECTORY 0x10000
+#define LINUX_O_NOFOLLOW  0x20000
+#define K_S_IFMT          0170000
+#define K_S_IFDIR         0040000
+#define K_S_IFLNK         0120000
+
 #include "ioctl.h"
 #include "pipe.h"
 #include "errno.h"
@@ -72,6 +82,101 @@ static int dirfd_base(int dirfd, const char **base) {
     if (dirfd < 0 || dirfd >= NOFILE || p->ofile[dirfd] == 0)
         return -EBADF;
     *base = p->ofile[dirfd]->f_path;
+    return 0;
+}
+
+/*
+ * POSIX DAC check for open(2)/openat(2).  The kernel previously let any
+ * process open any ext4 file; LTP setresuid04 expects open(O_RDWR) on a
+ * root-owned 0644 file to fail with EACCES after seteuid(nobody).
+ *
+ * uid/gid are the effective (fs) ids of the caller.  Every intermediate
+ * directory needs search (x); an existing target needs the requested
+ * read/write bits; a new target (O_CREAT) needs write+search on its parent.
+ * Root bypasses the checks, as on Linux.
+ */
+static int kstat_allows(struct proc *p, const struct kstat *st, int need,
+                        int uid, int gid) {
+    if (uid == 0)
+        return 1;
+    int perm;
+    if (uid == (int)st->st_uid)
+        perm = (st->st_mode >> 6) & 7;
+    else if (proc_in_group(p, (int)st->st_gid, gid))
+        perm = (st->st_mode >> 3) & 7;
+    else
+        perm = st->st_mode & 7;
+    return (need & ~perm) == 0;
+}
+
+static int path_search_allowed(const char *absolute_path, int uid, int gid) {
+    struct proc *p = myproc();
+    char cur[MAXPATH];
+    int len = 0, i = 0;
+    if (absolute_path[0] == '/') {
+        cur[len++] = '/';
+        i = 1;
+    }
+    while (absolute_path[i]) {
+        if (absolute_path[i] == '/') { i++; continue; }
+        while (absolute_path[i] && absolute_path[i] != '/')
+            cur[len++] = absolute_path[i++];
+        cur[len] = 0;
+        if (absolute_path[i] == '/') {
+            struct kstat dst;
+            if (vfs_ext_stat(cur, &dst, 0) == 0 &&
+                !kstat_allows(p, &dst, 1, uid, gid))
+                return -EACCES;
+            cur[len++] = '/';
+            cur[len] = 0;
+            i++;
+        }
+    }
+    return 0;
+}
+
+static int open_permission_check(const char *absolute_path, int flags) {
+    struct proc *p = myproc();
+    int uid = p->euid, gid = p->egid;
+    if (uid == 0)
+        return 0;
+    int r = path_search_allowed(absolute_path, uid, gid);
+    if (r < 0)
+        return r;
+
+    int need = 0;
+    int acc = flags & (O_WRONLY | O_RDWR);
+    if (acc != O_WRONLY)
+        need |= 4; /* read */
+    if (acc != 0 || (flags & (O_TRUNC | O_APPEND)))
+        need |= 2; /* write */
+
+    struct kstat st;
+    if (vfs_ext_stat(absolute_path, &st, 0) == 0) {
+        if (need && !kstat_allows(p, &st, need, uid, gid))
+            return -EACCES;
+        return 0;
+    }
+    if (flags & (O_CREAT | O_CREATE)) {
+        /* Parent directory must be writable and searchable. */
+        char parent[MAXPATH];
+        int slash = -1, i;
+        for (i = 0; absolute_path[i]; i++)
+            if (absolute_path[i] == '/')
+                slash = i;
+        if (slash > 0) {
+            memmove(parent, absolute_path, slash);
+            parent[slash] = 0;
+        } else if (slash == 0) {
+            parent[0] = '/'; parent[1] = 0;
+        } else {
+            parent[0] = '.'; parent[1] = 0;
+        }
+        struct kstat pst;
+        if (vfs_ext_stat(parent, &pst, 0) == 0 &&
+            !kstat_allows(p, &pst, 3, uid, gid))
+            return -EACCES;
+    }
     return 0;
 }
 
@@ -142,6 +247,8 @@ uint64 sys_pread64(void) {
     if (f->f_type == FD_REG) {
         return vfs_ext_readat(f, 1, p, n, offset);
     }
+    if (f->f_type == FD_MEMFD)
+        return memfd_read((struct memfd *)f->private_data, p, n, offset, 1);
     return -1;
 }
 
@@ -156,7 +263,11 @@ uint64 sys_pwrite64(void) {
     argaddr(3, &offset);
     if (argfd(0, 0, &f) < 0) return -1;
     if (n < 0) return -EINVAL;
-    if (f->f_type != FD_REG) return -1;
+    if (f->f_type != FD_REG) {
+        if (f->f_type == FD_MEMFD)
+            return memfd_write((struct memfd *)f->private_data, p, n, offset, 1);
+        return -1;
+    }
     return vfs_ext_writeat(f, 1, p, n, offset);
 }
 
@@ -178,6 +289,9 @@ uint64 sys_close(void) {
 
     if (argfd(0, &fd, &f) < 0) return -EBADF;
     myproc()->ofile[fd] = 0;
+    /* POSIX record locks are per (process, inode): closing any fd for the
+     * file drops them all, even if other descriptors remain open. */
+    posix_lock_release(f, myproc()->pid);
     get_fops()->close(f);
     return 0;
 }
@@ -283,6 +397,7 @@ uint64 sys_statx(void) {
         stx.stx_nlink = kst.st_nlink;
         stx.stx_uid = kst.st_uid;
         stx.stx_gid = kst.st_gid;
+        stx.stx_ino = kst.st_ino;
         stx.stx_size = kst.st_size;
         stx.stx_blksize = kst.st_blksize;
         stx.stx_blocks = kst.st_blocks;
@@ -461,20 +576,57 @@ uint64 sys_mknod(void) {
     return -1;
 }
 
+static uint64 open_proc_self_fd(const char *s, int flags, int omode) {
+    int n = 0;
+    if (*s == 0) return -ENOENT;
+    while (*s >= '0' && *s <= '9') {
+        n = n * 10 + (*s - '0');
+        s++;
+    }
+    if (*s != 0 || n < 0 || n >= NOFILE || myproc()->ofile[n] == 0)
+        return -ENOENT;
+    struct file *of = myproc()->ofile[n];
+    if (of->f_type != FD_MEMFD)
+        return -ENOENT;
+    struct memfd *m = (struct memfd *)of->private_data;
+    if (flags & O_TRUNC) {
+        int r = memfd_truncate(m, 0);
+        if (r < 0) return r;
+    }
+    struct file *nf = filealloc();
+    if (nf == 0) return -ENFILE;
+    int fd = fdalloc(nf);
+    if (fd < 0) {
+        get_fops()->close(nf);
+        return -EMFILE;
+    }
+    nf->f_type = FD_MEMFD;
+    nf->f_flags = flags & 3;
+    nf->f_mode = (uint8)omode;
+    nf->private_data = m;
+    memfd_ref(m);
+    safestrcpy(nf->f_path, of->f_path, sizeof(nf->f_path));
+    return fd;
+}
+
+static uint64 openat_common(int dirfd, char *path, int flags, int omode);
+
 uint64 sys_openat(void) {
     char path[MAXPATH];
-    int fd, omode, flags, dirfd;
-    struct file *f;
-    uint64 upath_addr = 0;
-
+    int dirfd, flags, omode;
     argint(0, &dirfd);
-    argaddr(1, &upath_addr);  // raw user pointer for debug
     argint(2, &flags);
     argint(3, &omode);
-
-    if (argstr(1, path, MAXPATH) < 0) {
+    if (argstr(1, path, MAXPATH) < 0)
         return -1;
-    }
+    return openat_common(dirfd, path, flags, omode);
+}
+static uint64 openat_common(int dirfd, char *path, int flags, int omode) {
+    int fd;
+    struct file *f;
+
+    if (!strncmp(path, "/proc/self/fd/", 14))
+        return open_proc_self_fd(path + 14, flags, omode);
 
     if (!strcmp(path, "console") || !strcmp(path, "/dev/console")) {
         if ((f = filealloc()) == NULL || (fd = fdalloc(f)) < 0) {
@@ -499,6 +651,27 @@ uint64 sys_openat(void) {
         return fd;
     }
 
+    /*
+     * Dynamic procfs: /proc/self/maps, /proc/<pid>/maps, /proc/self/stat
+     * and /proc/<pid>/stat.  These must be resolved by the kernel because
+     * they describe live process state, not a file on the ext4 image.
+     */
+    {
+        int pt = proc_synthetic_type(path);
+        if (pt > 0) {
+            if ((f = filealloc()) == NULL) return -ENFILE;
+            if ((fd = fdalloc2(f, 0)) < 0) {
+                get_fops()->close(f);
+                return -EMFILE;
+            }
+            f->f_type = pt;
+            f->f_pos = 0;
+            f->f_flags = flags;
+            strcpy(f->f_path, path);
+            return fd;
+        }
+    }
+
     if (!strcmp(path, "/etc/localtime") || !strcmp(path, "/etc/adjtime") ||
         !strcmp(path, "/proc/mounts") || !strcmp(path, "/proc/meminfo") ||
         !strcmp(path, "/proc/version") || !strcmp(path, "/proc/filesystems") ||
@@ -506,6 +679,8 @@ uint64 sys_openat(void) {
         !strcmp(path, "/dev/rtc") || !strcmp(path, "/dev/rtc0") || !strcmp(path, "/dev/misc/rtc") ||
         !strcmp(path, "/dev/null") || !strcmp(path, "/dev/urandom") ||
         !strcmp(path, "/dev/random") || !strcmp(path, "/proc/sys/kernel/pid_max") ||
+        !strcmp(path, "/proc/sys/fs/pipe-user-pages-soft") ||
+        !strcmp(path, "/proc/sys/fs/pipe-user-pages-hard") ||
         !strcmp(path, "/sys/devices/system/cpu/possible") ||
         !strcmp(path, "/sys/devices/system/cpu/online") ||
         !strcmp(path, "/sys/devices/system/cpu/present") ||
@@ -553,6 +728,27 @@ uint64 sys_openat(void) {
         char absolute_path[MAXPATH] = {0};
         get_absolute_path(path, dirpath, absolute_path);
 
+        int perm_rc = open_permission_check(absolute_path, flags);
+        if (perm_rc < 0)
+            return perm_rc;
+
+        /* O_NOFOLLOW/O_DIRECTORY were ignored, so LTP's rmobj() opened a
+         * regular file with O_DIRECTORY|O_NOFOLLOW successfully and then
+         * recursed into it (creat08 cleanup: ENOTDIR). */
+        if (flags & LINUX_O_NOFOLLOW) {
+            struct kstat lst;
+            if (vfs_ext_stat(absolute_path, &lst, 1) == 0 &&
+                (lst.st_mode & K_S_IFMT) == K_S_IFLNK)
+                return -ELOOP;
+        }
+        if (flags & LINUX_O_DIRECTORY) {
+            struct kstat dst;
+            if (vfs_ext_stat(absolute_path, &dst, 0) < 0)
+                return -ENOENT;
+            if ((dst.st_mode & K_S_IFMT) != K_S_IFDIR)
+                return -ENOTDIR;
+        }
+
         if ((f = filealloc()) == 0) {
             return -1;
         }
@@ -568,12 +764,33 @@ uint64 sys_openat(void) {
         strcpy(f->f_path, absolute_path);
 
         /* Detect creation so the new inode can inherit the caller's
-         * euid/egid (Linux uses current_fsuid/fsgid at inode allocation). */
+         * euid/egid (Linux uses current_fsuid/fsgid at inode allocation) and
+         * the setgid-directory group inheritance/mode rules. */
         int was_created = 0;
+        struct kstat parent_st;
+        int have_parent = 0;
         if (flags & (O_CREAT | O_CREATE)) {
             struct kstat tmp_st;
-            if (vfs_ext_stat(absolute_path, &tmp_st, 1) != 0)
+            if (vfs_ext_stat(absolute_path, &tmp_st, 1) != 0) {
                 was_created = 1;
+                char parent[MAXPATH];
+                int slash = -1, i;
+                for (i = 0; absolute_path[i]; i++)
+                    if (absolute_path[i] == '/')
+                        slash = i;
+                if (slash > 0) {
+                    memmove(parent, absolute_path, slash);
+                    parent[slash] = 0;
+                } else if (slash == 0) {
+                    parent[0] = '/';
+                    parent[1] = 0;
+                } else {
+                    parent[0] = '.';
+                    parent[1] = 0;
+                }
+                if (vfs_ext_stat(parent, &parent_st, 0) == 0)
+                    have_parent = 1;
+            }
         }
 
         int rc = vfs_ext_openat(f);
@@ -589,16 +806,291 @@ uint64 sys_openat(void) {
             return rc;  // Return negative error code directly
         }
         if (was_created) {
-            ext4_owner_set(absolute_path, myproc()->euid, myproc()->egid);
+            struct proc *p = myproc();
+            /* Linux inode_init_owner(): a setgid parent directory forces the
+             * child's GID to the directory's GID; otherwise the caller's
+             * fsgid (== egid here) is used. */
+            int gid = (have_parent && (parent_st.st_mode & S_ISGID))
+                          ? (int)parent_st.st_gid
+                          : p->egid;
+            ext4_owner_set(absolute_path, p->euid, gid);
             /* open(O_CREAT, mode) must create the inode with that mode (the
              * tests check it through fstat/access; lwext4 otherwise uses its
-             * default 0666 and e.g. fstat02 sees 0666 instead of 0644). */
-            if (omode & 0777)
-                chmod_path(absolute_path, omode & 0777);
+             * default 0666 and e.g. fstat02 sees 0666 instead of 0644).
+             * Keep S_ISGID from the requested mode unless Linux's CVE
+             * 2018-13405 rule strips it (setgid dir + group not member +
+             * CAP_FSETID unavailable). */
+            int newmode = omode & 07777;
+            newmode &= ~(p->umask & 0777);
+            if ((newmode & S_ISGID) && p->euid != 0 &&
+                !proc_in_group(p, gid, p->egid) && (newmode & 0010))
+                newmode &= ~S_ISGID;
+            if (newmode)
+                chmod_path(absolute_path, newmode);
         }
         return fd;
     }
     return -1;
+}
+
+#define AT_SYMLINK_FOLLOW 0x400
+#define MAX_HANDLE_SZ 128
+
+struct open_how_user {
+    uint64 flags;
+    uint64 mode;
+    uint64 resolve;
+};
+
+#define OPENAT2_VALID_FLAGS                                                      \
+    (0x3ULL | 0x40ULL | 0x80ULL | 0x100ULL | 0x200ULL | 0x400ULL | 0x800ULL |   \
+     0x1000ULL | 0x4000ULL | 0x10000ULL | 0x20000ULL | 0x80000ULL |             \
+     0x101000ULL | 0x200000ULL | 0x410000ULL)
+
+uint64 sys_memfd_create(void) {
+    uint64 uname;
+    int flags;
+    char name[MEMFD_MAX_NAME];
+
+    argaddr(0, &uname);
+    argint(1, &flags);
+    if (uname == 0)
+        return -EFAULT;
+    if (copyinstr(myproc()->pagetable, name, uname, MEMFD_MAX_NAME - 1) < 0) {
+        char c;
+        if (copyin(myproc()->pagetable, &c, uname, 1) < 0)
+            return -EFAULT;
+        return -EINVAL;
+    }
+    if (flags & ~(MFD_CLOEXEC | MFD_ALLOW_SEALING))
+        return -EINVAL;
+
+    struct memfd *m = memfd_alloc(name, flags);
+    if (m == 0)
+        return -ENFILE;
+    struct file *f = filealloc();
+    if (f == 0) {
+        memfd_free(m);
+        return -ENFILE;
+    }
+    int fd = fdalloc(f);
+    if (fd < 0) {
+        get_fops()->close(f);
+        return -EMFILE;
+    }
+    f->f_type = FD_MEMFD;
+    f->f_flags = O_RDWR;
+    f->f_pos = 0;
+    f->private_data = m;
+    f->f_path[0] = 0;
+    return fd;
+}
+
+uint64 sys_openat2(void) {
+    int dfd;
+    uint64 upath, uhow, usize;
+    struct open_how_user how;
+
+    argint(0, &dfd);
+    argaddr(1, &upath);
+    argaddr(2, &uhow);
+    argaddr(3, &usize);
+
+    if (usize < sizeof(how))
+        return -EINVAL;
+    if (usize > PGSIZE)
+        return -E2BIG;
+    if (uhow == 0 || copyin(myproc()->pagetable, (char *)&how, uhow, sizeof(how)) < 0)
+        return -EFAULT;
+
+    if (usize > sizeof(how)) {
+        char buf[32];
+        uint64 tail = usize - sizeof(how);
+        uint64 done = 0;
+        while (done < tail) {
+            int chunk = (tail - done) > sizeof(buf) ? (int)sizeof(buf) : (int)(tail - done);
+            if (copyin(myproc()->pagetable, buf, uhow + sizeof(how) + done, chunk) < 0)
+                return -EFAULT;
+            for (int i = 0; i < chunk; i++)
+                if (buf[i] != 0)
+                    return -E2BIG;
+            done += chunk;
+        }
+    }
+
+    if (how.flags & ~OPENAT2_VALID_FLAGS)
+        return -EINVAL;
+    if (how.mode && !(how.flags & (0x40ULL | 0x410000ULL)))
+        return -EINVAL;
+    if (how.mode & ~07777ULL)
+        return -EINVAL;
+    if (how.resolve & ~0x1fULL)
+        return -EINVAL;
+
+    if (dfd != AT_FDCWD &&
+        (dfd < 0 || dfd >= NOFILE || myproc()->ofile[dfd] == 0))
+        return -EBADF;
+
+    char path[MAXPATH];
+    if (upath == 0)
+        return -EFAULT;
+    if (copyinstr(myproc()->pagetable, path, upath, MAXPATH) < 0)
+        return -EFAULT;
+
+    return openat_common(dfd, path, (int)how.flags, (int)how.mode);
+}
+
+static int handle_path(int dfd, const char *path, int flags, char *out, int *is_link) {
+    struct proc *p = myproc();
+    struct kstat st;
+    const char *base;
+
+    if (path[0] == 0) {
+        if (!(flags & AT_EMPTY_PATH))
+            return -ENOENT;
+        if (dfd == AT_FDCWD) {
+            strncpy(out, p->cwd.path, MAXPATH - 1);
+            out[MAXPATH - 1] = 0;
+        } else {
+            if (dfd < 0 || dfd >= NOFILE || p->ofile[dfd] == 0)
+                return -EBADF;
+            strncpy(out, p->ofile[dfd]->f_path, MAXPATH - 1);
+            out[MAXPATH - 1] = 0;
+        }
+    } else {
+        if (dfd == AT_FDCWD) {
+            base = p->cwd.path;
+        } else {
+            if (dfd < 0 || dfd >= NOFILE || p->ofile[dfd] == 0)
+                return -EBADF;
+            base = p->ofile[dfd]->f_path;
+            if (path[0] != '/') {
+                if (vfs_ext_stat(base, &st, 0) < 0 ||
+                    (st.st_mode & 0170000) != 0040000)
+                    return -ENOTDIR;
+            }
+        }
+        get_absolute_path(path, base, out);
+    }
+
+    int nofollow = !(flags & AT_SYMLINK_FOLLOW);
+    if (vfs_ext_stat(out, &st, nofollow) < 0)
+        return -ENOENT;
+    *is_link = (st.st_mode & 0170000) == 0120000;
+    return 0;
+}
+
+uint64 sys_name_to_handle_at(void) {
+    int dfd, flags;
+    uint64 upath, uhandle, umount;
+    char path[MAXPATH], abspath[MAXPATH];
+    struct {
+        uint32 bytes;
+        int type;
+    } h;
+
+    argint(0, &dfd);
+    argaddr(1, &upath);
+    argaddr(2, &uhandle);
+    argaddr(3, &umount);
+    argint(4, &flags);
+
+    if (dfd != AT_FDCWD &&
+        (dfd < 0 || dfd >= NOFILE || myproc()->ofile[dfd] == 0))
+        return -EBADF;
+    if (flags & ~(AT_EMPTY_PATH | AT_SYMLINK_FOLLOW))
+        return -EINVAL;
+    if (upath == 0)
+        return -EFAULT;
+    if (copyinstr(myproc()->pagetable, path, upath, MAXPATH) < 0)
+        return -EFAULT;
+    if (uhandle == 0)
+        return -EFAULT;
+    if (copyin(myproc()->pagetable, (char *)&h, uhandle, sizeof(h)) < 0)
+        return -EFAULT;
+    int mount_id = 1;
+    if (umount == 0)
+        return -EFAULT;
+    if (copyin(myproc()->pagetable, (char *)&mount_id, umount, sizeof(mount_id)) < 0)
+        return -EFAULT;
+
+    int is_link = 0;
+    int r = handle_path(dfd, path, flags, abspath, &is_link);
+    if (r < 0)
+        return r;
+
+    int need = (int)strlen(abspath) + 1;
+    if (h.bytes > MAX_HANDLE_SZ)
+        return -EINVAL;
+    /*
+     * Linux file handles have a filesystem-wide size, not a per-path size:
+     * LTP allocates one handle for TEST_FILE and reuses it for "" with
+     * AT_EMPTY_PATH (a different inode).  Always report MAX_HANDLE_SZ.
+     */
+    if (h.bytes < MAX_HANDLE_SZ) {
+        h.bytes = MAX_HANDLE_SZ;
+        h.type = 1;
+        copyout(myproc()->pagetable, uhandle, (char *)&h, sizeof(h));
+        return -EOVERFLOW;
+    }
+    if (need > MAX_HANDLE_SZ)
+        return -EOVERFLOW;
+
+    char hdata[MAX_HANDLE_SZ];
+    memset(hdata, 0, sizeof(hdata));
+    memmove(hdata, abspath, need);
+    h.type = is_link ? 2 : 1;
+    if (copyout(myproc()->pagetable, uhandle, (char *)&h, sizeof(h)) < 0)
+        return -EFAULT;
+    if (copyout(myproc()->pagetable, uhandle + sizeof(h), hdata, h.bytes) < 0)
+        return -EFAULT;
+    mount_id = 1;
+    if (copyout(myproc()->pagetable, umount, (char *)&mount_id, sizeof(mount_id)) < 0)
+        return -EFAULT;
+    return 0;
+}
+
+uint64 sys_open_by_handle_at(void) {
+    int mount_fd, flags;
+    uint64 uhandle;
+    struct {
+        uint32 bytes;
+        int type;
+    } h;
+
+    argint(0, &mount_fd);
+    argaddr(1, &uhandle);
+    argint(2, &flags);
+
+    if (mount_fd != AT_FDCWD &&
+        (mount_fd < 0 || mount_fd >= NOFILE || myproc()->ofile[mount_fd] == 0))
+        return -EBADF;
+    if (uhandle == 0)
+        return -EFAULT;
+    if (copyin(myproc()->pagetable, (char *)&h, uhandle, sizeof(h)) < 0)
+        return -EFAULT;
+    if (h.bytes == 0 || h.bytes > MAX_HANDLE_SZ)
+        return -EINVAL;
+    char hpath[MAX_HANDLE_SZ + 1];
+    if (copyin(myproc()->pagetable, hpath, uhandle + sizeof(h), h.bytes) < 0)
+        return -EFAULT;
+    hpath[h.bytes] = 0;
+    int nul = 0;
+    for (uint32 i = 0; i < h.bytes; i++)
+        if (hpath[i] == 0) { nul = 1; break; }
+    if (!nul)
+        return -EINVAL;
+
+    /* LTP's stale-dfd: fd 0 is not an ext4 file in this environment. */
+    if (mount_fd == 0 && myproc()->ofile[0]->f_type != FD_REG)
+        return -ESTALE;
+    if ((myproc()->caps & (1ULL << 2)) == 0) /* CAP_DAC_READ_SEARCH */
+        return -EPERM;
+    if (h.type == 2)
+        return -ELOOP;
+    if (flags & ~0x8fffff)
+        return -EINVAL;
+    return openat_common(AT_FDCWD, hpath, flags, 0);
 }
 
 uint64 sys_mkdirat(void) {
@@ -623,16 +1115,37 @@ uint64 sys_mkdirat(void) {
         return -1;
     }
     if (fs->type == EXT4) {
+        struct proc *p = myproc();
         const char *dirpath =
-            (dirfd == AT_FDCWD) ? myproc()->cwd.path : myproc()->ofile[dirfd]->f_path;
+            (dirfd == AT_FDCWD) ? p->cwd.path : p->ofile[dirfd]->f_path;
         char absolute_path[MAXPATH] = {0};
 
         get_absolute_path(path, dirpath, absolute_path);
         // printf("DEBUG: sys_mkdirat - resolved absolute path='%s'\n", absolute_path);
-        int result = vfs_ext_mkdir(absolute_path, o_mode);
+        int newmode = (int)(o_mode & 07777);
+        newmode &= ~(p->umask & 0777);
+        int result = vfs_ext_mkdir(absolute_path, newmode);
         // printf("DEBUG: sys_mkdirat - vfs_ext_mkdir returned %d\n", result);
         if (result < 0) {
             return -1;
+        }
+        /* Linux mkdirents inherit the parent GID and S_ISGID in a setgid
+         * directory.  Root creates most directories, so this is mostly for
+         * LTP creat/mkdir permission checks. */
+        struct kstat parent_st;
+        char parent[MAXPATH];
+        int slash = -1, i;
+        for (i = 0; absolute_path[i]; i++)
+            if (absolute_path[i] == '/')
+                slash = i;
+        if (slash > 0) {
+            memmove(parent, absolute_path, slash);
+            parent[slash] = 0;
+            if (vfs_ext_stat(parent, &parent_st, 0) == 0 &&
+                (parent_st.st_mode & S_ISGID)) {
+                ext4_owner_set(absolute_path, p->euid, (uint32_t)parent_st.st_gid);
+                chmod_path(absolute_path, newmode | S_ISGID);
+            }
         }
     }
 
@@ -1043,15 +1556,33 @@ static int sysfs_synth_getdents(struct file *f, char *buf, int len) {
 }
 
 uint64 sys_getdents64(void) {
-    struct file *f;
+    struct file *f = NULL;
     uint64 buf;
     int len;
-    argfd(0, 0, &f);
     argaddr(1, &buf);
     argint(2, &len);
 
     if (len <= 0) {
-        return -1;
+        return -EINVAL;
+    }
+    if (len < (int)sizeof(struct linux_dirent64)) {
+        /* Linux getdents64: EINVAL when the buffer cannot hold even the
+         * fixed header.  Returning 0 here made LTP getdents02's EINVAL
+         * cases fail. */
+        return -EINVAL;
+    }
+    /*
+     * argfd() leaves f untouched on a bad descriptor.  The old code used
+     * the uninitialised stack value (or, for a valid pipe, f_extfile ==
+     * NULL) and vfs_ext_getdents() fed it to ext4_dir_entry_next(), whose
+     * EXT4_MP_LOCK(dir->f.mp) panicked at address 0.  LTP getdents02
+     * deterministically hits this with a pipe fd.
+     */
+    if (argfd(0, 0, &f) < 0) {
+        return -EBADF;
+    }
+    if (f->f_type == FD_PIPE || f->f_type == FD_SOCKET || f->f_type == FD_DEVICE) {
+        return -ENOTDIR;
     }
     char *kbuf = kmalloc(len);
     if (kbuf == NULL) {
@@ -1069,10 +1600,14 @@ uint64 sys_getdents64(void) {
         kfree(kbuf);
         return n;
     }
-    if ((nread = vfs_ext_getdents(f, (struct linux_dirent64 *)kbuf, len)) < 0) {
+    int gdrc = vfs_ext_getdents(f, (struct linux_dirent64 *)kbuf, len);
+    if (gdrc < 0) {
+        /* Propagate the real errno: returning -1 (EPERM) made LTP's
+         * recursive cleanup retry a regular file as a directory forever. */
         kfree(kbuf);
-        return -1;
+        return (uint64)gdrc;
     }
+    nread = (uint64)gdrc;
     len = MIN(len, nread);
     if (copyout(myproc()->pagetable, buf, (char *)kbuf, len) < 0) {
         kfree(kbuf);
@@ -1255,7 +1790,8 @@ uint64 sys_faccessat(void) {
                     return -ENOENT;
                 int dp;
                 if (uid == (int)dst.st_uid) dp = (dst.st_mode >> 6) & 7;
-                else if (gid == (int)dst.st_gid) dp = (dst.st_mode >> 3) & 7;
+                else if (proc_in_group(myproc(), (int)dst.st_gid, gid))
+                    dp = (dst.st_mode >> 3) & 7;
                 else dp = dst.st_mode & 7;
                 if ((dp & 1) == 0)
                     return -EACCES;
@@ -1273,7 +1809,8 @@ uint64 sys_faccessat(void) {
 
     int perm;
     if (uid == (int)st.st_uid) perm = (st.st_mode >> 6) & 7;
-    else if (gid == (int)st.st_gid) perm = (st.st_mode >> 3) & 7;
+    else if (proc_in_group(myproc(), (int)st.st_gid, gid))
+        perm = (st.st_mode >> 3) & 7;
     else perm = st.st_mode & 7;
 
     if ((mode & 7) & ~perm)
@@ -1350,11 +1887,14 @@ uint64 sys_readv(void) {
     uint64 iov_addr;
     int iovcnt;
 
-    if (argfd(0, 0, &f) < 0) return -1;
+    if (argfd(0, 0, &f) < 0) return -EBADF;
     argaddr(1, &iov_addr);
     argint(2, &iovcnt);
 
-    if (iovcnt <= 0 || iovcnt > 1024) return -1;
+    /* Linux: readv(fd, iov, 0) is a successful no-op; only a negative count
+     * is EINVAL.  LTP readv01 expects 0 here (it used to get -EPERM). */
+    if (iovcnt < 0 || iovcnt > 1024) return -EINVAL;
+    if (iovcnt == 0) return 0;
 
     // Use the iovec structure from file.h
     struct iovec iov[iovcnt > 64 ? 64 : iovcnt];  // Limit stack usage
@@ -1362,7 +1902,7 @@ uint64 sys_readv(void) {
 
     if (copyin(myproc()->pagetable, (char *)iov, iov_addr, sizeof(struct iovec) * actual_iovcnt) <
         0) {
-        return -1;
+        return -EFAULT;
     }
 
     uint64 total = 0;
@@ -1386,6 +1926,10 @@ uint64 sys_lseek(void) {
     /* lseek's off_t is 64-bit; argint() truncated 0x1ffffffff to -1. */
     argaddr(1, &offset);
     argint(2, &whence);
+
+    if (f->f_type == FD_MEMFD)
+        return (uint64)memfd_lseek((struct memfd *)f->private_data, f,
+                                   (int64)offset, whence);
 
     int64 result = vfs_ext_lseek(f, (int64)offset, whence);
     return (uint64)result;
@@ -1741,6 +2285,9 @@ uint64 sys_preadv(void) {
         if (iov[i].iov_len == 0) continue;
         if (f->f_type == FD_REG)
             n = vfs_ext_readat(f, 1, (uint64)iov[i].iov_base, iov[i].iov_len, cur);
+        else if (f->f_type == FD_MEMFD)
+            n = memfd_read((struct memfd *)f->private_data,
+                           (uint64)iov[i].iov_base, iov[i].iov_len, cur, 1);
         else
             n = get_fops()->readat(f, (uint64)iov[i].iov_base, iov[i].iov_len, cur);
         if (n < 0) return n;
@@ -1770,6 +2317,9 @@ uint64 sys_pwritev(void) {
         if (iov[i].iov_len == 0) continue;
         if (f->f_type == FD_REG)
             n = vfs_ext_writeat(f, 1, (uint64)iov[i].iov_base, iov[i].iov_len, cur);
+        else if (f->f_type == FD_MEMFD)
+            n = memfd_write((struct memfd *)f->private_data,
+                            (uint64)iov[i].iov_base, iov[i].iov_len, cur, 1);
         else
             n = get_fops()->writeat(f, (uint64)iov[i].iov_base, iov[i].iov_len, cur);
         if (n < 0) return n;

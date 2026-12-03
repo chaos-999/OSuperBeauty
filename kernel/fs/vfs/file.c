@@ -6,12 +6,16 @@
 #include "fs/stat.h"
 #include "fs/vfs/fs.h"
 #include "fs/vfs/file.h"
+#include "fs/vfs/memfd.h"
 #include "memlayout.h"
 #include <fs/ext4/ext4_oflags.h>
 
 #include "proc/proc.h"
+#include "mem.h"
 #include "fs/vfs_ext4_ext.h"
 #include "net/socket.h"
+
+extern struct proc proc[NPROC];
 
 #ifdef LOONGARCH
 #include "dev/pci/pci.h"
@@ -89,6 +93,24 @@ int ext4_file_live(void *p) {
     i = ext4_dir_slot(p);
     if (i >= 0) return ext4_dir_table.valid[i];
     return 0;
+}
+
+/*
+ * A directory handle is a slot in ext4_dir_table, a file handle is a slot in
+ * ext4_file_table.  The old close path decided which one it was from the
+ * *path* (vfs_ext_is_dir(f_path)); after rename(2) the path no longer names
+ * the object, so a directory handle was freed in the file table (or vice
+ * versa) and the slot leaked.  512 such closes exhaust the table and every
+ * later open fails with -ENOMEM.  Identify the handle by its table instead.
+ */
+int ext4_is_dir_handle(void *p) {
+    int i = ext4_dir_slot(p);
+    int v;
+    if (i < 0) return 0;
+    acquire(&ext4_dir_table.lock);
+    v = ext4_dir_table.valid[i];
+    release(&ext4_dir_table.lock);
+    return v;
 }
 
 int ext4_file_refs(void *p) {
@@ -190,12 +212,14 @@ void fileclose(struct file *f) {
         pipeclose(ff.f_pipe, get_fops()->writable(&ff));
     } else if (ff.f_type == FD_SOCKET) {
         socket_close(ff.f_socket);
+    } else if (ff.f_type == FD_MEMFD) {
+        memfd_free((struct memfd *)ff.private_data);
     } else if (ff.f_type == FD_REG || ff.f_type == FD_DEVICE) {
         /*
          *file中需要得到filesystem的类型
          *但是这里暂时只支持EXT4
          */
-        if (vfs_ext_is_dir(ff.f_path) == 0) {
+        if (ext4_is_dir_handle(ff.f_extfile)) {
             vfs_ext_dirclose(&ff);
         } else {
             vfs_ext_fclose(&ff);
@@ -212,6 +236,8 @@ void fileclose(struct file *f) {
 int filestat(struct file *f, uint64 addr) {
     struct proc *p = myproc();
     struct kstat st;
+    if (f->f_type == FD_MEMFD)
+        return memfd_fstat((struct memfd *)f->private_data, addr);
     // Special system files without ext4 backing
     if (f->f_extfile == NULL || ((struct ext4_file *)f->f_extfile)->mp == NULL) {
         memset(&st, 0, sizeof(st));
@@ -251,6 +277,8 @@ int filestatx(struct file *f, uint64 addr) {
     struct proc *p = myproc();
     struct statx sx;
     struct kstat ks;
+    if (f->f_type == FD_MEMFD)
+        return memfd_statx((struct memfd *)f->private_data, addr);
     // Special system files without ext4 backing
     if (f->f_extfile == NULL || ((struct ext4_file *)f->f_extfile)->mp == NULL) {
         memset(&sx, 0, sizeof(sx));
@@ -335,6 +363,158 @@ int read_interrupt(struct file *f, uint64 addr, int n) {
     return tocopy;
 }
 
+/* ------------------------------------------------------------------ */
+/* Dynamic procfs entries: /proc/self/maps, /proc/<pid>/maps,         */
+/* /proc/self/stat, /proc/<pid>/stat.  LTP mmap04 inspects the         */
+/* mapping permissions and getpgid01 reads init's process group from  */
+/* /proc/1/stat, so a frozen string cannot work here.                  */
+/* ------------------------------------------------------------------ */
+
+#define PROC_MAPS_BUF 8192
+
+/* Parse "/proc/self/<leaf>" or "/proc/<pid>/<leaf>". */
+static int proc_path_parse(const char *path, int *pid, const char **leaf) {
+    if (strncmp(path, "/proc/", 6) != 0) return 0;
+    const char *p = path + 6;
+    if (strncmp(p, "self/", 5) == 0) {
+        *pid = -1;
+        p += 5;
+    } else {
+        int n = 0;
+        if (*p < '0' || *p > '9') return 0;
+        while (*p >= '0' && *p <= '9') {
+            n = n * 10 + (*p - '0');
+            if (n > 1000000) return 0;
+            p++;
+        }
+        if (*p != '/') return 0;
+        *pid = n;
+        p++;
+    }
+    *leaf = p;
+    return 1;
+}
+
+int proc_synthetic_type(const char *path) {
+    int pid;
+    const char *leaf;
+    if (!proc_path_parse(path, &pid, &leaf)) return 0;
+    if (strcmp(leaf, "maps") == 0) return FD_PROC_MAPS;
+    if (strcmp(leaf, "stat") == 0) return FD_PROC_STAT;
+    return 0;
+}
+
+/* Find a live (or zombie) proc by pid.  Returns with p->lock held. */
+static struct proc *proc_find_locked(int pid) {
+    for (struct proc *p = proc; p < &proc[NPROC]; p++) {
+        acquire(&p->lock);
+        if (p->state != UNUSED && p->pid == pid) return p;
+        release(&p->lock);
+    }
+    return 0;
+}
+
+static char proc_state_char(enum procstate st) {
+    switch (st) {
+        case RUNNING:
+        case RUNNABLE:
+        case USED:
+            return 'R';
+        case SLEEPING:
+            return 'S';
+        case ZOMBIE:
+            return 'Z';
+        default:
+            return 'X';
+    }
+}
+
+/*
+ * Render the VMA table as Linux /proc/pid/maps lines.  For mmap04 only the
+ * address, the four permission characters and the private/shared flag matter;
+ * the remaining columns are still emitted in the normal order so libc code
+ * that parses maps keeps working.
+ */
+static int proc_maps_text(struct proc *p, char *buf, int cap) {
+    struct proc *vo = proc_vma_owner(p);
+    int len = 0;
+    buf[0] = 0;
+    for (int i = 0; i < vo->vma_n; i++) {
+        struct vma *v = &vo->vmas[i];
+        if (!v->valid) continue;
+        char r = (v->prot & PROT_READ) ? 'r' : '-';
+        char w = (v->prot & PROT_WRITE) ? 'w' : '-';
+        char x = (v->prot & PROT_EXEC) ? 'x' : '-';
+        char s = (v->flags & MAP_SHARED) ? 's' : 'p';
+        const char *name = v->f ? v->f->f_path : "[anon]";
+        if (len >= cap - 1) break;
+        int k = snprintf(buf + len, cap - len,
+                         "%lx-%lx %c%c%c%c %08lx 00:00 %lu %s\n",
+                         v->addr, v->addr + v->length, r, w, x, s,
+                         v->offset, (uint64)0, name);
+        if (k <= 0) break;
+        if (k >= cap - len) { len = cap - 1; break; }
+        len += k;
+    }
+    buf[len] = 0;
+    return len;
+}
+
+static int proc_stat_text(struct proc *p_locked, int locked, char *buf, int cap) {
+    int pid, ppid = 0, pgrp;
+    char name[16];
+    char st;
+    if (!locked) acquire(&p_locked->lock);
+    pid = p_locked->pid;
+    safestrcpy(name, p_locked->name, sizeof(name));
+    st = proc_state_char(p_locked->state);
+    /* A semop waiter can be RUNNABLE between timer ticks on LA although it
+     * is logically blocked; LTP's TST_PROCESS_STATE_WAIT needs to see S. */
+    if (st == 'R' && sysvsem_is_waiting(pid))
+        st = 'S';
+    pgrp = p_locked->pgrp;
+    if (p_locked->parent) ppid = p_locked->parent->pid;
+    release(&p_locked->lock);
+    /* comm must stay a single token; LTP's scanf uses %*s for it. */
+    for (int i = 0; name[i]; i++)
+        if (name[i] == ' ' || name[i] == ')' || name[i] == '(') name[i] = '_';
+    int len = snprintf(buf, cap,
+                       "%d (%s) %c %d %d %d %d 0 0 0 0 0 0 0 0 0 0 0 0 0 "
+                       "0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 "
+                       "0 0 0 0 0 0 0\n",
+                       pid, name, st, ppid, pgrp, pgrp);
+    if (len >= cap) len = cap - 1;
+    return len;
+}
+
+int proc_synthetic_read(struct file *f, uint64 addr, int n) {
+    static char buf[PROC_MAPS_BUF];
+    int pid;
+    const char *leaf;
+    if (!proc_path_parse(f->f_path, &pid, &leaf)) return -1;
+
+    int len;
+    if (strcmp(leaf, "maps") == 0) {
+        struct proc *p = (pid < 0) ? myproc() : proc_find_locked(pid);
+        if (p == 0) return -1;
+        len = proc_maps_text(p, buf, sizeof(buf));
+        if (pid >= 0) release(&p->lock);
+    } else if (strcmp(leaf, "stat") == 0) {
+        struct proc *p = (pid < 0) ? myproc() : proc_find_locked(pid);
+        if (p == 0) return -1;
+        len = proc_stat_text(p, pid >= 0, buf, sizeof(buf));
+    } else {
+        return -1;
+    }
+
+    if (f->f_pos >= (uint64)len) return 0;
+    int m = len - (int)f->f_pos;
+    if (m > n) m = n;
+    if (copyout(myproc()->pagetable, addr, buf + f->f_pos, m) < 0) return -1;
+    f->f_pos += m;
+    return m;
+}
+
 /* Read from file f. */
 /*
  * Shared synthetic-file table so fileread() and vfs_ext_lseek() agree on the
@@ -364,6 +544,10 @@ const char *synthetic_file_content(const char *path) {
         content = "root:x:0:\nnogroup:x:65534:\nnobody:x:65534:\n";
     } else if (strcmp(path, "/proc/sys/kernel/pid_max") == 0) {
         content = "32768\n";
+    } else if (strcmp(path, "/proc/sys/fs/pipe-user-pages-soft") == 0) {
+        content = "16384\n";
+    } else if (strcmp(path, "/proc/sys/fs/pipe-user-pages-hard") == 0) {
+        content = "0\n";
     } else if (strcmp(path, "/sys/devices/system/cpu/possible") == 0 ||
                strcmp(path, "/sys/devices/system/cpu/online") == 0 ||
                strcmp(path, "/sys/devices/system/cpu/present") == 0 ||
@@ -408,6 +592,13 @@ int fileread(struct file *f, uint64 addr, int n) {
 
     if (get_fops()->readable(f) == 0) return -1;
 
+    if (f->f_type == FD_MEMFD) {
+        struct memfd *m = (struct memfd *)f->private_data;
+        int r = memfd_read(m, addr, n, f->f_pos, 1);
+        if (r > 0) f->f_pos += r;
+        return r;
+    }
+
     if (f->f_type == FD_INTERRUPT) {
         return read_interrupt(f, addr, n);
     }
@@ -422,6 +613,8 @@ int fileread(struct file *f, uint64 addr, int n) {
     } else if (f->f_type == FD_REG) {
         // printf("here1\n");
         r = vfs_ext_read(f, 1, addr, n);
+    } else if (f->f_type == FD_PROC_MAPS || f->f_type == FD_PROC_STAT) {
+        r = proc_synthetic_read(f, addr, n);
     } else if (f->f_type == 9) {
         /*
          * Synthetic files: /dev/null returns EOF, but /proc/meminfo,
@@ -496,6 +689,13 @@ int filewrite(struct file *f, uint64 addr, int n) {
 #endif
     if (get_fops()->writable(f) == 0) return -1;
 
+    if (f->f_type == FD_MEMFD) {
+        struct memfd *m = (struct memfd *)f->private_data;
+        int ret = memfd_write(m, addr, n, f->f_pos, 1);
+        if (ret > 0) f->f_pos += ret;
+        return ret;
+    }
+
     if (f->f_type == FD_REG) {
         uint64 lim = myproc()->rlim_fsize_cur;
         if (lim != (uint64)-1 &&
@@ -549,6 +749,9 @@ int filewriteat(struct file *f, uint64 addr, int n, uint64 offset) {
 
     if (get_fops()->writable(f) == 0) return -1;
 
+    if (f->f_type == FD_MEMFD)
+        return memfd_write((struct memfd *)f->private_data, addr, n, offset, 0);
+
     if (f->f_type == FD_REG) {
         uint64 lim = myproc()->rlim_fsize_cur;
         if (lim != (uint64)-1 &&
@@ -566,6 +769,8 @@ int filereadat(struct file *f, uint64 addr, int n, uint64 offset) {
     int r = 0;
 
     if (get_fops()->readable(f) == 0) return -1;
+    if (f->f_type == FD_MEMFD)
+        return memfd_read((struct memfd *)f->private_data, addr, n, offset, 0);
     if (f->f_type == FD_REG) {
         r = vfs_ext_readat(f, 0, addr, n, offset);
     }
@@ -599,6 +804,7 @@ struct file_operations *get_fops() { return &file_ops; }
 
 void fileinit(void) {
     socket_init();
+    posix_lock_init();
     initlock(&ftable.lock, "ftable");
     initlock(&ext4_dir_table.lock, "ext4_dir_table");
     initlock(&ext4_file_table.lock, "ext4_file_table");

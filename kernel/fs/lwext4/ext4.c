@@ -1924,8 +1924,10 @@ int ext4_fseek(ext4_file *file, int64_t offset, uint32_t origin) {
             file->fpos = offset;
             return EOK;
         case SEEK_CUR:
-            if ((offset < 0 && (uint64_t) (-offset) > file->fpos) ||
-                (offset > 0 && (uint64_t) offset > (file->fsize - file->fpos)))
+            /* POSIX allows seeking past EOF; only reject a position that
+             * would become negative.  The old EOF clamp made
+             * lseek(fd, 8, SEEK_CUR) fail on an 8-byte file (LTP llseek03). */
+            if (offset < 0 && (uint64_t)(-offset) > file->fpos)
                 return EINVAL;
 
             file->fpos += offset;

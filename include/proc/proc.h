@@ -5,6 +5,7 @@
 
 #define S_ISUID 04000  // set-user-ID bit
 #define S_ISGID 02000  // set-group-ID bit
+#define NGROUPS_MAX 32 // Linux NGROUPS_MAX for supplementary groups
 
 // Saved registers for kernel context switches.
 #ifdef RISCV
@@ -205,6 +206,7 @@ struct proc {
     int pid;               // Process ID 
     int tgid;              // Thread group ID
     int tid;               // Thread ID
+    int pgrp;              // Process group ID (getpgid/setpgid)
     int sched_policy;      // SCHED_OTHER/FIFO/RR
     int sched_priority;    // 0..99
     int fresh;             // scheduling boost for a newly exec'd/cloned task
@@ -246,6 +248,10 @@ struct proc {
     int gid;                      // Real group ID
     int egid;                     // Effective group ID
     int sgid;                     // Saved set-group-ID
+    uint64 caps;                 // Effective capability bits (CAP_* << id)
+    int ngroups;                  // Supplementary group count
+    int groups[NGROUPS_MAX];      // Supplementary group IDs
+    int umask;                    // File mode creation mask
     uint64 rlim_fsize_cur;        // RLIMIT_FSIZE soft limit
     uint64 rlim_fsize_max;        // RLIMIT_FSIZE hard limit
     uint64 rlim_nofile_cur;       // RLIMIT_NOFILE soft limit
@@ -256,7 +262,23 @@ struct proc {
     uint64 sig_pending;                 // Pending signal bitmap
     struct sig_handlers *sig_handlers;  // Signal handler table
     struct sig_context *sig_context;    // Signal handling context stack
+    sigset_t sig_suspend_mask;          // Mask to restore after rt_sigsuspend
+    int sig_suspend_restore;            // rt_sigsuspend restore pending
 };
+
+/*
+ * Linux group-membership test: the process's effective/real GID (selected by
+ * the caller) plus the supplementary group list.  File permission checks and
+ * the setgid-directory inheritance rules use this.
+ */
+static inline int proc_in_group(struct proc *p, int gid, int primary) {
+    if (primary == gid)
+        return 1;
+    for (int i = 0; i < p->ngroups; i++)
+        if (p->groups[i] == gid)
+            return 1;
+    return 0;
+}
 
 /*
  * All threads of a group share one address space, hence one VMA table.

@@ -79,6 +79,7 @@
 #define SYS_kills 129
 #define SYS_tkill 130
 #define SYS_tgkill 131
+#define SYS_rt_sigsuspend 133
 #define SYS_rt_sigaction 134
 #define SYS_rt_sigprocmask 135
 #define SYS_rt_sigtimedwait 137
@@ -120,8 +121,18 @@
 #define SYS_fsync 82
 #define SYS_fdatasync 83
 
+/* SysV semaphores (asm-generic numbers) */
+#define SYS_semget 190
+#define SYS_semctl 191
+#define SYS_semtimedop 192
+#define SYS_semop 193
+
 /* SysV shared memory and NUMA compatibility (asm-generic numbers) */
 #define SYS_socketpair 199
+#define SYS_msgget 186
+#define SYS_msgctl 187
+#define SYS_msgrcv 188
+#define SYS_msgsnd 189
 #define SYS_shmget 194
 #define SYS_shmctl 195
 #define SYS_shmat 196
@@ -159,6 +170,12 @@
 // Additional LTP compatibility syscalls
 #define SYS_fchdir 50
 #define SYS_mincore 232
+#define SYS_memfd_create 279
+#define SYS_openat2 437
+#define SYS_name_to_handle_at 264
+#define SYS_open_by_handle_at 265
+#define SYS_capget 90
+#define SYS_capset 91
 
 // IPv4 loopback sockets
 #define SYS_socket 198
