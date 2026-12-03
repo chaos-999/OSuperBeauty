@@ -230,9 +230,8 @@ int vfs_ext_read(struct file *f, int user_addr, const uint64 addr, int n) {
         }
         //  printf("copyout: addr = %lx, byteread = %ld\n", addr, byteread);
         if (copyout(myproc()->pagetable, addr, buf, byteread) != 0) {
-            printf("copyout failed\n");
             kfree(buf);
-            return -1;
+            return -EFAULT;
         }
         // printf("here2\n");
         kfree(buf);
@@ -314,7 +313,7 @@ int vfs_ext_readat(struct file *f, int user_addr, const uint64 addr, int n, int 
         }
         if (copyout(myproc()->pagetable, addr, buf, byteread) != 0) {
             kfree(buf);
-            return -1;
+            return -EFAULT;
         }
         kfree(buf);
     } else {
@@ -368,7 +367,7 @@ int vfs_ext_write(struct file *f, int user_addr, const uint64 addr, int n) {
             return -ENOMEM;
         if (copyin(myproc()->pagetable, buf, addr, n) != 0) {
             kfree(buf);
-            return -1;
+            return -EFAULT;
         }
         int r = ext4_fwrite(file, buf, n, &bytewrite);
         if (k_str_contains(f->f_path, "/.git/config") ||
@@ -467,7 +466,7 @@ int vfs_ext_writeat(struct file *f, int user_addr, const uint64 addr, int n, int
             kfree(buf);
             // Restore original position before returning
             ext4_fseek(file, original_pos, SEEK_SET);
-            return -1;
+            return -EFAULT;
         }
         r = ext4_fwrite(file, buf, n, &bytewrite);
         if (k_str_contains(f->f_path, "/.git/config") ||
@@ -526,8 +525,8 @@ int64 vfs_ext_lseek(struct file *f, int64 offset, int whence) {
     int r = 0;
 
     // 对不支持 seek 的文件类型返回错误，而不是 panic
-    if (f->f_type == FD_PIPE)
-        return -ESPIPE;  // 管道不支持 lseek
+    if (f->f_type == FD_PIPE || f->f_type == FD_FIFO)
+        return -ESPIPE;  // 管道/FIFO 不支持 lseek
     /*
      * Synthetic files (/etc/passwd, proc entries, /dev/null) have no ext4 handle.
      * glibc's NSS does fseeko(fp, 0, SEEK_SET) in __nss_files_fopen(); the
@@ -697,9 +696,13 @@ int vfs_ext_openat(struct file *f) {
     if (ext4_raw_inode_fill(f->f_path, &ino, &inode) == EOK) {
         struct ext4_sblock *sb = NULL;
         ext4_get_sblock(f->f_path, &sb);
-        if (ext4_inode_type(sb, &inode) == EXT4_INODE_MODE_CHARDEV) {
+        int itype = ext4_inode_type(sb, &inode);
+        if (itype == EXT4_INODE_MODE_CHARDEV) {
             f->f_type = FD_DEVICE;
             f->f_major = ext4_inode_get_dev(&inode);
+        } else if (itype == EXT4_INODE_MODE_FIFO || itype == EXT4_INODE_MODE_SOCKET) {
+            /* Named pipes/sockets are not seekable (LTP lseek02). */
+            f->f_type = FD_FIFO;
         } else {
             f->f_type = FD_REG;
         }
@@ -878,8 +881,8 @@ int vfs_ext_fstat(struct file *f, struct kstat *st) {
     struct ext4_sblock *sb = &file->mp->fs.sb;
     st->st_mode = ext4_inode_get_mode(sb, ref.inode);
     st->st_nlink = ext4_inode_get_links_cnt(ref.inode);
-    st->st_uid = 0;
-    st->st_gid = 0;
+    st->st_uid = ext4_inode_get_uid(ref.inode);
+    st->st_gid = ext4_inode_get_gid(ref.inode);
     st->st_rdev = 0;
     // Use helper to get correct size with proper endianness
     st->st_size = ext4_inode_get_size(sb, ref.inode);
@@ -933,8 +936,8 @@ int vfs_ext_statx(struct file *f, struct statx *st) {
     st->stx_mode = ext4_inode_get_mode(sb2, ref.inode);
     st->stx_blksize = ext4_sb_get_block_size(sb2);
     st->stx_nlink = ext4_inode_get_links_cnt(ref.inode);
-    st->stx_uid = 0;
-    st->stx_gid = 0;
+    st->stx_uid = ext4_inode_get_uid(ref.inode);
+    st->stx_gid = ext4_inode_get_gid(ref.inode);
     st->stx_rdev_major = 0;
     st->stx_size = ref.inode->size_lo;
     st->stx_blocks = (uint64)((st->stx_size + 511) / 512);
@@ -988,6 +991,32 @@ int vfs_ext_getdents(struct file *f, struct linux_dirent64 *dirp, int count) {
     if (f->f_extfile == NULL || !ext4_is_dir_handle(f->f_extfile)) {
         return -ENOTDIR;
     }
+
+    /*
+     * Linux getdents() on a directory that was rmdir()'d while still open
+     * fails with ENOENT.  lwext4 keeps the directory blocks reachable
+     * through the open handle (and its inode links count is not a reliable
+     * indicator), so use the VFS "removed" mark set by unlinkat() before
+     * the path actually disappears at close time (LTP getdents02 case 4).
+     */
+    if (f->removed)
+        return -ENOENT;
+    {
+        struct ext4_dir *dir = (struct ext4_dir *)f->f_extfile;
+        struct ext4_inode_ref iref;
+        uint32_t nlink = 1;
+        int got = 0;
+        acquiresleep(&ext4_mount_sleeplock);
+        if (ext4_fs_get_inode_ref(&dir->f.mp->fs, dir->f.inode, &iref) == EOK) {
+            nlink = ext4_inode_get_links_cnt(iref.inode);
+            ext4_fs_put_inode_ref(&iref);
+            got = 1;
+        }
+        releasesleep(&ext4_mount_sleeplock);
+        if (got && nlink == 0)
+            return -ENOENT;
+    }
+
     d = dirp;
     while (1) {
         rentry = ext4_dir_entry_next(f->f_extfile);
@@ -1081,6 +1110,12 @@ static uint32 vfs_ext4_filetype_from_vfs_filetype(uint32 filetype) {
             return EXT4_DE_REG_FILE;
         case T_CHR:
             return EXT4_DE_CHRDEV;
+        case T_BLK:
+            return EXT4_DE_BLKDEV;
+        case T_FIFO:
+            return EXT4_DE_FIFO;
+        case T_SOCK:
+            return EXT4_DE_SOCK;
         default:
             return EXT4_DE_UNKNOWN;
     }
@@ -1324,9 +1359,36 @@ struct inode_operations ext4_inode_op = {
 
 struct inode_operations *get_ext4_inode_op(void) { return &ext4_inode_op; }
 
+/* Linux readlink(2): a non-directory in the path prefix gives ENOTDIR.
+ * lwext4 reports ENOENT for the same lookup, so check the parent here. */
+static int readlink_prefix_is_dir(const char *path) {
+    int slash = -1;
+    for (int i = 0; path[i]; i++)
+        if (path[i] == '/') slash = i;
+    if (slash < 0) return 1;
+    char prefix[MAXPATH];
+    if (slash == 0) {
+        prefix[0] = '/';
+        prefix[1] = 0;
+    } else {
+        if (slash >= MAXPATH) return 1;
+        memmove(prefix, path, slash);
+        prefix[slash] = 0;
+    }
+    struct ext4_inode inode;
+    uint32 ino;
+    if (ext4_raw_inode_fill(prefix, &ino, &inode) != EOK) return 1;
+    struct ext4_sblock *sb = NULL;
+    if (ext4_get_sblock(prefix, &sb) != EOK || sb == NULL) return 1;
+    return ext4_inode_type(sb, &inode) == EXT4_INODE_MODE_DIRECTORY;
+}
+
 int vfs_ext_readlink(const char *path, uint64 ubuf, size_t bufsize) {
     uint64 readbytes = 0;
     char linkpath[MAXPATH];
+
+    if (!readlink_prefix_is_dir(path))
+        return -ENOTDIR;
     // Validate the path refers to a symlink; if it exists but is not a symlink,
     // Linux readlink(2) should return -EINVAL.
     {
@@ -1345,7 +1407,7 @@ int vfs_ext_readlink(const char *path, uint64 ubuf, size_t bufsize) {
         return -r;
     }
     if (copyout(myproc()->pagetable, ubuf, linkpath, readbytes) != 0) {
-        return -1;
+        return -EFAULT;
     }
     // Return number of bytes placed in ubuf (Linux readlinkat semantics)
     // Avoid including limits.h in kernel code; cap to 32-bit signed range.
@@ -1358,6 +1420,36 @@ int vfs_ext_readlink(const char *path, uint64 ubuf, size_t bufsize) {
 int vfs_ext_ftruncate(struct file *f, uint64 length) {
     struct ext4_file *file = (struct ext4_file *)f->f_extfile;
     if (file == NULL) return -1;
+
+    /*
+     * Linux ftruncate() extends a file with zero bytes.  lwext4's
+     * ext4_ftruncate() only shrinks (it returns EOK for size >= fsize),
+     * so preadv02's 4096-byte file stayed empty and a read into an
+     * invalid buffer returned 0 instead of EFAULT.  Extend explicitly;
+     * the 64 MiB cap keeps a bogus size from filling the disk.
+     */
+    if (length > file->fsize) {
+        uint64 grow = length - file->fsize;
+        if (grow > 64ULL * 1024 * 1024) return -EFBIG;
+        char *zb = kalloc();
+        if (zb == NULL) return -ENOMEM;
+        memset(zb, 0, PGSIZE);
+        uint64 oldpos = file->fpos;
+        int rr = ext4_fseek(file, file->fsize, SEEK_SET);
+        uint64 left = grow;
+        while (rr == EOK && left > 0) {
+            uint64 chunk = left > PGSIZE ? PGSIZE : left;
+            uint64 written = 0;
+            rr = ext4_fwrite(file, zb, chunk, &written);
+            if (rr != EOK || written == 0) break;
+            left -= written;
+        }
+        ext4_fseek(file, oldpos, SEEK_SET);
+        kfree(zb);
+        if (rr != EOK) return -rr;
+        file->fsize = length;
+    }
+
     int r = ext4_ftruncate(file, length);
     if (r != EOK) return -1;
     if (length < f->f_pos) {

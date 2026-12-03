@@ -244,6 +244,7 @@ int vmatrylazytouch(uint64 va);
 // add
 int waitpid(int pid, uint64 wstatus_addr, int options);
 int wait4(int pid, uint64 wstatus_addr, int options);
+int waitid(int idtype, int id, uint64 infop, int options);
 int clone(unsigned long flags, void *stack, uint64 ptid, unsigned long tls, uint64 ctid);
 
 #define CLONE_VM 0x00000100
@@ -271,8 +272,24 @@ int clone(unsigned long flags, void *stack, uint64 ptid, unsigned long tls, uint
 #define CLONE_NEWNET 0x40000000
 #define CLONE_IO 0x80000000
 
-// waitpid options
+// waitpid options (Linux asm-generic)
 #define WNOHANG 1
+#define WUNTRACED 2
+#define WCONTINUED 8
+#define __WNOTHREAD 0x20000000
+#define __WALL 0x40000000
+#define __WCLONE 0x80000000
+#define WEXITED 4
+#define WSTOPPED 2
+#define WCONTINUED 8
+#define WNOWAIT 0x01000000
+/* waitid idtype */
+#define P_ALL 0
+#define P_PID 1
+#define P_PGID 2
+extern struct spinlock wait_lock;
+void proc_stop(struct proc *p, int sig);
+void proc_wake_parent(struct proc *p);
 
 uint64 getppid();
 

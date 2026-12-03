@@ -1,5 +1,6 @@
 #include "types.h"
 #include "platform.h"
+#include "errno.h"
 #include "param.h"
 #include "defs.h"
 #include "lock/lock.h"
@@ -257,7 +258,7 @@ int filestat(struct file *f, uint64 addr) {
         st.st_atime_sec = 0;
         st.st_ctime_sec = 0;
         st.st_mtime_sec = 0;
-        if (copyout(p->pagetable, addr, (char *)(&st), sizeof(st)) < 0) return -1;
+        if (copyout(p->pagetable, addr, (char *)(&st), sizeof(st)) < 0) return -EFAULT;
         return 0;
     }
     /*
@@ -267,9 +268,9 @@ int filestat(struct file *f, uint64 addr) {
      * minutes instead of milliseconds.
      */
     if (vfs_ext_fstat(f, &st) < 0) {
-        return -1;
+        return -EBADF;
     }
-    if (copyout(p->pagetable, addr, (char *)(&st), sizeof(st)) < 0) return -1;
+    if (copyout(p->pagetable, addr, (char *)(&st), sizeof(st)) < 0) return -EFAULT;
     return 0;
 }
 
@@ -291,12 +292,12 @@ int filestatx(struct file *f, uint64 addr) {
             sx.stx_size = sc ? (uint64)strlen(sc) : 0;
         }
         sx.stx_blocks = 1;
-        if (copyout(p->pagetable, addr, (char *)(&sx), sizeof(sx)) < 0) return -1;
+        if (copyout(p->pagetable, addr, (char *)(&sx), sizeof(sx)) < 0) return -EFAULT;
         return 0;
     }
     /* Same reason as filestat(): use the open inode, not the path. */
     if (vfs_ext_fstat(f, &ks) < 0) {
-        return -1;
+        return -EBADF;
     }
     memset(&sx, 0, sizeof(sx));
     sx.stx_blksize = ks.st_blksize;
@@ -313,7 +314,7 @@ int filestatx(struct file *f, uint64 addr) {
     sx.stx_ctime.tv_nsec = (uint32)ks.st_ctime_nsec;
     sx.stx_mtime.tv_sec = ks.st_mtime_sec;
     sx.stx_mtime.tv_nsec = (uint32)ks.st_mtime_nsec;
-    if (copyout(p->pagetable, addr, (char *)(&sx), sizeof(sx)) < 0) return -1;
+    if (copyout(p->pagetable, addr, (char *)(&sx), sizeof(sx)) < 0) return -EFAULT;
     return 0;
 }
 
@@ -544,6 +545,8 @@ const char *synthetic_file_content(const char *path) {
         content = "root:x:0:\nnogroup:x:65534:\nnobody:x:65534:\n";
     } else if (strcmp(path, "/proc/sys/kernel/pid_max") == 0) {
         content = "32768\n";
+    } else if (strcmp(path, "/proc/sys/kernel/core_pattern") == 0) {
+        content = "core\n";
     } else if (strcmp(path, "/proc/sys/fs/pipe-user-pages-soft") == 0) {
         content = "16384\n";
     } else if (strcmp(path, "/proc/sys/fs/pipe-user-pages-hard") == 0) {
@@ -590,7 +593,8 @@ int fileread(struct file *f, uint64 addr, int n) {
 
     // printf("fileread addr = %lx, n = %d\n", addr, n);
 
-    if (get_fops()->readable(f) == 0) return -1;
+    if (get_fops()->readable(f) == 0) return -EBADF;
+    if (f->f_extfile && ext4_is_dir_handle(f->f_extfile)) return -EISDIR;
 
     if (f->f_type == FD_MEMFD) {
         struct memfd *m = (struct memfd *)f->private_data;
@@ -687,7 +691,8 @@ int filewrite(struct file *f, uint64 addr, int n) {
         return -1;
     }
 #endif
-    if (get_fops()->writable(f) == 0) return -1;
+    if (get_fops()->writable(f) == 0) return -EBADF;
+    if (f->f_extfile && ext4_is_dir_handle(f->f_extfile)) return -EISDIR;
 
     if (f->f_type == FD_MEMFD) {
         struct memfd *m = (struct memfd *)f->private_data;
@@ -768,7 +773,8 @@ int filewriteat(struct file *f, uint64 addr, int n, uint64 offset) {
 int filereadat(struct file *f, uint64 addr, int n, uint64 offset) {
     int r = 0;
 
-    if (get_fops()->readable(f) == 0) return -1;
+    if (get_fops()->readable(f) == 0) return -EBADF;
+    if (f->f_extfile && ext4_is_dir_handle(f->f_extfile)) return -EISDIR;
     if (f->f_type == FD_MEMFD)
         return memfd_read((struct memfd *)f->private_data, addr, n, offset, 0);
     if (f->f_type == FD_REG) {

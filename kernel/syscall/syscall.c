@@ -95,6 +95,7 @@ extern uint64 sys_linkat(void);
 extern uint64 sys_mkdirat(void);
 extern uint64 sys_close(void);
 extern uint64 sys_mknod(void);
+extern uint64 sys_mknodat(void);
 extern uint64 sys_exec(void);
 extern uint64 sys_pipe2(void);
 extern uint64 sys_getcwd(void);
@@ -109,6 +110,7 @@ extern uint64 sys_clone3(void);
 extern uint64 sys_gettimeofday(void);
 extern uint64 sys_nanosleep(void);
 extern uint64 sys_wait4(void);
+extern uint64 sys_waitid(void);
 extern uint64 sys_waitpid(void);
 extern uint64 sys_sched_yield(void);
 extern uint64 sys_times(void);
@@ -265,6 +267,7 @@ static uint64 (*syscalls[])(void) = {
     [SYS_mkdirat] sys_mkdirat,
     [SYS_close] sys_close,
     [SYS_mknod] sys_mknod,
+    [SYS_mknodat] sys_mknodat,
     [SYS_exec] sys_exec,
     [SYS_getcwd] sys_getcwd,
     [SYS_dup3] sys_dup3,
@@ -278,6 +281,7 @@ static uint64 (*syscalls[])(void) = {
     [SYS_gettimeofday] sys_gettimeofday,
     [SYS_nanosleep] sys_nanosleep,
     [SYS_wait4] sys_wait4,
+    [SYS_waitid] sys_waitid,
     [SYS_waitpid] sys_waitpid,
     [SYS_sched_yield] sys_sched_yield,
     [SYS_times] sys_times,

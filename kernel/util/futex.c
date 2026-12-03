@@ -128,6 +128,10 @@ static uint64 futex_wait_common(uint64 uaddr, uint32 val, uint32 bitset, uint64 
     release(&bucket->lock);
 
     if (timedout) return -ETIMEDOUT;
+    /* A waiter that FUTEX_WAKE removed must report success even if an
+     * unrelated signal became pending in the same window (Linux checks
+     * the wakeup first; clone08's CLONE_CHILD_CLEARTID join saw EINTR). */
+    if (waiter.woken) return 0;
     if (p->killed || signal_pending(p)) return -EINTR;
     return 0;
 }
