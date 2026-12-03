@@ -578,12 +578,13 @@ int ext4_fs_get_block_group_ref(struct ext4_fs *fs, uint32_t bgid,
 	 * leave a one-time breadcrumb with the caller so the lifetime bug can
 	 * be traced.
 	 */
-	if (fs == NULL) {
+	if (fs == NULL || fs->bdev == NULL) {
 		static int reported;
 		if (!reported) {
 			reported = 1;
-			printf("EXT4 NULL FS bgid=%u caller=%p\n",
-			       bgid, __builtin_return_address(0));
+			printf("EXT4 NULL FS bgid=%u caller=%p fs=%p bdev=%p\n",
+			       bgid, __builtin_return_address(0), fs,
+			       fs ? fs->bdev : 0);
 		}
 		return EIO;
 	}
@@ -738,6 +739,15 @@ __ext4_fs_get_inode_ref(struct ext4_fs *fs, uint32_t index,
 			struct ext4_inode_ref *ref,
 			bool initialized)
 {
+	/* Make a failed lookup safe: callers still hold an inode_ref on
+	 * their stack and ext4_fs_put_inode_ref() must not see random fields. */
+	ref->fs = fs;
+	ref->inode = NULL;
+	ref->block.buf = NULL;
+	ref->block.data = NULL;
+	ref->block.lb_id = 0;
+	ref->dirty = false;
+
 	/* Compute number of i-nodes, that fits in one data block */
 	uint32_t inodes_per_group = ext4_get32(&fs->sb, inodes_per_group);
 
@@ -808,6 +818,10 @@ int ext4_fs_get_inode_ref(struct ext4_fs *fs, uint32_t index,
 
 int ext4_fs_put_inode_ref(struct ext4_inode_ref *ref)
 {
+	/* A failed __ext4_fs_get_inode_ref() leaves no block to release. */
+	if (ref == NULL || ref->fs == NULL || ref->block.buf == NULL)
+		return EOK;
+
 	/* Check if reference modified */
 	if (ref->dirty) {
 		/* Mark block dirty for writing changes to physical device */

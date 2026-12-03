@@ -49,16 +49,13 @@ These are working rules for this repository and the OScourse evaluation.
 
 ## Current official state (durable handoff)
 
-Updated 2026-12-03 12:05（final-v18g 官方 WSL 1907）。**先读 `mydocs/74-final-v18g-1907.md`、`mydocs/73-clone-child-settid-and-net.md`、`mydocs/70-ltp-expansion-plan.md`、`mydocs/69-pipe-wakeup-latctx.md`、`mydocs/68-buddy-allocator-race.md`、`mydocs/67-final-v11-1767-official.md`。**
+Updated 2026-12-03 13:30（final-v18h 官方 1904）。**先读 `mydocs/75-final-v18h-1904.md`、`mydocs/74-final-v18g-1907.md`、`mydocs/73-clone-child-settid-and-net.md`、`mydocs/70-ltp-expansion-plan.md`。**
 
-- **官方最高：WSL `final-v18g` Accpted 1907**（2026-12-03，1h10m34s，panic 0，RV 21/LA 19 groups）；**本地 v18g 1873**（1h24m）。
-  - LTP top50 raw 845/840/834/837（access02 8/8；原 190 名单 raw 646）。
-  - 网络：iperf 22 + netperf 12 = 34；lmbench 163.5；basic 408；busybox 216；libctest 430；libcbench 123.4；lua 36；iozone 80；cyclictest 17。
-  - 关键修复：loopback TCP/UDP；**exec-time mm unshare**（access02 的 CLONE_VM/vfork 页表 UAF）；CLONE_CHILD_SETTID；pselect FD_SETSIZE + compact；setitimer old-state；UDP reuse/drop；RV kernel_sp=+4P；LA FREQUENCY=10MHz。
-- **RCC（RV cyclictest/hackbench 0x3fffff2fb0）已根除**：v18 4 页栈 10/10 + 8/8 clean；回退 2/8 panic；栈高水位 4728B；0x3fffff2fb0=KSTACK(3)+0x3fb0。
-- **ext4 随机 panic**：BSS/bdif 理论证伪；真正可疑 `__ext4_fs_get_inode_ref` 的 `ref->fs` 未初始化；F 的 `rcc-ext4-{hdr,blockdev,fs}.patch`；**v18h 待合入并官方跑**。
-- 分支/tag：`final-v18g-official-1907`（main ff v15→v18g）；`final-v15-local-1789`；`final-v14-pipe-wakeup`；`final-v11-1767`。v18g 基于 v15。
-- WSL：`chaosboot@10.124.39.70:2222`，key `/tmp/opencode/zt_remote_key`（BatchMode），不要把密码写进仓库。全量前清 submit 的 `sdcard-*.img`/`os_serial_out_*`；`/dev/shm` 只留一个 submit 树；旧脏镜像 2026-12-03 已清（释放 56G）。
+- **官方最高：WSL `final-v18g` Accpted 1907**（12-03，1h10m34s，panic 0，RV 21/LA 19）。**`final-v18h` 官方 1904**（ext4 hardening，1h11m24s，panic 0，LTP raw 845/840/834/837，仅 iperf-musl-rv 4 vs 5 和 cyclictest 抖动）。
+- **当前：`final-v18h` = v18g + F 的 ext4 hardening**（bd/bdif/ph_bbuf 身份+canary；`ref->fs` 初始化；put_inode_ref NULL 安全）。官方全量 EXT4 BD CORRUPT / NULL FS 0 触发；LTP raw 与 v18g 完全一致。
+- **关键修复**：access02 的 exec-time mm unshare（CLONE_VM/vfork 页表 UAF）；LTP top50；loopback TCP/UDP；CLONE_CHILD_SETTID；pselect FD_SETSIZE + compact；setitimer old-state；UDP reuse/drop；RV kernel_sp=+4P（RCC 根除）；LA FREQUENCY=10MHz；ext4 hardening。
+- 分支/tag：`final-v18h-official-1904`、`final-v18g-official-1907`、`final-v15-local-1789`、`final-v14-pipe-wakeup`、`final-v11-1767`。main 顺序 v15→v18g→v18h。
+- WSL 在线；下一轮 v18i 官方跑完后归档。旧脏镜像 2026-12-03 已清（释放 56G）。
 - 网页：8088 静态 share；v18 `final-v18.html` + 8103（实时评分含 iperf/netperf）；v15 8100、v14 8099、v13 8098、v11 8096、v12 8097。
-- 已否决：RV 两遍 scheduler、LTP 忙轮询看门狗、网络 case 真跑（sendmsg01 LA panic，必须 skip）、libctest-glibc、lmbench 校准覆盖。
-- 下一步：v18h（ext4 hardening + 官方跑）；G 网络吞吐；A gdb 已停；F 的 patch 合入；main 保持 v15→v18g→v18h 顺序。
+- 已否决：RV 两遍 scheduler、LTP 忙轮询看门狗、网络 case 真跑（sendmsg01 LA panic，必须 skip）、libctest-glibc、lmbench 校准覆盖；LTP 扩到 318（低产出、吃预算）。
+- 下一步：v18i（v18h + G 的网络吞吐 patch）官方跑；UDP_STREAM 启动 flake / TCP_CRR 仍是已知网络残留（floor 1.0，不影响下限）。
