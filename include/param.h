@@ -16,3 +16,4 @@
 #define MAXPATH 260                // maximum file path name
 #define VFS_MAX_FS 4               // VFS 中最多的fs个数
 #define NVMA 6144                  // maximum VMA regions per process (2500 pthread stacks x2 after mprotect split)
+#define SHM_MAX_SEGS 64            // SysV shm segments (small static table, no shrinking)

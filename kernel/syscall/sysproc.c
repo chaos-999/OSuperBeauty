@@ -459,6 +459,17 @@ static void vma_mprotect_range(struct proc *vo, uint64 addr, uint64 len, int pro
         uint64 e = end < ve ? end : ve;
         if (s >= e) continue;
 
+        /*
+         * A shmat() attachment is counted per address space, not per byte
+         * range.  Splitting the VMA would make the reference bookkeeping
+         * ambiguous and could free a segment while a sibling piece still
+         * maps it, so apply mprotect to the whole attachment.
+         */
+        if (v->shm != 0) {
+            v->prot = prot;
+            continue;
+        }
+
         if (s == vs && e == ve) {
             v->prot = prot;
             continue;
@@ -504,6 +515,17 @@ static void mmap_replace_range(struct proc *vo, pagetable_t pt, uint64 addr, uin
         if (!v->valid) continue;
         uint64 vs = v->addr, ve = v->addr + v->length;
         if (ve <= addr || vs >= end) continue;
+        /*
+         * Never split a shmat() mapping: the attachment is counted per
+         * address space.  Unmap the whole mapping and leave the reference
+         * to exit()/freeproc() so no page is freed under a live PTE.
+         */
+        if (v->shm != 0) {
+            vmaunmap(pt, v->addr, v->length, v);
+            v->valid = 0;
+            v->shm = 0;
+            continue;
+        }
         uint64 s = vs > addr ? vs : addr;
         uint64 e = ve < end ? ve : end;
         vmaunmap(pt, s, e - s, v);
@@ -538,22 +560,24 @@ static void mmap_replace_range(struct proc *vo, pagetable_t pt, uint64 addr, uin
  * iozone allocates two segments per throughput run (barrier + child_stats)
  * and only marks them IPC_RMID (the pages stay mapped), so a boot that runs
  * the glibc and musl iozone groups needs ~28 slots.  64 leaves headroom for
- * LTP shm tests without changing the segment lifetime rules.
+ * LTP shm tests.  Slots are now reused as soon as the last attachment goes
+ * away, so the limit is a true concurrent-usage bound, not a boot total.
  */
-#define SHM_MAX_SEGS  64
-#define SHM_MAX_PAGES 64
 #define IPC_PRIVATE_  0
 #define IPC_CREAT_    01000
 #define IPC_EXCL_     02000
 #define IPC_RMID_     0
 #define IPC_SET_      1
 #define IPC_STAT_     2
+#define SHM_MAX_PAGES 64
 
 struct shmseg {
     int used;      /* 0 free, 1 live, 2 removed-but-mapped */
+    int slot;      /* index in shmsegs[]: stable small handle for per-proc counts */
     int key;
-    int id;
+    int id;        /* shmid visible to user space (may exceed SHM_MAX_SEGS) */
     int npages;
+    int nattch;    /* attachments in all address spaces (VMAs or procs) */
     int uid;
     int gid;
     int mode;
@@ -572,6 +596,67 @@ static struct shmseg *shm_find(int id) {
 
 static int shm_id_in_use(int id) {
     return shm_find(id) != 0;
+}
+
+/* Free the pages and the slot.  Only valid when nattch == 0: every user
+ * page table has already dropped its PTEs (shmdt/exit/exec unmap first). */
+static void shm_free(struct shmseg *seg) {
+    for (int i = 0; i < seg->npages; i++) {
+        if (seg->pa[i]) {
+            kfree((void *)seg->pa[i]);
+            seg->pa[i] = 0;
+        }
+    }
+    seg->used = 0;
+    seg->slot = -1;
+    seg->key = 0;
+    seg->id = -1;
+    seg->npages = 0;
+    seg->nattch = 0;
+    seg->locked = 0;
+}
+
+/* Drop one attachment reference (by table slot) and free a removed segment
+ * when the last mapping disappears.  Linux does this in shm_close(). */
+static void shm_drop_ref(int slot) {
+    if (slot < 0 || slot >= SHM_MAX_SEGS) return;
+    struct shmseg *seg = &shmsegs[slot];
+    if (!seg->used) return;
+    if (seg->nattch > 0) seg->nattch--;
+    if (seg->used == 2 && seg->nattch == 0) shm_free(seg);
+}
+
+/* Address-space teardown (exit/freeproc/exec): drop every attachment this
+ * process still holds.  The caller has unmapped the pages already. */
+void sysvshm_release_proc(struct proc *p) {
+    for (int i = 0; i < SHM_MAX_SEGS; i++) {
+        int n = p->shm_attach[i];
+        p->shm_attach[i] = 0;
+        if (n <= 0) continue;
+        struct shmseg *seg = &shmsegs[i];
+        if (!seg->used) continue;
+        if (seg->nattch >= n) seg->nattch -= n;
+        else seg->nattch = 0;
+        if (seg->used == 2 && seg->nattch == 0) shm_free(seg);
+    }
+}
+
+/* fork()/clone() with a private address space inherits shmat mappings and
+ * must count them.  CLONE_VM children share the parent's page table: their
+ * VMA table is a copy but there is no independent mapping, so they get no
+ * references (and exit/freeproc skip their VMA cleanup via pt_shared). */
+void sysvshm_fork(struct proc *child, struct proc *parent, int shared_vm) {
+    for (int i = 0; i < SHM_MAX_SEGS; i++) {
+        int n = shared_vm ? 0 : parent->shm_attach[i];
+        child->shm_attach[i] = n;
+        if (n <= 0) continue;
+        struct shmseg *seg = &shmsegs[i];
+        if (!seg->used) {
+            child->shm_attach[i] = 0;
+            continue;
+        }
+        seg->nattch += n;
+    }
 }
 
 static int shm_alloc_id(void) {
@@ -626,9 +711,11 @@ uint64 sys_shmget(void) {
         seg->pa[i] = (uint64)pa;
     }
     seg->used = 1;
+    seg->slot = (int)(seg - shmsegs);
     seg->key = key;
     seg->id = nid;
     seg->npages = np;
+    seg->nattch = 0;
     seg->uid = myproc()->euid;
     seg->gid = myproc()->egid;
     seg->mode = flags & 0777;
@@ -679,6 +766,7 @@ uint64 sys_shmat(void) {
     v->flags = MAP_SHARED;
     v->f = 0;
     v->offset = 0;
+    v->shm = 0;
 
 #ifdef LOONGARCH
     int perm = PTE_U | PTE_MAT | PTE_P | PTE_D | PTE_W;
@@ -691,10 +779,19 @@ uint64 sys_shmat(void) {
             for (int j = 0; j < i; j++)
                 uvmunmap(p->pagetable, addr + (uint64)j * PGSIZE, 1, 0);
             v->valid = 0;
+            v->shm = 0;
             if (vo->vma_n > 0 && v == &vo->vmas[vo->vma_n - 1]) vo->vma_n--;
             return -ENOMEM;
         }
     }
+    /* The mapping is installed: account the attachment in this address
+     * space (and globally) so IPC_RMID can wait for this detach.  The VMA
+     * stores the table slot (not the user-visible shmid, which
+     * /proc/sys/kernel/shm_next_id can make arbitrarily large). */
+    v->shm = seg->slot + 1;
+    if (seg->slot >= 0 && seg->slot < SHM_MAX_SEGS)
+        vo->shm_attach[seg->slot]++;
+    seg->nattch++;
     return addr;
 }
 
@@ -707,8 +804,26 @@ uint64 sys_shmdt(void) {
     for (int i = 0; i < vo->vma_n; i++) {
         struct vma *v = &vo->vmas[i];
         if (v->valid && v->addr == addr) {
+            int sid = v->shm;
+            uint64 len = v->length;
             vmaunmap(p->pagetable, v->addr, v->length, v);
             v->valid = 0;
+            if (sid > 0) {
+                int slot = sid - 1;
+                v->shm = 0;
+                if (slot >= 0 && slot < SHM_MAX_SEGS && vo->shm_attach[slot] > 0) {
+                    vo->shm_attach[slot]--;
+                    shm_drop_ref(slot);
+                }
+                /* Defensive: clear any sibling VMA that names the same slot
+                 * (mprotect/munmap no longer split shm mappings). */
+                for (int j = 0; j < vo->vma_n; j++) {
+                    struct vma *vv = &vo->vmas[j];
+                    if (vv->valid && vv->shm == sid &&
+                        vv->addr >= addr && vv->addr < addr + len)
+                        vv->shm = 0;
+                }
+            }
             while (vo->vma_n > 0 && !vo->vmas[vo->vma_n - 1].valid) vo->vma_n--;
             return 0;
         }
@@ -744,7 +859,10 @@ uint64 sys_shmctl(void) {
 
     if (cmd == IPC_RMID_) {
         if (!shm_owner(p, seg)) return -EPERM;
-        seg->used = 2;  /* keep pages: mappings may still exist; leak is tiny */
+        /* Linux marks the segment removed and destroys it as soon as the
+         * last mapping goes away (shm_close), not at RMID time. */
+        seg->used = 2;
+        if (seg->nattch == 0) shm_free(seg);
         return 0;
     }
     if (cmd == IPC_STAT_) {
@@ -944,6 +1062,7 @@ uint64 sys_mmap(void) {
     v->flags = flags;
     v->f = f;
     v->offset = offset;
+    v->shm = 0;
 
 #ifdef LOONGARCH
     /*

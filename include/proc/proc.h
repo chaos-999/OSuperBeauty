@@ -190,6 +190,7 @@ struct vma {
     struct file *f;  // mapped file (NULL for anonymous)
     uint64 offset;   // offset in file
     int valid;       // 1 if this VMA is valid, 0 if free
+    int shm;         // SysV shm slot+1 for a shmat() mapping, 0 otherwise
 };
 
 // Per-process state
@@ -256,6 +257,7 @@ struct proc {
     int console_buf_pos;          // Position in console_buf
     int vma_n;                    // High-water mark of used VMA slots
     struct vma vmas[NVMA];        // Virtual Memory Areas for mmap
+    int shm_attach[SHM_MAX_SEGS]; // SysV shm attachments held by this address space
     uint64 clear_child_tid;       // Clear child tid
     uint64 robust_list_head;      // Robust futex list head
     uint64 fault_va;              // Last user page-fault va

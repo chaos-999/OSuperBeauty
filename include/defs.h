@@ -84,6 +84,9 @@ void sysvmsg_set_next_id(int id);
 int sysvmsg_get_next_id(void);
 void sysvshm_set_next_id(int id);
 int sysvshm_get_next_id(void);
+/* SysV shm lifetime: inherited attachment counts and address-space teardown. */
+void sysvshm_fork(struct proc *child, struct proc *parent, int shared_vm);
+void sysvshm_release_proc(struct proc *p);
 
 // pipe.c
 int pipealloc(struct file **, struct file **);
