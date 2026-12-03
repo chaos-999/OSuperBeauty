@@ -148,6 +148,15 @@ extern uint64 sys_rt_sigreturn(void);
 extern uint64 sys_sendfile(void);
 extern uint64 sys_pselect6(void);
 extern uint64 sys_ppoll(void);
+extern uint64 sys_epoll_create1(void);
+extern uint64 sys_epoll_ctl(void);
+extern uint64 sys_epoll_pwait(void);
+extern uint64 sys_epoll_pwait2(void);
+extern uint64 sys_timerfd_create(void);
+extern uint64 sys_timerfd_settime(void);
+extern uint64 sys_timerfd_gettime(void);
+extern uint64 sys_signalfd4(void);
+extern uint64 sys_signalfd(void);
 extern uint64 sys_gettid(void);
 extern uint64 sys_writev(void);
 extern uint64 sys_set_robust_list(void);
@@ -196,8 +205,12 @@ extern uint64 sys_rseq(void);
 extern uint64 sys_mremap(void);
 extern uint64 sys_mprotect(void);
 extern uint64 sys_futex(void);
+extern uint64 sys_futex_waitv(void);
+extern uint64 sys_eventfd(void);
+extern uint64 sys_eventfd2(void);
 extern uint64 sys_getpgid(void);
 extern uint64 sys_copy_file_range(void);
+extern uint64 sys_truncate(void);
 extern uint64 sys_ftruncate(void);
 extern uint64 sys_fallocate(void);
 extern uint64 sys_splice(void);
@@ -210,11 +223,16 @@ extern uint64 sys_socket(void);
 extern uint64 sys_bind(void);
 extern uint64 sys_listen(void);
 extern uint64 sys_accept(void);
+extern uint64 sys_accept4(void);
 extern uint64 sys_connect(void);
 extern uint64 sys_getsockname(void);
 extern uint64 sys_getpeername(void);
 extern uint64 sys_sendto(void);
 extern uint64 sys_recvfrom(void);
+extern uint64 sys_sendmsg(void);
+extern uint64 sys_recvmsg(void);
+extern uint64 sys_sendmmsg(void);
+extern uint64 sys_recvmmsg(void);
 extern uint64 sys_setsockopt(void);
 extern uint64 sys_getsockopt(void);
 extern uint64 sys_sock_shutdown(void);
@@ -236,7 +254,19 @@ extern uint64 sys_openat2(void);
 extern uint64 sys_name_to_handle_at(void);
 extern uint64 sys_open_by_handle_at(void);
 extern uint64 sys_capget(void);
+extern uint64 sys_add_key(void);
+extern uint64 sys_request_key(void);
+extern uint64 sys_keyctl(void);
+extern uint64 sys_fanotify_init(void);
+extern uint64 sys_fanotify_mark(void);
 extern uint64 sys_capset(void);
+extern uint64 sys_mq_open(void);
+extern uint64 sys_mq_unlink(void);
+extern uint64 sys_mq_timedsend(void);
+extern uint64 sys_mq_timedreceive(void);
+extern uint64 sys_mq_notify(void);
+extern uint64 sys_mq_getsetattr(void);
+extern uint64 sys_inotify_init1(void);
 
 // An array mapping syscall numbers from syscall.h
 // to the function that handles the system call.
@@ -319,6 +349,15 @@ static uint64 (*syscalls[])(void) = {
     [SYS_sendfile] sys_sendfile,
     [SYS_pselect6] sys_pselect6,
     [SYS_ppoll] sys_ppoll,
+    [SYS_epoll_create1] sys_epoll_create1,
+    [SYS_epoll_ctl] sys_epoll_ctl,
+    [SYS_epoll_pwait] sys_epoll_pwait,
+    [SYS_epoll_pwait2] sys_epoll_pwait2,
+    [SYS_timerfd_create] sys_timerfd_create,
+    [SYS_timerfd_settime] sys_timerfd_settime,
+    [SYS_timerfd_gettime] sys_timerfd_gettime,
+    [SYS_signalfd4] sys_signalfd4,
+    [SYS_signalfd] sys_signalfd,
     [SYS_gettid] sys_gettid,
     [SYS_writev] sys_writev,
     [SYS_set_robust_list] sys_set_robust_list,
@@ -342,8 +381,12 @@ static uint64 (*syscalls[])(void) = {
     [SYS_madvise] sys_madvise,
     [SYS_renameat2] sys_renameat2,
     [SYS_futex] sys_futex,
+    [SYS_futex_waitv] sys_futex_waitv,
+    [SYS_eventfd] sys_eventfd,
+    [SYS_eventfd2] sys_eventfd2,
     [SYS_getpgid] sys_getpgid,
     [SYS_copy_file_range] sys_copy_file_range,
+    [SYS_truncate] sys_truncate,
     [SYS_ftruncate] sys_ftruncate,
     [SYS_fallocate] sys_fallocate,
     [SYS_splice] sys_splice,
@@ -360,11 +403,16 @@ static uint64 (*syscalls[])(void) = {
     [SYS_bind] sys_bind,
     [SYS_listen] sys_listen,
     [SYS_accept] sys_accept,
+    [SYS_accept4] sys_accept4,
     [SYS_connect] sys_connect,
     [SYS_getsockname] sys_getsockname,
     [SYS_getpeername] sys_getpeername,
     [SYS_sendto] sys_sendto,
     [SYS_recvfrom] sys_recvfrom,
+    [SYS_sendmsg] sys_sendmsg,
+    [SYS_recvmsg] sys_recvmsg,
+    [SYS_sendmmsg] sys_sendmmsg,
+    [SYS_recvmmsg] sys_recvmmsg,
     [SYS_setsockopt] sys_setsockopt,
     [SYS_getsockopt] sys_getsockopt,
     [SYS_sock_shutdown] sys_sock_shutdown,
@@ -412,7 +460,19 @@ static uint64 (*syscalls[])(void) = {
     [SYS_name_to_handle_at] sys_name_to_handle_at,
     [SYS_open_by_handle_at] sys_open_by_handle_at,
     [SYS_capget] sys_capget,
+    [SYS_add_key] sys_add_key,
+    [SYS_request_key] sys_request_key,
+    [SYS_keyctl] sys_keyctl,
+    [SYS_fanotify_init] sys_fanotify_init,
+    [SYS_fanotify_mark] sys_fanotify_mark,
     [SYS_capset] sys_capset,
+    [SYS_mq_open] sys_mq_open,
+    [SYS_mq_unlink] sys_mq_unlink,
+    [SYS_mq_timedsend] sys_mq_timedsend,
+    [SYS_mq_timedreceive] sys_mq_timedreceive,
+    [SYS_mq_notify] sys_mq_notify,
+    [SYS_mq_getsetattr] sys_mq_getsetattr,
+    [SYS_inotify_init1] sys_inotify_init1,
 };
 
 void syscall(void) {

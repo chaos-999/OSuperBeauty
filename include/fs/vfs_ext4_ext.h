@@ -39,6 +39,7 @@ int vfs_ext_unlink_file_atomic(const char *path);
 int vfs_ext_rm_target_atomic(const char *path);
 int vfs_ext_orphan_close(struct file *f);
 int vfs_ext_stat(const char *path, struct kstat *st, int nofollow);
+int vfs_ext_resolve_path(const char *path, char *out, int outsz);
 int vfs_ext_fstat(struct file *f, struct kstat *st);
 int vfs_ext_utimens(const char *path, const struct timespec *ts);
 int vfs_ext_futimens(struct file *f, const struct timespec *ts);

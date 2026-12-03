@@ -16,6 +16,8 @@
 #include "pipe.h"
 #include "poll.h"
 #include "fs/vfs/ops.h"
+#include "eventfd.h"
+#include "fs/event.h"
 #include "futex.h"
 #include "errno.h"
 
@@ -1090,6 +1092,16 @@ uint64 sys_mmap(void) {
             for (uint64 a = v->addr; a < v->addr + sz; a += PGSIZE)
                 vmatrylazytouch(a);
         }
+    } else if (flags & MAP_SHARED) {
+        /*
+         * Anonymous MAP_SHARED must be backed by one physical page for all
+         * processes.  Lazy faults would give each process a private zero
+         * page; epoll_wait05 (and LTP's checkpoint port) writes the port in
+         * a forked child and reads it in the parent.  Pre-fault the range
+         * so fork() can map the same physical pages.
+         */
+        for (uint64 a = v->addr; a < v->addr + sz; a += PGSIZE)
+            vmatrylazytouch(a);
     }
 
     // printf("mmap: v->addr + PGSIZE = %lx\n", v->addr + PGSIZE);
@@ -1638,53 +1650,8 @@ uint64 sys_sendfile(void) {
 
 // Efficient ppoll implementation leveraging buddy allocator and kernel integration
 static inline int ppoll_check(struct proc *p, struct file *f, short events) {
-    int revents = 0;
-
-    if (events & POLLIN) {
-        switch (f->f_type) {
-            case FD_PIPE: {
-                struct pipe *pi = f->f_pipe;
-                acquire(&pi->lock);
-                if (pi->nread != pi->nwrite || !pi->writeopen) revents |= POLLIN;
-                release(&pi->lock);
-                break;
-            }
-            case FD_SOCKET:
-                revents |= socket_poll(f->f_socket, POLLIN);
-                break;
-            case FD_REG:
-            case FD_DEVICE:
-                revents |= POLLIN;
-                break;
-            case FD_NONE:
-            default:
-                break;
-        }
-    }
-
-    if (events & POLLOUT) {
-        switch (f->f_type) {
-            case FD_PIPE: {
-                struct pipe *pi = f->f_pipe;
-                acquire(&pi->lock);
-                if (pi->nwrite < pi->nread + PIPESIZE && pi->readopen) revents |= POLLOUT;
-                release(&pi->lock);
-                break;
-            }
-            case FD_SOCKET:
-                revents |= socket_poll(f->f_socket, POLLOUT);
-                break;
-            case FD_REG:
-            case FD_DEVICE:
-                revents |= POLLOUT;
-                break;
-            case FD_NONE:
-            default:
-                break;
-        }
-    }
-
-    return revents;
+    (void)p;
+    return event_poll(f, (uint32)events);
 }
 
 /*
@@ -2961,6 +2928,30 @@ uint64 sys_futex(void) {
         default:
             return -ENOSYS;
     }
+}
+
+/*
+ * futex_waitv(waiters, nr_futexes, flags, timeout, clockid): the vector
+ * wait added in Linux 5.16 (asm-generic syscall 449).  The array entries
+ * carry their own FUTEX_32/private flags; the syscall-level flags must be 0
+ * and only CLOCK_REALTIME (0) / CLOCK_MONOTONIC (1) are accepted.
+ */
+uint64 sys_futex_waitv(void) {
+    uint64 waiters, timeout = 0;
+    int nr_futexes, flags, clockid;
+
+    argaddr(0, &waiters);
+    argint(1, &nr_futexes);
+    argint(2, &flags);
+    argaddr(3, &timeout);
+    argint(4, &clockid);
+
+    if (nr_futexes <= 0 || nr_futexes > FUTEX_WAITV_MAX) return -EINVAL;
+    if (flags != 0) return -EINVAL;
+    if (clockid != 0 && clockid != 1) return -EINVAL; /* REALTIME / MONOTONIC */
+    if (waiters == 0) return -EINVAL;
+
+    return futex_waitv(waiters, (uint32)nr_futexes, (uint32)flags, timeout, clockid);
 }
 
 extern struct proc proc[NPROC];

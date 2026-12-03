@@ -1674,6 +1674,80 @@ int ext4_ftruncate(ext4_file *f, uint64_t size) {
     return r;
 }
 
+/*
+ * Sparse extension: update i_size only, leaving the new range as a hole.
+ * lwext4's ext4_ftruncate() is a no-op when growing, so VFS used to write
+ * zero blocks just to make the size stick; that made every ftruncate()
+ * extension fully allocated and broke SEEK_DATA/SEEK_HOLE (LTP lseek11).
+ * Unallocated blocks read back as zeros in ext4_fread(), which is the
+ * Linux sparse-file behaviour preadv02/pwritev tests expect.
+ */
+int ext4_fsetsize(ext4_file *f, uint64_t size) {
+    struct ext4_inode_ref ref;
+    int r;
+    ext4_assert(f && f->mp);
+
+    if (f->mp->fs.read_only)
+        return EROFS;
+    if (f->flags & O_RDONLY)
+        return EPERM;
+
+    EXT4_MP_LOCK(f->mp);
+
+    r = ext4_fs_get_inode_ref(&f->mp->fs, f->inode, &ref);
+    if (r != EOK) {
+        EXT4_MP_UNLOCK(f->mp);
+        return r;
+    }
+    uint64_t old = ext4_inode_get_size(&f->mp->fs.sb, ref.inode);
+    if (size < old) {
+        ext4_fs_put_inode_ref(&ref);
+        EXT4_MP_UNLOCK(f->mp);
+        return EINVAL;
+    }
+
+    ext4_block_cache_write_back(f->mp->fs.bdev, 1);
+    ext4_trans_start(f->mp);
+    ext4_inode_set_size(ref.inode, size);
+    ref.dirty = true;
+    r = ext4_fs_put_inode_ref(&ref);
+    if (r == EOK)
+        ext4_trans_stop(f->mp);
+    else
+        ext4_trans_abort(f->mp);
+    ext4_block_cache_write_back(f->mp->fs.bdev, 0);
+
+    if (r == EOK) {
+        f->fsize = size;
+        if (f->fpos > size)
+            f->fpos = size;
+    }
+
+    EXT4_MP_UNLOCK(f->mp);
+    return r;
+}
+
+/* Return 1 when logical block @iblock has an allocated on-disk block. */
+int ext4_fbmap(ext4_file *f, uint32_t iblock, int *mapped) {
+    struct ext4_inode_ref ref;
+    ext4_fsblk_t fblock = 0;
+    int r;
+    ext4_assert(f && f->mp && mapped);
+
+    *mapped = 0;
+    EXT4_MP_LOCK(f->mp);
+    r = ext4_fs_get_inode_ref(&f->mp->fs, f->inode, &ref);
+    if (r == EOK) {
+        r = ext4_fs_get_inode_dblk_idx(&ref, (ext4_lblk_t)iblock, &fblock, true);
+        ext4_fs_put_inode_ref(&ref);
+    }
+    EXT4_MP_UNLOCK(f->mp);
+    if (r == EOK && fblock != 0)
+        *mapped = 1;
+    return r;
+}
+
+
 int ext4_fread(ext4_file *file, void *buf, size_t size, size_t *rcnt) {
     uint32_t unalg;
     uint32_t iblock_idx;
@@ -1874,6 +1948,12 @@ int ext4_fwrite(ext4_file *file, const void *buf, size_t size, size_t *wcnt) {
     file->fsize = ext4_inode_get_size(sb, ref.inode);
     block_size = ext4_sb_get_block_size(sb);
 
+    /* A write starting past EOF (pwrite after lseek, sparse file) must
+     * allocate exactly the requested logical blocks and leave the gap as a
+     * hole.  ext4_fs_append_inode_dblk() always appends at ceil(fsize), so
+     * use the indexed allocator in that case instead. */
+    int sparse = file->fpos > file->fsize;
+
     iblock_last = (uint32_t) ((file->fpos + size) / block_size);
     iblk_idx = (uint32_t) (file->fpos / block_size);
     ifile_blocks = (uint32_t) ((file->fsize + block_size - 1) / block_size);
@@ -1889,6 +1969,12 @@ int ext4_fwrite(ext4_file *file, const void *buf, size_t size, size_t *wcnt) {
         r = ext4_fs_init_inode_dblk_idx(&ref, iblk_idx, &fblk);
         if (r != EOK)
             goto Finish;
+        if (fblk == 0) {
+            /* Never write through an unallocated block index: physical
+             * block 0 is the boot/superblock area. */
+            r = EIO;
+            goto Finish;
+        }
 
         off = fblk * block_size + unalg;
         r = ext4_block_writebytes(file->mp->fs.bdev, off, u8_buf, len);
@@ -1916,10 +2002,14 @@ int ext4_fwrite(ext4_file *file, const void *buf, size_t size, size_t *wcnt) {
     while (size >= block_size) {
 
         while (iblk_idx < iblock_last) {
-            if (iblk_idx < ifile_blocks) {
+            if (iblk_idx < ifile_blocks || sparse) {
                 r = ext4_fs_init_inode_dblk_idx(&ref, iblk_idx, &fblk);
                 if (r != EOK)
                     goto Finish;
+                if (fblk == 0) {
+                    r = EIO;
+                    goto Finish;
+                }
             } else {
                 rr = ext4_fs_append_inode_dblk(&ref, &fblk, &iblk_idx);
                 if (rr != EOK) {
@@ -1986,10 +2076,14 @@ int ext4_fwrite(ext4_file *file, const void *buf, size_t size, size_t *wcnt) {
 
     if (size) {
         uint64_t off;
-        if (iblk_idx < ifile_blocks) {
+        if (iblk_idx < ifile_blocks || sparse) {
             r = ext4_fs_init_inode_dblk_idx(&ref, iblk_idx, &fblk);
             if (r != EOK)
                 goto Finish;
+            if (fblk == 0) {
+                r = EIO;
+                goto Finish;
+            }
         } else {
             r = ext4_fs_append_inode_dblk(&ref, &fblk, &iblk_idx);
             if (r != EOK)

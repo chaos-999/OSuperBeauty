@@ -5,9 +5,13 @@
 #include "defs.h"
 #include "lock/lock.h"
 #include "fs/stat.h"
+#include "fs/fcntl.h"
 #include "fs/vfs/fs.h"
 #include "fs/vfs/file.h"
 #include "fs/vfs/memfd.h"
+#include "fs/fcntl.h"
+#include "eventfd.h"
+#include "fs/event.h"
 #include "memlayout.h"
 #include <fs/ext4/ext4_oflags.h>
 
@@ -16,6 +20,8 @@
 #include "fs/vfs_ext4_ext.h"
 #include "net/socket.h"
 #include "errno.h"
+#include "keyring.h"
+#include "fanotify.h"
 
 extern struct proc proc[NPROC];
 
@@ -264,6 +270,7 @@ void fileclose(struct file *f) {
     f->f_extfile = 0;
     f->f_pipe = 0;
     f->f_socket = 0;
+    f->private_data = 0;
     release(&ftable.lock);
 
     if (ff.f_type == FD_PIPE) {
@@ -272,6 +279,15 @@ void fileclose(struct file *f) {
         socket_close(ff.f_socket);
     } else if (ff.f_type == FD_MEMFD) {
         memfd_free((struct memfd *)ff.private_data);
+    } else if (ff.f_type == FD_EVENTFD) {
+        eventfd_free((struct eventfd *)ff.private_data);
+    } else if (ff.f_type == FD_EPOLL || ff.f_type == FD_TIMERFD ||
+               ff.f_type == FD_SIGNALFD) {
+        event_fd_close(&ff);
+    } else if (ff.f_type == FD_MQ) {
+        mq_release(ff.private_data);
+    } else if (ff.f_type == FD_FANOTIFY) {
+        fanotify_release(ff.private_data);
     } else if (ff.f_type == FD_REG || ff.f_type == FD_DEVICE) {
         /*
          *file中需要得到filesystem的类型
@@ -296,6 +312,19 @@ int filestat(struct file *f, uint64 addr) {
     struct kstat st;
     if (f->f_type == FD_MEMFD)
         return memfd_fstat((struct memfd *)f->private_data, addr);
+    if (f->f_type == FD_PROC_TASKDIR) {
+        /* glibc's opendir() rejects a descriptor whose fstat is not a
+         * directory, so the synthetic task dir must report S_IFDIR. */
+        memset(&st, 0, sizeof(st));
+        st.st_dev = 0;
+        st.st_ino = 1;
+        st.st_mode = 0040755;
+        st.st_nlink = 2;
+        st.st_blksize = 4096;
+        st.st_blocks = 0;
+        if (copyout(p->pagetable, addr, (char *)(&st), sizeof(st)) < 0) return -EFAULT;
+        return 0;
+    }
     // Special system files without ext4 backing
     if (f->f_extfile == NULL || ((struct ext4_file *)f->f_extfile)->mp == NULL) {
         memset(&st, 0, sizeof(st));
@@ -337,6 +366,15 @@ int filestatx(struct file *f, uint64 addr) {
     struct kstat ks;
     if (f->f_type == FD_MEMFD)
         return memfd_statx((struct memfd *)f->private_data, addr);
+    if (f->f_type == FD_PROC_TASKDIR) {
+        memset(&sx, 0, sizeof(sx));
+        sx.stx_blksize = 4096;
+        sx.stx_nlink = 2;
+        sx.stx_mode = 0040755;
+        sx.stx_ino = 1;
+        if (copyout(p->pagetable, addr, (char *)(&sx), sizeof(sx)) < 0) return -EFAULT;
+        return 0;
+    }
     // Special system files without ext4 backing
     if (f->f_extfile == NULL || ((struct ext4_file *)f->f_extfile)->mp == NULL) {
         memset(&sx, 0, sizeof(sx));
@@ -453,8 +491,127 @@ static int proc_path_parse(const char *path, int *pid, const char **leaf) {
     return 1;
 }
 
+/*
+ * /proc/<pid>/task[/] and /proc/<pid>/task/<tid>/stat.  LTP's
+ * wait_for_threads() (futex_wake02) opens the task directory with
+ * opendir(), reads the numeric entries and then scans task/<tid>/stat for
+ * the 'S' state.  Threads in this kernel have a unique tid and a shared
+ * tgid; the directory is generated from the live proc table.
+ */
+static int proc_task_stat_parse(const char *path, int *tgid, int *tid) {
+    if (strncmp(path, "/proc/", 6) != 0) return 0;
+    const char *p = path + 6;
+    if (strncmp(p, "self/", 5) == 0) {
+        *tgid = -1;
+        p += 5;
+    } else {
+        int n = 0;
+        if (*p < '0' || *p > '9') return 0;
+        while (*p >= '0' && *p <= '9') {
+            n = n * 10 + (*p - '0');
+            if (n > 1000000) return 0;
+            p++;
+        }
+        if (*p != '/') return 0;
+        *tgid = n;
+        p++;
+    }
+    if (strncmp(p, "task/", 5) != 0) return 0;
+    p += 5;
+    int t = 0;
+    if (*p < '0' || *p > '9') return 0;
+    while (*p >= '0' && *p <= '9') {
+        t = t * 10 + (*p - '0');
+        if (t > 1000000) return 0;
+        p++;
+    }
+    if (*p != '/') return 0;
+    p++;
+    if (strcmp(p, "stat") != 0) return 0;
+    *tid = t;
+    return 1;
+}
+
+/* Returns 1 and the thread-group id (-1 for self) for a task directory. */
+int proc_task_dir_open(const char *path, int *tgid) {
+    const char *p;
+    int n = 0;
+
+    if (strncmp(path, "/proc/", 6) != 0) return 0;
+    p = path + 6;
+    if (strncmp(p, "self/", 5) == 0) {
+        *tgid = -1;
+        p += 5;
+    } else {
+        if (*p < '0' || *p > '9') return 0;
+        while (*p >= '0' && *p <= '9') {
+            n = n * 10 + (*p - '0');
+            if (n > 1000000) return 0;
+            p++;
+        }
+        if (*p != '/') return 0;
+        *tgid = n;
+        p++;
+    }
+    if (strncmp(p, "task", 4) != 0) return 0;
+    p += 4;
+    if (*p == '/') p++;
+    return *p == 0;
+}
+
+static struct proc *proc_find_tid_locked(int tid) {
+    for (struct proc *p = proc; p < &proc[NPROC]; p++) {
+        acquire(&p->lock);
+        if (p->state != UNUSED && p->tid == tid) return p;
+        release(&p->lock);
+    }
+    return 0;
+}
+
+static int proc_dir_emit(char *buf, int len, int used, const char *name, uint64 ino,
+                         int type) {
+    int nl = (int)strlen(name) + 1;
+    int reclen = (int)((sizeof(struct linux_dirent64) + nl + 7) & ~7);
+    if (used + reclen > len) return used;
+    struct linux_dirent64 *d = (struct linux_dirent64 *)(buf + used);
+    memset(d, 0, reclen);
+    d->d_ino = ino;
+    d->d_off = used + reclen;
+    d->d_reclen = reclen;
+    d->d_type = type;
+    memmove(d->d_name, name, nl);
+    return used + reclen;
+}
+
+int proc_task_getdents(struct file *f, char *buf, int len) {
+    int tgid = f->f_owner;
+    int used = 0;
+
+    if (tgid < 0) tgid = myproc()->tgid;
+    if (f->f_pos != 0) return 0;
+
+    used = proc_dir_emit(buf, len, used, ".", 1, 4);
+    used = proc_dir_emit(buf, len, used, "..", 2, 4);
+    for (struct proc *p = proc; p < &proc[NPROC]; p++) {
+        acquire(&p->lock);
+        int match = (p->state != UNUSED && p->tgid == tgid);
+        int tid = p->tid;
+        release(&p->lock);
+        if (!match) continue;
+        char name[12];
+        snprintf(name, sizeof(name), "%d", tid);
+        int before = used;
+        used = proc_dir_emit(buf, len, used, name, (uint64)(uint32)tid, 4);
+        if (used == before) break; /* directory buffer full */
+    }
+    f->f_pos = 1;
+    return used;
+}
+
 int proc_synthetic_type(const char *path) {
     if (strcmp(path, "/proc/net/netstat") == 0) return FD_PROC_NETSTAT;
+    int tgid, tid;
+    if (proc_task_stat_parse(path, &tgid, &tid)) return FD_PROC_STAT;
     int pid;
     const char *leaf;
     if (!proc_path_parse(path, &pid, &leaf)) return 0;
@@ -594,6 +751,22 @@ int proc_synthetic_read(struct file *f, uint64 addr, int n) {
         f->f_pos += m;
         return m;
     }
+    int tgid, tid;
+    if (proc_task_stat_parse(f->f_path, &tgid, &tid)) {
+        struct proc *tp = proc_find_tid_locked(tid);
+        if (tp == 0) return -1;
+        if (tgid >= 0 && tp->tgid != tgid) {
+            release(&tp->lock);
+            return -1;
+        }
+        int tlen = proc_stat_text(tp, 1, buf, sizeof(buf));
+        if (f->f_pos >= (uint64)tlen) return 0;
+        int tm = tlen - (int)f->f_pos;
+        if (tm > n) tm = n;
+        if (copyout(myproc()->pagetable, addr, buf + f->f_pos, tm) < 0) return -1;
+        f->f_pos += tm;
+        return tm;
+    }
     if (!proc_path_parse(f->f_path, &pid, &leaf)) return -1;
 
     int len;
@@ -636,6 +809,10 @@ static int parse_dec(const char *s, int *out) {
 /* Dynamic /proc/sysvipc and /proc/sys/kernel IPC files.  Returns the text
  * length, or -1 when the path is not one of ours. */
 static int proc_ipc_text(const char *path, char *buf, int cap) {
+    int ml = mq_sysctl_text(path, buf, cap);
+    if (ml >= 0) return ml;
+    int kr = keyring_sysctl_text(path, buf, cap);
+    if (kr >= 0) return kr;
     if (!strcmp(path, "/proc/sysvipc/msg")) return sysvmsg_proc_text(buf, cap);
     if (!strcmp(path, "/proc/sysvipc/sem")) return sysvsem_proc_text(buf, cap);
     if (!strcmp(path, "/proc/sys/kernel/sem")) return sysvsem_sysctl_text(buf, cap);
@@ -656,6 +833,25 @@ static int proc_ipc_text(const char *path, char *buf, int cap) {
 
 static int proc_ipc_write(struct file *f, uint64 addr, int n) {
     const char *p = f->f_path;
+    if (!strncmp(p, "/proc/sys/fs/mqueue/", 20)) {
+        char mb[64];
+        if (n <= 0) return 1;
+        if (n > (int)sizeof(mb) - 1) n = (int)sizeof(mb) - 1;
+        if (copyin(myproc()->pagetable, mb, addr, n) < 0) return -1;
+        mb[n] = 0;
+        mq_sysctl_write(p, mb);
+        return n;
+    }
+    {
+        char kb[64];
+        int kn = n;
+        if (kn > (int)sizeof(kb) - 1) kn = (int)sizeof(kb) - 1;
+        if (kn > 0 && !strncmp(p, "/proc/sys/kernel/keys/", 22) &&
+            copyin(myproc()->pagetable, kb, addr, kn) == 0) {
+            kb[kn] = 0;
+            return keyring_sysctl_write(p, kb, n);
+        }
+    }
     int is_next = !strcmp(p, "/proc/sys/kernel/msg_next_id") ||
                   !strcmp(p, "/proc/sys/kernel/sem_next_id") ||
                   !strcmp(p, "/proc/sys/kernel/shm_next_id");
@@ -722,6 +918,10 @@ const char *synthetic_file_content(const char *path) {
         content = "32768\n";
     } else if (strcmp(path, "/proc/sys/kernel/core_pattern") == 0) {
         content = "core\n";
+    } else if (strcmp(path, "/proc/sys/kernel/tainted") == 0) {
+        /* Taint flag bitmap.  LTP's taint_check reads this; the kernel has
+         * no taint sources, so a stable zero keeps those tests running. */
+        content = "0\n";
     } else if (strcmp(path, "/proc/sys/fs/pipe-user-pages-soft") == 0) {
         /* The kernel does not enforce the per-user pipe page cap; report a
          * small soft limit so LTP pipe15 stays inside RLIMIT_NOFILE (it
@@ -729,6 +929,41 @@ const char *synthetic_file_content(const char *path) {
         content = "16\n";
     } else if (strcmp(path, "/proc/sys/fs/pipe-user-pages-hard") == 0) {
         content = "0\n";
+    } else if (strcmp(path, "/proc/sys/fs/mqueue/queues_max") == 0) {
+        content = "256\n";
+    } else if (strcmp(path, "/proc/sys/fs/mqueue/msg_max") == 0) {
+        content = "10\n";
+    } else if (strcmp(path, "/proc/sys/fs/mqueue/msgsize_max") == 0) {
+        content = "8192\n";
+    } else if (strcmp(path, "/proc/sys/fs/mqueue/msg_default") == 0) {
+        content = "10\n";
+    } else if (strcmp(path, "/proc/sys/fs/mqueue/msgsize_default") == 0) {
+        content = "8192\n";
+    } else if (strcmp(path, "/proc/sys/fs/inotify/max_queued_events") == 0) {
+        content = "16384\n";
+    } else if (strcmp(path, "/proc/sys/fs/inotify/max_user_instances") == 0) {
+        content = "128\n";
+    } else if (strcmp(path, "/proc/sys/fs/inotify/max_user_watches") == 0) {
+        content = "8192\n";
+    } else if (strcmp(path, "/proc/sys/fs/aio-max-nr") == 0) {
+        content = "65536\n";
+    } else if (strcmp(path, "/proc/sys/fs/aio-nr") == 0) {
+        content = "0\n";
+    } else if (strcmp(path, "/proc/sys/fs/epoll/max_user_watches") == 0) {
+        content = "1048576\n";
+    } else if (strcmp(path, "/boot/config-4.19.0") == 0) {
+        /* Kernel .config exposed to LTP's needs_kconfigs().  Only features
+         * that are really implemented are advertised: adding CONFIG_AIO or
+         * CONFIG_INOTIFY_USER here without the backend would turn TCONF
+         * into TBROK in those tests. */
+        content = "CONFIG_SYSVIPC=y\n"
+                  "CONFIG_SYSVIPC_SYSCTL=y\n"
+                  "CONFIG_CHECKPOINT_RESTORE=y\n"
+                  "CONFIG_PROC_FS=y\n"
+                  "CONFIG_EXT4_FS=y\n"
+                  "CONFIG_64BIT=y\n"
+                  "CONFIG_MMU=y\n"
+                  "CONFIG_EVENTFD=y\n";
     } else if (strcmp(path, "/sys/devices/system/cpu/possible") == 0 ||
                strcmp(path, "/sys/devices/system/cpu/online") == 0 ||
                strcmp(path, "/sys/devices/system/cpu/present") == 0 ||
@@ -773,6 +1008,8 @@ int fileread(struct file *f, uint64 addr, int n) {
 
     if (get_fops()->readable(f) == 0) return -EBADF;
     if (f->f_extfile && ext4_is_dir_handle(f->f_extfile)) return -EISDIR;
+    /* POSIX message queue / inotify descriptors are not stream files. */
+    if (f->f_type == FD_MQ || f->f_type == FD_INOTIFY) return -EINVAL;
 
     if (f->f_type == FD_MEMFD) {
         struct memfd *m = (struct memfd *)f->private_data;
@@ -781,12 +1018,27 @@ int fileread(struct file *f, uint64 addr, int n) {
         return r;
     }
 
+    if (f->f_type == FD_FANOTIFY) {
+        return fanotify_read(f, addr, n);
+    }
+
     if (f->f_type == FD_INTERRUPT) {
         return read_interrupt(f, addr, n);
     }
 
+    if (f->f_type == FD_EVENTFD) {
+        return eventfd_read((struct eventfd *)f->private_data, addr, n,
+                            f->f_flags & O_NONBLOCK);
+    }
+
+    if (f->f_type == FD_TIMERFD) return event_timerfd_read(f, addr, n);
+    if (f->f_type == FD_SIGNALFD) return event_signalfd_read(f, addr, n);
+    if (f->f_type == FD_EPOLL) return -EINVAL;
+
+    if (f->f_type == FD_PROC_TASKDIR) return -EISDIR;
+
     if (f->f_type == FD_PIPE) {
-        r = piperead(f->f_pipe, addr, n);
+        r = piperead(f->f_pipe, addr, n, (f->f_flags & O_NONBLOCK) != 0);
     } else if (f->f_type == FD_SOCKET) {
         r = socket_read(f->f_socket, addr, n);
     } else if (f->f_type == FD_DEVICE) {
@@ -795,6 +1047,7 @@ int fileread(struct file *f, uint64 addr, int n) {
     } else if (f->f_type == FD_REG) {
         // printf("here1\n");
         r = vfs_ext_read(f, 1, addr, n);
+        if (r > 0) fanotify_access_event(f);
     } else if (f->f_type == FD_PROC_MAPS || f->f_type == FD_PROC_STAT ||
                f->f_type == FD_PROC_NETSTAT || f->f_type == FD_PROC_STATUS) {
         r = proc_synthetic_read(f, addr, n);
@@ -885,6 +1138,7 @@ int filewrite(struct file *f, uint64 addr, int n) {
 #endif
     if (get_fops()->writable(f) == 0) return -EBADF;
     if (f->f_extfile && ext4_is_dir_handle(f->f_extfile)) return -EISDIR;
+    if (f->f_type == FD_MQ || f->f_type == FD_INOTIFY) return -EINVAL;
 
     if (f->f_type == FD_MEMFD) {
         struct memfd *m = (struct memfd *)f->private_data;
@@ -902,8 +1156,13 @@ int filewrite(struct file *f, uint64 addr, int n) {
 
     if (f->f_type == FD_INTERRUPT) return -1;
 
+    if (f->f_type == FD_EVENTFD) {
+        return eventfd_write((struct eventfd *)f->private_data, addr, n,
+                             f->f_flags & O_NONBLOCK);
+    }
+
     if (f->f_type == FD_PIPE) {
-        ret = pipewrite(f->f_pipe, addr, n);
+        ret = pipewrite(f->f_pipe, addr, n, (f->f_flags & O_NONBLOCK) != 0);
     } else if (f->f_type == FD_SOCKET) {
         ret = socket_write(f->f_socket, addr, n);
     } else if (f->f_type == FD_DEVICE) {
@@ -921,6 +1180,9 @@ int filewrite(struct file *f, uint64 addr, int n) {
         // printf("filewrite: device write returned %d\n", ret);
     } else if (f->f_type == FD_REG) {
         ret = vfs_ext_write(f, 1, addr, n);
+        if (ret > 0) fanotify_modify_event(f);
+    } else if (f->f_type == FD_FANOTIFY) {
+        ret = fanotify_write(f, addr, n);
     } else if (f->f_type == 9) {
         /*
          * Synthetic files: /dev/null, /dev/rtc and the procfs stubs.  Reads

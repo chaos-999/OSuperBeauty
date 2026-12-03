@@ -352,6 +352,10 @@ int ext4_fclose(ext4_file *file);
  *
  * @return  Standard error code.*/
 int ext4_ftruncate(ext4_file *file, uint64_t size);
+/* Extend an inode's size without allocating blocks (sparse file). */
+int ext4_fsetsize(ext4_file *file, uint64_t size);
+/* Query whether a logical block is backed by an allocated extent. */
+int ext4_fbmap(ext4_file *file, uint32_t iblock, int *mapped);
 
 /**@brief   Read data from file.
  *

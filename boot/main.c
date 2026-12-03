@@ -60,6 +60,8 @@ void main() {
         procinit();      // process table
         sysvmsg_init();  // SysV message queues
         futex_init();    // futex synchronization
+        keyring_init();  // keyrings
+        fanotify_init(); // fanotify
         sysvsem_init();      // SysV semaphores
         trapinit();      // trap vectors
         trapinithart();  // install kernel trap vector
