@@ -833,6 +833,8 @@ int clone(unsigned long flags, void *stack, uint64 ptid, unsigned long tls, uint
             if (p->ofile[i]) {
                 np->ofile[i] = get_fops()->dup(p->ofile[i]);
             }
+            /* FD_CLOEXEC is per descriptor and is inherited by fork. */
+            np->files->cloexec[i] = p->files->cloexec[i];
         }
     } else {
         /*
