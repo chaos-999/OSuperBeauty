@@ -190,6 +190,7 @@ int fdalloc(struct file *f) {
     for (fd = 0; fd < limit; fd++) {
         if (p->ofile[fd] == 0) {
             p->ofile[fd] = f;
+            p->files->cloexec[fd] = 0;
             return fd;
         }
     }
@@ -204,6 +205,7 @@ int fdalloc2(struct file *f, int start) {
     for (fd = start; fd < limit; fd++) {
         if (p->ofile[fd] == 0) {
             p->ofile[fd] = f;
+            p->files->cloexec[fd] = 0;
             return fd;
         }
     }
@@ -289,6 +291,7 @@ uint64 sys_close(void) {
 
     if (argfd(0, &fd, &f) < 0) return -EBADF;
     myproc()->ofile[fd] = 0;
+    myproc()->files->cloexec[fd] = 0;
     /* POSIX record locks are per (process, inode): closing any fd for the
      * file drops them all, even if other descriptors remain open. */
     posix_lock_release(f, myproc()->pid);
@@ -1219,6 +1222,20 @@ uint64 sys_chdir(void) {
     return 0;
 }
 
+/* Linux closes every descriptor marked FD_CLOEXEC on a successful exec. */
+static void close_cloexec_fds(void) {
+    struct proc *p = myproc();
+    if (!p->files) return;
+    for (int fd = 0; fd < NOFILE; fd++) {
+        if (!p->files->cloexec[fd] || !p->ofile[fd]) continue;
+        struct file *f = p->ofile[fd];
+        p->ofile[fd] = 0;
+        p->files->cloexec[fd] = 0;
+        posix_lock_release(f, p->pid);
+        get_fops()->close(f);
+    }
+}
+
 uint64 sys_execve(void) {
     char path[MAXPATH], *argv[MAXARG], *envp[MAXENV];
     int i;
@@ -1361,6 +1378,7 @@ uint64 sys_execve(void) {
     // printf("------------------- before execve ------------------- trapframe->era=%lx
     // r_csr_era=%lx r_csr_eentry=%lx\n", myproc()->trapframe->era, r_csr_era(), r_csr_eentry());
     int ret = execve(path, argv, envp);
+    if (ret == 0) close_cloexec_fds();
     // printf("after execve\n");
     // printf("------------------- after execve ------------------- trapframe->era=%lx r_csr_era=%lx
     // r_csr_eentry=%lx\n", myproc()->trapframe->era, r_csr_era(), r_csr_eentry()); Clean up
@@ -1508,8 +1526,9 @@ uint64 sys_dup3(void) {
         return -1;
     }
     argint(2, &flags);
-    // 对于基本测试，flags应该为0
-    if (flags != 0) {
+    /* dup3 only accepts O_CLOEXEC (Linux ABI value 0x80000; the internal
+     * O_CLOEXEC used by ioctl(FIOCLEX) is 0x008). */
+    if (flags & ~(O_CLOEXEC | 0x80000)) {
         return -1;
     }
     if (oldfd == newfd) {
@@ -1521,6 +1540,7 @@ uint64 sys_dup3(void) {
         get_fops()->close(p->ofile[newfd]);
         p->ofile[newfd] = 0;
     }
+    p->files->cloexec[newfd] = (flags != 0);
 
     // Duplicate the file descriptor
     p->ofile[newfd] = f;

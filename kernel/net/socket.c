@@ -705,14 +705,15 @@ uint64 sys_socket(void) {
         struct socket *us = socket_alloc(base);
         if (!us) return -ENFILE;
         us->family = AF_UNIX;
-        if (type & O_NONBLOCK) us->nonblock = 1;
+        if (type & SOCK_NONBLOCK) us->nonblock = 1;
         struct file *uf = filealloc();
         if (!uf) { socket_close(us); return -ENFILE; }
         uf->f_type = FD_SOCKET;
         uf->f_socket = us;
-        uf->f_flags = O_RDWR;
+        uf->f_flags = O_RDWR | (type & SOCK_NONBLOCK);
         int ufd = fdalloc(uf);
         if (ufd < 0) { fileclose(uf); return -EMFILE; }
+        if (type & SOCK_CLOEXEC) myproc()->files->cloexec[ufd] = 1;
         return ufd;
     }
     if (domain != AF_INET) return -EAFNOSUPPORT;
@@ -724,7 +725,7 @@ uint64 sys_socket(void) {
     struct socket *s = socket_alloc(base);
     if (!s) return -ENFILE;
     s->family = AF_INET;
-    if (type & O_NONBLOCK) s->nonblock = 1;
+    if (type & SOCK_NONBLOCK) s->nonblock = 1;
 
     struct file *f = filealloc();
     if (!f) {
@@ -733,12 +734,13 @@ uint64 sys_socket(void) {
     }
     f->f_type = FD_SOCKET;
     f->f_socket = s;
-    f->f_flags = O_RDWR;
+    f->f_flags = O_RDWR | (type & SOCK_NONBLOCK);
     int fd = fdalloc(f);
     if (fd < 0) {
         fileclose(f);
         return -EMFILE;
     }
+    if (type & SOCK_CLOEXEC) myproc()->files->cloexec[fd] = 1;
     return fd;
 }
 

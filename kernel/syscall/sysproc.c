@@ -1272,15 +1272,17 @@ uint64 sys_fcntl(void) {
             break;
         case F_DUPFD_CLOEXEC:
 
-            if ((new_fd = fdalloc2(f, arg)) > 0) {
+            if ((new_fd = fdalloc2(f, arg)) >= 0) {
                 get_fops()->dup(f);
+                myproc()->files->cloexec[new_fd] = 1;
             }
             ret = new_fd;
             break;
         case F_GETFD:
-            ret = 0;
+            ret = myproc()->files->cloexec[fd] ? 1 : 0; /* FD_CLOEXEC == 1 */
             break;
         case F_SETFD:
+            myproc()->files->cloexec[fd] = (arg & 1) != 0;
             ret = 0;
             break;
         case F_GETFL:
