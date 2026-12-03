@@ -1,6 +1,7 @@
 #include "types.h"
 #include "platform.h"
 #include "defs.h"
+#include "net/socket.h"
 #include "param.h"
 #include "memlayout.h"
 #include <lock/lock.h>
@@ -711,6 +712,35 @@ uint64 sys_get_mempolicy(void) {
     return -ENOSYS;
 }
 
+uint64 sys_mincore(void) {
+    uint64 addr, vec;
+    int len;
+    struct proc *p = myproc();
+
+    argaddr(0, &addr);
+    argint(1, &len);
+    argaddr(2, &vec);
+    if (len < 0 || (addr & (PGSIZE - 1)) != 0) {
+        return -EINVAL;
+    }
+    if (len == 0) {
+        return 0;
+    }
+    uint64 npages = ((uint64)len + PGSIZE - 1) / PGSIZE;
+    for (uint64 i = 0; i < npages; i++) {
+        if (findvma(p, addr + i * PGSIZE) == 0) {
+            return -ENOMEM;
+        }
+    }
+    unsigned char one = 1;
+    for (uint64 i = 0; i < npages; i++) {
+        if (copyout(p->pagetable, vec + i, (char *)&one, 1) < 0) {
+            return -EFAULT;
+        }
+    }
+    return 0;
+}
+
 uint64 sys_mmap(void) {
     uint64 addr, sz, offset;
     int prot, flags, fd;
@@ -1189,7 +1219,7 @@ uint64 sys_fcntl(void) {
     switch (cmd) {
         case F_DUPFD:
             if ((fd = fdalloc2(f, arg)) < 0) {
-                return fd;
+                return -EMFILE;
             }
             get_fops()->dup(f);
             ret = fd;
@@ -1213,7 +1243,10 @@ uint64 sys_fcntl(void) {
         case F_SETFL:
             if ((((arg & O_NONBLOCK) == O_NONBLOCK) || ((arg & O_APPEND) == O_APPEND))) {
                 f->f_flags |= arg;
-                vfs_ext_lseek(f, 0, SEEK_END);
+                if (f->f_type == FD_SOCKET)
+                    socket_nonblock(f->f_socket, (f->f_flags & O_NONBLOCK) != 0);
+                else
+                    vfs_ext_lseek(f, 0, SEEK_END);
                 ret = 0;
             }
             ret = 0;
@@ -1313,6 +1346,9 @@ static inline int ppoll_check(struct proc *p, struct file *f, short events) {
                 release(&pi->lock);
                 break;
             }
+            case FD_SOCKET:
+                revents |= socket_poll(f->f_socket, POLLIN);
+                break;
             case FD_REG:
             case FD_DEVICE:
                 revents |= POLLIN;
@@ -1332,6 +1368,9 @@ static inline int ppoll_check(struct proc *p, struct file *f, short events) {
                 release(&pi->lock);
                 break;
             }
+            case FD_SOCKET:
+                revents |= socket_poll(f->f_socket, POLLOUT);
+                break;
             case FD_REG:
             case FD_DEVICE:
                 revents |= POLLOUT;
@@ -1469,14 +1508,17 @@ uint64 sys_pselect6(void) {
     argaddr(4, &timeout_addr);
     argaddr(5, &sigmask_addr);
 
-    if (nfds < 0 || nfds > NOFILE) return -EINVAL;
+    /* select()'s nfds is FD_SETSIZE (1024) even when the process only has
+     * NOFILE descriptors.  Rejecting nfds > NOFILE made netperf's
+     * select(FD_SETSIZE, ...) fail immediately with EINVAL. */
+    if (nfds < 0 || nfds > 1024) return -EINVAL;
 
     struct proc *p = myproc();
     if (nfds == 0) return poll_wait_no_fds(ppoll_calc(p, timeout_addr));
 
     size_t setbytes = (nfds + 7) / 8;
-    unsigned char rbuf[NOFILE / 8 + 1], wbuf[NOFILE / 8 + 1],
-                  ebuf[NOFILE / 8 + 1];
+    unsigned char rbuf[1024 / 8 + 1], wbuf[1024 / 8 + 1],
+                  ebuf[1024 / 8 + 1];
 
     memset(rbuf, 0, sizeof(rbuf));
     memset(wbuf, 0, sizeof(wbuf));
@@ -1488,32 +1530,44 @@ uint64 sys_pselect6(void) {
     if (efds_addr && copyin(p->pagetable, (char *)ebuf, efds_addr, setbytes) < 0)
         return -EFAULT;
 
+    /*
+     * Build a compact pollfd array containing only the descriptors that
+     * are actually set in the incoming fd_sets.  select() callers (glibc,
+     * busybox, libctest) pass nfds=FD_SETSIZE=1024 but usually watch one
+     * or two low fds; scanning 512 pollfds for every select made the
+     * non-LTP groups take twice the 7200s budget.  The compact form also
+     * fixes an out-of-bounds read in the old revents copy loop.
+     */
     struct pollfd *pfds = kalloc();
     if (!pfds) return -EFAULT;
-    memset(pfds, 0, nfds * sizeof(struct pollfd));
-
+    int nf = 0;
     for (int i = 0; i < nfds; i++) {
         short events = 0;
         if (rbuf[i / 8] & (1 << (i % 8))) events |= POLLIN;
         if (wbuf[i / 8] & (1 << (i % 8))) events |= POLLOUT;
-        pfds[i].fd = i;
-        pfds[i].events = events;
-        pfds[i].revents = 0;
-        if (events != 0 && !p->ofile[i]) {
+        if (events == 0) continue;
+        if (i >= NOFILE || !p->ofile[i]) {
             kfree(pfds);
             return -EBADF;
+        }
+        if (nf < 512) {
+            pfds[nf].fd = i;
+            pfds[nf].events = events;
+            pfds[nf].revents = 0;
+            nf++;
         }
     }
 
     uint64 timeout_ticks = ppoll_calc(p, timeout_addr);
-    int ready = poll_wait_ready(p, pfds, nfds, timeout_ticks);
+    int ready = poll_wait_ready(p, pfds, nf, timeout_ticks);
     if (ready < 0) { kfree(pfds); return ready; }
 
     memset(rbuf, 0, sizeof(rbuf));
     memset(wbuf, 0, sizeof(wbuf));
     memset(ebuf, 0, sizeof(ebuf));
-    for (int i = 0; i < nfds; i++) {
-        short re = pfds[i].revents;
+    for (int k = 0; k < nf; k++) {
+        int i = pfds[k].fd;
+        short re = pfds[k].revents;
         if (re & (POLLIN | POLLHUP | POLLERR | POLLNVAL))
             rbuf[i / 8] |= (1 << (i % 8));
         if (re & (POLLOUT | POLLHUP | POLLERR))
@@ -1705,6 +1759,9 @@ uint64 sys_prlimit64(void) {
     argaddr(2, &newlim);
     argaddr(3, &oldlim);
 
+    if (resource < 0 || resource >= 16)
+        return -EINVAL;
+
     switch (resource) {
         case 1:  /* RLIMIT_FSIZE: per-process, glibc setrlimit uses this */
             lim.rlim_cur = p->rlim_fsize_cur;
@@ -1734,12 +1791,16 @@ uint64 sys_prlimit64(void) {
         if (resource == 1) {
             if (nl.rlim_cur > nl.rlim_max)
                 return -EINVAL;
+            if (p->euid != 0 && nl.rlim_max > lim.rlim_max)
+                return -EPERM;
             p->rlim_fsize_cur = nl.rlim_cur;
             p->rlim_fsize_max = nl.rlim_max;
         }
         if (resource == 7) {
             if (nl.rlim_cur > nl.rlim_max)
                 return -EINVAL;
+            if (p->euid != 0 && nl.rlim_max > lim.rlim_max)
+                return -EPERM;
             /* The fd table is fixed at NOFILE entries. */
             uint64 nmax = nl.rlim_max > NOFILE ? NOFILE : nl.rlim_max;
             uint64 ncur = nl.rlim_cur > NOFILE ? NOFILE : nl.rlim_cur;
@@ -1883,10 +1944,18 @@ uint64 sys_fstatat(void) {
         return get_fops()->fstat(f, st);
     }
     struct filesystem *fs = get_fs_from_path(pathname);
+    if (fs == NULL)
+        return -ENOENT;
     if (fs->type == EXT4) {
         struct kstat kbuf;
-        const char *dirfd_path =
-            (dirfd == AT_FDCWD) ? myproc()->cwd.path : myproc()->ofile[dirfd]->f_path;
+        const char *dirfd_path;
+        if (dirfd == AT_FDCWD) {
+            dirfd_path = myproc()->cwd.path;
+        } else {
+            if (dirfd < 0 || dirfd >= NOFILE || myproc()->ofile[dirfd] == 0)
+                return -EBADF;
+            dirfd_path = myproc()->ofile[dirfd]->f_path;
+        }
         char absolute_path[MAXPATH];
         get_absolute_path(pathname, dirfd_path, absolute_path);
         if (strcmp(myproc()->name, "git") == 0) {
@@ -2873,7 +2942,18 @@ uint64 sys_setitimer(void) {
         copyin(p->pagetable, (char *)&newv, newv_addr, sizeof(newv)) < 0)
         return -EFAULT;
 
+    uint64 old_rem = 0;
+    uint64 old_iv = 0;
     if (which == ITIMER_REAL) {
+        /* Snapshot the old timer BEFORE installing the new one; POSIX
+         * setitimer() returns the timer that was previously armed.  The
+         * old code read the new state, so glibc's alarm() returned the
+         * new alarm's remaining seconds (1) and netperf aborted. */
+        old_iv = p->alarm_interval;
+        if (p->alarm_active) {
+            old_rem = p->alarm_deadline > ticks ? p->alarm_deadline - ticks : 0;
+            if (old_rem == 0 && old_iv) old_rem = old_iv;
+        }
         if (newv_addr) {
             p->alarm_interval = timespec_to_ticks(newv.it_interval.tv_sec,
                                                   newv.it_interval.tv_usec * 1000);
@@ -2894,18 +2974,13 @@ uint64 sys_setitimer(void) {
     if (oldv_addr) {
         memset(&oldv, 0, sizeof(oldv));
         if (which == ITIMER_REAL) {
-            uint64 rem = 0;
-            if (p->alarm_active) {
-                rem = p->alarm_deadline > ticks ? p->alarm_deadline - ticks : 0;
-                if (rem == 0 && p->alarm_interval)
-                    rem = p->alarm_interval;
-            }
+            uint64 rem = old_rem;
             if (rem) {
                 uint64 ns = rem * TIMER_TICK_CYCLES * 1000000000ULL / TIMEBASE_FREQ;
                 oldv.it_value.tv_sec = ns / 1000000000ULL;
                 oldv.it_value.tv_usec = (ns % 1000000000ULL) / 1000;
             }
-            uint64 iv = p->alarm_interval;
+            uint64 iv = old_iv;
             if (iv) {
                 uint64 ns = iv * TIMER_TICK_CYCLES * 1000000000ULL / TIMEBASE_FREQ;
                 oldv.it_interval.tv_sec = ns / 1000000000ULL;

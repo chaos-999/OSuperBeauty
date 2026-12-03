@@ -41,6 +41,26 @@ struct linux_dirent64 {
 };
 
 // system calls
+struct sockaddr_in {
+    uint16 sin_family;
+    uint16 sin_port;
+    uint32 sin_addr;
+    char sin_zero[8];
+};
+
+int socket(int, int, int);
+int bind(int, struct sockaddr_in *, int);
+int listen(int, int);
+int accept(int, struct sockaddr_in *, int *);
+int connect(int, struct sockaddr_in *, int);
+int getsockname(int, struct sockaddr_in *, int *);
+int getpeername(int, struct sockaddr_in *, int *);
+int sendto(int, const void *, int, int, struct sockaddr_in *, int);
+int recvfrom(int, void *, int, int, struct sockaddr_in *, int *);
+int setsockopt(int, int, int, const void *, int);
+int getsockopt(int, int, int, void *, int *);
+int sock_shutdown(int, int);
+
 int fork(void);
 int exit(int) __attribute__((noreturn));
 int wait(int *);

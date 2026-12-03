@@ -58,6 +58,8 @@ struct vma *findvma(struct proc *p, uint64 va) {
 int vmatrylazytouch(uint64 va) {
     struct proc *p = myproc();
     struct vma *v = findvma(p, va);
+    if (v && (v->prot & (PROT_READ | PROT_WRITE | PROT_EXEC)) == 0)
+        return 0;   /* PROT_NONE: genuine fault, never map it */
     // printf("before judge vma\n");
     if (v == 0) {
         /* Defensive demand-zero page for a hole in the brk heap. */

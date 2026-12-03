@@ -158,6 +158,8 @@ extern uint64 sys_fstatat(void);
 extern uint64 sys_ioctl(void);
 extern uint64 sys_syslog(void);
 extern uint64 sys_faccessat(void);
+extern uint64 sys_fchdir(void);
+extern uint64 sys_mincore(void);
 extern uint64 sys_sysinfo(void);
 extern uint64 sys_clock_nanosleep(void);
 extern uint64 sys_utimensat(void);
@@ -201,6 +203,18 @@ extern uint64 sys_fsync(void);
 extern uint64 sys_fdatasync(void);
 extern uint64 sys_sync(void);
 extern uint64 sys_socketpair(void);
+extern uint64 sys_socket(void);
+extern uint64 sys_bind(void);
+extern uint64 sys_listen(void);
+extern uint64 sys_accept(void);
+extern uint64 sys_connect(void);
+extern uint64 sys_getsockname(void);
+extern uint64 sys_getpeername(void);
+extern uint64 sys_sendto(void);
+extern uint64 sys_recvfrom(void);
+extern uint64 sys_setsockopt(void);
+extern uint64 sys_getsockopt(void);
+extern uint64 sys_sock_shutdown(void);
 extern uint64 sys_shmget(void);
 extern uint64 sys_shmat(void);
 extern uint64 sys_shmctl(void);
@@ -322,6 +336,18 @@ static uint64 (*syscalls[])(void) = {
     [SYS_fdatasync] sys_fdatasync,
     [SYS_sync] sys_sync,
     [SYS_socketpair] sys_socketpair,
+    [SYS_socket] sys_socket,
+    [SYS_bind] sys_bind,
+    [SYS_listen] sys_listen,
+    [SYS_accept] sys_accept,
+    [SYS_connect] sys_connect,
+    [SYS_getsockname] sys_getsockname,
+    [SYS_getpeername] sys_getpeername,
+    [SYS_sendto] sys_sendto,
+    [SYS_recvfrom] sys_recvfrom,
+    [SYS_setsockopt] sys_setsockopt,
+    [SYS_getsockopt] sys_getsockopt,
+    [SYS_sock_shutdown] sys_sock_shutdown,
     [SYS_shmget] sys_shmget,
     [SYS_shmat] sys_shmat,
     [SYS_shmctl] sys_shmctl,
@@ -345,6 +371,8 @@ static uint64 (*syscalls[])(void) = {
     [SYS_membarrier] sys_membarrier,
     [SYS_rseq] sys_rseq,
     [SYS_faccessat2] sys_faccessat,
+    [SYS_fchdir] sys_fchdir,
+    [SYS_mincore] sys_mincore,
 [SYS_setitimer] sys_setitimer,
     [SYS_getitimer] sys_getitimer,
     [SYS_setpgid] sys_setpgid,

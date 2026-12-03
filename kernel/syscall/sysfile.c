@@ -57,6 +57,24 @@ int argfd(int n, int *pfd, struct file **pf) {
     return 0;
 }
 
+/*
+ * Resolve the base path for an *at() syscall.  A dirfd other than AT_FDCWD
+ * must name an open descriptor.  Without this check a relative path would
+ * dereference a NULL ofile[] slot, which is what panicked faccessat02
+ * (stval=0x49) and symlinkat01 in the LTP runs.
+ */
+static int dirfd_base(int dirfd, const char **base) {
+    struct proc *p = myproc();
+    if (dirfd == AT_FDCWD) {
+        *base = p->cwd.path;
+        return 0;
+    }
+    if (dirfd < 0 || dirfd >= NOFILE || p->ofile[dirfd] == 0)
+        return -EBADF;
+    *base = p->ofile[dirfd]->f_path;
+    return 0;
+}
+
 // Allocate toa file descripr for the given file.
 // Takes over file reference from caller on success.
 int fdalloc(struct file *f) {
@@ -91,7 +109,7 @@ uint64 sys_dup(void) {
     struct file *f;
     int fd;
 
-    if (argfd(0, 0, &f) < 0) return -1;
+    if (argfd(0, 0, &f) < 0) return -EBADF;
     if ((fd = fdalloc(f)) < 0) return -EMFILE;
     get_fops()->dup(f);
     return fd;
@@ -158,7 +176,7 @@ uint64 sys_close(void) {
     int fd;
     struct file *f;
 
-    if (argfd(0, &fd, &f) < 0) return -1;
+    if (argfd(0, &fd, &f) < 0) return -EBADF;
     myproc()->ofile[fd] = 0;
     get_fops()->close(f);
     return 0;
@@ -486,7 +504,8 @@ uint64 sys_openat(void) {
         !strcmp(path, "/proc/version") || !strcmp(path, "/proc/filesystems") ||
         !strcmp(path, "/etc/passwd") || !strcmp(path, "/etc/group") ||
         !strcmp(path, "/dev/rtc") || !strcmp(path, "/dev/rtc0") || !strcmp(path, "/dev/misc/rtc") ||
-        !strcmp(path, "/dev/null") || !strcmp(path, "/proc/sys/kernel/pid_max") ||
+        !strcmp(path, "/dev/null") || !strcmp(path, "/dev/urandom") ||
+        !strcmp(path, "/dev/random") || !strcmp(path, "/proc/sys/kernel/pid_max") ||
         !strcmp(path, "/sys/devices/system/cpu/possible") ||
         !strcmp(path, "/sys/devices/system/cpu/online") ||
         !strcmp(path, "/sys/devices/system/cpu/present") ||
@@ -525,9 +544,12 @@ uint64 sys_openat(void) {
     }
 
     struct filesystem *fs = get_fs_from_path(path);
+    if (fs == NULL)
+        return -ENOENT;
     if (fs->type == EXT4) {
-        const char *dirpath =
-            (dirfd == AT_FDCWD) ? myproc()->cwd.path : myproc()->ofile[dirfd]->f_path;
+        const char *dirpath;
+        if (dirfd_base(dirfd, &dirpath) < 0)
+            return -EBADF;
         char absolute_path[MAXPATH] = {0};
         get_absolute_path(path, dirpath, absolute_path);
 
@@ -618,24 +640,63 @@ uint64 sys_mkdirat(void) {
     return 0;
 }
 
+uint64 sys_fchdir(void) {
+    int fd;
+    struct file *f;
+    struct proc *p = myproc();
+    struct kstat st;
+
+    if (argfd(0, &fd, &f) < 0) {
+        return -EBADF;
+    }
+    int r = vfs_ext_stat(f->f_path, &st, 0);
+    if (r < 0) {
+        return r;
+    }
+    if ((st.st_mode & 0170000) != 0040000) {  /* S_IFMT / S_IFDIR */
+        return -ENOTDIR;
+    }
+    /* fchdir03: a directory without any execute bit is not searchable by
+     * an unprivileged user, even though it was opened successfully. */
+    if (p->euid != 0 && (st.st_mode & 0111) == 0) {
+        return -EACCES;
+    }
+    strncpy(p->cwd.path, f->f_path, MAXPATH);
+    p->cwd.path[MAXPATH - 1] = 0;
+    return 0;
+}
+
 uint64 sys_chdir(void) {
     char path[MAXPATH];
     struct proc *p = myproc();
+    uint64 addr;
 
-    if (argstr(0, path, MAXPATH) < 0) {
-        return -1;
+    argaddr(0, &addr);
+    if (addr == 0) {
+        return -EFAULT;
+    }
+    if (fetchstr(addr, path, MAXPATH) < 0) {
+        /* Distinguish a bad user pointer (EFAULT) from a string that is
+         * simply longer than MAXPATH (ENAMETOOLONG).  LTP chdir04 checks
+         * both, and the old code collapsed everything to -1 (EPERM). */
+        char c;
+        if (copyin(p->pagetable, &c, addr, 1) < 0) {
+            return -EFAULT;
+        }
+        return -ENAMETOOLONG;
     }
 
     filesystem_t *fs = get_fs_from_path(path);
     if (fs == NULL) {
-        return -1;
+        return -ENOENT;
     }
 
     char absolute_path[MAXPATH] = {0};
     if (fs->type == EXT4) {
         get_absolute_path(path, p->cwd.path, absolute_path);
-        if (vfs_ext_is_dir(absolute_path) != EOK) {
-            return -1;
+        int r = vfs_ext_is_dir(absolute_path);
+        if (r != EOK) {
+            return r;  /* -ENOENT, -ENOTDIR, -EACCES */
         }
     }
     strncpy(p->cwd.path, absolute_path, MAXPATH);
@@ -900,11 +961,17 @@ uint64 sys_getcwd(void) {
     char path[MAXPATH];
     strncpy(path, myproc()->cwd.path, MAXPATH);
     int slen = strlen(path);  // exclude terminating NUL
+    /* Linux distinguishes getcwd(NULL, 1) (ERANGE) from
+     * getcwd(NULL, (size_t)-1) (EFAULT): the buffer is only validated
+     * when the size is large enough to hold the result. */
+    if (buf == 0 && (size > 1 || size < 0)) {
+        return -EFAULT;
+    }
     if (size <= 0 || slen + 1 > size) {
-        return -1;  // ERANGE
+        return -ERANGE;
     }
     if (copyout(myproc()->pagetable, buf, path, slen + 1) < 0) {
-        return -1;
+        return -EFAULT;
     }
     // DEBUG for git/busybox
     if (strcmp(myproc()->name, "git") == 0 || strcmp(myproc()->name, "busybox") == 0) {
@@ -1079,7 +1146,9 @@ uint64 sys_readlinkat(void) {
         (path[0] == '.' && path[1] == '.')) {
         // Let normal flow proceed; this guard avoids false positives
     }
-    const char *dirpath = dirfd == AT_FDCWD ? myproc()->cwd.path : myproc()->ofile[dirfd]->f_path;
+    const char *dirpath;
+    if (dirfd_base(dirfd, &dirpath) < 0)
+        return -EBADF;
     char absolute_path[MAXPATH] = {0};
     get_absolute_path(path, dirpath, absolute_path);
     // printf("DEBUG: sys_readlinkat path='%s' (abs='%s'), bufsize=%d\n", path, absolute_path,
@@ -1125,9 +1194,16 @@ uint64 sys_faccessat(void) {
     argint(2, &mode);
     argint(3, &flags);
     if (argstr(1, path, MAXPATH) < 0) {
-        return -1;
+        return -EFAULT;
     }
-    const char *dirpath = dirfd == AT_FDCWD ? myproc()->cwd.path : myproc()->ofile[dirfd]->f_path;
+    const char *dirpath;
+    if (dirfd == AT_FDCWD) {
+        dirpath = myproc()->cwd.path;
+    } else {
+        if (dirfd < 0 || dirfd >= NOFILE || myproc()->ofile[dirfd] == 0)
+            return -EBADF;
+        dirpath = myproc()->ofile[dirfd]->f_path;
+    }
     char absolute_path[MAXPATH] = {0};
     get_absolute_path(path, dirpath, absolute_path);
 
@@ -1396,7 +1472,9 @@ uint64 sys_symlinkat(void) {
     }
 
     // Resolve linkpath against dirfd (or cwd when AT_FDCWD)
-    const char *base = (dirfd == AT_FDCWD) ? myproc()->cwd.path : myproc()->ofile[dirfd]->f_path;
+    const char *base;
+    if (dirfd_base(dirfd, &base) < 0)
+        return -EBADF;
     char abs_link[MAXPATH] = {0};
     get_absolute_path(linkpath, base, abs_link);
 

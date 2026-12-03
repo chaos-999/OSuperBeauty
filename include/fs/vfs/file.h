@@ -30,8 +30,10 @@ struct file_vnode {
 
 #define FD_INTERRUPT 18
 
+struct socket;
+
 struct file {
-    enum { FD_NONE, FD_PIPE, FD_REG, FD_DEVICE } f_type;
+    enum { FD_NONE, FD_PIPE, FD_REG, FD_DEVICE, FD_SOCKET } f_type;
     uint8 f_mode; /* 访问模式 */
     int f_flags;  /* 进程打开的时候的标志 (扩展为int以支持更多标志位) */
     uint64 f_pos; /* 偏移量 */
@@ -42,6 +44,7 @@ struct file {
     int f_owner;          /* 拥有file的进程 */
     struct inode *f_ip;   /* FD_REG and FD_DEVICE */
     struct pipe *f_pipe;  /* FD_PIPE */
+    struct socket *f_socket; /* FD_SOCKET */
     void *f_extfile;      /* For EXT4 ext_dir || ext_file */
     char f_path[MAXPATH]; /* 文件路径 */
 

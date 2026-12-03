@@ -774,6 +774,17 @@ int clone(unsigned long flags, void *stack, uint64 ptid, unsigned long tls, uint
         np->clear_child_tid = ctid;
     }
 
+    /*
+     * CLONE_CHILD_SETTID: glibc/musl fork() store the child's TID in a
+     * user variable *in the child*.  Missing this left the child's fork
+     * lock/futex state pointing at stale memory; the second fork in
+     * iperf3's daemon and musl's fork-heavy LTP cases then spun forever.
+     */
+    if (flags & CLONE_CHILD_SETTID) {
+        int child_id = (flags & CLONE_THREAD) ? np->tid : np->pid;
+        copyout(np->pagetable, ctid, (char *)&child_id, sizeof(int));
+    }
+
     // CLONE_PARENT_SETTID: write child ID to ptid (use tid for threads, pid for processes)
     if (flags & CLONE_PARENT_SETTID) {
         int child_id = (flags & CLONE_THREAD) ? np->tid : np->pid;

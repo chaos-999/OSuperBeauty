@@ -571,6 +571,22 @@ static bool ext4_fs_verify_bg_csum(struct ext4_sblock *sb,
 int ext4_fs_get_block_group_ref(struct ext4_fs *fs, uint32_t bgid,
 				struct ext4_block_group_ref *ref)
 {
+	/*
+	 * A stale/destroyed mount or an inode_ref that was never initialized
+	 * can reach here with fs == NULL.  Dereferencing &fs->sb then faults at
+	 * offset 0x24 and panics the whole run; fail the operation instead and
+	 * leave a one-time breadcrumb with the caller so the lifetime bug can
+	 * be traced.
+	 */
+	if (fs == NULL) {
+		static int reported;
+		if (!reported) {
+			reported = 1;
+			printf("EXT4 NULL FS bgid=%u caller=%p\n",
+			       bgid, __builtin_return_address(0));
+		}
+		return EIO;
+	}
 	/* Compute number of descriptors, that fits in one data block */
 	uint32_t block_size = ext4_sb_get_block_size(&fs->sb);
 	uint32_t dsc_cnt = block_size / ext4_sb_get_desc_size(&fs->sb);
