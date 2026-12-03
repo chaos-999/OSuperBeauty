@@ -1590,6 +1590,84 @@ int vfs_ext_readlink(const char *path, uint64 ubuf, size_t bufsize) {
 }
 
 /*
+ * statfs(2) path validation.  lwext4 only needs the mounted filesystem, so
+ * statfs(fd/path) used to succeed for any path.  Walk the components to
+ * report Linux's ENOTDIR/ENOENT, then follow the final symlink chain so a
+ * loop reports ELOOP (LTP statfs02).
+ */
+int vfs_ext_statfs_check(const char *path) {
+    char cur[MAXPATH];
+    int len = 0, i = 0;
+    struct ext4_inode inode;
+    uint32_t ino;
+    struct ext4_sblock *sb = NULL;
+    int rr;
+
+    if (path[0] == '/') {
+        cur[len++] = '/';
+        i = 1;
+    }
+    while (path[i]) {
+        if (path[i] == '/') { i++; continue; }
+        while (path[i] && path[i] != '/') {
+            if (len >= MAXPATH - 1) return -ENAMETOOLONG;
+            cur[len++] = path[i++];
+        }
+        cur[len] = 0;
+        rr = ext4_raw_inode_fill(cur, &ino, &inode);
+        if (rr != EOK) return -ENOENT;
+        if (path[i] == '/') {
+            if (ext4_get_sblock(cur, &sb) != EOK || sb == NULL)
+                return -ENOENT;
+            if (ext4_inode_type(sb, &inode) != EXT4_INODE_MODE_DIRECTORY)
+                return -ENOTDIR;
+            if (len >= MAXPATH - 1) return -ENAMETOOLONG;
+            cur[len++] = '/';
+            cur[len] = 0;
+            i++;
+        }
+    }
+    if (len == 0) return -ENOENT;
+
+    char resolved[MAXPATH];
+    strncpy(resolved, cur, MAXPATH - 1);
+    resolved[MAXPATH - 1] = 0;
+    for (int depth = 0; depth < 40; depth++) {
+        rr = ext4_raw_inode_fill(resolved, &ino, &inode);
+        if (rr != EOK) return -ENOENT;
+        sb = NULL;
+        if (ext4_get_sblock(resolved, &sb) != EOK || sb == NULL)
+            return -ENOENT;
+        if (ext4_inode_type(sb, &inode) != EXT4_INODE_MODE_SOFTLINK)
+            return 0;
+        char tgt[MAXPATH];
+        size_t rcnt = 0;
+        rr = ext4_readlink(resolved, tgt, sizeof(tgt) - 1, &rcnt);
+        if (rr != EOK) return -ENOENT;
+        tgt[rcnt] = 0;
+        if (tgt[0] == '/') {
+            if (rcnt >= sizeof(resolved)) return -ENAMETOOLONG;
+            strncpy(resolved, tgt, MAXPATH - 1);
+            resolved[MAXPATH - 1] = 0;
+        } else {
+            int slash = -1;
+            for (int k = 0; resolved[k]; k++)
+                if (resolved[k] == '/') slash = k;
+            if (slash < 0) {
+                if (rcnt >= sizeof(resolved)) return -ENAMETOOLONG;
+                strncpy(resolved, tgt, MAXPATH - 1);
+                resolved[MAXPATH - 1] = 0;
+            } else {
+                if ((size_t)slash + 1 + rcnt >= sizeof(resolved))
+                    return -ENAMETOOLONG;
+                memmove(resolved + slash + 1, tgt, rcnt + 1);
+            }
+        }
+    }
+    return -ELOOP;
+}
+
+/*
  * fchmod/fchown must operate on the inode behind the descriptor, not on
  * f_path: the name may already be unlinked (orphan inode) or may now refer
  * to a different file after rename(2).  This mirrors vfs_ext_futimens() and
@@ -1653,7 +1731,9 @@ int vfs_ext_fchown(struct file *f, uint32_t uid, uint32_t gid) {
         ext4_inode_set_gid(ref.inode, gid);
     if (uid != (uint32_t)-1 || gid != (uint32_t)-1) {
         uint32_t m = ext4_inode_get_mode(sb, ref.inode);
-        m &= ~(0x800u | 0x400u); /* S_ISUID | S_ISGID */
+        m &= ~0x800u;            /* S_ISUID is always cleared */
+        if (m & 0x8u)            /* S_IXGRP: group-executable */
+            m &= ~0x400u;        /* ... clears S_ISGID too */
         ext4_inode_set_mode(sb, ref.inode, m);
         ref.dirty = true;
     }

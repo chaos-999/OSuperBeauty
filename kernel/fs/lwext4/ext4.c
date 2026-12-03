@@ -2202,10 +2202,14 @@ int ext4_owner_set(const char *path, uint32_t uid, uint32_t gid) {
     if (gid != (uint32_t)-1)
         ext4_inode_set_gid(inode_ref.inode, gid);
 
-    /* Linux chown() always clears the set-user-ID and set-group-ID bits. */
+    /* Linux chown(): always clear S_ISUID; clear S_ISGID only when the
+     * file is group-executable.  LTP chown02 testfile2 keeps setgid on a
+     * non-group-executable file. */
     {
         uint32_t mode = ext4_inode_get_mode(&mp->fs.sb, inode_ref.inode);
-        mode &= ~(0x800u | 0x400u); /* S_ISUID | S_ISGID */
+        mode &= ~0x800u;              /* S_ISUID */
+        if (mode & 0x8u)              /* S_IXGRP */
+            mode &= ~0x400u;          /* S_ISGID */
         ext4_inode_set_mode(&mp->fs.sb, inode_ref.inode, mode);
     }
 

@@ -460,6 +460,7 @@ int proc_synthetic_type(const char *path) {
     if (!proc_path_parse(path, &pid, &leaf)) return 0;
     if (strcmp(leaf, "maps") == 0) return FD_PROC_MAPS;
     if (strcmp(leaf, "stat") == 0) return FD_PROC_STAT;
+    if (strcmp(leaf, "status") == 0) return FD_PROC_STATUS;
     return 0;
 }
 
@@ -546,6 +547,40 @@ static int proc_stat_text(struct proc *p_locked, int locked, char *buf, int cap)
     return len;
 }
 
+static int proc_status_text(struct proc *p_locked, int locked, char *buf, int cap) {
+    int tgid, tid, ppid = 0;
+    int uid, euid, suid, gid, egid, sgid;
+    char name[16];
+    char st;
+    if (!locked) acquire(&p_locked->lock);
+    tgid = p_locked->tgid;
+    tid = p_locked->tid;
+    uid = p_locked->uid;
+    euid = p_locked->euid;
+    suid = p_locked->suid;
+    gid = p_locked->gid;
+    egid = p_locked->egid;
+    sgid = p_locked->sgid;
+    safestrcpy(name, p_locked->name, sizeof(name));
+    st = proc_state_char(p_locked->state);
+    if (p_locked->parent) ppid = p_locked->parent->pid;
+    release(&p_locked->lock);
+    for (int i = 0; name[i]; i++)
+        if (name[i] == ' ' || name[i] == ')' || name[i] == '(') name[i] = '_';
+    int len = snprintf(buf, cap,
+                       "Name:\t%s\n"
+                       "State:\t%c (running)\n"
+                       "Tgid:\t%d\n"
+                       "Pid:\t%d\n"
+                       "PPid:\t%d\n"
+                       "Uid:\t%d\t%d\t%d\t%d\n"
+                       "Gid:\t%d\t%d\t%d\t%d\n",
+                       name, st, tgid, tid, ppid,
+                       uid, euid, suid, euid, gid, egid, sgid, egid);
+    if (len >= cap) len = cap - 1;
+    return len;
+}
+
 int proc_synthetic_read(struct file *f, uint64 addr, int n) {
     static char buf[PROC_MAPS_BUF];
     int pid;
@@ -571,6 +606,10 @@ int proc_synthetic_read(struct file *f, uint64 addr, int n) {
         struct proc *p = (pid < 0) ? myproc() : proc_find_locked(pid);
         if (p == 0) return -1;
         len = proc_stat_text(p, pid >= 0, buf, sizeof(buf));
+    } else if (strcmp(leaf, "status") == 0) {
+        struct proc *p = (pid < 0) ? myproc() : proc_find_locked(pid);
+        if (p == 0) return -1;
+        len = proc_status_text(p, pid >= 0, buf, sizeof(buf));
     } else {
         return -1;
     }
@@ -757,7 +796,7 @@ int fileread(struct file *f, uint64 addr, int n) {
         // printf("here1\n");
         r = vfs_ext_read(f, 1, addr, n);
     } else if (f->f_type == FD_PROC_MAPS || f->f_type == FD_PROC_STAT ||
-               f->f_type == FD_PROC_NETSTAT) {
+               f->f_type == FD_PROC_NETSTAT || f->f_type == FD_PROC_STATUS) {
         r = proc_synthetic_read(f, addr, n);
     } else if (f->f_type == 9) {
         /*
