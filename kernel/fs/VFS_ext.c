@@ -362,13 +362,43 @@ int vfs_ext_write(struct file *f, int user_addr, const uint64 addr, int n) {
         return 0;
     if (n > 128 * 1024)
         n = 128 * 1024;
+    /* ext4_fwrite() assumes file->fpos == file->fsize (a pure append).  When
+     * write()/writev() runs after lseek() past EOF, lwext4's append helper
+     * resets the logical block index to EOF, so fblock_count covers more
+     * blocks than the request: `size -= block_size * fblock_count` then
+     * underflows and the write loop rewrites one block forever (LTP
+     * writev02: lseek(fd, 8192) then write(fd, buf, 8192)).  Fill the gap
+     * first; this also makes reads of the hole return zero bytes. */
+    if (file->fpos > file->fsize) {
+        uint64 target = file->fpos;
+        int sr = ext4_fseek(file, file->fsize, SEEK_SET);
+        if (sr != EOK) return -sr;
+        char *zero = kalloc();
+        if (zero == NULL) {
+            ext4_fseek(file, target, SEEK_SET);
+            return -ENOMEM;
+        }
+        memset(zero, 0, PGSIZE);
+        while (file->fpos < target) {
+            uint64 left = target - file->fpos;
+            uint64 chunk = left > PGSIZE ? PGSIZE : left;
+            uint64 zw = 0;
+            sr = ext4_fwrite(file, zero, chunk, &zw);
+            if (sr != EOK || zw != chunk) {
+                kfree(zero);
+                ext4_fseek(file, target, SEEK_SET);
+                return sr != EOK ? -sr : -EIO;
+            }
+        }
+        kfree(zero);
+    }
     if (user_addr) {
         char *buf = kmalloc(n + 1);
         if (buf == NULL)
             return -ENOMEM;
         if (copyin(myproc()->pagetable, buf, addr, n) != 0) {
             kfree(buf);
-            return -1;
+            return -EFAULT;
         }
         int r = ext4_fwrite(file, buf, n, &bytewrite);
         if (k_str_contains(f->f_path, "/.git/config") ||
@@ -418,6 +448,10 @@ int vfs_ext_writeat(struct file *f, int user_addr, const uint64 addr, int n, int
         ext4_ev_dump();
         return -EIO;
     }
+    /* A zero-length pwrite must not extend or fill a hole (Linux: no-op).
+     * A negative count can only come from a truncated 64-bit length. */
+    if (n < 0) return -EINVAL;
+    if (n == 0) return 0;
 
     // Save original file position
     uint64 original_pos = file->fpos;
@@ -459,33 +493,43 @@ int vfs_ext_writeat(struct file *f, int user_addr, const uint64 addr, int n, int
         return -r;
     }
     if (user_addr) {
-        char *buf = kmalloc(n + 1);
+        /* Bound the bounce buffer: iov_len may be as large as SSIZE_MAX and
+         * the old kmalloc(n + 1) asked buddy for the whole thing at once
+         * (SIZE_MAX even became kmalloc(0) -> NULL -> panic).  Copy/write in
+         * chunks and return a short count on a later-chunk failure, which is
+         * what Linux pwritev does after a partial transfer. */
+        int chunk = n > 128 * 1024 ? 128 * 1024 : n;
+        char *buf = 0;
+        while (chunk > 0) {
+            buf = kmalloc((uint64)chunk + 1);
+            if (buf) break;
+            if (chunk <= PGSIZE) break;
+            chunk /= 2;
+        }
         if (buf == NULL) {
-            panic("vfs_ext_writeat: kalloc failed\n");
-        }
-        if (copyin(myproc()->pagetable, buf, addr, n) != 0) {
-            kfree(buf);
-            // Restore original position before returning
             ext4_fseek(file, original_pos, SEEK_SET);
-            return -1;
+            return -ENOMEM;
         }
-        r = ext4_fwrite(file, buf, n, &bytewrite);
-        if (k_str_contains(f->f_path, "/.git/config") ||
-            k_str_contains(f->f_path, "/.git/config.lock")) {
-            int maxp = n > 120 ? 120 : n;
-            char save = buf[maxp];
-            ((char *)buf)[maxp] = '\0';
-            // printf("DEBUG: vfs_ext_writeat path='%s' off=%d n=%d wrote=%lu first=%s\n",
-            // f->f_path, offset, n, bytewrite, buf);
-            ((char *)buf)[maxp] = save;
-        }
-        if (r != EOK) {
-            kfree(buf);
-            // Restore original position before returning
-            ext4_fseek(file, original_pos, SEEK_SET);
-            return -r;
+        int done = 0;
+        while (done < n) {
+            int todo = n - done;
+            if (todo > chunk) todo = chunk;
+            if (copyin(myproc()->pagetable, buf, addr + done, todo) != 0) {
+                kfree(buf);
+                ext4_fseek(file, original_pos, SEEK_SET);
+                return done > 0 ? done : -EFAULT;
+            }
+            uint64 wrote = 0;
+            r = ext4_fwrite(file, buf, todo, &wrote);
+            done += (int)wrote;
+            if (r != EOK || wrote != (uint64)todo) {
+                kfree(buf);
+                ext4_fseek(file, original_pos, SEEK_SET);
+                return done > 0 ? done : (r != EOK ? -r : -EIO);
+            }
         }
         kfree(buf);
+        bytewrite = (uint64)done;
     } else {
         char *kbuf = (char *)addr;
         r = ext4_fwrite(file, kbuf, n, &bytewrite);
