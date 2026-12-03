@@ -476,6 +476,25 @@ int execve(char *path, char **argv, char **envp) {
      * and made its wait4/userret run on a stale satp (silent trap loop,
      * the access02 hang).  Only free the old table when it was private.
      */
+    /*
+     * SysV shm: execve() replaces the address space, so every attachment of
+     * the old mm is gone (Linux exit_mmap() -> shm_close()).  Unmap the shm
+     * pages from the old table before it is freed, then drop the refs.
+     * A CLONE_VM peer owns the old table; there the child has no shm refs.
+     */
+    {
+        struct proc *vo = proc_vma_owner(p);
+        if (vo == p) {
+            if (!was_shared) {
+                for (int vi = 0; vi < p->vma_n; vi++) {
+                    struct vma *v = &p->vmas[vi];
+                    if (v->valid && v->shm != 0)
+                        vmaunmap(oldpagetable, v->addr, v->length, v);
+                }
+            }
+            sysvshm_release_proc(p);
+        }
+    }
     if (!was_shared) {
         if (old_interp_end > old_interp_start)
             uvmunmap(oldpagetable, old_interp_start,
@@ -856,6 +875,25 @@ int execve(char *path, char **argv, char **envp) {
      * and made its wait4/userret run on a stale satp (silent trap loop,
      * the access02 hang).  Only free the old table when it was private.
      */
+    /*
+     * SysV shm: execve() replaces the address space, so every attachment of
+     * the old mm is gone (Linux exit_mmap() -> shm_close()).  Unmap the shm
+     * pages from the old table before it is freed, then drop the refs.
+     * A CLONE_VM peer owns the old table; there the child has no shm refs.
+     */
+    {
+        struct proc *vo = proc_vma_owner(p);
+        if (vo == p) {
+            if (!was_shared) {
+                for (int vi = 0; vi < p->vma_n; vi++) {
+                    struct vma *v = &p->vmas[vi];
+                    if (v->valid && v->shm != 0)
+                        vmaunmap(oldpagetable, v->addr, v->length, v);
+                }
+            }
+            sysvshm_release_proc(p);
+        }
+    }
     if (!was_shared) {
         if (old_interp_end > old_interp_start)
             uvmunmap(oldpagetable, old_interp_start,

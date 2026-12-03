@@ -279,6 +279,18 @@ found:
     p->fault_sepc = 0;
     p->fault_cnt = 0;
     p->fault_reports = 0;
+    /*
+     * Initialize the VMA array and the SysV shm attachment counts now, before
+     * any allocation that can fail: freeproc() on those failure paths must not
+     * see the previous owner's mappings or reference counts.  NVMA=6144 slots
+     * are ~288KB, and clearing all of them on every fork/clone made
+     * 2500-thread libcbench cases several times slower than the baseline.
+     * freeproc() has already invalidated the slots up to the previous
+     * high-water mark, so only that range can be dirty.
+     */
+    for (int vi = 0; vi < p->vma_n; vi++) p->vmas[vi].valid = 0;
+    p->vma_n = 0;
+    memset(p->shm_attach, 0, sizeof(p->shm_attach));
     p->clear_child_tid = 0;
     p->robust_list_head = 0;
     p->heap_start = 0;
@@ -372,16 +384,6 @@ found:
     p->context.ra = (uint64)forkret;
     p->context.sp = p->kstack + 4*PGSIZE;
 
-    /*
-     * Initialize the VMA array.  NVMA=3072 slots are ~147KB, and clearing all
-     * of them on every fork/clone made 2500-thread libcbench cases several
-     * times slower than the baseline.  freeproc() has already invalidated
-     * the slots up to the previous high-water mark, so only that range can
-     * be dirty.
-     */
-    for (int vi = 0; vi < p->vma_n; vi++) p->vmas[vi].valid = 0;
-    p->vma_n = 0;
-
     return p;
 }
 
@@ -411,6 +413,11 @@ static void freeproc(struct proc *p) {
                 v->valid = 0;
             }
         }
+        /* Drop the SysV shm attachments of an address space that never
+         * reached exit() (fork/clone failure paths).  Normally exit() has
+         * already zeroed these counters, so this is a no-op. */
+        sysvshm_release_proc(p);
+        p->vma_n = 0;
     }
 
     sig_cleanup(p);
@@ -627,6 +634,26 @@ int fork(void) {
         return -1;
     }
 
+    /*
+     * Copy the VMA table and the SysV shm attachment counts before uvmcopy().
+     * If uvmcopy() fails part-way, freeproc() must know which mappings (and
+     * shm pages) were already installed in the child, so that it can unmap
+     * them and drop their references.
+     */
+    {
+        struct proc *vo = proc_vma_owner(p);
+        for (i = 0; i < vo->vma_n; i++) {
+            if (vo->vmas[i].valid) {
+                np->vmas[i] = vo->vmas[i];
+                if (vo->vmas[i].f != NULL) {
+                    get_fops()->dup(vo->vmas[i].f);
+                }
+            }
+        }
+        np->vma_n = vo->vma_n;
+        sysvshm_fork(np, vo, 0);
+    }
+
     // Copy user memory from parent to child.
     if (uvmcopy(p->pagetable, np->pagetable, p->sz) < 0) {
         freeproc(np);
@@ -666,20 +693,6 @@ int fork(void) {
     // increment reference counts on open file descriptors.
     for (i = 0; i < NOFILE; i++)
         if (p->ofile[i]) np->ofile[i] = get_fops()->dup(p->ofile[i]);
-
-    // Copy VMA regions (only the used high-water mark)
-    {
-        struct proc *vo = proc_vma_owner(p);
-        for (i = 0; i < vo->vma_n; i++) {
-            if (vo->vmas[i].valid) {
-                np->vmas[i] = vo->vmas[i];
-                if (vo->vmas[i].f != NULL) {
-                    get_fops()->dup(vo->vmas[i].f);
-                }
-            }
-        }
-        np->vma_n = vo->vma_n;
-    }
 
     np->cwd.fs = p->cwd.fs;
     strcpy(np->cwd.path, p->cwd.path);
@@ -749,6 +762,26 @@ int clone(unsigned long flags, void *stack, uint64 ptid, unsigned long tls, uint
         np->heap_start = p->heap_start;
         np->interp_start = p->interp_start;
         np->interp_end = p->interp_end;
+    }
+
+    /*
+     * Copy the VMA table and the SysV shm attachment counts now, before any
+     * later step can fail.  CLONE_THREAD children share the leader's VMA
+     * table; CLONE_VM children get a copy for lookup but no independent
+     * address space, so they inherit no shm references.
+     */
+    if (!(flags & CLONE_THREAD)) {
+        struct proc *vo = proc_vma_owner(p);
+        for (i = 0; i < vo->vma_n; ++i) {
+            if (vo->vmas[i].valid) {
+                np->vmas[i] = vo->vmas[i];
+                if (vo->vmas[i].f != NULL) {
+                    get_fops()->dup(vo->vmas[i].f);
+                }
+            }
+        }
+        np->vma_n = vo->vma_n;
+        sysvshm_fork(np, vo, (flags & CLONE_VM) != 0);
     }
 
     // Copy saved user registers.
@@ -869,25 +902,6 @@ int clone(unsigned long flags, void *stack, uint64 ptid, unsigned long tls, uint
         np->files = p->files;
         np->ofile = p->files->fd;
         kfree(fresh);
-    }
-
-    /*
-     * CLONE_THREAD children share the leader's address space and therefore
-     * its VMA table; copying it would hide mappings created after the clone.
-     * Non-thread children (fork/clone without CLONE_THREAD) get their own
-     * table, with file references duplicated.
-     */
-    if (!(flags & CLONE_THREAD)) {
-        struct proc *vo = proc_vma_owner(p);
-        for (i = 0; i < vo->vma_n; ++i) {
-            if (vo->vmas[i].valid) {
-                np->vmas[i] = vo->vmas[i];
-                if (vo->vmas[i].f != NULL) {
-                    get_fops()->dup(vo->vmas[i].f);
-                }
-            }
-        }
-        np->vma_n = vo->vma_n;
     }
 
     // Handle filesystem info based on flags
@@ -1112,7 +1126,6 @@ void exit(int status) {
         // === 主线程/进程退出：清理全部资源 ===
         // 如果页表不是共享的（CLONE_VM），清理 VMA
         if (!p->pt_shared) {
-            int nv = 0;
             for (int i = 0; i < p->vma_n; i++) {
                 struct vma *v = &p->vmas[i];
                 if (v->valid) {
@@ -1123,6 +1136,11 @@ void exit(int status) {
                     v->valid = 0;
                 }
             }
+            /* Linux exit_mmap(): drop shm attachments so an IPC_RMID'ed
+             * segment is destroyed when its last user exits, even without
+             * an explicit shmdt(). */
+            sysvshm_release_proc(p);
+            p->vma_n = 0;
         }
 
         memset(&(p->cwd), 0, sizeof(p->cwd));
