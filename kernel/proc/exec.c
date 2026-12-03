@@ -7,6 +7,7 @@
 #include "defs.h"
 #include "lib/elf.h"
 #include "fs/vfs/inode.h"
+#include "fs/vfs_ext4_ext.h"
 #include "fs/vfs/ops.h"
 #include "errno.h"
 
@@ -206,8 +207,27 @@ int execve(char *path, char **argv, char **envp) {
     // printf("VF2DBG: execve path=%s\n", path);
 
     if ((ip = namei(path)) == 0) {
-        // printf("VF2DBG: execve namei failed for %s\n", path);
+        /* Linux distinguishes ENOENT from ENOTDIR (a non-directory in the
+         * path prefix); ext4 namei() collapses both to ENOENT. */
+        int slash = -1;
+        for (int si = 0; path[si]; si++)
+            if (path[si] == '/') slash = si;
+        if (slash > 0 && slash < MAXPATH) {
+            char prefix[MAXPATH];
+            memmove(prefix, path, slash);
+            prefix[slash] = 0;
+            if (vfs_ext_is_dir(prefix) == -ENOTDIR)
+                return -ENOTDIR;
+        }
         return -ENOENT;
+    }
+    /* Linux exec permission: at least one execute bit is required, even
+     * for root (execve03's 0444 file expects EACCES).  The VFS inode's
+     * i_mode field is not populated, so ask the filesystem by path. */
+    {
+        struct kstat eks;
+        if (vfs_ext_stat(path, &eks, 0) == 0 && (eks.st_mode & 0111) == 0)
+            return -EACCES;
     }
     ip->i_op->lock(ip);
 
@@ -235,11 +255,26 @@ int execve(char *path, char **argv, char **envp) {
 
     if ((pagetable = proc_pagetable(p)) == 0) goto bad;
 
-    // printf("execve: Loading %s, ELF entry point: 0x%lx\n", path, elf.entry);
+    /*
+     * ET_DYN (PIE) binaries are linked with their first LOAD at vaddr 0.
+     * Mapping them at 0 leaves the NULL page readable/writable, so
+     * getrandom(NULL)/read(NULL) silently succeed instead of returning
+     * EFAULT (LTP getrandom01 on RV).  Linux loads PIEs at a non-zero
+     * random base; use a fixed 64 KiB bias (the dynamic linker gets the
+     * adjusted AT_PHDR/AT_ENTRY and relocates the image).  ET_EXEC
+     * binaries (native binaries, LA LTP) keep their link address.
+     */
+    uint64 load_bias = (elf.type == 3 /* ET_DYN */) ? 0x10000 : 0;
+    uint64 elf_entry = load_bias + elf.entry;
 
-    // Load program into memory.
+    // printf("execve: Loading %s, ELF entry point: 0x%lx\n", path, elf_entry);
+
+    // Load program into memory.  Map from the first segment base (not 0),
+    // so the NULL page and the load-bias gap stay unmapped.
     uint64 first_load_vaddr = 0;
+    uint64 start_vaddr = 0;
     int first_load_set = 0;
+    int start_set = 0;
     for (i = 0, off = elf.phoff; i < elf.phnum; i++, off += sizeof(ph)) {
         if (ip->i_op->read(ip, 0, (uint64)&ph, off, sizeof(ph)) != sizeof(ph)) goto bad;
         if (ph.type == ELF_PROG_INTERP) {
@@ -250,27 +285,32 @@ int execve(char *path, char **argv, char **envp) {
             continue;
         }
         if (ph.type != ELF_PROG_LOAD) continue;
-        if (!first_load_set || ph.vaddr < first_load_vaddr) {
-            first_load_vaddr = ph.vaddr;
+        uint64 seg_va = load_bias + ph.vaddr;
+        uint64 seg_end = seg_va + ph.memsz;
+        if (!first_load_set || seg_va < first_load_vaddr) {
+            first_load_vaddr = seg_va;
             first_load_set = 1;
         }
         if (ph.memsz < ph.filesz) goto bad;
-        if (ph.vaddr + ph.memsz < ph.vaddr) goto bad;
+        if (seg_end < seg_va) goto bad;
+        if (!start_set || PGROUNDDOWN(seg_va) < start_vaddr) {
+            start_vaddr = PGROUNDDOWN(seg_va);
+            start_set = 1;
+        }
         uint64 sz1;
-        if ((sz1 = uvmalloc(pagetable, sz, ph.vaddr + ph.memsz, PTE_W | PTE_X | PTE_R | PTE_U)) ==
-            0)
+        if ((sz1 = uvmalloc(pagetable, start_vaddr, PGROUNDUP(seg_end),
+                            PTE_W | PTE_X | PTE_R | PTE_U)) == 0)
             goto bad;
+        start_vaddr = PGROUNDUP(seg_end);
         sz = sz1;
 
         uint margin_size = 0;
-        if ((ph.vaddr % PGSIZE) != 0) {
-            margin_size = ph.vaddr % PGSIZE;
+        if ((seg_va % PGSIZE) != 0) {
+            margin_size = seg_va % PGSIZE;
         }
 
-        if (loadseg(pagetable, PGROUNDDOWN(ph.vaddr), ip, PGROUNDDOWN(ph.off),
+        if (loadseg(pagetable, PGROUNDDOWN(seg_va), ip, PGROUNDDOWN(ph.off),
                     ph.filesz + margin_size) < 0) {
-            // printf("VF2DBG: execve loadseg failed vaddr=0x%lx off=0x%lx filesz=0x%lx\n",
-            // ph.vaddr, ph.off, ph.filesz);
             goto bad;
         }
     }
@@ -355,7 +395,7 @@ int execve(char *path, char **argv, char **envp) {
     AUXV(AT_PHENT, elf.phentsize);
     AUXV(AT_PHNUM, elf.phnum);
     AUXV(AT_BASE, has_interp ? interp_base : 0);
-    AUXV(AT_ENTRY, elf.entry);
+    AUXV(AT_ENTRY, elf_entry);
     AUXV(AT_UID, p->uid);
     AUXV(AT_EUID, has_setuid ? file_uid : p->euid);
     AUXV(AT_GID, p->gid);
@@ -423,7 +463,7 @@ int execve(char *path, char **argv, char **envp) {
     p->heap_start = sz;                     // Process size only includes program segments, not stack
     p->interp_start = has_interp ? interp_base : 0;
     p->interp_end = has_interp ? interp_end : 0;
-    p->trapframe->epc = has_interp ? interp_entry : elf.entry;  // dynamic ELF starts in interpreter
+    p->trapframe->epc = has_interp ? interp_entry : elf_entry;  // dynamic ELF starts in interpreter
     p->trapframe->sp = sp;          // initial stack pointer
     set_exec_path(path);  // for /proc/self/exe
 
@@ -449,6 +489,13 @@ int execve(char *path, char **argv, char **envp) {
     p->vma_n = 0;
     p->clear_child_tid = 0;
     p->robust_list_head = 0;
+    p->did_exec = 1;
+    /* CLONE_VFORK: the parent may return to user space now that the
+     * child has a private address space (Linux wait_for_vfork_done). */
+    acquire(&wait_lock);
+    p->vfork_done = 1;
+    wakeup(p);
+    release(&wait_lock);
     /* A freshly exec'd program (notably the cyclictest main process) needs
      * one scheduling turn to set SCHED_FIFO before 400 hackbench tasks can
      * bury it; fork() children (the hackbench workers) deliberately do not
@@ -536,8 +583,25 @@ int execve(char *path, char **argv, char **envp) {
     uint file_uid = 0, file_gid = 0;
 
     if ((ip = namei(path)) == 0) {
-        printf("execve: namei failed: %s\n", path);
+        int slash = -1;
+        for (int si = 0; path[si]; si++)
+            if (path[si] == '/') slash = si;
+        if (slash > 0 && slash < MAXPATH) {
+            char prefix[MAXPATH];
+            memmove(prefix, path, slash);
+            prefix[slash] = 0;
+            if (vfs_ext_is_dir(prefix) == -ENOTDIR)
+                return -ENOTDIR;
+        }
         return -ENOENT;
+    }
+    /* Linux exec permission: at least one execute bit is required, even
+     * for root (execve03's 0444 file expects EACCES).  The VFS inode's
+     * i_mode field is not populated, so ask the filesystem by path. */
+    {
+        struct kstat eks;
+        if (vfs_ext_stat(path, &eks, 0) == 0 && (eks.st_mode & 0111) == 0)
+            return -EACCES;
     }
     ip->i_op->lock(ip);
 
@@ -805,6 +869,13 @@ int execve(char *path, char **argv, char **envp) {
     p->vma_n = 0;
     p->clear_child_tid = 0;
     p->robust_list_head = 0;
+    p->did_exec = 1;
+    /* CLONE_VFORK: the parent may return to user space now that the
+     * child has a private address space (Linux wait_for_vfork_done). */
+    acquire(&wait_lock);
+    p->vfork_done = 1;
+    wakeup(p);
+    release(&wait_lock);
     /* A freshly exec'd program (notably the cyclictest main process) needs
      * one scheduling turn to set SCHED_FIFO before 400 hackbench tasks can
      * bury it; fork() children (the hackbench workers) deliberately do not

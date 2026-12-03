@@ -12,6 +12,7 @@
 #define SYS_dup 23
 #define SYS_dup3 24
 #define SYS_fcntl 25
+#define SYS_mknodat 33
 #define SYS_mkdirat 34
 #define SYS_unlinkat 35
 #define SYS_linkat 37
@@ -37,6 +38,7 @@
 #define SYS_shutdown 300
 #define SYS_exit 93
 #define SYS_exit_group 94
+#define SYS_waitid 95
 #define SYS_set_tid_address 96
 #define SYS_getuid 174
 #define SYS_setuid 146

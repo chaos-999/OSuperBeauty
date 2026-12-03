@@ -560,6 +560,13 @@ void clockintr() {
     acquire(&tickslock);
     ticks++;
     rt_throttle_active = ((ticks % 20) == 0);
+    /* Per-process CPU accounting for times(2).  On this target PRMD_PPLV
+     * is 3 when the interrupt came from user mode, 0 from the kernel. */
+    struct proc *cp = mycpu()->proc;
+    if (cp && cp->state == RUNNING) {
+        if (r_csr_prmd() & PRMD_PPLV) cp->utime++;
+        else cp->stime++;
+    }
     if ((ticks % 10) == 0) {
         for (struct proc *pp = proc; pp < &proc[NPROC]; pp++) {
             if (pp->state != RUNNABLE) continue;

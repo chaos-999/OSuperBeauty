@@ -227,7 +227,7 @@ uint64 sys_read(void) {
 
     argaddr(1, &p);
     argint(2, &n);
-    if (argfd(0, 0, &f) < 0) return -1;
+    if (argfd(0, 0, &f) < 0) return -EBADF;
     if (n < 0) return -EINVAL;
     return get_fops()->read(f, p, n);
 }
@@ -241,7 +241,7 @@ uint64 sys_pread64(void) {
     argaddr(1, &p);
     argint(2, &n);
     argaddr(3, &offset);
-    if (argfd(0, 0, &f) < 0) return -1;
+    if (argfd(0, 0, &f) < 0) return -EBADF;
 
     // pread64 requires user address handling
     if (f->f_type == FD_REG) {
@@ -261,7 +261,7 @@ uint64 sys_pwrite64(void) {
     argaddr(1, &p);
     argint(2, &n);
     argaddr(3, &offset);
-    if (argfd(0, 0, &f) < 0) return -1;
+    if (argfd(0, 0, &f) < 0) return -EBADF;
     if (n < 0) return -EINVAL;
     if (f->f_type != FD_REG) {
         if (f->f_type == FD_MEMFD)
@@ -278,7 +278,8 @@ uint64 sys_write(void) {
 
     argaddr(1, &p);
     argint(2, &n);
-    if (argfd(0, 0, &f) < 0) return -1;
+    if (argfd(0, 0, &f) < 0) return -EBADF;
+    if (n < 0) return -EINVAL;
 
     return get_fops()->write(f, p, n);
 }
@@ -334,7 +335,7 @@ uint64 sys_fstat(void) {
     uint64 st;  // user pointer to struct stat
 
     argaddr(1, &st);
-    if (argfd(0, 0, &f) < 0) return -1;
+    if (argfd(0, 0, &f) < 0) return -EBADF;
     return get_fops()->fstat(f, st);
 }
 
@@ -576,6 +577,46 @@ uint64 sys_mknod(void) {
     return -1;
 }
 
+/*
+ * mknodat(2): the asm-generic syscall used by mkfifo(3) on both targets.
+ * Only filesystem node types are needed here; regular files use open().
+ */
+uint64 sys_mknodat(void) {
+    int dirfd, mode, dev;
+    char path[MAXPATH];
+
+    argint(0, &dirfd);
+    argint(2, &mode);
+    argint(3, &dev);
+    if (argstr(1, path, MAXPATH) < 0) return -EFAULT;
+
+    if (dirfd != AT_FDCWD &&
+        (dirfd < 0 || dirfd >= NOFILE || myproc()->ofile[dirfd] == 0))
+        return -EBADF;
+
+    int type = mode & S_IFMT;
+    uint32 ft;
+    switch (type) {
+        case S_IFIFO: ft = T_FIFO; break;
+        case S_IFCHR: ft = T_CHR; break;
+        case S_IFBLK: ft = T_BLK; break;
+        case S_IFSOCK: ft = T_SOCK; break;
+        default: return -EINVAL;
+    }
+
+    const char *dirpath = dirfd == AT_FDCWD ? myproc()->cwd.path
+                                            : myproc()->ofile[dirfd]->f_path;
+    char absolute_path[MAXPATH] = {0};
+    get_absolute_path(path, dirpath, absolute_path);
+
+    struct filesystem *fs = get_fs_from_path(absolute_path);
+    if (fs == NULL || fs->type != EXT4) return -ENOENT;
+
+    int rc = vfs_ext_mknod(absolute_path, ft, (uint32)dev);
+    if (rc < 0) return rc;
+    return chmod_path(absolute_path, mode & 07777);
+}
+
 static uint64 open_proc_self_fd(const char *s, int flags, int omode) {
     int n = 0;
     if (*s == 0) return -ENOENT;
@@ -679,6 +720,7 @@ static uint64 openat_common(int dirfd, char *path, int flags, int omode) {
         !strcmp(path, "/dev/rtc") || !strcmp(path, "/dev/rtc0") || !strcmp(path, "/dev/misc/rtc") ||
         !strcmp(path, "/dev/null") || !strcmp(path, "/dev/urandom") ||
         !strcmp(path, "/dev/random") || !strcmp(path, "/proc/sys/kernel/pid_max") ||
+        !strcmp(path, "/proc/sys/kernel/core_pattern") ||
         !strcmp(path, "/proc/sys/fs/pipe-user-pages-soft") ||
         !strcmp(path, "/proc/sys/fs/pipe-user-pages-hard") ||
         !strcmp(path, "/sys/devices/system/cpu/possible") ||
@@ -1226,8 +1268,22 @@ uint64 sys_execve(void) {
 
     argaddr(1, &uargv);
     argaddr(2, &uenvp);
-    if (argstr(0, path, MAXPATH) < 0) {
-        return -1;
+
+    /* Linux execve errno: a bad user pointer is EFAULT, a pathname longer
+     * than PATH_MAX is ENAMETOOLONG.  argstr() cannot tell them apart. */
+    {
+        uint64 upath;
+        argaddr(0, &upath);
+        int k, comp = 0;
+        for (k = 0; k < MAXPATH; k++) {
+            if (copyin(myproc()->pagetable, &path[k], upath + k, 1) < 0)
+                return -EFAULT;
+            if (path[k] == '\0') break;
+            /* Linux NAME_MAX is 255 bytes per component. */
+            if (path[k] == '/') comp = 0;
+            else if (++comp > 255) return -ENAMETOOLONG;
+        }
+        if (k == MAXPATH) return -ENAMETOOLONG;
     }
 
     // Initialize arrays to track which entries were allocated
@@ -1669,9 +1725,10 @@ uint64 sys_readlinkat(void) {
     argint(0, &dirfd);
     argaddr(2, &ubuf);
     argint(3, &bufsize);
-    if (argstr(1, path, MAXPATH) < 0) {
-        return -1;
-    }
+    if (argstr(1, path, MAXPATH) < 0)
+        return -ENAMETOOLONG;  /* Linux readlink: path >= PATH_MAX */
+    if (path[0] == '\0')
+        return -ENOENT;        /* empty pathname */
     // Special-case /proc/self/exe as non-existent in our kernel to avoid retries
     if ((dirfd == AT_FDCWD &&
          (path[0] == '/' && path[1] == 'p' && path[2] == 'r' && path[3] == 'o' && path[4] == 'c' &&
@@ -1922,7 +1979,7 @@ uint64 sys_lseek(void) {
     uint64 offset;
     int whence;
 
-    if (argfd(0, 0, &f) < 0) return -1;
+    if (argfd(0, 0, &f) < 0) return -EBADF;
     /* lseek's off_t is 64-bit; argint() truncated 0x1ffffffff to -1. */
     argaddr(1, &offset);
     argint(2, &whence);
@@ -2271,15 +2328,27 @@ uint64 sys_preadv(void) {
     uint64 iov_addr, off;
     int iovcnt, n;
     struct iovec iov[64];
-    uint64 total = 0, cur;
+    uint64 total = 0, cur, sum = 0;
 
-    if (argfd(0, 0, &f) < 0) return -1;
+    if (argfd(0, 0, &f) < 0) return -EBADF;
     argaddr(1, &iov_addr);
     argint(2, &iovcnt);
     argaddr(3, &off);
-    if (iovcnt <= 0 || iovcnt > 64) return -EINVAL;
-    if (copyin(myproc()->pagetable, (char *)iov, iov_addr, sizeof(struct iovec) * iovcnt) < 0)
+    if (iovcnt < 0 || iovcnt > 64) return -EINVAL;
+    if (iovcnt == 0) return 0;
+    /* preadv(2): negative offset is EINVAL. */
+    if ((int64)off < 0) return -EINVAL;
+    if (!get_fops()->readable(f)) return -EBADF;
+    if (ext4_is_dir_handle(f->f_extfile)) return -EISDIR;
+    if (f->f_type == FD_PIPE || f->f_type == FD_FIFO || f->f_type == FD_SOCKET)
+        return -ESPIPE;
+    if (copyin(myproc()->pagetable, (char *)iov, iov_addr,
+               sizeof(struct iovec) * iovcnt) < 0)
         return -EFAULT;
+    for (int i = 0; i < iovcnt; i++) {
+        if (iov[i].iov_len > 0x7ffff000ULL - sum) return -EINVAL;
+        sum += iov[i].iov_len;
+    }
     cur = off;
     for (int i = 0; i < iovcnt; i++) {
         if (iov[i].iov_len == 0) continue;
@@ -2303,15 +2372,26 @@ uint64 sys_pwritev(void) {
     uint64 iov_addr, off;
     int iovcnt, n;
     struct iovec iov[64];
-    uint64 total = 0, cur;
+    uint64 total = 0, cur, sum = 0;
 
-    if (argfd(0, 0, &f) < 0) return -1;
+    if (argfd(0, 0, &f) < 0) return -EBADF;
     argaddr(1, &iov_addr);
     argint(2, &iovcnt);
     argaddr(3, &off);
-    if (iovcnt <= 0 || iovcnt > 64) return -EINVAL;
-    if (copyin(myproc()->pagetable, (char *)iov, iov_addr, sizeof(struct iovec) * iovcnt) < 0)
+    if (iovcnt < 0 || iovcnt > 64) return -EINVAL;
+    if (iovcnt == 0) return 0;
+    if ((int64)off < 0) return -EINVAL;
+    if (!get_fops()->writable(f)) return -EBADF;
+    if (ext4_is_dir_handle(f->f_extfile)) return -EISDIR;
+    if (f->f_type == FD_PIPE || f->f_type == FD_FIFO || f->f_type == FD_SOCKET)
+        return -ESPIPE;
+    if (copyin(myproc()->pagetable, (char *)iov, iov_addr,
+               sizeof(struct iovec) * iovcnt) < 0)
         return -EFAULT;
+    for (int i = 0; i < iovcnt; i++) {
+        if (iov[i].iov_len > 0x7ffff000ULL - sum) return -EINVAL;
+        sum += iov[i].iov_len;
+    }
     cur = off;
     for (int i = 0; i < iovcnt; i++) {
         if (iov[i].iov_len == 0) continue;

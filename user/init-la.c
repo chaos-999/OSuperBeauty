@@ -63,6 +63,7 @@ static int has_sub(const char *s, const char *t) {
 }
 static const char *ltp_tests[] = {
     "access01", "waitpid01", "getpid01", "pipe11", "sysconf01", "getitimer01", "pathconf01", "getrlimit01", "setreuid03", "stat01", "stat01_64", "fpathconf01", "setresuid01", "setreuid01", "setregid03", "setregid02", "llseek03", "clock_getres01", "confstr01", "chmod01", "gettid02", "clock_gettime02", "clock_nanosleep01", "setregid04", "access02", "fcntl14", "fcntl14_64", "memfd_create01", "memfd_create02", "openat201", "openat203", "name_to_handle_at01", "name_to_handle_at02", "open_by_handle_at01", "open_by_handle_at02", "semget02", "semctl01", "semctl05", "semctl07", "semop02", "semop03", "msgget02", "msgctl01", "msgctl04", "msgsnd02", "msgrcv01", "msgrcv02", "msgrcv07", "mmap04", "getpgid01", "getdents02", "fchmod01", "readv01", "chown05", "fcntl02", "writev07", "fchmodat01", "creat01", "fcntl02_64", "fstat02_64", "ppoll01", "fstat02", "dup202", "setregid01", "getcwd01", "setreuid02", "fcntl05", "mallopt01", "fcntl05_64", "llseek01", "fcntl15", "tgkill03", "setresgid03", "dup204", "clock_nanosleep04", "getrandom02", "lseek01", "chmod03", "fcntl15_64", "waitpid09", "abs01", "dup203", "statx02", "creat08", "kill03", "chdir04", "access03", "fcntl09", "pipe2_01", "faccessat201", "setegid01", "mmap06", "setresgid02", "openat01", "clone08", "dup07", "fstatat01", "setitimer02", "setgroups02", "fcntl29", "dup207", "dup01", "faccessat01", "fchmodat02", "statfs02", "pipe10", "fcntl03", "fallocate02", "fcntl23", "fcntl13", "pipe02", "pipe08", "setresuid04", "open01", "pipe01", "pwrite03", "pipe14", "pwrite01", "stat03", "pwrite04", "pselect02", "readlinkat01", "sigaction01", "preadv201", "getgroups01", "fcntl10", "sigaction02", "close01", "getrandom03", "nextafter01", "lchown01", "open10", "fchown05", "shmctl07", "get_robust_list01", "atof01", "preadv01", "gettimeofday01", "unlinkat01", "shmctl02", "setresuid02", "setresuid05", "times03", "setgid03", "getrusage02", "execve03", "readlinkat02", "munmap03", "dup02", "setrlimit01", "dup04", "shmctl08", "getcwd02", "tkill01", "syscall01", "getrusage01", "set_robust_list01", "setreuid06", "memcmp01", "poll01", "rt_sigprocmask02", "setresuid03", "ulimit01", "sysinfo01", "prctl03", "getresgid03", "symlink01", "shmdt02", "getrandom01", "pipe04", "setfsgid02", "setreuid04", "getresuid02", "getrlimit02", "setfsgid01", "fptest01", "getpgrp01", "fdatasync01", "getresuid03", "uname04", "setgid01", "lseek07", "link02", "getresgid02", "memcpy01", "setreuid05", "dup206", "setrlimit02", "setegid02", "times01", "getresuid01", "newuname01", "close02", "prctl05", "memset01", "time01", "fallocate01", "write02", "symlink04", "pread01", "readlink01", "prctl01", "personality02", "tkill02", "getuid03", "fchdir02", "setfsuid03", "faccessat202", "open02", "chown02", "fchdir03", "vfork01", "creat03", "setfsuid02", "fchown02", "stat03_64", "ftruncate03", "flock06", "write03", "setgid02", "uname01", "writev01", "abort01", "open03", "setpgrp01", "fcntl08", "rmdir01", "write05", "readdir01", "brk02", "getpid02", "read02", "setpgrp02", "fchdir01", "shmat02", "execve01", "sysinfo02", "getresgid01", "setgroups01", "getgid01", "setpgid01", "brk01", "execvp01", "fstat03", "execle01", "setfsuid01", "getrandom04", "execl01", "openat02", "getuid01", "fcntl04", "shmdt01", "getgid03", "execv01", "shmat04", "stat02_64", "pathconf02", "read04", "getppid02", "sbrk01", "getppid01", "getdents01", "geteuid02", "gethostname01", "read01", "getegid02", "unlink05", "string01", "llseek02", "uname02", "setuid03", "mmap09", "execlp01", "getdomainname01", "getgroups03", "fptest02", "geteuid01",
+    "waitid01", "waitid02", "waitid03", "waitid04", "waitid05", "waitid06", "waitid07", "waitid08", "waitid09", "waitid10", "waitid11", "waitpid03", "waitpid04", "waitpid06", "waitpid07", "waitpid08", "waitpid10", "waitpid11", "waitpid12", "waitpid13", "readlink03", "prctl02", "membarrier01", "lseek02", "preadv02", "fcntl36"
 };
 
 #define LTP_N (int)(sizeof(ltp_tests)/sizeof(ltp_tests[0]))
@@ -533,6 +534,25 @@ void test_pre() {
     linkat(AT_FDCWD, "/musl/busybox", AT_FDCWD, "/bin/sh", 0);
     linkat(AT_FDCWD, "/musl/busybox", AT_FDCWD, "/bin/sleep", 0);
     linkat(AT_FDCWD, "/musl/busybox", AT_FDCWD, "/bin/ls", 0);
+    /* The glibc loader searches /lib; LTP's execle01/execve01 helpers are
+     * exec'd with a custom environment that has no LD_LIBRARY_PATH. */
+    mkdirat(AT_FDCWD, "/lib", 0777);
+    linkat(AT_FDCWD, "/glibc/lib/libc.so.6", AT_FDCWD, "/lib/libc.so.6", 0);
+    linkat(AT_FDCWD, "/glibc/lib/libm.so.6", AT_FDCWD, "/lib/libm.so.6", 0);
+    linkat(AT_FDCWD, "/glibc/lib/ld-linux-riscv64-lp64d.so.1", AT_FDCWD,
+           "/lib/ld-linux-riscv64-lp64d.so.1", 0);
+    linkat(AT_FDCWD, "/glibc/lib/ld-linux-loongarch-lp64d.so.1", AT_FDCWD,
+           "/lib/ld-linux-loongarch-lp64d.so.1", 0);
+    /* The LoongArch glibc loader searches /usr/lib64 only. */
+    mkdirat(AT_FDCWD, "/usr", 0777);
+    mkdirat(AT_FDCWD, "/usr/lib64", 0777);
+    mkdirat(AT_FDCWD, "/lib64", 0777);
+    linkat(AT_FDCWD, "/glibc/lib/libc.so.6", AT_FDCWD, "/usr/lib64/libc.so.6", 0);
+    linkat(AT_FDCWD, "/glibc/lib/libm.so.6", AT_FDCWD, "/usr/lib64/libm.so.6", 0);
+    linkat(AT_FDCWD, "/glibc/lib/ld-linux-loongarch-lp64d.so.1", AT_FDCWD,
+           "/usr/lib64/ld-linux-loongarch-lp64d.so.1", 0);
+    linkat(AT_FDCWD, "/glibc/lib/ld-linux-loongarch-lp64d.so.1", AT_FDCWD,
+           "/lib64/ld-linux-loongarch-lp64d.so.1", 0);
     /* /bin/cp is intentionally NOT created here: LTP creat07 hangs when
      * /bin/cp exists before the LTP group (see AGENTS.md).  It is linked
      * later in the lmbench setup, after LTP. */

@@ -156,7 +156,7 @@ struct sysinfo {
 
 #include "signal.h"
 
-enum procstate { UNUSED, USED, SLEEPING, RUNNABLE, RUNNING, ZOMBIE };
+enum procstate { UNUSED, USED, SLEEPING, RUNNABLE, RUNNING, ZOMBIE, STOPPED };
 
 /*
  * Shared file-descriptor table.
@@ -199,6 +199,26 @@ struct proc {
     int killed;            // If non-zero, have been killed
     int xstate;            // Exit status to be returned to parent's wait
     int exit_signal;       // If non-zero, killed by this signal (wait4 reports WIFSIGNALED)
+    /* Job control (waitpid WUNTRACED/WCONTINUED). */
+    int stop_signal;       // Signal that stopped this task, 0 if not stopped
+    int stop_reported;     // Parent already consumed the WUNTRACED event
+    int cont_reported;     // A SIGCONT event is pending for WCONTINUED
+    int vfork_done;        // CLONE_VFORK child reached execve() or exit()
+    /* CPU accounting (clock ticks), reported by times(). */
+    uint64 utime;
+    uint64 stime;
+    uint64 cutime;
+    uint64 cstime;
+    /* it_interval for ITIMER_REAL / VIRTUAL / PROF, in microseconds. */
+    uint64 itimer_iv[3];
+    int did_exec;          // Has execve() succeeded at least once
+    int pdeathsig;         // PR_SET_PDEATHSIG signal (0 = none)
+    int dumpable;          // PR_SET_DUMPABLE (default 1)
+    int no_new_privs;      // PR_SET_NO_NEW_PRIVS
+    int thp_disable;       // PR_SET_THP_DISABLE
+    int mb_private_reg;    // membarrier private expedited registration
+    int mb_global_reg;     // membarrier global expedited registration
+    int mb_sync_reg;       // membarrier private sync-core registration
     uint64 alarm_deadline; // Absolute tick when ITIMER_REAL should fire SIGALRM
     uint64 alarm_interval; // ITIMER_REAL repeat interval in ticks (0 = one-shot)
     uint64 sleep_deadline; // RV: absolute r_time() deadline for sub-tick clock_nanosleep
