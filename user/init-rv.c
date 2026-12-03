@@ -552,7 +552,13 @@ static void sh_exec_group(const char *dir, const char *script, int patch_daemon,
         printf("net group: busybox exec failed\n");
         exit(1);
     }
-    wait(0);
+    /* wait(0) can reap an unrelated leftover zombie instead of this shell;
+     * the shell is then SIGKILLed by kill_leftovers below before it prints
+     * the group results (observed: an entire netperf group lost). */
+    {
+        int st = 0;
+        while (waitpid(pid, &st, 0) < 0) { }
+    }
     if (patch_daemon == 2)
         printf("#### OS COMP TEST GROUP END %s ####\n", tag);
     kill_leftovers(tag);
