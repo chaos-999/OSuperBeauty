@@ -66,6 +66,8 @@ static int sb_used[SOCKBUF_N];
 static struct binding bind_tab[BIND_MAX];
 static struct udp_pkt udp_pool[UDPQ_N];
 static int udp_used[UDPQ_N];
+static int udp_next[UDPQ_N];   /* free list links */
+static int udp_head;           /* first free slot, -1 if none */
 static struct spinlock socklock;
 static int sock_inited;
 static uint16 next_eph = EPHEMERAL_BASE;
@@ -78,6 +80,9 @@ void socket_init(void) {
     memset(sb_used, 0, sizeof(sb_used));
     memset(bind_tab, 0, sizeof(bind_tab));
     memset(udp_used, 0, sizeof(udp_used));
+    for (int i = 0; i < UDPQ_N; i++) udp_next[i] = i + 1;
+    udp_next[UDPQ_N - 1] = -1;
+    udp_head = 0;
 }
 
 static uint16 ntohs16(uint16 x) { return (uint16)((x >> 8) | (x << 8)); }
@@ -98,6 +103,11 @@ static struct sockbuf *sb_alloc(void) {
     sb->r = 0;
     sb->w = 0;
     sb->closed = 0;
+    sb->refs = 1;
+    sb->rwait = 0;
+    sb->wwait = 0;
+    sb->rwaitp = 0;
+    sb->wwaitp = 0;
     initlock(&sb->lock, "sockbuf");
     return sb;
 }
@@ -117,12 +127,11 @@ static void sb_free(struct sockbuf *sb) {
 static struct udp_pkt *udp_alloc(void) {
     struct udp_pkt *p = 0;
     acquire(&socklock);
-    for (int i = 0; i < UDPQ_N; i++) {
-        if (!udp_used[i]) {
-            udp_used[i] = 1;
-            p = &udp_pool[i];
-            break;
-        }
+    int i = udp_head;
+    if (i >= 0) {
+        udp_head = udp_next[i];
+        udp_used[i] = 1;
+        p = &udp_pool[i];
     }
     release(&socklock);
     if (p) {
@@ -135,11 +144,11 @@ static struct udp_pkt *udp_alloc(void) {
 static void udp_free(struct udp_pkt *p) {
     if (!p) return;
     acquire(&socklock);
-    for (int i = 0; i < UDPQ_N; i++) {
-        if (p == &udp_pool[i]) {
-            udp_used[i] = 0;
-            break;
-        }
+    int i = (int)(p - udp_pool);
+    if (i >= 0 && i < UDPQ_N && udp_used[i]) {
+        udp_used[i] = 0;
+        udp_next[i] = udp_head;
+        udp_head = i;
     }
     release(&socklock);
 }
@@ -284,7 +293,11 @@ static int sb_write(struct sockbuf *sb, const char *p, int n, int nonblock) {
                 release(&sb->lock);
                 return total > 0 ? total : (sb->closed ? -EPIPE : -EAGAIN);
             }
+            sb->wwait++;
+            sb->wwaitp = myproc();
             sleep(&sb->r, &sb->lock);
+            sb->wwait--;
+            sb->wwaitp = 0;
         }
         uint32 space = SOCKBUF_SIZE - (sb->w - sb->r);
         uint32 chunk = (uint32)n < space ? (uint32)n : space;
@@ -294,12 +307,20 @@ static int sb_write(struct sockbuf *sb, const char *p, int n, int nonblock) {
         memmove(sb->data + pos, p, first);
         if (chunk > first) memmove(sb->data, p + first, chunk - first);
         sb->w += chunk;
-        wakeup(&sb->w);
         release(&sb->lock);
         total += (int)chunk;
         p += chunk;
         n -= (int)chunk;
     }
+    /* One wakeup per call; a 512-entry proc scan is far more expensive
+     * than the 1 KB copy it used to accompany. */
+    acquire(&sb->lock);
+    if (sb->rwait == 1 && sb->rwaitp && !sb->closed) {
+        wakeup_one(sb->rwaitp, &sb->w);
+    } else if (sb->rwait > 0 || sb->closed) {
+        wakeup(&sb->w);
+    }
+    release(&sb->lock);
     return total;
 }
 
@@ -316,7 +337,11 @@ static int sb_read(struct sockbuf *sb, char *p, int n, int nonblock) {
                 release(&sb->lock);
                 return total > 0 ? total : -EAGAIN;
             }
+            sb->rwait++;
+            sb->rwaitp = myproc();
             sleep(&sb->w, &sb->lock);
+            sb->rwait--;
+            sb->rwaitp = 0;
         }
         uint32 avail = sb->w - sb->r;
         uint32 chunk = (uint32)n < avail ? (uint32)n : avail;
@@ -326,7 +351,6 @@ static int sb_read(struct sockbuf *sb, char *p, int n, int nonblock) {
         memmove(p, sb->data + pos, first);
         if (chunk > first) memmove(p + first, sb->data, chunk - first);
         sb->r += chunk;
-        wakeup(&sb->r);
         int drained = (sb->r == sb->w);
         release(&sb->lock);
         total += (int)chunk;
@@ -336,6 +360,13 @@ static int sb_read(struct sockbuf *sb, char *p, int n, int nonblock) {
          * not wait for the caller's full buffer to be filled. */
         if (drained) break;
     }
+    acquire(&sb->lock);
+    if (sb->wwait == 1 && sb->wwaitp && !sb->closed) {
+        wakeup_one(sb->wwaitp, &sb->r);
+    } else if (sb->wwait > 0 || sb->closed) {
+        wakeup(&sb->r);
+    }
+    release(&sb->lock);
     return total;
 }
 
@@ -411,7 +442,8 @@ static int udp_send(struct socket *s, uint32 daddr, uint16 dport, uint64 uaddr,
     else dst->qhead = pkt;
     dst->qtail = pkt;
     dst->qlen++;
-    wakeup(&dst->qlen);
+    if (dst->qwait == 1 && dst->qwaitp) wakeup_one(dst->qwaitp, &dst->qlen);
+    else wakeup(&dst->qlen);
     release(&dst->lock);
     (void)daddr;
     return n;
@@ -430,7 +462,11 @@ static int udp_recv(struct socket *s, uint64 uaddr, int n, int nonblock,
             release(&s->lock);
             return 0;
         }
+        s->qwaitp = myproc();
+        s->qwait++;
         sleep(&s->qlen, &s->lock);
+        s->qwait--;
+        s->qwaitp = 0;
     }
     struct udp_pkt *pkt = s->qhead;
     s->qhead = pkt->next;
@@ -482,13 +518,29 @@ void socket_close(struct socket *s) {
             wakeup(&s->rx->r);
             release(&s->rx->lock);
         }
-        if (s->peer) {
-            s->peer->peer = 0;
-            wakeup(&s->peer->lock);
-        }
-        sb_free(s->tx);
-        sb_free(s->rx);
+        acquire(&socklock);
+        if (s->peer && s->peer->peer == s) s->peer->peer = 0;
+        struct socket *peer = s->peer;
+        s->peer = 0;
+        release(&socklock);
+        if (peer) wakeup(&peer->lock);
+        /* The peer endpoint still references the shared rings until its
+         * own close; freeing them here made back-to-back connections
+         * (netperf TCP_CRR) reuse a buffer that the peer was reading. */
+        struct sockbuf *tx = s->tx, *rx = s->rx;
         s->tx = s->rx = 0;
+        if (tx) {
+            acquire(&tx->lock);
+            int last = (--tx->refs == 0);
+            release(&tx->lock);
+            if (last) sb_free(tx);
+        }
+        if (rx) {
+            acquire(&rx->lock);
+            int last = (--rx->refs == 0);
+            release(&rx->lock);
+            if (last) sb_free(rx);
+        }
     } else {
         acquire(&s->lock);
         struct udp_pkt *p = s->qhead;
@@ -749,6 +801,8 @@ uint64 sys_connect(void) {
         socket_close(srv);
         return -ENOMEM;
     }
+    ab->refs = 2;
+    ba->refs = 2;
     s->tx = ab;
     s->rx = ba;
     srv->tx = ba;

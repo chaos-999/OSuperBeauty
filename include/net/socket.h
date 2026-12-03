@@ -15,6 +15,8 @@
 #define BIND_MAX 256
 #define EPHEMERAL_BASE 40000
 
+struct proc;
+
 struct sockaddr_in {
     uint16 sin_family;
     uint16 sin_port;
@@ -28,6 +30,11 @@ struct sockbuf {
     uint32 r;
     uint32 w;
     int closed;
+    int refs;    /* endpoints sharing this buffer (2 for a TCP pair) */
+    int rwait;   /* procs sleeping on &w (waiting for data) */
+    int wwait;   /* procs sleeping on &r (waiting for space) */
+    struct proc *rwaitp;  /* the (single) reader, for O(1) wakeup */
+    struct proc *wwaitp;  /* the (single) writer, for O(1) wakeup */
 };
 
 struct udp_pkt {
@@ -64,6 +71,8 @@ struct socket {
     struct udp_pkt *qhead;
     struct udp_pkt *qtail;
     int qlen;
+    struct proc *qwaitp;  /* single recvfrom sleeper, O(1) wakeup */
+    int qwait;            /* number of recvfrom sleepers */
 
     struct spinlock lock;
 };
