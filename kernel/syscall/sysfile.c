@@ -303,16 +303,32 @@ uint64 sys_close(void) {
 uint64 sys_statfs(void) {
     uint64 path_addr, buf_addr;
     char path[MAXPATH];
+    struct proc *p = myproc();
     argaddr(0, &path_addr);
     argaddr(1, &buf_addr);
-    if (fetchstr(path_addr, path, sizeof(path)) < 0) return -EFAULT;
-    filesystem_t *fs = get_fs_from_path(path);
+    if (fetchstr(path_addr, path, sizeof(path)) < 0) {
+        /* Distinguish a bad user pointer from a path that is merely
+         * longer than MAXPATH (statfs02 expects ENAMETOOLONG). */
+        char c;
+        if (copyin(p->pagetable, &c, path_addr, 1) < 0) return -EFAULT;
+        return -ENAMETOOLONG;
+    }
+    if (path[0] == 0) return -ENOENT;
+    char absolute_path[MAXPATH] = {0};
+    get_absolute_path(path, p->cwd.path, absolute_path);
+    filesystem_t *fs = get_fs_from_path(absolute_path);
     if (!fs || !fs->fs_op || !fs->fs_op->statfs) return -ENOENT;
+    if (fs->type == EXT4 &&
+        strncmp(absolute_path, "/proc", 5) != 0 &&
+        strncmp(absolute_path, "/sys", 4) != 0) {
+        int pr = vfs_ext_statfs_check(absolute_path);
+        if (pr < 0) return pr;
+    }
     struct statfs st;
     memset(&st, 0, sizeof(st));
     int r = fs->fs_op->statfs(fs, &st);
     if (r < 0) return r;
-    if (copyout(myproc()->pagetable, buf_addr, (char *)&st, sizeof(st)) < 0) return -EFAULT;
+    if (copyout(p->pagetable, buf_addr, (char *)&st, sizeof(st)) < 0) return -EFAULT;
     return 0;
 }
 
@@ -661,6 +677,7 @@ static int is_synthetic_file(const char *path) {
         || !strcmp(path, "/dev/urandom")
         || !strcmp(path, "/dev/random")
         || !strcmp(path, "/proc/sys/kernel/pid_max")
+        || !strcmp(path, "/proc/sys/kernel/core_pattern")
         || !strcmp(path, "/proc/sys/kernel/msgmni")
         || !strcmp(path, "/proc/sys/kernel/msgmax")
         || !strcmp(path, "/proc/sys/kernel/msgmnb")
@@ -691,6 +708,7 @@ static int is_synthetic_file(const char *path) {
  * access(F_OK)/access(W_OK) before reading/writing). */
 static int is_kernel_info_file(const char *path) {
     return !strcmp(path, "/proc/sys/kernel/sem")
+        || !strcmp(path, "/proc/sys/kernel/core_pattern")
         || !strcmp(path, "/proc/sys/kernel/msgmni")
         || !strcmp(path, "/proc/sys/kernel/msgmax")
         || !strcmp(path, "/proc/sys/kernel/msgmnb")
@@ -1569,17 +1587,29 @@ uint64 sys_pipe2(void) {
     uint64 fdarray;
     struct file *rf, *wf;
     int fd0, fd1;
+    int flags = 0;
     struct proc *p = myproc();
 
     argaddr(0, &fdarray);
+    argint(1, &flags);
     if (fdarray == 0) return -EFAULT;
     if (pipealloc(&rf, &wf) < 0) return -ENFILE;
+    /* pipe2() must keep the open flags it was given: LTP pipe2_01 reads
+     * them back with F_GETFL (O_NONBLOCK/O_DIRECT) and F_GETFD
+     * (O_CLOEXEC).  O_CLOEXEC is 0x80000 in the Linux ABI. */
+    int extra = flags & (O_NONBLOCK | 0x4000 /* O_DIRECT */ | 0x80000 /* O_CLOEXEC */);
+    rf->f_flags = O_RDONLY | (extra & (O_NONBLOCK | 0x4000));
+    wf->f_flags = O_WRONLY | (extra & (O_NONBLOCK | 0x4000));
     fd0 = -1;
     if ((fd0 = fdalloc(rf)) < 0 || (fd1 = fdalloc(wf)) < 0) {
         if (fd0 >= 0) p->ofile[fd0] = 0;
         get_fops()->close(rf);
         get_fops()->close(wf);
         return -EMFILE;
+    }
+    if (extra & 0x80000) {
+        p->files->cloexec[fd0] = 1;
+        p->files->cloexec[fd1] = 1;
     }
     if (copyout(p->pagetable, fdarray, (char *)&fd0, sizeof(fd0)) < 0 ||
         copyout(p->pagetable, fdarray + sizeof(fd0), (char *)&fd1, sizeof(fd1)) < 0) {
@@ -1856,6 +1886,28 @@ uint64 sys_readlinkat(void) {
         return -EBADF;
     char absolute_path[MAXPATH] = {0};
     get_absolute_path(path, dirpath, absolute_path);
+    /* Linux readlink(2): bufsiz <= 0 is EINVAL, and every directory in
+     * the path prefix must be searchable (readlink03 case 0 expects
+     * EACCES under a 0444 directory when running as nobody). */
+    if (bufsize <= 0) return -EINVAL;
+    /* A non-directory in the path prefix is ENOTDIR even when the caller
+     * would also lack search permission on it (readlink03 SYM_FILE3). */
+    {
+        int slash = -1;
+        for (int k = 0; absolute_path[k]; k++)
+            if (absolute_path[k] == '/') slash = k;
+        if (slash > 0) {
+            char rparent[MAXPATH];
+            memmove(rparent, absolute_path, slash);
+            rparent[slash] = 0;
+            if (vfs_ext_is_dir(rparent) == -ENOTDIR) return -ENOTDIR;
+        }
+    }
+    {
+        struct proc *rp = myproc();
+        int pr = path_search_allowed(absolute_path, rp->euid, rp->egid);
+        if (pr < 0) return pr;
+    }
     // printf("DEBUG: sys_readlinkat path='%s' (abs='%s'), bufsize=%d\n", path, absolute_path,
     // bufsize);
     int n = vfs_ext_readlink(absolute_path, ubuf, bufsize);
