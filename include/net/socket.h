@@ -14,7 +14,8 @@
 #define SOCK_MAX 64
 #define SOCKBUF_N 40
 #define SOCKBUF_SIZE 65536
-#define UDPQ_N 128
+#define UDPQ_N 512
+#define UDPQ_MAX 256
 #define UDPQ_DATA 4096
 #define BIND_MAX 256
 #define EPHEMERAL_BASE 40000
@@ -89,6 +90,8 @@ int socket_read(struct socket *s, uint64 addr, int n);
 int socket_write(struct socket *s, uint64 addr, int n);
 int socket_poll(struct socket *s, short events);
 int socket_nonblock(struct socket *s, int on);
+/* /proc/net/netstat: accept/connect/close/ring/UDP counters for debugging. */
+int netstat_text(char *buf, int cap);
 
 uint64 sys_socket(void);
 uint64 sys_bind(void);

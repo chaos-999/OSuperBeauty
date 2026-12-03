@@ -454,6 +454,7 @@ static int proc_path_parse(const char *path, int *pid, const char **leaf) {
 }
 
 int proc_synthetic_type(const char *path) {
+    if (strcmp(path, "/proc/net/netstat") == 0) return FD_PROC_NETSTAT;
     int pid;
     const char *leaf;
     if (!proc_path_parse(path, &pid, &leaf)) return 0;
@@ -549,6 +550,15 @@ int proc_synthetic_read(struct file *f, uint64 addr, int n) {
     static char buf[PROC_MAPS_BUF];
     int pid;
     const char *leaf;
+    if (strcmp(f->f_path, "/proc/net/netstat") == 0) {
+        int len = netstat_text(buf, sizeof(buf));
+        if (f->f_pos >= (uint64)len) return 0;
+        int m = len - (int)f->f_pos;
+        if (m > n) m = n;
+        if (copyout(myproc()->pagetable, addr, buf + f->f_pos, m) < 0) return -1;
+        f->f_pos += m;
+        return m;
+    }
     if (!proc_path_parse(f->f_path, &pid, &leaf)) return -1;
 
     int len;
@@ -746,7 +756,8 @@ int fileread(struct file *f, uint64 addr, int n) {
     } else if (f->f_type == FD_REG) {
         // printf("here1\n");
         r = vfs_ext_read(f, 1, addr, n);
-    } else if (f->f_type == FD_PROC_MAPS || f->f_type == FD_PROC_STAT) {
+    } else if (f->f_type == FD_PROC_MAPS || f->f_type == FD_PROC_STAT ||
+               f->f_type == FD_PROC_NETSTAT) {
         r = proc_synthetic_read(f, addr, n);
     } else if (f->f_type == 9) {
         /*
