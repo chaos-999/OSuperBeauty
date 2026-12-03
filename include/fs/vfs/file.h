@@ -45,7 +45,7 @@ int proc_synthetic_read(struct file *f, uint64 addr, int n);
 struct socket;
 
 struct file {
-    enum { FD_NONE, FD_PIPE, FD_REG, FD_DEVICE, FD_SOCKET, FD_MEMFD } f_type;
+    enum { FD_NONE, FD_PIPE, FD_REG, FD_DEVICE, FD_SOCKET, FD_MEMFD, FD_FIFO } f_type;
     uint8 f_mode; /* 访问模式 */
     int f_flags;  /* 进程打开的时候的标志 (扩展为int以支持更多标志位) */
     uint64 f_pos; /* 偏移量 */

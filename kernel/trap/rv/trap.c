@@ -382,6 +382,13 @@ void clockintr() {
         timer_next_tick = now + 100000;
         rt_throttle_active = ((ticks % 20) == 0);
         ticked = 1;
+        /* Per-process CPU accounting for times(2): the interrupted
+         * privilege level selects user vs system time. */
+        struct proc *cp = mycpu()->proc;
+        if (cp && cp->state == RUNNING) {
+            if (r_sstatus() & SSTATUS_SPP) cp->stime++;
+            else cp->utime++;
+        }
     }
     uint64 next = timer_next_tick;
     if (sleep_deadline_count > 0) {
