@@ -1833,6 +1833,18 @@ int ext4_fwrite(ext4_file *file, const void *buf, size_t size, size_t *wcnt) {
             fblock_count++;
         }
 
+        /* Defensive: ext4_fs_append_inode_dblk() always appends at EOF and
+         * can hand back a longer contiguous run than this request covers
+         * when fpos > fsize.  Without the clamp the size_t subtraction
+         * below wraps and the loop rewrites one block forever (LTP
+         * writev02 used to hang here).  VFS now fills the gap first; this
+         * guard keeps any future caller from spinning. */
+        if (fblock_count > size / block_size)
+            fblock_count = (uint32_t)(size / block_size);
+        if (fblock_count == 0) {
+            r = EIO;
+            break;
+        }
         r = ext4_blocks_set_direct(file->mp->fs.bdev, u8_buf, fblock_start, fblock_count);
         if (r != EOK)
             break;
