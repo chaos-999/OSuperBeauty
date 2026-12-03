@@ -265,6 +265,33 @@ int ext4_cache_flush(const char *path);
  * @return  Standard error code. */
 int ext4_fremove(const char *path);
 
+/**@brief   Remove a file name but keep the inode allocated.
+ *
+ * The directory entry is removed immediately (POSIX unlink), but a file
+ * inode whose last link disappeared is left allocated so an already-open
+ * file descriptor keeps working.  The last close must call
+ * ext4_inode_orphan_free_locked().
+ * @param   path Path to file.
+ * @return  Standard error code. */
+int ext4_fremove_keep(const char *path);
+
+/**@brief   Locked variant of ext4_fremove_keep().
+ *
+ * The caller must already hold EXT4_MP_LOCK.  On success *ino_out receives
+ * the removed inode number so the caller can mark/hand off orphan handles
+ * and free the inode (still under the same lock) without a path race.
+ * @param   path Path to file.
+ * @param   ino_out Removed inode number (may be NULL).
+ * @return  Standard error code. */
+int ext4_fremove_keep_locked(const char *path, uint32_t *ino_out);
+
+/**@brief   Free an orphan inode (link count 0, no directory entry).
+ *
+ * Caller must hold EXT4_MP_LOCK.  Idempotent if the inode is already free.
+ * @param   index Inode number.
+ * @return  Standard error code. */
+int ext4_inode_orphan_free_locked(uint32_t index);
+
 /**@brief   Create a hardlink for a file.
  *
  * @param   path Path to file.

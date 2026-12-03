@@ -221,7 +221,8 @@ int ext4_block_get_noread(struct ext4_blockdev *bdev, struct ext4_block *b,
 	bool is_new;
 	int r;
 
-	ext4_assert(bdev && b);
+	if (bdev == NULL || bdev->bdif == NULL || bdev->bc == NULL || b == NULL)
+		return EIO;
 
 	if (!bdev->bdif->ph_refctr)
 		return EIO;
@@ -274,8 +275,9 @@ int ext4_block_get(struct ext4_blockdev *bdev, struct ext4_block *b,
 
 int ext4_block_set(struct ext4_blockdev *bdev, struct ext4_block *b)
 {
-	ext4_assert(bdev && b);
-	ext4_assert(b->buf);
+	if (bdev == NULL || bdev->bdif == NULL || bdev->bc == NULL ||
+	    b == NULL || b->buf == NULL)
+		return EIO;
 
 	if (!bdev->bdif->ph_refctr)
 		return EIO;
@@ -291,7 +293,9 @@ int ext4_blocks_get_direct(struct ext4_blockdev *bdev, void *buf, uint64_t lba,
 	uint64_t pba;
 	uint32_t pb_cnt;
 
-	ext4_assert(bdev && buf);
+	if (bdev == NULL || bdev->bdif == NULL || bdev->bdif->ph_bsize == 0 ||
+	    bdev->lg_bsize == 0 || buf == NULL)
+		return EIO;
 
 	pba = (lba * bdev->lg_bsize + bdev->part_offset) / bdev->bdif->ph_bsize;
 	pb_cnt = bdev->lg_bsize / bdev->bdif->ph_bsize;
@@ -305,7 +309,9 @@ int ext4_blocks_set_direct(struct ext4_blockdev *bdev, const void *buf,
 	uint64_t pba;
 	uint32_t pb_cnt;
 
-	ext4_assert(bdev && buf);
+	if (bdev == NULL || bdev->bdif == NULL || bdev->bdif->ph_bsize == 0 ||
+	    bdev->lg_bsize == 0 || buf == NULL)
+		return EIO;
 
 	pba = (lba * bdev->lg_bsize + bdev->part_offset) / bdev->bdif->ph_bsize;
 	pb_cnt = bdev->lg_bsize / bdev->bdif->ph_bsize;

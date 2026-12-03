@@ -151,8 +151,20 @@ ext4_balloc_verify_bitmap_csum(struct ext4_sblock *sb,
 
 int ext4_balloc_free_block(struct ext4_inode_ref *inode_ref, ext4_fsblk_t baddr)
 {
-	struct ext4_fs *fs = inode_ref->fs;
-	struct ext4_sblock *sb = &fs->sb;
+	struct ext4_fs *fs;
+	struct ext4_sblock *sb;
+	uint32_t blocks_per_group;
+	uint64_t blocks_count;
+
+	if (inode_ref == NULL || inode_ref->fs == NULL ||
+	    inode_ref->fs->bdev == NULL || inode_ref->inode == NULL)
+		return EIO;
+	fs = inode_ref->fs;
+	sb = &fs->sb;
+	blocks_per_group = ext4_get32(sb, blocks_per_group);
+	blocks_count = ext4_sb_get_blocks_cnt(sb);
+	if (blocks_per_group == 0 || baddr == 0 || baddr >= blocks_count)
+		return EINVAL;
 
 	uint32_t bg_id = ext4_balloc_get_bgid_of_block(sb, baddr);
 	uint32_t index_in_group = ext4_fs_addr_to_idx_bg(sb, baddr);
@@ -236,8 +248,20 @@ int ext4_balloc_free_blocks(struct ext4_inode_ref *inode_ref,
 	int rc = EOK;
 	uint32_t blk_cnt = count;
 	ext4_fsblk_t start_block = first;
-	struct ext4_fs *fs = inode_ref->fs;
-	struct ext4_sblock *sb = &fs->sb;
+	struct ext4_fs *fs;
+	struct ext4_sblock *sb;
+
+	if (inode_ref == NULL || inode_ref->fs == NULL ||
+	    inode_ref->fs->bdev == NULL || inode_ref->inode == NULL)
+		return EIO;
+	fs = inode_ref->fs;
+	sb = &fs->sb;
+	if (count == 0)
+		return EOK;
+	if (ext4_get32(sb, blocks_per_group) == 0 || first == 0 ||
+	    first >= ext4_sb_get_blocks_cnt(sb) ||
+	    count > ext4_sb_get_blocks_cnt(sb) - first)
+		return EINVAL;
 
 	/* Compute indexes */
 	uint32_t bg_first = ext4_balloc_get_bgid_of_block(sb, first);
@@ -358,7 +382,15 @@ int ext4_balloc_alloc_block(struct ext4_inode_ref *inode_ref,
 	uint32_t rel_blk_idx = 0;
 	uint64_t free_blocks;
 	int r;
-	struct ext4_sblock *sb = &inode_ref->fs->sb;
+	struct ext4_sblock *sb;
+
+	if (inode_ref == NULL || inode_ref->fs == NULL ||
+	    inode_ref->fs->bdev == NULL || inode_ref->inode == NULL ||
+	    fblock == NULL)
+		return EIO;
+	sb = &inode_ref->fs->sb;
+	if (ext4_get32(sb, blocks_per_group) == 0)
+		return EIO;
 
 	/* Load block group number for goal and relative index */
 	uint32_t bg_id = ext4_balloc_get_bgid_of_block(sb, goal);
@@ -587,8 +619,18 @@ int ext4_balloc_try_alloc_block(struct ext4_inode_ref *inode_ref,
 {
 	int rc;
 
-	struct ext4_fs *fs = inode_ref->fs;
-	struct ext4_sblock *sb = &fs->sb;
+	struct ext4_fs *fs;
+	struct ext4_sblock *sb;
+
+	if (inode_ref == NULL || inode_ref->fs == NULL ||
+	    inode_ref->fs->bdev == NULL || inode_ref->inode == NULL ||
+	    free == NULL)
+		return EIO;
+	fs = inode_ref->fs;
+	sb = &fs->sb;
+	if (ext4_get32(sb, blocks_per_group) == 0 || baddr == 0 ||
+	    baddr >= ext4_sb_get_blocks_cnt(sb))
+		return EINVAL;
 
 	/* Compute indexes */
 	uint32_t block_group = ext4_balloc_get_bgid_of_block(sb, baddr);

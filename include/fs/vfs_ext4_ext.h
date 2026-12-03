@@ -33,6 +33,11 @@ int vfs_ext_writeat(struct file *f, int is_user_addr, const uint64 addr, int n, 
 int vfs_ext_fflush(struct file *f);
 int vfs_ext_link(const char *oldpath, const char *newpath);
 int vfs_ext_rm(const char *path);
+int vfs_ext_lstat_ino(const char *path, uint32_t *ino, int *isdir);
+int vfs_ext_rm_keep(const char *path);
+int vfs_ext_unlink_file_atomic(const char *path);
+int vfs_ext_rm_target_atomic(const char *path);
+int vfs_ext_orphan_close(struct file *f);
 int vfs_ext_stat(const char *path, struct kstat *st, int nofollow);
 int vfs_ext_fstat(struct file *f, struct kstat *st);
 int vfs_ext_utimens(const char *path, const struct timespec *ts);
@@ -46,6 +51,8 @@ int64 vfs_ext_lseek(struct file *f, int64 offset, int whence);
 int vfs_ext_readlink(const char *path, uint64 ubuf, size_t bufsize);
 int vfs_ext_frename(const char *oldpath, const char *newpath);
 int vfs_ext_ftruncate(struct file *f, uint64 length);
+int vfs_ext_fchmod(struct file *f, uint32_t mode);
+int vfs_ext_fchown(struct file *f, uint32_t uid, uint32_t gid);
 
 // inode operations
 struct inode *vfs_ext_namei(const char *name);

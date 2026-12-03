@@ -39,6 +39,14 @@ struct {
     int valid[NFILE];
 } ext4_file_table;
 
+/*
+ * Open-handle bookkeeping for POSIX unlink semantics.  ext4_file_table slots
+ * are static, so a parallel byte per slot avoids changing struct ext4_file.
+ * orphan[i] == 1 means the last directory entry of that inode was removed
+ * while this slot was open; the slot that closes last must free the inode.
+ */
+static uint8 ext4_file_orphan[NFILE];
+
 /* ---- ext4 slot lifecycle diagnostics (temporary) ---- */
 #define EXT4_EV_N 128
 struct ext4_ev {
@@ -120,6 +128,56 @@ int ext4_file_refs(void *p) {
     return n;
 }
 
+/* Number of open ext4 handles referring to this inode.  A regular-file
+ * inode normally has no directory handle; counting both tables makes the
+ * last-close decision conservative if a stale directory slot still names a
+ * reused inode (leak instead of use-after-free). */
+int ext4_file_ino_open_count(uint32_t ino) {
+    int n = 0;
+    if (ino == 0)
+        return 0;
+    acquire(&ext4_file_table.lock);
+    for (int i = 0; i < NFILE; i++)
+        if (ext4_file_table.valid[i] && ext4_file_table.file[i].inode == ino)
+            n++;
+    release(&ext4_file_table.lock);
+    acquire(&ext4_dir_table.lock);
+    for (int i = 0; i < NFILE; i++)
+        if (ext4_dir_table.valid[i] && ext4_dir_table.dir[i].f.inode == ino)
+            n++;
+    release(&ext4_dir_table.lock);
+    return n;
+}
+
+/* Mark every open handle of this inode as orphaned.  Returns the number of
+ * handles marked (0 means the inode has no owner left and can be freed now). */
+int ext4_mark_orphans_by_ino(uint32_t ino) {
+    int n = 0;
+    if (ino == 0)
+        return 0;
+    acquire(&ext4_file_table.lock);
+    for (int i = 0; i < NFILE; i++) {
+        if (ext4_file_table.valid[i] &&
+            ext4_file_table.file[i].inode == ino) {
+            ext4_file_orphan[i] = 1;
+            n++;
+        }
+    }
+    release(&ext4_file_table.lock);
+    return n;
+}
+
+int ext4_file_is_orphan(void *p) {
+    int i = ext4_file_slot(p);
+    int v = 0;
+    if (i < 0)
+        return 0;
+    acquire(&ext4_file_table.lock);
+    v = ext4_file_table.valid[i] && ext4_file_orphan[i];
+    release(&ext4_file_table.lock);
+    return v;
+}
+
 /* Is this a plausible kernel pointer for a mountpoint? */
 int ext4_ptr_ok(void *p) {
     uint64 v = (uint64)p;
@@ -159,7 +217,6 @@ struct file *filealloc(void) {
             f->private_data = 0;
             f->f_ip = 0;
             f->f_owner = 0;
-            f->removed = 0;
             f->f_count = 1;
             release(&ftable.lock);
             return f;
@@ -205,7 +262,6 @@ void fileclose(struct file *f) {
     f->f_extfile = 0;
     f->f_pipe = 0;
     f->f_socket = 0;
-    f->removed = 0;
     release(&ftable.lock);
 
     if (ff.f_type == FD_PIPE) {
@@ -221,12 +277,12 @@ void fileclose(struct file *f) {
          */
         if (ext4_is_dir_handle(ff.f_extfile)) {
             vfs_ext_dirclose(&ff);
+        } else if (ext4_file_is_orphan(ff.f_extfile)) {
+            /* The name was already unlinked; the last close frees the
+             * still-allocated inode.  No path lookup is involved. */
+            vfs_ext_orphan_close(&ff);
         } else {
             vfs_ext_fclose(&ff);
-        }
-        if (ff.removed) {
-            vfs_ext_rm(ff.f_path);
-            ff.removed = 0;
         }
     }
 }
@@ -816,6 +872,8 @@ struct ext4_dir *alloc_ext4_dir(void) {
     acquire(&ext4_dir_table.lock);
     for (i = 0; i < NFILE; i++) {
         if (ext4_dir_table.valid[i] == 0) {
+            memset(&ext4_dir_table.dir[i], 0,
+                   sizeof(ext4_dir_table.dir[i]));
             ext4_dir_table.valid[i] = 1;
             break;
         }
@@ -832,7 +890,10 @@ struct ext4_file *alloc_ext4_file(void) {
     acquire(&ext4_file_table.lock);
     for (i = 0; i < NFILE; i++) {
         if (ext4_file_table.valid[i] == 0) {
+            memset(&ext4_file_table.file[i], 0,
+                   sizeof(ext4_file_table.file[i]));
             ext4_file_table.valid[i] = 1;
+            ext4_file_orphan[i] = 0;
             break;
         }
     }
@@ -863,6 +924,7 @@ void free_ext4_file(struct ext4_file *file) {
     for (i = 0; i < NFILE; i++) {
         if (file == &ext4_file_table.file[i]) {
             ext4_file_table.valid[i] = 0;
+            ext4_file_orphan[i] = 0;
             break;
         }
     }
