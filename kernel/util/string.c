@@ -27,24 +27,65 @@ int memcmp(const void *v1, const void *v2, uint n) {
 }
 
 void *memmove(void *dst, const void *src, uint n) {
-    const char *s;
-    char *d;
+    uchar *d = dst;
+    const uchar *s = src;
 
-    if (n == 0) return dst;
+    if (n == 0 || d == s) return dst;
 
-    s = src;
-    d = dst;
-    if (s < d && s + n > d) {
-        s += n;
-        d += n;
-        while (n-- > 0) {
-            *--d = *--s;
+    /*
+     * The old byte-at-a-time loop dominated every syscall that touches
+     * user memory under TCG: a 1 KB loopback copy cost ~12 us and the
+     * socket path copies each byte four times (user->tmp->ring->tmp->user).
+     * Copy 32 bytes per iteration when both sides share 8-byte alignment,
+     * 4 bytes per iteration when they share 4-byte alignment.  RISC-V and
+     * LoongArch may trap on misaligned loads/stores (OpenSBI emulation is
+     * very slow), so the fast path never performs an unaligned access.
+     */
+    if (d < s) {
+        if (((uint64)d & 7) == ((uint64)s & 7)) {
+            while (((uint64)d & 7) && n) { *d++ = *s++; n--; }
+            while (n >= 32) {
+                ((uint64 *)d)[0] = ((const uint64 *)s)[0];
+                ((uint64 *)d)[1] = ((const uint64 *)s)[1];
+                ((uint64 *)d)[2] = ((const uint64 *)s)[2];
+                ((uint64 *)d)[3] = ((const uint64 *)s)[3];
+                d += 32; s += 32; n -= 32;
+            }
+            while (n >= 8) {
+                *(uint64 *)d = *(const uint64 *)s;
+                d += 8; s += 8; n -= 8;
+            }
+        } else if (((uint64)d & 3) == ((uint64)s & 3)) {
+            while (((uint64)d & 3) && n) { *d++ = *s++; n--; }
+            while (n >= 4) {
+                *(uint32 *)d = *(const uint32 *)s;
+                d += 4; s += 4; n -= 4;
+            }
         }
-
-    } else
-        while (n-- > 0) {
-            *d++ = *s++;
+        while (n-- > 0) *d++ = *s++;
+    } else {
+        if ((((uint64)d + n) & 7) == (((uint64)s + n) & 7)) {
+            while ((((uint64)d + n) & 7) && n) { n--; d[n] = s[n]; }
+            while (n >= 32) {
+                n -= 32;
+                ((uint64 *)(d + n))[0] = ((const uint64 *)(s + n))[0];
+                ((uint64 *)(d + n))[1] = ((const uint64 *)(s + n))[1];
+                ((uint64 *)(d + n))[2] = ((const uint64 *)(s + n))[2];
+                ((uint64 *)(d + n))[3] = ((const uint64 *)(s + n))[3];
+            }
+            while (n >= 8) {
+                n -= 8;
+                *(uint64 *)(d + n) = *(const uint64 *)(s + n);
+            }
+        } else if ((((uint64)d + n) & 3) == (((uint64)s + n) & 3)) {
+            while ((((uint64)d + n) & 3) && n) { n--; d[n] = s[n]; }
+            while (n >= 4) {
+                n -= 4;
+                *(uint32 *)(d + n) = *(const uint32 *)(s + n);
+            }
         }
+        while (n-- > 0) d[n] = s[n];
+    }
 
     return dst;
 }
