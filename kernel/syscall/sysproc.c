@@ -321,7 +321,7 @@ uint64 sys_nanosleep(void) {
     acquire(&tickslock);
     ticks0 = ticks;
     while (ticks - ticks0 < n) {
-        if (killed(p) || signal_pending(p)) {
+        if (killed(p) || signal_pending_interruptible(p)) {
             uint64 elapsed = ticks - ticks0;
             release(&tickslock);
             if (rem_addr != 0 && elapsed < n) {
@@ -550,13 +550,31 @@ struct shmseg {
     uint64 pa[SHM_MAX_PAGES];
 };
 static struct shmseg shmsegs[SHM_MAX_SEGS];
-static int next_shmid = 1;
+static int shm_next_id = -1;  /* /proc/sys/kernel/shm_next_id */
 
 static struct shmseg *shm_find(int id) {
     for (int i = 0; i < SHM_MAX_SEGS; i++)
         if (shmsegs[i].used && shmsegs[i].id == id) return &shmsegs[i];
     return 0;
 }
+
+static int shm_id_in_use(int id) {
+    return shm_find(id) != 0;
+}
+
+static int shm_alloc_id(void) {
+    if (shm_next_id >= 0) {
+        int id = shm_next_id;
+        shm_next_id = -1;
+        if (!shm_id_in_use(id)) return id;
+    }
+    for (int id = 0; id < SHM_MAX_SEGS; id++)
+        if (!shm_id_in_use(id)) return id;
+    return -1;
+}
+
+void sysvshm_set_next_id(int id) { shm_next_id = id; }
+int sysvshm_get_next_id(void) { return shm_next_id; }
 
 uint64 sys_shmget(void) {
     int key, size, flags;
@@ -578,6 +596,8 @@ uint64 sys_shmget(void) {
     for (int i = 0; i < SHM_MAX_SEGS; i++)
         if (!shmsegs[i].used) { seg = &shmsegs[i]; break; }
     if (!seg) return -ENOSPC;
+    int nid = shm_alloc_id();
+    if (nid < 0) return -ENOSPC;
 
     for (int i = 0; i < np; i++) {
         void *pa = kalloc();
@@ -590,7 +610,7 @@ uint64 sys_shmget(void) {
     }
     seg->used = 1;
     seg->key = key;
-    seg->id = next_shmid++;
+    seg->id = nid;
     seg->npages = np;
     return seg->id;
 }
@@ -2406,7 +2426,7 @@ uint64 sys_clock_nanosleep(void) {
         uint64 current_loop_time = rdtime();
 
         // Check if process was killed or a signal is pending
-        if (killed(myproc()) || signal_pending(myproc())) {
+        if (killed(myproc()) || signal_pending_interruptible(myproc())) {
             int rv = nsleep_write_rem(myproc(), rem_addr, flags, start_time,
                                       sleep_duration);
             return rv < 0 ? rv : -EINTR;
@@ -2440,7 +2460,7 @@ uint64 sys_clock_nanosleep(void) {
                 //        myproc()->pid, ticks_to_wait, start_ticks);
 
                 while (ticks - start_ticks < ticks_to_wait && rdtime() < target_time) {
-                    if (killed(myproc()) || signal_pending(myproc())) {
+                    if (killed(myproc()) || signal_pending_interruptible(myproc())) {
                         release(&tickslock);
                         int rv = nsleep_write_rem(myproc(), rem_addr, flags,
                                                   start_time, sleep_duration);
@@ -2494,7 +2514,7 @@ uint64 sys_clock_nanosleep(void) {
             int busy_loop_count = 0;
             while (rdtime() < target_time) {
                 busy_loop_count++;
-                if (killed(myproc()) || signal_pending(myproc())) {
+                if (killed(myproc()) || signal_pending_interruptible(myproc())) {
                     int rv = nsleep_write_rem(myproc(), rem_addr, flags,
                                               start_time, sleep_duration);
                     return rv < 0 ? rv : -EINTR;

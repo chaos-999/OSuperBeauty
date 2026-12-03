@@ -552,6 +552,25 @@ void test_pre() {
         close(pfd);
     }
 
+    /* Expose the kernel .config that LTP's needs_kconfigs() reads.  The
+     * kernel is built without Kconfig, so the init creates the boot config
+     * for uname -r == 4.19.0.  Only implemented features are advertised. */
+    mkdirat(AT_FDCWD, "/boot", 0755);
+    int cfgfd = openat(AT_FDCWD, "/boot/config-4.19.0",
+                       O_CREAT | O_WRONLY | O_TRUNC, 0644);
+    if (cfgfd >= 0) {
+        const char *cfg =
+            "CONFIG_SYSVIPC=y\n"
+            "CONFIG_SYSVIPC_SYSCTL=y\n"
+            "CONFIG_CHECKPOINT_RESTORE=y\n"
+            "CONFIG_PROC_FS=y\n"
+            "CONFIG_EXT4_FS=y\n"
+            "CONFIG_64BIT=y\n"
+            "CONFIG_MMU=y\n";
+        write(cfgfd, cfg, strlen(cfg));
+        close(cfgfd);
+    }
+
     int pid;
 
     int basic_testcases = 32;

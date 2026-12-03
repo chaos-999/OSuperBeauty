@@ -1049,6 +1049,14 @@ void exit(int status) {
     }
 
     /*
+     * SysV SEM_UNDO: apply this process's accumulated semadj values like
+     * Linux exit_sem().  Do it before the address space goes away; the
+     * operation only touches the global semaphore table.
+     */
+    if (!is_thread)
+        sysvsem_undo_exit(p->tgid);
+
+    /*
      * Drop this task's reference to the fd table.  For a thread this only
      * decrements ref: the fds stay open for the other threads.  The last
      * task out closes the remaining files (Linux exit_files semantics).

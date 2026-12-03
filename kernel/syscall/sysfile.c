@@ -621,9 +621,74 @@ uint64 sys_openat(void) {
         return -1;
     return openat_common(dirfd, path, flags, omode);
 }
+static int is_synthetic_file(const char *path) {
+    return !strcmp(path, "/etc/localtime")
+        || !strcmp(path, "/etc/adjtime")
+        || !strcmp(path, "/proc/mounts")
+        || !strcmp(path, "/proc/meminfo")
+        || !strcmp(path, "/proc/version")
+        || !strcmp(path, "/proc/filesystems")
+        || !strcmp(path, "/etc/passwd")
+        || !strcmp(path, "/etc/group")
+        || !strcmp(path, "/dev/rtc")
+        || !strcmp(path, "/dev/rtc0")
+        || !strcmp(path, "/dev/misc/rtc")
+        || !strcmp(path, "/dev/null")
+        || !strcmp(path, "/dev/urandom")
+        || !strcmp(path, "/dev/random")
+        || !strcmp(path, "/proc/sys/kernel/pid_max")
+        || !strcmp(path, "/proc/sys/kernel/msgmni")
+        || !strcmp(path, "/proc/sys/kernel/msgmax")
+        || !strcmp(path, "/proc/sys/kernel/msgmnb")
+        || !strcmp(path, "/proc/sys/kernel/msg_next_id")
+        || !strcmp(path, "/proc/sys/kernel/sem_next_id")
+        || !strcmp(path, "/proc/sys/kernel/shm_next_id")
+        || !strcmp(path, "/proc/sys/kernel/sem")
+        || !strcmp(path, "/proc/sysvipc/msg")
+        || !strcmp(path, "/proc/sysvipc/sem")
+        || !strcmp(path, "/proc/sys/fs/pipe-user-pages-soft")
+        || !strcmp(path, "/proc/sys/fs/pipe-user-pages-hard")
+        || !strcmp(path, "/sys/devices/system/cpu/possible")
+        || !strcmp(path, "/sys/devices/system/cpu/online")
+        || !strcmp(path, "/sys/devices/system/cpu/present")
+        || !strcmp(path, "/sys/devices/system/node/possible")
+        || !strcmp(path, "/sys/devices/system/node/online")
+        || !strcmp(path, "/sys/devices/system/cpu/cpu0/online")
+        || !strcmp(path, "/sys/devices/system/node/node0/cpulist")
+        || !strcmp(path, "/sys/devices/system/node/node0/meminfo")
+        || !strcmp(path, "/sys/devices/system/node/node0/cpumap")
+        || !strcmp(path, "/sys/devices/system/node/node0/online")
+        || !strcmp(path, "/proc/cpuinfo")
+        || !strcmp(path, "/proc/stat");
+}
+
+/* Files whose existence access(2)/faccessat(2) must report even though they
+ * live in the synthetic procfs (LTP's tst_sys_conf_save() probes them with
+ * access(F_OK)/access(W_OK) before reading/writing). */
+static int is_kernel_info_file(const char *path) {
+    return !strcmp(path, "/proc/sys/kernel/sem")
+        || !strcmp(path, "/proc/sys/kernel/msgmni")
+        || !strcmp(path, "/proc/sys/kernel/msgmax")
+        || !strcmp(path, "/proc/sys/kernel/msgmnb")
+        || !strcmp(path, "/proc/sys/kernel/msg_next_id")
+        || !strcmp(path, "/proc/sys/kernel/sem_next_id")
+        || !strcmp(path, "/proc/sys/kernel/shm_next_id")
+        || !strcmp(path, "/proc/sysvipc/msg")
+        || !strcmp(path, "/proc/sysvipc/sem");
+}
+
 static uint64 openat_common(int dirfd, char *path, int flags, int omode) {
     int fd;
     struct file *f;
+
+    /* /proc/self/exe is a magic link to the executable.  Resolve it to the
+     * real path so openat2(RESOLVE_NO_MAGICLINKS) and ordinary opens work. */
+    if (!strcmp(path, "/proc/self/exe")) {
+        struct proc *p = myproc();
+        if (p->exec_path[0] == 0) return -ENOENT;
+        strncpy(path, p->exec_path, MAXPATH - 1);
+        path[MAXPATH - 1] = 0;
+    }
 
     if (!strncmp(path, "/proc/self/fd/", 14))
         return open_proc_self_fd(path + 14, flags, omode);
@@ -672,26 +737,7 @@ static uint64 openat_common(int dirfd, char *path, int flags, int omode) {
         }
     }
 
-    if (!strcmp(path, "/etc/localtime") || !strcmp(path, "/etc/adjtime") ||
-        !strcmp(path, "/proc/mounts") || !strcmp(path, "/proc/meminfo") ||
-        !strcmp(path, "/proc/version") || !strcmp(path, "/proc/filesystems") ||
-        !strcmp(path, "/etc/passwd") || !strcmp(path, "/etc/group") ||
-        !strcmp(path, "/dev/rtc") || !strcmp(path, "/dev/rtc0") || !strcmp(path, "/dev/misc/rtc") ||
-        !strcmp(path, "/dev/null") || !strcmp(path, "/dev/urandom") ||
-        !strcmp(path, "/dev/random") || !strcmp(path, "/proc/sys/kernel/pid_max") ||
-        !strcmp(path, "/proc/sys/fs/pipe-user-pages-soft") ||
-        !strcmp(path, "/proc/sys/fs/pipe-user-pages-hard") ||
-        !strcmp(path, "/sys/devices/system/cpu/possible") ||
-        !strcmp(path, "/sys/devices/system/cpu/online") ||
-        !strcmp(path, "/sys/devices/system/cpu/present") ||
-        !strcmp(path, "/sys/devices/system/node/possible") ||
-        !strcmp(path, "/sys/devices/system/node/online") ||
-        !strcmp(path, "/sys/devices/system/cpu/cpu0/online") ||
-        !strcmp(path, "/sys/devices/system/node/node0/cpulist") ||
-        !strcmp(path, "/sys/devices/system/node/node0/meminfo") ||
-        !strcmp(path, "/sys/devices/system/node/node0/cpumap") ||
-        !strcmp(path, "/sys/devices/system/node/node0/online") ||
-        !strcmp(path, "/proc/cpuinfo") || !strcmp(path, "/proc/stat")) {
+    if (is_synthetic_file(path)) {
         // sdcard doesn't have these files, we have to create them, or return dummy files instead
         if ((f = filealloc()) == NULL) return -ENFILE;
         if ((fd = fdalloc2(f, 0)) < 0) {
@@ -936,6 +982,73 @@ uint64 sys_openat2(void) {
         return -EFAULT;
     if (copyinstr(myproc()->pagetable, path, upath, MAXPATH) < 0)
         return -EFAULT;
+
+    /* openat2 RESOLVE_* semantics (enough for LTP openat202: magic links,
+     * symlinks, mount crossing, and scoping to dirfd). */
+    if (how.resolve) {
+        if ((how.resolve & 0x01) && path[0] == '/' &&
+            (!strncmp(path, "/proc", 5) || !strncmp(path, "/sys", 4) ||
+             !strncmp(path, "/dev", 4)))
+            return -EXDEV;  /* RESOLVE_NO_XDEV across a mount */
+
+        if (how.resolve & 0x02) {  /* RESOLVE_NO_MAGICLINKS */
+            if (!strncmp(path, "/proc/self/", 11) ||
+                !strncmp(path, "/proc/thread-self/", 18))
+                return -ELOOP;
+        }
+
+        if (how.resolve & 0x04) {  /* RESOLVE_NO_SYMLINKS */
+            const char *base = 0;
+            if (dirfd_base(dfd, &base) == 0) {
+                char abs[MAXPATH];
+                struct kstat lst;
+                get_absolute_path(path, base, abs);
+                if (vfs_ext_stat(abs, &lst, 1) == 0 &&
+                    (lst.st_mode & K_S_IFMT) == K_S_IFLNK)
+                    return -ELOOP;
+            }
+        }
+
+        if (how.resolve & 0x08) {  /* RESOLVE_BENEATH */
+            if (path[0] == '/') return -EXDEV;
+            for (int i = 0; path[i]; i++) {
+                if (path[i] == '.' && path[i + 1] == '.' &&
+                    (i == 0 || path[i - 1] == '/') &&
+                    (path[i + 2] == '/' || path[i + 2] == 0))
+                    return -EXDEV;
+            }
+        }
+
+        if (how.resolve & 0x10) {  /* RESOLVE_IN_ROOT: absolute is dirfd-relative */
+            char *q = path;
+            while (*q == '/') q++;
+            if (q != path) memmove(path, q, strlen(q) + 1);
+            /* lwext4's O_CREAT happily creates a file whose parent
+             * directory is missing; Linux returns ENOENT.  RESOLVE_IN_ROOT
+             * is what openat202 exercises, so check the parent here. */
+            const char *base = 0;
+            if (dirfd_base(dfd, &base) == 0) {
+                char abs[MAXPATH], parent[MAXPATH];
+                struct kstat pst;
+                get_absolute_path(path, base, abs);
+                int slash = -1;
+                for (int i = 0; abs[i]; i++)
+                    if (abs[i] == '/') slash = i;
+                if (slash > 0) {
+                    memmove(parent, abs, slash);
+                    parent[slash] = 0;
+                } else if (slash == 0) {
+                    parent[0] = '/';
+                    parent[1] = 0;
+                } else {
+                    strncpy(parent, base, MAXPATH - 1);
+                    parent[MAXPATH - 1] = 0;
+                }
+                if (vfs_ext_stat(parent, &pst, 0) < 0)
+                    return -ENOENT;
+            }
+        }
+    }
 
     return openat_common(dfd, path, (int)how.flags, (int)how.mode);
 }
@@ -1406,13 +1519,14 @@ uint64 sys_pipe2(void) {
     struct proc *p = myproc();
 
     argaddr(0, &fdarray);
-    if (pipealloc(&rf, &wf) < 0) return -1;
+    if (fdarray == 0) return -EFAULT;
+    if (pipealloc(&rf, &wf) < 0) return -ENFILE;
     fd0 = -1;
     if ((fd0 = fdalloc(rf)) < 0 || (fd1 = fdalloc(wf)) < 0) {
         if (fd0 >= 0) p->ofile[fd0] = 0;
         get_fops()->close(rf);
         get_fops()->close(wf);
-        return -1;
+        return -EMFILE;
     }
     if (copyout(p->pagetable, fdarray, (char *)&fd0, sizeof(fd0)) < 0 ||
         copyout(p->pagetable, fdarray + sizeof(fd0), (char *)&fd1, sizeof(fd1)) < 0) {
@@ -1420,7 +1534,7 @@ uint64 sys_pipe2(void) {
         p->ofile[fd1] = 0;
         get_fops()->close(rf);
         get_fops()->close(wf);
-        return -1;
+        return -EFAULT;
     }
     return 0;
 }
@@ -1741,6 +1855,11 @@ uint64 sys_faccessat(void) {
     }
     char absolute_path[MAXPATH] = {0};
     get_absolute_path(path, dirpath, absolute_path);
+
+    if (is_kernel_info_file(absolute_path)) {
+        if (mode & 1) return -EACCES;  /* no execute bit on procfs stubs */
+        return 0;
+    }
 
     int nofollow = (flags & AT_SYMLINK_NOFOLLOW) ? 1 : 0;
     int uid = (flags & 0x200 /* AT_EACCESS */) ? myproc()->euid : myproc()->uid;
