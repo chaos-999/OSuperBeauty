@@ -32,6 +32,10 @@
 #define IPC_RMID_ 0
 #define IPC_SET_ 1
 #define IPC_STAT_ 2
+#define IPC_INFO_ 3
+#define MSG_STAT_ 11
+#define MSG_INFO_ 12
+#define MSG_STAT_ANY_ 13
 
 #define MSG_NOERROR_ 010000
 #define MSG_EXCEPT_ 020000
@@ -79,7 +83,8 @@ struct msqid_ds_k {
 
 static struct msgque msgques[MSG_MAX_QUEUES];
 static struct spinlock msg_lock;
-static int msg_next_id = 1;
+static int msg_mni = MSG_MAX_QUEUES;  /* /proc/sys/kernel/msgmni */
+static int msg_next_id = -1;         /* /proc/sys/kernel/msg_next_id */
 static int msg_inited;
 
 void sysvmsg_init(void) {
@@ -91,10 +96,34 @@ void sysvmsg_init(void) {
 
 static uint64 msg_now(void) { return rdtime() / FREQUENCY; }
 
+static void put32(char *b, int off, unsigned int v) {
+    memcpy(b + off, &v, 4);
+}
+
 static struct msgque *msg_find_locked(int id) {
     for (int i = 0; i < MSG_MAX_QUEUES; i++)
         if (msgques[i].used && msgques[i].id == id) return &msgques[i];
     return 0;
+}
+
+/* Linux idr_alloc(start=0): lowest free id.  msg_next_id forces one id for
+ * the next allocation; if it is already in use the kernel falls back to the
+ * generic allocator. */
+static int msg_id_in_use(int id) {
+    for (int i = 0; i < MSG_MAX_QUEUES; i++)
+        if (msgques[i].used && msgques[i].id == id) return 1;
+    return 0;
+}
+
+static int msg_alloc_id(void) {
+    if (msg_next_id >= 0) {
+        int id = msg_next_id;
+        msg_next_id = -1;
+        if (!msg_id_in_use(id)) return id;
+    }
+    for (int id = 0; id < msg_mni; id++)
+        if (!msg_id_in_use(id)) return id;
+    return -1;
 }
 
 /*
@@ -151,17 +180,25 @@ uint64 sys_msgget(void) {
     }
 
     struct msgque *q = 0;
-    for (int i = 0; i < MSG_MAX_QUEUES; i++)
-        if (!msgques[i].used) { q = &msgques[i]; break; }
-    if (!q) {
+    int inuse = 0;
+    for (int i = 0; i < MSG_MAX_QUEUES; i++) {
+        if (msgques[i].used) inuse++;
+        else if (!q) q = &msgques[i];
+    }
+    if (!q || inuse >= msg_mni) {
         release(&msg_lock);
         return -ENOSPC;
     }
 
     struct proc *p = myproc();
+    int nid = msg_alloc_id();
+    if (nid < 0) {
+        release(&msg_lock);
+        return -ENOSPC;
+    }
     q->used = 1;
     q->key = key;
-    q->id = msg_next_id++;
+    q->id = nid;
     q->mode = (uint)(flags & 0777);
     q->uid = q->cuid = (uint)p->euid;
     q->gid = q->cgid = (uint)p->egid;
@@ -204,6 +241,55 @@ uint64 sys_msgctl(void) {
     argint(1, &cmd);
     argaddr(2, &ubuf);
     sysvmsg_init();
+    cmd &= 0xff;
+
+    if (cmd == IPC_INFO_ || cmd == MSG_INFO_) {
+        char info[32];
+        int max_id = -1, nq = 0;
+        uint64 total_q = 0, total_b = 0;
+        memset(info, 0, sizeof(info));
+        acquire(&msg_lock);
+        for (int i = 0; i < MSG_MAX_QUEUES; i++) {
+            struct msgque *q = &msgques[i];
+            if (!q->used) continue;
+            nq++;
+            total_q += (uint64)q->qnum;
+            total_b += q->cbytes;
+            if (q->id > max_id) max_id = q->id;
+        }
+        if (cmd == IPC_INFO_) {
+            put32(info, 0, 0);            /* msgpool */
+            put32(info, 4, 0);            /* msgmap */
+            put32(info, 8, MSGMAX_);      /* msgmax */
+            put32(info, 12, MSGMNB_);     /* msgmnb */
+            put32(info, 16, msg_mni);     /* msgmni */
+        } else {
+            put32(info, 0, nq);           /* msgpool: queues in use */
+            put32(info, 4, (unsigned int)total_q);  /* msgmap: messages */
+            put32(info, 24, (unsigned int)total_b); /* msgtql: bytes */
+        }
+        release(&msg_lock);
+        if (ubuf == 0 ||
+            copyout(myproc()->pagetable, ubuf, info, sizeof(info)) < 0)
+            return -EFAULT;
+        return max_id < 0 ? 0 : max_id;
+    }
+
+    if (cmd == MSG_STAT_ || cmd == MSG_STAT_ANY_) {
+        char b[sizeof(struct msqid_ds_k)];
+        acquire(&msg_lock);
+        struct msgque *q = msg_find_locked(id);
+        if (!q) { release(&msg_lock); return -EINVAL; }
+        struct msqid_ds_k ds;
+        msg_fill_ds(&ds, q);
+        memmove(b, &ds, sizeof(ds));
+        int rid = q->id;
+        release(&msg_lock);
+        if (ubuf == 0 ||
+            copyout(myproc()->pagetable, ubuf, b, sizeof(b)) < 0)
+            return -EFAULT;
+        return rid;
+    }
 
     if (cmd == IPC_SET_) {
         struct msqid_ds_k ds;
@@ -354,6 +440,8 @@ uint64 sys_msgrcv(void) {
 
     if (msgsz < 0 || msgsz > MSGMAX_) return -EINVAL;
     if (ubuf == 0) return -EFAULT;
+    /* Linux allows MSG_COPY only together with IPC_NOWAIT. */
+    if ((flags & MSG_COPY_) && !(flags & IPC_NOWAIT_)) return -EINVAL;
     long msgtyp = (long)typ64;
     if (msgtyp == (-9223372036854775807L - 1)) return -EINVAL;
 
@@ -427,4 +515,71 @@ uint64 sys_msgrcv(void) {
         if (ok < 0) return -EFAULT;
         return (uint64)n;
     }
+}
+
+/* ---- /proc interfaces ---- */
+
+int sysvmsg_sysctl_text(char *b, int cap) {
+    return snprintf(b, cap, "%d\n", msg_mni);
+}
+
+void sysvmsg_set_mni(int n) {
+    if (n < 1) n = 1;
+    if (n > MSG_MAX_QUEUES) n = MSG_MAX_QUEUES;
+    sysvmsg_init();
+    acquire(&msg_lock);
+    msg_mni = n;
+    release(&msg_lock);
+}
+
+int sysvmsg_get_mni(void) {
+    sysvmsg_init();
+    acquire(&msg_lock);
+    int n = msg_mni;
+    release(&msg_lock);
+    return n;
+}
+
+void sysvmsg_set_next_id(int id) {
+    sysvmsg_init();
+    acquire(&msg_lock);
+    msg_next_id = id;
+    release(&msg_lock);
+}
+
+int sysvmsg_get_next_id(void) {
+    sysvmsg_init();
+    acquire(&msg_lock);
+    int id = msg_next_id;
+    release(&msg_lock);
+    return id;
+}
+
+/* /proc/sysvipc/msg: 14 columns like Linux ipc/msg.c (field order matters
+ * to LTP's scanf; it only consumes cbytes and qnum). */
+int sysvmsg_proc_text(char *b, int cap) {
+    static const char *hdr =
+        "msgid key perms cbytes qnum lspid lrpid uid gid cuid cgid stime rtime ctime\n";
+    int len = 0;
+    while (hdr[len] && len < cap - 1) { b[len] = hdr[len]; len++; }
+    b[len] = 0;
+    sysvmsg_init();
+    acquire(&msg_lock);
+    for (int i = 0; i < MSG_MAX_QUEUES && len < cap - 1; i++) {
+        struct msgque *q = &msgques[i];
+        if (!q->used) continue;
+        int k = snprintf(b + len, cap - len,
+            "%d %d %d %lu %d %d %d %d %d %d %d %lu %lu %lu\n",
+            q->id, q->key, (int)(q->mode & 0777),
+            (unsigned long)q->cbytes, q->qnum, q->lspid, q->lrpid,
+            q->uid, q->gid, q->cuid, q->cgid,
+            (unsigned long)q->stime, (unsigned long)q->rtime,
+            (unsigned long)q->ctime);
+        if (k <= 0) break;
+        if (k >= cap - len) { len = cap - 1; break; }
+        len += k;
+    }
+    release(&msg_lock);
+    b[len] = 0;
+    return len;
 }
