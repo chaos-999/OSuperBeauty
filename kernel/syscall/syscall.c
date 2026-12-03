@@ -140,6 +140,7 @@ extern uint64 sys_tkill(void);
 extern uint64 sys_tgkill(void);
 extern uint64 sys_rt_sigaction(void);
 extern uint64 sys_rt_sigprocmask(void);
+extern uint64 sys_rt_sigsuspend(void);
 extern uint64 sys_rt_sigtimedwait(void);
 extern uint64 sys_rt_sigreturn(void);
 extern uint64 sys_sendfile(void);
@@ -215,11 +216,25 @@ extern uint64 sys_recvfrom(void);
 extern uint64 sys_setsockopt(void);
 extern uint64 sys_getsockopt(void);
 extern uint64 sys_sock_shutdown(void);
+extern uint64 sys_semget(void);
+extern uint64 sys_semctl(void);
+extern uint64 sys_semop(void);
+extern uint64 sys_semtimedop(void);
+extern uint64 sys_msgget(void);
+extern uint64 sys_msgctl(void);
+extern uint64 sys_msgrcv(void);
+extern uint64 sys_msgsnd(void);
 extern uint64 sys_shmget(void);
 extern uint64 sys_shmat(void);
 extern uint64 sys_shmctl(void);
 extern uint64 sys_shmdt(void);
 extern uint64 sys_get_mempolicy(void);
+extern uint64 sys_memfd_create(void);
+extern uint64 sys_openat2(void);
+extern uint64 sys_name_to_handle_at(void);
+extern uint64 sys_open_by_handle_at(void);
+extern uint64 sys_capget(void);
+extern uint64 sys_capset(void);
 
 // An array mapping syscall numbers from syscall.h
 // to the function that handles the system call.
@@ -294,6 +309,7 @@ static uint64 (*syscalls[])(void) = {
     [SYS_tgkill] sys_tgkill,
     [SYS_rt_sigaction] sys_rt_sigaction,
     [SYS_rt_sigprocmask] sys_rt_sigprocmask,
+    [SYS_rt_sigsuspend] sys_rt_sigsuspend,
     [SYS_rt_sigtimedwait] sys_rt_sigtimedwait,
     [SYS_rt_sigreturn] sys_rt_sigreturn,
     [SYS_sendfile] sys_sendfile,
@@ -348,6 +364,14 @@ static uint64 (*syscalls[])(void) = {
     [SYS_setsockopt] sys_setsockopt,
     [SYS_getsockopt] sys_getsockopt,
     [SYS_sock_shutdown] sys_sock_shutdown,
+    [SYS_semget] sys_semget,
+    [SYS_semctl] sys_semctl,
+    [SYS_semtimedop] sys_semtimedop,
+    [SYS_semop] sys_semop,
+    [SYS_msgget] sys_msgget,
+    [SYS_msgctl] sys_msgctl,
+    [SYS_msgrcv] sys_msgrcv,
+    [SYS_msgsnd] sys_msgsnd,
     [SYS_shmget] sys_shmget,
     [SYS_shmat] sys_shmat,
     [SYS_shmctl] sys_shmctl,
@@ -379,6 +403,12 @@ static uint64 (*syscalls[])(void) = {
     [SYS_umask] sys_umask,
     [SYS_msync] sys_msync,
     [SYS_setsid] sys_setsid,
+    [SYS_memfd_create] sys_memfd_create,
+    [SYS_openat2] sys_openat2,
+    [SYS_name_to_handle_at] sys_name_to_handle_at,
+    [SYS_open_by_handle_at] sys_open_by_handle_at,
+    [SYS_capget] sys_capget,
+    [SYS_capset] sys_capset,
 };
 
 void syscall(void) {

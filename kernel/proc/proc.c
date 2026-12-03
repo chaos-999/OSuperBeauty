@@ -211,6 +211,7 @@ static void fdtable_put(struct proc *p) {
         if (t->fd[i]) {
             struct file *f = t->fd[i];
             t->fd[i] = 0;
+            posix_lock_release(f, p->pid);
             get_fops()->close(f);
         }
     }
@@ -262,6 +263,7 @@ found:
     p->pid = allocpid();
     p->tgid = p->pid; // Default: tgid == pid (single-threaded process)
     p->tid = p->pid;  // Default: tid == pid
+    p->pgrp = p->pid; // Default: new process is its own group leader
     p->sched_policy = 0;
     p->sched_priority = 0;
     p->leader = p;    // Default: own thread group
@@ -290,12 +292,18 @@ found:
     p->gid = 0;
     p->egid = 0;
     p->sgid = 0;
+    p->caps = ~0ULL;
+    p->ngroups = 0;
+    memset(p->groups, 0, sizeof(p->groups));
+    p->umask = 0;
     p->rlim_fsize_cur = (uint64)-1;
     p->rlim_fsize_max = (uint64)-1;
     p->rlim_nofile_cur = NOFILE;
     p->rlim_nofile_max = NOFILE;
     p->killed = 0;  // ensure known initial state
     p->exit_signal = 0;
+    p->sig_suspend_restore = 0;
+    memset(&p->sig_suspend_mask, 0, sizeof(p->sig_suspend_mask));
     p->alarm_deadline = 0;
     p->alarm_interval = 0;
     p->sleep_deadline = 0;
@@ -627,6 +635,11 @@ int fork(void) {
     np->gid = p->gid;
     np->egid = p->egid;
     np->sgid = p->sgid;
+    np->caps = p->caps;
+    np->pgrp = p->pgrp;
+    np->ngroups = p->ngroups;
+    memmove(np->groups, p->groups, sizeof(np->groups));
+    np->umask = p->umask;
     np->sched_policy = p->sched_policy;
     np->sched_priority = p->sched_priority;
     proc_rt_update(np);
@@ -725,6 +738,9 @@ int clone(unsigned long flags, void *stack, uint64 ptid, unsigned long tls, uint
     // Cause clone to return 0 in the child.
     np->trapframe->a0 = 0;
 
+    /* Threads and CLONE_VM children stay in the parent's process group. */
+    np->pgrp = p->pgrp;
+
     // Set new stack pointer if specified
     if (stack != 0) {
         np->trapframe->sp = (uint64)stack;
@@ -769,6 +785,25 @@ int clone(unsigned long flags, void *stack, uint64 ptid, unsigned long tls, uint
     np->sched_policy = p->sched_policy;
     np->sched_priority = p->sched_priority;
     proc_rt_update(np);
+
+    /*
+     * Credentials are per-process state and must be inherited by every
+     * clone.  musl and glibc implement fork() with clone(SIGCHLD), so the
+     * old omission here made every fork() child root again: LTP
+     * setregid03/setreuid03/setresuid* do seteuid/setreuid in setup and then
+     * run the test from a forked child, which silently regained uid 0.
+     */
+    np->uid = p->uid;
+    np->euid = p->euid;
+    np->suid = p->suid;
+    np->gid = p->gid;
+    np->egid = p->egid;
+    np->sgid = p->sgid;
+    np->caps = p->caps;
+    np->ngroups = p->ngroups;
+    memmove(np->groups, p->groups, sizeof(np->groups));
+    np->umask = p->umask;
+
     // CLONE_CHILD_CLEARTID: store ctid for exit-time clearing
     if (flags & CLONE_CHILD_CLEARTID) {
         np->clear_child_tid = ctid;
@@ -1223,6 +1258,27 @@ int waitpid(int target_pid, uint64 wstatus_addr, int options) {
     }
 }
 
+/* Signals whose Linux default action dumps core; wait4 must report the
+ * WCOREDUMP bit (0x80) in the wait status.  We do not write a core file,
+ * but userland (LTP waitpid01, shells) relies on the status bit. */
+static int wait_sig_core(int sig) {
+    switch (sig) {
+    case SIGQUIT:
+    case SIGILL:
+    case SIGTRAP:
+    case SIGABRT:
+    case SIGBUS:
+    case SIGFPE:
+    case SIGSEGV:
+    case SIGSYS:
+    case SIGXCPU:
+    case SIGXFSZ:
+        return 1;
+    default:
+        return 0;
+    }
+}
+
 // Wait for a specific child process to exit (wait4 implementation)
 // Based on the provided reference implementation
 int wait4(int pid, uint64 wstatus_addr, int options) {
@@ -1259,8 +1315,9 @@ int wait4(int pid, uint64 wstatus_addr, int options) {
                     // Linux wait4 约定：内核返回原始 xstate，用户空间 WEXITSTATUS 提取
                     // 被信号杀死（如 SIGPIPE）时，wait status 低 7 位是信号号，
                     // WIFSIGNALED(status) 为真；否则正常退出 status = (code & 0xff) << 8。
-                    int status_word = pp->exit_signal ? pp->exit_signal
-                                                      : ((pp->xstate & 0xff) << 8);
+                    int status_word = pp->exit_signal
+                        ? (pp->exit_signal | (wait_sig_core(pp->exit_signal) ? 0x80 : 0))
+                        : ((pp->xstate & 0xff) << 8);
                     if (wstatus_addr != 0 && copyout(p->pagetable, wstatus_addr,
                                                      (char *)&status_word, sizeof(status_word)) < 0) {
                         release(&pp->lock);

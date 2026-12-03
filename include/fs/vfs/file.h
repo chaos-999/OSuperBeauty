@@ -30,10 +30,22 @@ struct file_vnode {
 
 #define FD_INTERRUPT 18
 
+/*
+ * Dynamic procfs entries.  They cannot use the static synthetic_file_content
+ * table because their contents depend on the calling process (/proc/self/maps,
+ * /proc/<pid>/stat).  The open path stores the requested path in f_path and
+ * fileread() regenerates the text on every read.
+ */
+#define FD_PROC_MAPS 10
+#define FD_PROC_STAT 11
+
+int proc_synthetic_type(const char *path);
+int proc_synthetic_read(struct file *f, uint64 addr, int n);
+
 struct socket;
 
 struct file {
-    enum { FD_NONE, FD_PIPE, FD_REG, FD_DEVICE, FD_SOCKET } f_type;
+    enum { FD_NONE, FD_PIPE, FD_REG, FD_DEVICE, FD_SOCKET, FD_MEMFD } f_type;
     uint8 f_mode; /* 访问模式 */
     int f_flags;  /* 进程打开的时候的标志 (扩展为int以支持更多标志位) */
     uint64 f_pos; /* 偏移量 */
@@ -66,6 +78,25 @@ struct iovec {
 
 #define IOV_MAX 1024
 
+/*
+ * Kernel-side mirror of the 64-bit Linux struct flock.  Layout must match
+ * the riscv64/loongarch64 user ABI: two shorts, four bytes padding, two
+ * 64-bit offsets, a 32-bit pid and four bytes tail padding (32 bytes).
+ */
+struct kflock {
+    short l_type;
+    short l_whence;
+    int64 l_start;
+    int64 l_len;
+    int l_pid;
+    int __pad;
+};
+
+void posix_lock_init(void);
+int posix_lock_getlk(struct file *f, struct kflock *fl);
+int posix_lock_setlk(struct file *f, struct kflock *fl, int wait);
+void posix_lock_release(struct file *f, int pid);
+
 void fileinit(void);
 struct ext4_dir *alloc_ext4_dir(void);
 struct ext4_file *alloc_ext4_file(void);
@@ -74,6 +105,7 @@ void ext4_ev_dump(void);
 int ext4_file_slot(void *p);
 int ext4_file_live(void *p);
 int ext4_dir_slot(void *p);
+int ext4_is_dir_handle(void *p);
 int ext4_file_refs(void *p);
 int ext4_ptr_ok(void *p);
 void free_ext4_dir(struct ext4_dir *dir);

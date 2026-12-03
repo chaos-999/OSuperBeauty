@@ -38,12 +38,15 @@ int filevalid(struct file *f);
 void fileinit(void);
 int fileread(struct file *, uint64, int n);
 const char *synthetic_file_content(const char *path);
+int proc_pid_stat_path(const char *path);
 int filestat(struct file *, uint64 addr);
 int filewrite(struct file *, uint64, int n);
 
 // fs.c
 void fsinit(int);
 void futex_init(void);
+void sysvsem_init(void);
+int sysvsem_is_waiting(int pid);
 int dirlink(struct inode *, char *, uint);
 struct inode *dirlookup(struct inode *, char *, uint *);
 struct inode *ialloc(uint, short);
@@ -66,6 +69,7 @@ void itrunc(struct inode *);
 void *kalloc(void);
 void kfree(void *);
 void kinit(void);
+void sysvmsg_init(void);
 
 // pipe.c
 int pipealloc(struct file **, struct file **);

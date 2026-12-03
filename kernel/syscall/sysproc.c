@@ -10,6 +10,7 @@
 #include "time.h"
 #include "mem.h"
 #include "fs/vfs/file.h"
+#include "fs/vfs/memfd.h"
 #include "fs/vfs_ext4_ext.h"
 #include "fs/fcntl.h"
 #include "pipe.h"
@@ -775,6 +776,10 @@ uint64 sys_mmap(void) {
             }
             return -EBADF;
         }
+        if (f->f_type == FD_MEMFD && (prot & PROT_WRITE) &&
+            (flags & MAP_SHARED) &&
+            (memfd_seals((struct memfd *)f->private_data) & F_SEAL_WRITE))
+            return -EACCES;
         if ((!get_fops()->readable(f) && (prot & (PROT_READ))) ||
             (!get_fops()->writable(f) && (prot & PROT_WRITE) && !(flags & MAP_PRIVATE))) {
             if (strcmp(myproc()->name, "git") == 0) {
@@ -1038,31 +1043,40 @@ uint64 sys_setreuid(void) {
 
     argint(0, &ruid);
     argint(1, &euid);
+    if (ruid < -1 || euid < -1)
+        return -EINVAL;
 
     acquire(&p->lock);
 
-    // -1 表示不改变对应的ID
-    int new_ruid = (ruid == -1) ? p->uid : ruid;
-    int new_euid = (euid == -1) ? p->euid : euid;
+    int old_uid = p->uid, old_euid = p->euid, old_suid = p->suid;
 
-    // 权限检查
-    if (p->euid == 0) {
-        // root可以设置任意值
-        if (ruid != -1) p->uid = new_ruid;
-        if (euid != -1) {
-            p->euid = new_euid;
-            p->suid = new_euid;  // POSIX: 当euid改变时更新suid
-        }
-    } else {
-        // 非root只能在当前real/effective/saved之间切换
-        if ((ruid != -1 && ruid != p->uid && ruid != p->euid) ||
-            (euid != -1 && euid != p->uid && euid != p->euid && euid != p->suid)) {
+    /*
+     * Linux setreuid(2): a privileged caller (CAP_SETUID, i.e. euid 0 here)
+     * may set any value.  Otherwise the real UID may only become the current
+     * real/effective UID, and the effective UID may only become the current
+     * real/effective/saved UID.
+     *
+     * The saved set-user-ID follows the new effective UID when the real UID
+     * is set, or when the effective UID is changed to a value different from
+     * the previous real UID (man setreuid; LTP setreuid02 case 5 depends on
+     * the "different from previous real UID" half).
+     */
+    if (p->euid != 0) {
+        if (ruid != -1 && ruid != old_uid && ruid != old_euid) {
             release(&p->lock);
             return -EPERM;
         }
-        if (ruid != -1) p->uid = new_ruid;
-        if (euid != -1) p->euid = new_euid;
+        if (euid != -1 && euid != old_uid && euid != old_euid &&
+            euid != old_suid) {
+            release(&p->lock);
+            return -EPERM;
+        }
     }
+
+    if (ruid != -1) p->uid = ruid;
+    if (euid != -1) p->euid = euid;
+    if (ruid != -1 || (euid != -1 && euid != old_uid))
+        p->suid = p->euid;
 
     release(&p->lock);
     return 0;
@@ -1075,27 +1089,30 @@ uint64 sys_setregid(void) {
 
     argint(0, &rgid);
     argint(1, &egid);
+    if (rgid < -1 || egid < -1)
+        return -EINVAL;
 
     acquire(&p->lock);
 
-    int new_rgid = (rgid == -1) ? p->gid : rgid;
-    int new_egid = (egid == -1) ? p->egid : egid;
+    int old_gid = p->gid, old_egid = p->egid, old_sgid = p->sgid;
 
-    if (p->euid == 0) {
-        if (rgid != -1) p->gid = new_rgid;
-        if (egid != -1) {
-            p->egid = new_egid;
-            p->sgid = new_egid;
-        }
-    } else {
-        if ((rgid != -1 && rgid != p->gid && rgid != p->egid) ||
-            (egid != -1 && egid != p->gid && egid != p->egid && egid != p->sgid)) {
+    /* Same rules as setreuid, with "group" substituted for "user". */
+    if (p->euid != 0) {
+        if (rgid != -1 && rgid != old_gid && rgid != old_egid) {
             release(&p->lock);
             return -EPERM;
         }
-        if (rgid != -1) p->gid = new_rgid;
-        if (egid != -1) p->egid = new_egid;
+        if (egid != -1 && egid != old_gid && egid != old_egid &&
+            egid != old_sgid) {
+            release(&p->lock);
+            return -EPERM;
+        }
     }
+
+    if (rgid != -1) p->gid = rgid;
+    if (egid != -1) p->egid = egid;
+    if (rgid != -1 || (egid != -1 && egid != old_gid))
+        p->sgid = p->egid;
 
     release(&p->lock);
     return 0;
@@ -1107,6 +1124,7 @@ uint64 sys_setresuid(void) {
     argint(0, &ruid);
     argint(1, &euid);
     argint(2, &suid);
+    if (ruid < -1 || euid < -1 || suid < -1) return -EINVAL;
     acquire(&p->lock);
     int can = (p->euid == 0);
     if (!can) {
@@ -1138,6 +1156,7 @@ uint64 sys_setresgid(void) {
     argint(0, &rgid);
     argint(1, &egid);
     argint(2, &sgid);
+    if (rgid < -1 || egid < -1 || sgid < -1) return -EINVAL;
     acquire(&p->lock);
     int can = (p->euid == 0);
     if (!can) {
@@ -1180,21 +1199,46 @@ uint64 sys_setfsgid(void) {
 uint64 sys_getgroups(void) {
     int size;
     uint64 list;
+    struct proc *p = myproc();
     argint(0, &size);
     argaddr(1, &list);
     if (size < 0) return -EINVAL;
-    if (size == 0) return 1;  // just the primary group
-    int g = myproc()->gid;
-    if (list && copyout(myproc()->pagetable, list, (char *)&g, sizeof(int)) < 0) return -EFAULT;
-    return 1;
+    /*
+     * Linux getgroups(2) returns only the supplementary group list; the
+     * effective GID is reported by getegid() and is normally not in the
+     * list.  LTP setgroups01/getgroups01 check both the count query
+     * (size == 0) and the short/empty list cases.
+     */
+    if (size == 0) return p->ngroups;
+    if (size < p->ngroups) return -EINVAL;
+    if (p->ngroups > 0 && list &&
+        copyout(p->pagetable, list, (char *)p->groups,
+                p->ngroups * (int)sizeof(int)) < 0)
+        return -EFAULT;
+    return p->ngroups;
 }
 
 uint64 sys_setgroups(void) {
     int size;
     uint64 list;
+    struct proc *p = myproc();
     argint(0, &size);
     argaddr(1, &list);
-    (void)size; (void)list;
+    if (p->euid != 0) return -EPERM;
+    if (size < 0 || size > NGROUPS_MAX) return -EINVAL;
+    int tmp[NGROUPS_MAX];
+    if (size > 0) {
+        if (list == 0) return -EFAULT;
+        if (copyin(p->pagetable, (char *)tmp, list,
+                   size * (int)sizeof(int)) < 0)
+            return -EFAULT;
+        for (int i = 0; i < size; i++)
+            if (tmp[i] < 0) return -EINVAL;
+    }
+    acquire(&p->lock);
+    p->ngroups = size;
+    if (size > 0) memmove(p->groups, tmp, size * sizeof(int));
+    release(&p->lock);
     return 0;
 }
 
@@ -1210,12 +1254,14 @@ int sys_exit_group(void) {
 uint64 sys_fcntl(void) {
     int fd, cmd, arg, ret = 0;
     int new_fd;
+    uint64 argp = 0;
     struct file *f;
     if (argfd(0, &fd, &f) < 0) {
         return -EBADF;
     }
     argint(1, &cmd);
     argint(2, &arg);
+    argaddr(2, &argp);
     switch (cmd) {
         case F_DUPFD:
             if ((fd = fdalloc2(f, arg)) < 0) {
@@ -1240,17 +1286,45 @@ uint64 sys_fcntl(void) {
         case F_GETFL:
             ret = f->f_flags;
             break;
-        case F_SETFL:
-            if ((((arg & O_NONBLOCK) == O_NONBLOCK) || ((arg & O_APPEND) == O_APPEND))) {
-                f->f_flags |= arg;
-                if (f->f_type == FD_SOCKET)
-                    socket_nonblock(f->f_socket, (f->f_flags & O_NONBLOCK) != 0);
-                else
-                    vfs_ext_lseek(f, 0, SEEK_END);
-                ret = 0;
-            }
+        case 1032: /* F_GETPIPE_SZ: real capacity of our one-page pipe */
+            ret = (f->f_type == FD_PIPE) ? PIPESIZE : -EINVAL;
+            break;
+        case F_SETFL: {
+            int mask = O_APPEND | O_NONBLOCK;
+            int newflags = (f->f_flags & ~mask) | (arg & mask);
+            int append_added = (newflags & O_APPEND) && !(f->f_flags & O_APPEND);
+            f->f_flags = newflags;
+            if (f->f_type == FD_SOCKET)
+                socket_nonblock(f->f_socket, (f->f_flags & O_NONBLOCK) != 0);
+            else if (append_added && f->f_type != FD_MEMFD)
+                vfs_ext_lseek(f, 0, SEEK_END);
             ret = 0;
             break;
+        }
+        case F_GETLK:
+        case F_SETLK:
+        case F_SETLKW: {
+            struct kflock fl;
+            if (copyin(myproc()->pagetable, (char *)&fl, argp, sizeof(fl)) < 0)
+                return -EFAULT;
+            if (cmd == F_GETLK) {
+                int r = posix_lock_getlk(f, &fl);
+                if (r < 0)
+                    return r;
+                if (copyout(myproc()->pagetable, argp, (char *)&fl, sizeof(fl)) < 0)
+                    return -EFAULT;
+                ret = 0;
+            } else {
+                ret = posix_lock_setlk(f, &fl, cmd == F_SETLKW);
+                if (ret < 0)
+                    return ret;
+                ret = 0;
+            }
+            break;
+        }
+        case F_GET_SEALS:
+        case F_ADD_SEALS:
+            return memfd_fcntl((struct memfd *)f->private_data, f, cmd, arg);
         default:
             return 0;
     }
@@ -1384,24 +1458,114 @@ static inline int ppoll_check(struct proc *p, struct file *f, short events) {
     return revents;
 }
 
-static inline uint64 ppoll_calc(struct proc *p, uint64 timeout_addr) {
-    if (timeout_addr == 0) return 0;  // Infinite wait
+/*
+ * ppoll/pselect6 wait deadline.  UINT64_MAX is the "infinite" sentinel:
+ * ticks starts at 0 and can never reach it, while a valid zero timeout is
+ * still representable as ticks + 0 (the old 0 sentinel aliased a zero
+ * timeout at boot and lost the distinction between EFAULT and infinite).
+ */
+#define POLL_WAIT_INFINITE ((uint64)-1)
+
+static int ppoll_calc(struct proc *p, uint64 timeout_addr, uint64 *deadline) {
+    *deadline = POLL_WAIT_INFINITE;
+    if (timeout_addr == 0) return 0;
 
     struct timespec timeout;
-    if (copyin(p->pagetable, (char *)&timeout, timeout_addr, sizeof(timeout)) < 0) return 0;
+    if (copyin(p->pagetable, (char *)&timeout, timeout_addr, sizeof(timeout)) < 0)
+        return -EFAULT;
+    if (timeout.tv_sec < 0 || timeout.tv_nsec < 0 || timeout.tv_nsec >= 1000000000)
+        return -EINVAL;
 
-    return ticks + timespec_to_ticks(timeout.tv_sec, timeout.tv_nsec);
+    *deadline = ticks + timespec_to_ticks(timeout.tv_sec, timeout.tv_nsec);
+    return 0;
 }
 
-static int poll_wait_no_fds(uint64 timeout_ticks) {
+/*
+ * ppoll()/pselect6() atomically replace the signal mask for the duration
+ * of the wait and restore it on return.  Without this, ppoll01's
+ * SEND_SIGINT_RACE_TEST (sigmask unblocks SIGINT that the process had
+ * blocked) never sees EINTR, and MASK_SIGNAL (sigmask blocks SIGINT)
+ * would wrongly return EINTR instead of the timeout.
+ */
+struct poll_sigmask_save {
+    int active;
+    sigset_t saved;
+};
+
+static int poll_sigmask_enter(struct proc *p, uint64 mask_addr, uint64 mask_len,
+                              struct poll_sigmask_save *save) {
+    save->active = 0;
+    if (mask_addr == 0) return 0;
+    if (mask_len != sizeof(sigset_t)) return -EINVAL;
+
+    sigset_t set;
+    if (copyin(p->pagetable, (char *)&set, mask_addr, sizeof(set)) < 0)
+        return -EFAULT;
+
+    save->saved = p->sig_blocked;
+    save->active = 1;
+    /* SIGKILL/SIGSTOP can never be blocked, even via ppoll's sigmask. */
+    sig_delset(&set, SIGKILL);
+    sig_delset(&set, SIGSTOP);
+    p->sig_blocked = set;
+    return 0;
+}
+
+static void poll_sigmask_leave(struct proc *p, struct poll_sigmask_save *save) {
+    if (save->active) {
+        p->sig_blocked = save->saved;
+        save->active = 0;
+    }
+}
+
+/* Linux never queues SIG_IGN / default-ignore signals, so they cannot make
+ * select()/ppoll() return EINTR.  This kernel posts SIGCHLD from exit()
+ * without consulting the disposition; a select()ing parent would otherwise
+ * get a spurious EINTR whenever a child exits (host Linux returns 0 after
+ * the full timeout, verified with a fork+select reference program). */
+static int poll_default_ignored(int sig) {
+    switch (sig) {
+        case SIGCHLD:
+        case SIGCONT:
+        case SIGWINCH:
+        case SIGURG:
+            return 1;
+        default:
+            return 0;
+    }
+}
+
+static int poll_signal_pending(struct proc *p) {
+    uint64 pend = p->sig_pending & ~p->sig_blocked.__val[0];
+    if (pend == 0) return 0;
+
+    int intr = 0;
+    acquire(&p->sig_handlers->lock);
+    for (int sig = 1; sig <= MAX_SIGNALS; sig++) {
+        if (!(pend & (1ULL << (sig - 1)))) continue;
+        struct sigaction *sa = &p->sig_handlers->handlers[sig];
+        if (sa->sa_handler == SIG_IGN) continue;
+        if (sa->sa_handler == SIG_DFL && poll_default_ignored(sig)) continue;
+        intr = 1;
+        break;
+    }
+    release(&p->sig_handlers->lock);
+    return intr;
+}
+
+static int poll_wait_no_fds(uint64 deadline) {
     struct proc *p = myproc();
     for (;;) {
-        if (timeout_ticks > 0 && ticks >= timeout_ticks) return 0;
-        if (killed(p)) return -EINTR;
+        if (deadline != POLL_WAIT_INFINITE && ticks >= deadline) return 0;
+        if (killed(p) || poll_signal_pending(p)) return -EINTR;
         acquire(&tickslock);
-        if (timeout_ticks > 0 && ticks >= timeout_ticks) {
+        if (deadline != POLL_WAIT_INFINITE && ticks >= deadline) {
             release(&tickslock);
             return 0;
+        }
+        if (killed(p) || poll_signal_pending(p)) {
+            release(&tickslock);
+            return -EINTR;
         }
         sleep(&ticks, &tickslock);
         release(&tickslock);
@@ -1409,7 +1573,7 @@ static int poll_wait_no_fds(uint64 timeout_ticks) {
 }
 
 static int poll_wait_ready(struct proc *p, struct pollfd *fds, nfds_t nfds,
-                           uint64 timeout_ticks) {
+                           uint64 deadline) {
     for (;;) {
         int ready_count = 0;
 
@@ -1435,15 +1599,19 @@ static int poll_wait_ready(struct proc *p, struct pollfd *fds, nfds_t nfds,
         }
 
         if (ready_count > 0) return ready_count;
-        if (killed(p)) return -EINTR;
-        if (timeout_ticks > 0 && ticks >= timeout_ticks) return 0;
+        if (killed(p) || poll_signal_pending(p)) return -EINTR;
+        if (deadline != POLL_WAIT_INFINITE && ticks >= deadline) return 0;
 
         /* Tick-driven retry: works for POLLIN/POLLOUT, multiple pipes, and
          * finite timeouts; no lost wakeup on a single pipe channel. */
         acquire(&tickslock);
-        if (timeout_ticks > 0 && ticks >= timeout_ticks) {
+        if (deadline != POLL_WAIT_INFINITE && ticks >= deadline) {
             release(&tickslock);
             return 0;
+        }
+        if (killed(p) || poll_signal_pending(p)) {
+            release(&tickslock);
+            return -EINTR;
         }
         sleep(&ticks, &tickslock);
         release(&tickslock);
@@ -1451,18 +1619,31 @@ static int poll_wait_ready(struct proc *p, struct pollfd *fds, nfds_t nfds,
 }
 
 uint64 sys_ppoll(void) {
-    uint64 fds_addr, timeout_addr, sigmask_addr;
+    uint64 fds_addr, timeout_addr, sigmask_addr, sigsetsize;
     uint64 nfds;
 
     argaddr(0, &fds_addr);
     argaddr(1, &nfds);
     argaddr(2, &timeout_addr);
     argaddr(3, &sigmask_addr);
+    argaddr(4, &sigsetsize);
 
     struct proc *p = myproc();
     if (nfds > NOFILE) return -EINVAL;
-    if (nfds == 0)
-        return poll_wait_no_fds(ppoll_calc(p, timeout_addr));
+
+    uint64 deadline;
+    int err = ppoll_calc(p, timeout_addr, &deadline);
+    if (err < 0) return err;
+
+    struct poll_sigmask_save mask_save;
+    err = poll_sigmask_enter(p, sigmask_addr, sigsetsize, &mask_save);
+    if (err < 0) return err;
+
+    if (nfds == 0) {
+        err = poll_wait_no_fds(deadline);
+        poll_sigmask_leave(p, &mask_save);
+        return err;
+    }
 
     size_t fds_size = nfds * sizeof(struct pollfd);
     struct pollfd *fds;
@@ -1471,15 +1652,19 @@ uint64 sys_ppoll(void) {
     } else {
         fds = kmalloc(fds_size);
     }
-    if (!fds) return -EFAULT;
-
-    if (copyin(p->pagetable, (char *)fds, fds_addr, fds_size) < 0) {
-        kfree(fds);
+    if (!fds) {
+        poll_sigmask_leave(p, &mask_save);
         return -EFAULT;
     }
 
-    uint64 timeout_ticks = ppoll_calc(p, timeout_addr);
-    int ready_count = poll_wait_ready(p, fds, nfds, timeout_ticks);
+    if (copyin(p->pagetable, (char *)fds, fds_addr, fds_size) < 0) {
+        kfree(fds);
+        poll_sigmask_leave(p, &mask_save);
+        return -EFAULT;
+    }
+
+    int ready_count = poll_wait_ready(p, fds, nfds, deadline);
+    poll_sigmask_leave(p, &mask_save);
     int result;
     if (ready_count < 0) {
         result = ready_count;
@@ -1514,7 +1699,36 @@ uint64 sys_pselect6(void) {
     if (nfds < 0 || nfds > 1024) return -EINVAL;
 
     struct proc *p = myproc();
-    if (nfds == 0) return poll_wait_no_fds(ppoll_calc(p, timeout_addr));
+    uint64 deadline;
+    int err = ppoll_calc(p, timeout_addr, &deadline);
+    if (err < 0) return err;
+
+    /*
+     * Linux pselect6's sixth argument points at
+     *   struct { const sigset_t *ss; size_t ss_len; }
+     * glibc/musl build this on the caller stack; ignoring it left the
+     * temporary mask in place (or not applied at all).
+     */
+    struct poll_sigmask_save mask_save;
+    uint64 ss_addr = 0, ss_len = 0;
+    if (sigmask_addr) {
+        struct {
+            uint64 ss;
+            uint64 ss_len;
+        } ps;
+        if (copyin(p->pagetable, (char *)&ps, sigmask_addr, sizeof(ps)) < 0)
+            return -EFAULT;
+        ss_addr = ps.ss;
+        ss_len = ps.ss_len;
+    }
+    err = poll_sigmask_enter(p, ss_addr, ss_len, &mask_save);
+    if (err < 0) return err;
+
+    if (nfds == 0) {
+        err = poll_wait_no_fds(deadline);
+        poll_sigmask_leave(p, &mask_save);
+        return err;
+    }
 
     size_t setbytes = (nfds + 7) / 8;
     unsigned char rbuf[1024 / 8 + 1], wbuf[1024 / 8 + 1],
@@ -1523,12 +1737,18 @@ uint64 sys_pselect6(void) {
     memset(rbuf, 0, sizeof(rbuf));
     memset(wbuf, 0, sizeof(wbuf));
     memset(ebuf, 0, sizeof(ebuf));
-    if (rfds_addr && copyin(p->pagetable, (char *)rbuf, rfds_addr, setbytes) < 0)
+    if (rfds_addr && copyin(p->pagetable, (char *)rbuf, rfds_addr, setbytes) < 0) {
+        poll_sigmask_leave(p, &mask_save);
         return -EFAULT;
-    if (wfds_addr && copyin(p->pagetable, (char *)wbuf, wfds_addr, setbytes) < 0)
+    }
+    if (wfds_addr && copyin(p->pagetable, (char *)wbuf, wfds_addr, setbytes) < 0) {
+        poll_sigmask_leave(p, &mask_save);
         return -EFAULT;
-    if (efds_addr && copyin(p->pagetable, (char *)ebuf, efds_addr, setbytes) < 0)
+    }
+    if (efds_addr && copyin(p->pagetable, (char *)ebuf, efds_addr, setbytes) < 0) {
+        poll_sigmask_leave(p, &mask_save);
         return -EFAULT;
+    }
 
     /*
      * Build a compact pollfd array containing only the descriptors that
@@ -1539,7 +1759,10 @@ uint64 sys_pselect6(void) {
      * fixes an out-of-bounds read in the old revents copy loop.
      */
     struct pollfd *pfds = kalloc();
-    if (!pfds) return -EFAULT;
+    if (!pfds) {
+        poll_sigmask_leave(p, &mask_save);
+        return -EFAULT;
+    }
     int nf = 0;
     for (int i = 0; i < nfds; i++) {
         short events = 0;
@@ -1548,6 +1771,7 @@ uint64 sys_pselect6(void) {
         if (events == 0) continue;
         if (i >= NOFILE || !p->ofile[i]) {
             kfree(pfds);
+            poll_sigmask_leave(p, &mask_save);
             return -EBADF;
         }
         if (nf < 512) {
@@ -1558,8 +1782,8 @@ uint64 sys_pselect6(void) {
         }
     }
 
-    uint64 timeout_ticks = ppoll_calc(p, timeout_addr);
-    int ready = poll_wait_ready(p, pfds, nf, timeout_ticks);
+    int ready = poll_wait_ready(p, pfds, nf, deadline);
+    poll_sigmask_leave(p, &mask_save);
     if (ready < 0) { kfree(pfds); return ready; }
 
     memset(rbuf, 0, sizeof(rbuf));
@@ -2020,6 +2244,31 @@ uint64 sys_sysinfo(void) {
     return 0;
 }
 
+/*
+ * Linux writes the remaining time only when a *relative* sleep is
+ * interrupted, and a failing copy_to_user() of that remainder turns the
+ * syscall result into -EFAULT (not -EINTR).  clock_nanosleep01's
+ * BAD_TS_ADDR_REM case depends on exactly that.
+ */
+static int nsleep_write_rem(struct proc *p, uint64 rem_addr, uint64 flags,
+                            uint64 start_time, uint64 requested) {
+    if (rem_addr == 0 || (flags & TIMER_ABSTIME)) return 0;
+
+    struct timespec rem;
+    uint64 elapsed = rdtime() - start_time;
+    if (elapsed < requested) {
+        uint64 remaining = requested - elapsed;
+        rem.tv_sec = remaining / FREQUENCY;
+        rem.tv_nsec = (remaining % FREQUENCY) * 1000000000 / FREQUENCY;
+    } else {
+        rem.tv_sec = 0;
+        rem.tv_nsec = 0;
+    }
+    if (copyout(p->pagetable, rem_addr, (char *)&rem, sizeof(rem)) < 0)
+        return -EFAULT;
+    return 0;
+}
+
 uint64 sys_clock_nanosleep(void) {
     int clockid, flags;
     uint64 req_addr, rem_addr;
@@ -2090,13 +2339,14 @@ uint64 sys_clock_nanosleep(void) {
         is_busybox_workaround = 0;  // Normal case
     }
 
-    // Validate clock type
+    /*
+     * Linux has no .nsleep for the CPU-time/COARSE/MONOTONIC_RAW clocks and
+     * returns EOPNOTSUPP.  Sleeping 500ms for CLOCK_THREAD_CPUTIME_ID (the
+     * old behaviour) is wrong and made clock_nanosleep01 fail.
+     */
     if (clockid != CLOCK_REALTIME && clockid != CLOCK_MONOTONIC &&
-        clockid != CLOCK_PROCESS_CPUTIME_ID && clockid != CLOCK_THREAD_CPUTIME_ID &&
-        clockid != CLOCK_MONOTONIC_RAW && clockid != CLOCK_BOOTTIME) {
-        // printf("[clock_nanosleep] PID=%d: EINVAL - unsupported clock type %d, returning -1\n",
-        // myproc()->pid, clockid);
-        return -EINVAL;  // EINVAL - unsupported clock
+        clockid != CLOCK_BOOTTIME) {
+        return -ENOTSUP;
     }
 
     // Calculate target time with overflow protection
@@ -2157,36 +2407,9 @@ uint64 sys_clock_nanosleep(void) {
 
         // Check if process was killed or a signal is pending
         if (killed(myproc()) || signal_pending(myproc())) {
-            // printf("[clock_nanosleep] PID=%d: process killed during sleep (loop %d)\n",
-            // myproc()->pid, loop_count); Calculate remaining time if requested
-            if (rem_addr != 0 && !(flags & TIMER_ABSTIME)) {
-                if (is_busybox_workaround) {
-                    // For busybox workaround case, always return no time remaining
-                    // This prevents busybox from continuously retrying
-                    rem.tv_sec = 0;
-                    rem.tv_nsec = 0;
-                    // printf("[clock_nanosleep] PID=%d: busybox workaround - returning zero
-                    // remaining time\n", myproc()->pid);
-                } else {
-                    uint64 elapsed = current_loop_time - start_time;
-                    uint64 requested_duration =
-                        req.tv_sec * FREQUENCY + req.tv_nsec * FREQUENCY / 1000000000;
-
-                    if (elapsed < requested_duration) {
-                        uint64 remaining = requested_duration - elapsed;
-                        rem.tv_sec = remaining / FREQUENCY;
-                        rem.tv_nsec = (remaining % FREQUENCY) * 1000000000 / FREQUENCY;
-
-                        // printf("[clock_nanosleep] PID=%d: returning remaining time %ld.%09ld\n",
-                        //        myproc()->pid, rem.tv_sec, rem.tv_nsec);
-                    } else {
-                        rem.tv_sec = 0;
-                        rem.tv_nsec = 0;
-                    }
-                }
-                copyout(myproc()->pagetable, rem_addr, (char *)&rem, sizeof(rem));
-            }
-            return -EINTR;  // EINTR
+            int rv = nsleep_write_rem(myproc(), rem_addr, flags, start_time,
+                                      sleep_duration);
+            return rv < 0 ? rv : -EINTR;
         }
 
         // Use tick-based sleep for efficiency when sleep time is long
@@ -2218,33 +2441,10 @@ uint64 sys_clock_nanosleep(void) {
 
                 while (ticks - start_ticks < ticks_to_wait && rdtime() < target_time) {
                     if (killed(myproc()) || signal_pending(myproc())) {
-                        // printf("[clock_nanosleep] PID=%d: killed during tick sleep\n",
-                        // myproc()->pid);
                         release(&tickslock);
-                        // For busybox workaround, we need to handle the remainder properly
-                        if (rem_addr != 0 && !(flags & TIMER_ABSTIME)) {
-                            if (is_busybox_workaround) {
-                                rem.tv_sec = 0;
-                                rem.tv_nsec = 0;
-                                // printf("[clock_nanosleep] PID=%d: busybox workaround - tick sleep
-                                // interrupted, returning zero remaining\n", myproc()->pid);
-                            } else {
-                                uint64 elapsed = rdtime() - start_time;
-                                uint64 requested_duration =
-                                    req.tv_sec * FREQUENCY + req.tv_nsec * FREQUENCY / 1000000000;
-
-                                if (elapsed < requested_duration) {
-                                    uint64 remaining = requested_duration - elapsed;
-                                    rem.tv_sec = remaining / FREQUENCY;
-                                    rem.tv_nsec = (remaining % FREQUENCY) * 1000000000 / FREQUENCY;
-                                } else {
-                                    rem.tv_sec = 0;
-                                    rem.tv_nsec = 0;
-                                }
-                            }
-                            copyout(myproc()->pagetable, rem_addr, (char *)&rem, sizeof(rem));
-                        }
-                        return -EINTR;  // EINTR
+                        int rv = nsleep_write_rem(myproc(), rem_addr, flags,
+                                                  start_time, sleep_duration);
+                        return rv < 0 ? rv : -EINTR;
                     }
                     sleep(&ticks, &tickslock);
                 }
@@ -2279,7 +2479,11 @@ uint64 sys_clock_nanosleep(void) {
             sp->sleep_deadline = 0;
             sleep_deadline_count--;
             release(&tickslock);
-            if (intr) return -EINTR;
+            if (intr) {
+                int rv = nsleep_write_rem(sp, rem_addr, flags, start_time,
+                                          sleep_duration);
+                return rv < 0 ? rv : -EINTR;
+            }
 #else
             // printf("[clock_nanosleep] PID=%d: loop %d - using busy wait, remaining=%lu ticks
             // (<=10ms)\n",
@@ -2291,29 +2495,9 @@ uint64 sys_clock_nanosleep(void) {
             while (rdtime() < target_time) {
                 busy_loop_count++;
                 if (killed(myproc()) || signal_pending(myproc())) {
-                    // printf("[clock_nanosleep] PID=%d: killed during busy wait (loop %d)\n",
-                    //        myproc()->pid, busy_loop_count);
-                    // For busybox workaround, we need to handle the remainder properly
-                    if (rem_addr != 0 && !(flags & TIMER_ABSTIME)) {
-                        if (is_busybox_workaround) {
-                            rem.tv_sec = 0;
-                            rem.tv_nsec = 0;
-                        } else {
-                            uint64 elapsed = rdtime() - start_time;
-                            uint64 requested_duration =
-                                req.tv_sec * FREQUENCY + req.tv_nsec * FREQUENCY / 1000000000;
-                            if (elapsed < requested_duration) {
-                                uint64 remaining = requested_duration - elapsed;
-                                rem.tv_sec = remaining / FREQUENCY;
-                                rem.tv_nsec = (remaining % FREQUENCY) * 1000000000 / FREQUENCY;
-                            } else {
-                                rem.tv_sec = 0;
-                                rem.tv_nsec = 0;
-                            }
-                        }
-                        copyout(myproc()->pagetable, rem_addr, (char *)&rem, sizeof(rem));
-                    }
-                    return -EINTR;
+                    int rv = nsleep_write_rem(myproc(), rem_addr, flags,
+                                              start_time, sleep_duration);
+                    return rv < 0 ? rv : -EINTR;
                 }
                 /* LA has no sub-tick sleep_deadline: yield every iteration so
                  * all 8 RT cyclictest threads get a turn instead of one
@@ -2410,6 +2594,19 @@ uint64 sys_mprotect(void) {
 
     if (addr + len < addr) return -EINVAL;
 
+    {
+        struct proc *vo = proc_vma_owner(p);
+        for (int i = 0; i < vo->vma_n; i++) {
+            struct vma *v = &vo->vmas[i];
+            if (!v->valid || !v->f) continue;
+            if (v->addr + v->length <= addr || v->addr >= addr + len) continue;
+            if (v->f->f_type == FD_MEMFD && (v->flags & MAP_SHARED) &&
+                (prot & PROT_WRITE) &&
+                (memfd_seals((struct memfd *)v->f->private_data) & F_SEAL_WRITE))
+                return -EPERM;
+        }
+    }
+
     /*
      * mmap() only records a VMA; pages are allocated lazily.  pthread_create
      * does mmap(PROT_NONE) then mprotect(stack, PROT_READ|WRITE), so the
@@ -2482,9 +2679,22 @@ uint64 sys_futex(void) {
     }
 }
 
+extern struct proc proc[NPROC];
+
 uint64 sys_getpgid(void) {
-    struct proc * p = myproc();
-    return p->pid;
+    int pid;
+    argint(0, &pid);
+    if (pid == 0) return myproc()->pgrp;
+    for (struct proc *p = proc; p < &proc[NPROC]; p++) {
+        acquire(&p->lock);
+        if (p->state != UNUSED && p->pid == pid) {
+            int pgid = p->pgrp;
+            release(&p->lock);
+            return pgid;
+        }
+        release(&p->lock);
+    }
+    return -ESRCH;
 }
 
 #define COPY_SIZE 4096
@@ -2617,6 +2827,8 @@ uint64 sys_ftruncate(void) {
 
     if (argfd(0, &fd, &f) < 0) return -EBADF;
     if (!get_fops()->writable(f)) return -EBADF;
+    if (f->f_type == FD_MEMFD)
+        return memfd_truncate((struct memfd *)f->private_data, length);
     if (f->f_type != FD_REG) return -EINVAL;
 
     return vfs_ext_ftruncate(f, length);
@@ -2634,6 +2846,8 @@ uint64 sys_fallocate(void) {
 
     if (argfd(0, &fd, &f) < 0) return -EBADF;
     if (!get_fops()->writable(f)) return -EBADF;
+    if (f->f_type == FD_MEMFD)
+        return memfd_fallocate((struct memfd *)f->private_data, mode, offset, length);
     if (f->f_type != FD_REG) return -EINVAL;
 
     /* mode 0 (FALLOC_FL_KEEP_SIZE clear): preallocate by extending the file
@@ -2678,6 +2892,63 @@ void backtrace(void) {
 #endif
 
 /* ---------------- small compatibility syscalls for LTP ---------------- */
+
+/* ---------------- capability stubs for LTP open_by_handle_at02 ------------- */
+
+struct cap_user_header_s7 {
+    uint32 version;
+    int pid;
+};
+
+struct cap_user_data_s7 {
+    uint32 effective;
+    uint32 permitted;
+    uint32 inheritable;
+};
+
+uint64 sys_capget(void) {
+    uint64 uh, ud;
+    struct cap_user_header_s7 hdr;
+    struct cap_user_data_s7 d[2];
+    struct proc *p = myproc();
+
+    argaddr(0, &uh);
+    argaddr(1, &ud);
+    if (uh == 0 || ud == 0)
+        return -EFAULT;
+    if (copyin(p->pagetable, (char *)&hdr, uh, sizeof(hdr)) < 0)
+        return -EFAULT;
+    if (hdr.version != 0x20080522)
+        return -EINVAL;
+    memset(d, 0, sizeof(d));
+    d[0].effective = (uint32)p->caps;
+    d[0].permitted = 0xffffffffU;
+    d[1].effective = (uint32)(p->caps >> 32);
+    d[1].permitted = 0xffffffffU;
+    if (copyout(p->pagetable, ud, (char *)d, sizeof(d)) < 0)
+        return -EFAULT;
+    return 0;
+}
+
+uint64 sys_capset(void) {
+    uint64 uh, ud;
+    struct cap_user_header_s7 hdr;
+    struct cap_user_data_s7 d[2];
+    struct proc *p = myproc();
+
+    argaddr(0, &uh);
+    argaddr(1, &ud);
+    if (uh == 0 || ud == 0)
+        return -EFAULT;
+    if (copyin(p->pagetable, (char *)&hdr, uh, sizeof(hdr)) < 0)
+        return -EFAULT;
+    if (hdr.version != 0x20080522)
+        return -EINVAL;
+    if (copyin(p->pagetable, (char *)d, ud, sizeof(d)) < 0)
+        return -EFAULT;
+    p->caps = (uint64)d[0].effective | ((uint64)d[1].effective << 32);
+    return 0;
+}
 
 uint64 sys_prctl(void) {
     int option;
@@ -3016,8 +3287,14 @@ uint64 sys_setsid(void) { return myproc()->pid; }
 
 uint64 sys_umask(void) {
     int mask;
+    struct proc *p = myproc();
     argint(0, &mask);
-    return 0;
+    /* Linux: the mask is stored per-task and only the low 9 bits matter. */
+    acquire(&p->lock);
+    int old = p->umask;
+    p->umask = mask & 0777;
+    release(&p->lock);
+    return old;
 }
 
 uint64 sys_msync(void) {

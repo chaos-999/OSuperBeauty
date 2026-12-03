@@ -137,6 +137,18 @@ void sig_default_action(struct proc *p, int signum) {
         case SIGTERM:
         case SIGUSR1:
         case SIGUSR2:
+        /* Linux default actions for the remaining terminating signals.
+         * waitpid01 raises every signal with a terminating default and
+         * expects WIFSIGNALED(); SIGPOLL, SIGPROF and SIGSTKFLT were
+         * silently ignored, so those children exited with status 0. */
+        case SIGSTKFLT:
+        case SIGXCPU:
+        case SIGXFSZ:
+        case SIGVTALRM:
+        case SIGPROF:
+        case SIGIO:
+        case SIGPWR:
+        case SIGSYS:
             // 终止进程
             p->killed = 1;
             p->exit_signal = signum;
@@ -442,6 +454,17 @@ int sig_deliver(struct proc *p) {
                 sig_default_action(p, sig);
             } else if (sa->sa_handler != SIG_IGN) {
                 sig_handler_entry(p, sig, sa);
+                /*
+                 * rt_sigsuspend: the handler must see the temporary mask
+                 * while running, but sigreturn has to restore the mask the
+                 * caller had before sigsuspend.  sig_handler_entry() saved
+                 * the temporary mask in ctx->old_mask; replace it.
+                 */
+                if (p->sig_suspend_restore) {
+                    if (p->sig_context)
+                        p->sig_context->old_mask = p->sig_suspend_mask;
+                    p->sig_suspend_restore = 0;
+                }
                 return 1;  // 信号已投递
             }
 
@@ -450,6 +473,12 @@ int sig_deliver(struct proc *p) {
     }
 
     release(&p->sig_handlers->lock);
+
+    /* No handler was entered (ignored signal): undo the temporary mask. */
+    if (p->sig_suspend_restore) {
+        p->sig_blocked = p->sig_suspend_mask;
+        p->sig_suspend_restore = 0;
+    }
     return 0;
 }
 
@@ -475,7 +504,18 @@ void sig_restore_context(void) {
      * uc_sigmask; both changes must take effect here.
      */
     if (ctx->frame_uc) {
+        /*
+         * mcontext is 32 registers on RISC-V (epc lives inside the 256
+         * bytes), but LoongArch stores sc_pc followed by 32 registers:
+         * 33 * 8 bytes.  Sizing this for 32 words truncated the final
+         * word, so LA rt_sigreturn restored $s8 from out-of-bounds
+         * stack (LTP fcntl14 kept FILEDATA's base in s8 -> write(0x1cb)).
+         */
+#ifdef LOONGARCH
+        uint8 ubuf[UC_MCONTEXT_OFF + 33 * sizeof(uint64)];
+#else
         uint8 ubuf[UC_MCONTEXT_OFF + 32 * sizeof(uint64)];
+#endif
         if (copyin(p->pagetable, (char *)ubuf, ctx->frame_uc, sizeof(ubuf)) == 0) {
             uint64 m0 = *(uint64 *)(ubuf + UC_SIGMASK_OFF);
             apply_mcontext(p->trapframe, ubuf + UC_MCONTEXT_OFF);

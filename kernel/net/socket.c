@@ -293,11 +293,22 @@ static int sb_write(struct sockbuf *sb, const char *p, int n, int nonblock) {
                 release(&sb->lock);
                 return total > 0 ? total : (sb->closed ? -EPIPE : -EAGAIN);
             }
+            /* Linux: a signal with a handler interrupts a blocking send
+             * before it can make progress, returning EINTR (or the partial
+             * count).  netperf's TCP_CRR/its server rely on this. */
+            if (killed(myproc()) || signal_pending(myproc())) {
+                release(&sb->lock);
+                return total > 0 ? total : -EINTR;
+            }
             sb->wwait++;
             sb->wwaitp = myproc();
             sleep(&sb->r, &sb->lock);
             sb->wwait--;
             sb->wwaitp = 0;
+            if (killed(myproc()) || signal_pending(myproc())) {
+                release(&sb->lock);
+                return total > 0 ? total : -EINTR;
+            }
         }
         uint32 space = SOCKBUF_SIZE - (sb->w - sb->r);
         uint32 chunk = (uint32)n < space ? (uint32)n : space;
@@ -337,11 +348,22 @@ static int sb_read(struct sockbuf *sb, char *p, int n, int nonblock) {
                 release(&sb->lock);
                 return total > 0 ? total : -EAGAIN;
             }
+            /* A blocked recv() must return EINTR on a caught signal, not
+             * silently re-sleep.  netserver's timed TCP_CRR loop exits its
+             * accept()/recv() with EINTR after the test alarm fires. */
+            if (killed(myproc()) || signal_pending(myproc())) {
+                release(&sb->lock);
+                return total > 0 ? total : -EINTR;
+            }
             sb->rwait++;
             sb->rwaitp = myproc();
             sleep(&sb->w, &sb->lock);
             sb->rwait--;
             sb->rwaitp = 0;
+            if (killed(myproc()) || signal_pending(myproc())) {
+                release(&sb->lock);
+                return total > 0 ? total : -EINTR;
+            }
         }
         uint32 avail = sb->w - sb->r;
         uint32 chunk = (uint32)n < avail ? (uint32)n : avail;
@@ -462,11 +484,22 @@ static int udp_recv(struct socket *s, uint64 uaddr, int n, int nonblock,
             release(&s->lock);
             return 0;
         }
+        /* Signal-interruptible blocking recvfrom(): netperf's UDP_STREAM
+         * receiver only leaves its receive loop when the SIGALRM handler
+         * runs, which requires the syscall to return EINTR. */
+        if (killed(myproc()) || signal_pending(myproc())) {
+            release(&s->lock);
+            return -EINTR;
+        }
         s->qwaitp = myproc();
         s->qwait++;
         sleep(&s->qlen, &s->lock);
         s->qwait--;
         s->qwaitp = 0;
+        if (killed(myproc()) || signal_pending(myproc())) {
+            release(&s->lock);
+            return -EINTR;
+        }
     }
     struct udp_pkt *pkt = s->qhead;
     s->qhead = pkt->next;
@@ -656,6 +689,32 @@ uint64 sys_socket(void) {
     argint(0, &domain);
     argint(1, &type);
     argint(2, &protocol);
+    /*
+     * AF_UNIX sockets are not implemented, but socket(AF_UNIX) itself must
+     * succeed: both glibc and musl NSS probe nscd with
+     * socket(AF_UNIX, SOCK_STREAM|SOCK_CLOEXEC) and tolerate a failed
+     * connect(), not a failed socket().  Returning EAFNOSUPPORT here made
+     * getgrgid() on a missing GID (LTP tst_get_free_gid) fail with
+     * EAFNOSUPPORT, so creat08 aborted in setup before testing anything.
+     * The stub returns an fd whose connect() reports ENOENT, exactly like a
+     * missing /var/run/nscd/socket on Linux.
+     */
+    if (domain == AF_UNIX) {
+        int base = type & 0xf;
+        if (base != SOCK_STREAM && base != SOCK_DGRAM) return -EINVAL;
+        struct socket *us = socket_alloc(base);
+        if (!us) return -ENFILE;
+        us->family = AF_UNIX;
+        if (type & O_NONBLOCK) us->nonblock = 1;
+        struct file *uf = filealloc();
+        if (!uf) { socket_close(us); return -ENFILE; }
+        uf->f_type = FD_SOCKET;
+        uf->f_socket = us;
+        uf->f_flags = O_RDWR;
+        int ufd = fdalloc(uf);
+        if (ufd < 0) { fileclose(uf); return -EMFILE; }
+        return ufd;
+    }
     if (domain != AF_INET) return -EAFNOSUPPORT;
     int base = type & 0xf;
     if (base != SOCK_STREAM && base != SOCK_DGRAM) return -EINVAL;
@@ -664,6 +723,7 @@ uint64 sys_socket(void) {
 
     struct socket *s = socket_alloc(base);
     if (!s) return -ENFILE;
+    s->family = AF_INET;
     if (type & O_NONBLOCK) s->nonblock = 1;
 
     struct file *f = filealloc();
@@ -740,8 +800,23 @@ uint64 sys_accept(void) {
             release(&ls->lock);
             return -EAGAIN;
         }
+        /* accept() must be interruptible: netserver's TCP_CRR receiver
+         * exits its accept loop on EINTR when the test alarm fires; if it
+         * stays asleep it never sends the results response and netperf's
+         * select() times out after 120 s (missing TCP_CRR metric). */
+        if (killed(myproc()) || signal_pending(myproc())) {
+            release(&ls->lock);
+            return -EINTR;
+        }
         sleep(&ls->accept_q, &ls->lock);
         release(&ls->lock);
+        if (killed(myproc()) || signal_pending(myproc())) {
+            /* A connection queued in the same wakeup wins over EINTR. */
+            acquire(&ls->lock);
+            int queued = ls->accept_q != 0;
+            release(&ls->lock);
+            if (!queued) return -EINTR;
+        }
     }
 
     struct file *f = filealloc();
@@ -765,6 +840,10 @@ uint64 sys_connect(void) {
     struct socket *s;
     int r = get_sock(0, &s, 0);
     if (r < 0) return r;
+    /* No AF_UNIX namespace: report the same ENOENT Linux gives for a
+     * connect() to a missing pathname socket (nscd probe falls back to
+     * plain /etc/passwd and /etc/group parsing). */
+    if (s->family == AF_UNIX) return -ENOENT;
     uint64 addr;
     int alen;
     argaddr(1, &addr);
@@ -793,6 +872,7 @@ uint64 sys_connect(void) {
     }
     struct socket *srv = socket_alloc(SOCK_STREAM);
     if (!srv) return -ENFILE;
+    srv->family = s->family;
     struct sockbuf *ab = sb_alloc();
     struct sockbuf *ba = sb_alloc();
     if (!ab || !ba) {

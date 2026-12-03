@@ -58,7 +58,9 @@ void main() {
         kvminit();       // create kernel page table
         kvminithart();   // turn on paging
         procinit();      // process table
+        sysvmsg_init();  // SysV message queues
         futex_init();    // futex synchronization
+        sysvsem_init();      // SysV semaphores
         trapinit();      // trap vectors
         trapinithart();  // install kernel trap vector
         plicinit();      // set up interrupt controller
@@ -101,6 +103,8 @@ void main() {
         kvminit();      // create kernel page table
         kvminithart();  // turn on paging
         procinit();     // process table
+        sysvmsg_init(); // SysV message queues
+        sysvsem_init(); // SysV semaphores
         futex_init();   // futex synchronization
 
         init_fs_table();  // fs_table init

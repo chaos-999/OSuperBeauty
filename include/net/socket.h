@@ -4,6 +4,7 @@
 #include "lock/lock.h"
 
 #define AF_INET 2
+#define AF_UNIX 1
 #define SOCK_STREAM 1
 #define SOCK_DGRAM 2
 
@@ -47,6 +48,7 @@ struct udp_pkt {
 
 struct socket {
     int used;
+    int family;   /* AF_INET (real) / AF_UNIX (stub for nscd probes) */
     int type;     /* SOCK_STREAM / SOCK_DGRAM */
     int state;    /* 0 free, 1 unbound, 2 bound, 3 listening, 4 connected */
     uint32 laddr;

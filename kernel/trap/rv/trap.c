@@ -117,7 +117,12 @@ int vmatrylazytouch(uint64 va) {
 
     int perm = PTE_U;
     if (v->prot & PROT_READ) perm |= PTE_R;
-    if (v->prot & PROT_WRITE) perm |= PTE_W;
+    /*
+     * RISC-V reserves W=1,R=0; Linux also makes writable mappings readable.
+     * LTP memfd_create01 maps a memfd PROT_WRITE with MAP_SHARED and writes
+     * one byte without ever asking for PROT_READ.
+     */
+    if (v->prot & PROT_WRITE) perm |= PTE_W | PTE_R;
     /*
      * RISC-V PTEs can encode execute-only pages, but LTP's mmap03 maps a
      * file with PROT_EXEC and then reads it with memcmp(); Linux userland

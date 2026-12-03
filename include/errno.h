@@ -52,6 +52,8 @@
 /* Additional commonly used error codes */
 #define ENODATA 61 /* No data available */
 #define ENOTSUP 95 /* Not supported */
+#define EOVERFLOW 75 /* Value too large for defined data type */
+#define ESTALE 116 /* Stale file handle */
 #define ETIMEDOUT 110 /* Connection timed out */
 
 #endif /* _ERRNO_H */
