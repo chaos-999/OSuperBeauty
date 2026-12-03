@@ -2559,12 +2559,14 @@ uint64 sys_clock_nanosleep(void) {
             /*
              * Sub-tick sleep: block until the absolute deadline instead of
              * busy-waiting at RT priority.  clockintr() reprograms the timer
-             * to the earliest sleep_deadline and wakes us on every timer
-             * interrupt; cycling through sleep(&ticks) is safe because the
-             * loop re-checks rdtime().
+             * to the earliest sleep_deadline and wakes exactly this process.
+             * Sleeping on a private channel avoids the old thundering herd
+             * (every deadline interrupt woke all clock_nanosleep callers on
+             * &ticks, which made 8 RT threads serialize into ms latencies).
              */
             struct proc *sp = myproc();
             int intr = 0;
+            void *dchan = &sp->sleep_deadline;
             acquire(&tickslock);
             extern int sleep_deadline_count;
             sp->sleep_deadline = target_time;
@@ -2575,7 +2577,7 @@ uint64 sys_clock_nanosleep(void) {
                     intr = 1;
                     break;
                 }
-                sleep(&ticks, &tickslock);
+                sleep(dchan, &tickslock);
             }
             sp->sleep_deadline = 0;
             sleep_deadline_count--;

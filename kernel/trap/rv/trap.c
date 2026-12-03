@@ -20,6 +20,8 @@ void kernelvec();
 
 extern int devintr();
 
+static uint64 timer_armed; /* last deadline written to the SBI timer */
+
 void trapinit(void) {
     initlock(&tickslock, "time");
     initlock(&interrupt, "interrupt");
@@ -27,6 +29,7 @@ void trapinit(void) {
     extern uint64 timer_next_tick;
     timer_next_tick = r_time() + 100000;
     SBI_SET_TIMER(timer_next_tick);
+    timer_armed = timer_next_tick;
 }
 
 struct vma *findvma(struct proc *p, uint64 va) {
@@ -364,23 +367,37 @@ void kerneltrap() {
 uint64 timer_next_tick;
 extern struct proc proc[NPROC];
 extern int rt_throttle_active;
+extern int rt_busy_ticks;
 
 // Program the timer for an earlier deadline if needed.  Caller holds tickslock.
 void timer_arm(uint64 deadline) {
-    if (timer_next_tick == 0 || deadline < timer_next_tick)
+    if (timer_armed == 0 || deadline < timer_armed) {
         SBI_SET_TIMER(deadline);
+        timer_armed = deadline;
+    }
 }
 
 int sleep_deadline_count;
 
 void clockintr() {
     uint64 now = r_time();
-    int ticked = 0, due = 0;
+    int ticked = 0;
     acquire(&tickslock);
     if (timer_next_tick == 0 || now >= timer_next_tick) {
         ticks++;
         timer_next_tick = now + 100000;
-        rt_throttle_active = ((ticks % 20) == 0);
+        struct proc *cur = myproc();
+        if (cur && cur->state == RUNNING && cur->sched_policy != 0) {
+            if (rt_busy_ticks < 1000) rt_busy_ticks++;
+        } else {
+            rt_busy_ticks = 0;
+        }
+        if (rt_busy_ticks >= 100) {
+            rt_throttle_active = 1;
+            rt_busy_ticks = 90; /* re-arm after 10 more RT ticks (100 ms) */
+        } else {
+            rt_throttle_active = 0;
+        }
         ticked = 1;
         /* Per-process CPU accounting for times(2): the interrupted
          * privilege level selects user vs system time. */
@@ -394,14 +411,19 @@ void clockintr() {
     if (sleep_deadline_count > 0) {
         for (struct proc *pp = proc; pp < &proc[NPROC]; pp++) {
             if (pp->sleep_deadline != 0) {
-                if (pp->sleep_deadline <= now)
-                    due = 1;
-                else if (pp->sleep_deadline < next)
+                if (pp->sleep_deadline <= now) {
+                    /* Wake only the owner of the expired deadline.  The old
+                     * code did wakeup(&ticks), which also roused every other
+                     * clock_nanosleep caller; with 8 RT threads that herd
+                     * dominated the measured latency. */
+                    wakeup_one(pp, &pp->sleep_deadline);
+                } else if (pp->sleep_deadline < next) {
                     next = pp->sleep_deadline;
+                }
             }
         }
     }
-    if (ticked || due)
+    if (ticked)
         wakeup(&ticks);
     release(&tickslock);
 
@@ -409,6 +431,7 @@ void clockintr() {
         check_alarms();
 
     SBI_SET_TIMER(next);
+    timer_armed = next;
 
 }
 
