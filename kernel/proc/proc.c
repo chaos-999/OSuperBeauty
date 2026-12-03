@@ -1630,6 +1630,13 @@ static int cfs_last;
  * back to RT if there is no CFS work.  Enabled on both architectures.
  */
 int rt_throttle_active;
+/* Number of consecutive ticks at which an RT task was the running task.
+ * Used by the RV timer: the throttle window is only entered after ~1 s of
+ * continuous RT CPU use, not unconditionally every 20 ticks.  The old rule
+ * made every sleeping RT task (cyclictest) miss one deadline per 200 ms,
+ * adding a fixed ~10 ms spike to its maximum latency.  LA keeps the old
+ * periodic rule (the same change there was measured and reverted). */
+int rt_busy_ticks;
 
 void scheduler(void) {
     struct cpu *c = mycpu();
