@@ -47,6 +47,8 @@ static int vfs_ext4_blockdev_init(struct vfs_ext4_blockdev *vbdev, int dev) {
 
     if (vbdev) {
         vbdev->dev = dev;
+        vbdev->guard0 = VFS_EXT4_BD_GUARD;
+        vbdev->guard1 = VFS_EXT4_BD_GUARD;
 
         bd = &vbdev->bd;
         bd->bdif = iface;
@@ -118,8 +120,24 @@ static int blockdev_close(struct ext4_blockdev *bdev) {
     return EOK;
 }
 
+static int vfs_ext4_bd_intact(struct ext4_blockdev *bdev, const char *op) {
+    static int reported;
+    int ok = bdev == &bvbdev.bd && bdev->bdif == &biface &&
+             biface.ph_bbuf == &bvbdev.ph_bbuf[0] &&
+             bvbdev.guard0 == VFS_EXT4_BD_GUARD && bvbdev.guard1 == VFS_EXT4_BD_GUARD;
+    if (!ok && !reported) {
+        reported = 1;
+        printf("EXT4 BD CORRUPT op=%s bd=%p bdif=%p pbbuf=%p g0=%lx g1=%lx\n",
+               op, bdev, bdev ? bdev->bdif : 0,
+               bdev && bdev->bdif ? bdev->bdif->ph_bbuf : 0,
+               bvbdev.guard0, bvbdev.guard1);
+    }
+    return ok;
+}
+
 static int blockdev_read(struct ext4_blockdev *bdev, void *buf, uint64_t blk_id, uint32_t blk_cnt) {
     static int debug_reads = 0;
+    if (!vfs_ext4_bd_intact(bdev, "read")) return EIO;
     if (debug_reads < 8) {
         // printf("blockdev_read: blk_id=%lu cnt=%u\n", (unsigned long)blk_id, blk_cnt);
         debug_reads++;
@@ -167,6 +185,7 @@ static int blockdev_read(struct ext4_blockdev *bdev, void *buf, uint64_t blk_id,
 static int blockdev_write(struct ext4_blockdev *bdev, const void *buf, uint64_t blk_id,
                           uint32_t blk_cnt) {
     static int debug_writes = 0;
+    if (!vfs_ext4_bd_intact(bdev, "write")) return EIO;
     if (debug_writes < 8) {
         // printf("blockdev_write: blk_id=%lu cnt=%u\n", (unsigned long)blk_id, blk_cnt);
         debug_writes++;
