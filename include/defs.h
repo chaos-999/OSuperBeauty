@@ -47,6 +47,12 @@ void fsinit(int);
 void futex_init(void);
 void sysvsem_init(void);
 int sysvsem_is_waiting(int pid);
+int sysvsem_proc_text(char *b, int cap);
+int sysvsem_sysctl_text(char *b, int cap);
+void sysvsem_set_sysctl(int semmsl, int semmns, int semopm, int semmni);
+void sysvsem_set_next_id(int id);
+int sysvsem_get_next_id(void);
+void sysvsem_undo_exit(int pid);
 int dirlink(struct inode *, char *, uint);
 struct inode *dirlookup(struct inode *, char *, uint *);
 struct inode *ialloc(uint, short);
@@ -70,6 +76,14 @@ void *kalloc(void);
 void kfree(void *);
 void kinit(void);
 void sysvmsg_init(void);
+int sysvmsg_proc_text(char *b, int cap);
+int sysvmsg_sysctl_text(char *b, int cap);
+void sysvmsg_set_mni(int n);
+int sysvmsg_get_mni(void);
+void sysvmsg_set_next_id(int id);
+int sysvmsg_get_next_id(void);
+void sysvshm_set_next_id(int id);
+int sysvshm_get_next_id(void);
 
 // pipe.c
 int pipealloc(struct file **, struct file **);

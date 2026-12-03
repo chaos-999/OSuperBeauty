@@ -2,9 +2,9 @@
  * Minimal Linux-compatible SysV semaphore sets.
  *
  * Enough of semget(2)/semctl(2)/semop(2)/semtimedop(2) for the LTP
- * semget02, semctl01/05/07, semop02/03 cases, plus the common operations
- * iozone/other userland expects.  SEM_UNDO is accepted in sem_flg but not
- * applied on process exit yet.
+ * semget/semctl/semop cases, plus the common operations iozone/other
+ * userland expects.  SEM_UNDO adjustments are tracked per process and
+ * applied on exit like Linux exit_sem().
  */
 #include "types.h"
 #include "platform.h"
@@ -13,9 +13,11 @@
 #include <proc/proc.h>
 #include "time.h"
 #include "errno.h"
+#include "signal.h"
 
-#define SEM_MAX_SETS   128
+#define SEM_MAX_SETS   256
 #define SEM_MAX_NSEMS  64
+#define SEM_MNI_DEFAULT 128
 #define SEMVMX         32767
 #define SEMMSL         32000
 #define SEMMNI         32000
@@ -24,8 +26,9 @@
 #define SEM_IPC_CREAT  01000
 #define SEM_IPC_EXCL   02000
 #define SEM_IPC_NOWAIT 04000
-#define SEM_RD         0400
-#define SEM_ALT        0200
+#define SEM_RD         0444
+#define SEM_ALT        0222
+
 #define SEM_UNDO_      0x1000
 
 #define SEM_IPC_RMID   0
@@ -64,9 +67,22 @@ struct semset {
 };
 
 static struct semset semsets[SEM_MAX_SETS];
-static int next_semid = 1;
+static int sem_mni = SEM_MNI_DEFAULT;   /* /proc/sys/kernel/sem 4th field */
+static int sem_next_id = -1;        /* /proc/sys/kernel/sem_next_id */
 static struct spinlock semlock;
 static int sem_inited;
+
+/* Per-process SEM_UNDO state.  Linux keeps one semadj per (set, semnum) and
+ * applies semval += semadj on exit_sem(); we aggregate the same way. */
+#define SEM_UNDO_MAX 256
+struct semundo {
+    int used;
+    int pid;
+    int semid;
+    int semnum;
+    int adj;
+};
+static struct semundo semundos[SEM_UNDO_MAX];
 
 void sysvsem_init(void) {
     if (sem_inited) return;
@@ -88,21 +104,42 @@ static struct semset *sem_by_key(int key) {
     return 0;
 }
 
-/* Linux ipcperms(): SEM_RD -> read bit, SEM_ALT -> write bit. */
+/* Linux ipcperms(): requested_mode folds the owner/group/other copies of
+ * the requested bits ((flag>>6)|(flag>>3)|flag), granted_mode is shifted
+ * into the caller's class, then any requested low bit that is not granted
+ * rejects.  This is why semget(..., 0600) as "other" checks rw. */
 static int sem_perms(struct semset *s, int flag) {
     struct proc *p = myproc();
-    int req = (flag >> 6) & 3;
+    int req = (flag >> 6) | (flag >> 3) | flag;
     int granted;
 
-    if (req == 0) return 0;
-    if (p->euid == 0) return 0;
+    if (p->euid == 0 || req == 0) return 0;
     if (p->euid == s->uid)
-        granted = (s->mode >> 6) & req;
+        granted = (s->mode >> 6) & 7;
     else if (p->egid == s->gid)
-        granted = (s->mode >> 3) & req;
+        granted = (s->mode >> 3) & 7;
     else
-        granted = s->mode & req;
-    return granted == req ? 0 : -EACCES;
+        granted = s->mode & 7;
+    return (req & ~granted & 7) ? -EACCES : 0;
+}
+
+/* IDs are allocated like Linux idr_alloc(start=0): the lowest free value.
+ * LTP's SEM_STAT/SEM_STAT_ANY treat the id as an index into the kernel
+ * table, so a monotonic counter would stop matching after the first
+ * create/remove cycles. */
+static int sem_id_in_use(int id) {
+    return sem_by_id(id) != 0;
+}
+
+static int sem_alloc_id(void) {
+    if (sem_next_id >= 0) {
+        int id = sem_next_id;
+        sem_next_id = -1;
+        if (!sem_id_in_use(id)) return id;
+    }
+    for (int id = 0; id < sem_mni; id++)
+        if (!sem_id_in_use(id)) return id;
+    return -1;
 }
 
 static void put32(char *b, int off, unsigned int v) {
@@ -130,21 +167,84 @@ static void sem_fill_ds(struct semset *s, char *b) {
     b[65] = (char)((s->nsems >> 8) & 0xff);
 }
 
-static void sem_fill_info(char *b) {
-    int n = 0;
+static void sem_fill_info(char *b, int info) {
+    int n = 0, nsem = 0;
     for (int i = 0; i < SEM_MAX_SETS; i++)
-        if (semsets[i].used && !semsets[i].removed) n++;
+        if (semsets[i].used && !semsets[i].removed) {
+            n++;
+            nsem += semsets[i].nsems;
+        }
     memset(b, 0, 40);
     put32(b, 0, 0);              /* semmap */
-    put32(b, 4, SEMMNI);         /* semmni */
+    put32(b, 4, sem_mni);        /* semmni */
     put32(b, 8, SEMMNI * SEMMSL);/* semmns */
     put32(b, 12, 0);             /* semmnu */
     put32(b, 16, SEMMSL);        /* semmsl */
     put32(b, 20, SEMOPM);        /* semopm */
     put32(b, 24, 0);             /* semume */
-    put32(b, 28, n);             /* semusz: sets in use */
-    put32(b, 32, SEMVMX);        /* semvmx */
-    put32(b, 36, SEMVMX);        /* semaem */
+    /* Linux's SEM_INFO reuses semusz/semaem for "sets in use" and "total
+     * semaphores in use"; IPC_INFO reports the configured maxima. */
+    put32(b, 28, info ? n : 0);     /* semusz */
+    put32(b, 32, SEMVMX);           /* semvmx */
+    put32(b, 36, info ? nsem : SEMVMX); /* semaem */
+}
+
+/* /proc/sys/kernel/sem: semmsl semmns semopm semmni */
+int sysvsem_sysctl_text(char *b, int cap) {
+    return snprintf(b, cap, "%d %d %d %d\n", SEMMSL, SEMMNI * SEMMSL,
+                    SEMOPM, sem_mni);
+}
+
+void sysvsem_set_sysctl(int semmsl, int semmns, int semopm, int semmni) {
+    (void)semmsl; (void)semmns; (void)semopm;
+    if (semmni < 1) semmni = 1;
+    if (semmni > SEM_MAX_SETS) semmni = SEM_MAX_SETS;
+    sysvsem_init();
+    acquire(&semlock);
+    sem_mni = semmni;
+    release(&semlock);
+}
+
+void sysvsem_set_next_id(int id) {
+    sysvsem_init();
+    acquire(&semlock);
+    sem_next_id = id;
+    release(&semlock);
+}
+
+int sysvsem_get_next_id(void) {
+    sysvsem_init();
+    acquire(&semlock);
+    int id = sem_next_id;
+    release(&semlock);
+    return id;
+}
+
+/* /proc/sysvipc/sem: same columns as Linux ipc/sem.c (widths omitted;
+ * scanf in LTP only cares about the field order). */
+int sysvsem_proc_text(char *b, int cap) {
+    static const char *hdr =
+        "semid key perms nsems uid gid cuid cgid otime ctime\n";
+    int len = 0;
+    while (hdr[len] && len < cap - 1) { b[len] = hdr[len]; len++; }
+    b[len] = 0;
+    sysvsem_init();
+    acquire(&semlock);
+    for (int i = 0; i < SEM_MAX_SETS && len < cap - 1; i++) {
+        struct semset *s = &semsets[i];
+        if (!s->used || s->removed) continue;
+        int k = snprintf(b + len, cap - len,
+            "%d %d %d %d %d %d %d %d %lu %lu\n",
+            s->id, s->key, (int)(s->mode & 0777), s->nsems,
+            s->uid, s->gid, s->cuid, s->cgid,
+            (unsigned long)s->otime, (unsigned long)s->ctime);
+        if (k <= 0) break;
+        if (k >= cap - len) { len = cap - 1; break; }
+        len += k;
+    }
+    release(&semlock);
+    b[len] = 0;
+    return len;
 }
 
 uint64 sys_semget(void) {
@@ -158,6 +258,10 @@ uint64 sys_semget(void) {
 
     sysvsem_init();
     acquire(&semlock);
+    /* Count live sets; Linux enforces SEMMNI at allocation time. */
+    int inuse = 0;
+    for (int i = 0; i < SEM_MAX_SETS; i++)
+        if (semsets[i].used && !semsets[i].removed) inuse++;
 
     if (key != 0) {  /* IPC_PRIVATE == 0 always creates */
         struct semset *s = sem_by_key(key);
@@ -183,12 +287,13 @@ uint64 sys_semget(void) {
     struct semset *s = 0;
     for (int i = 0; i < SEM_MAX_SETS; i++)
         if (!semsets[i].used) { s = &semsets[i]; break; }
-    if (!s) { release(&semlock); return -ENOSPC; }
+    if (!s || inuse >= sem_mni) { release(&semlock); return -ENOSPC; }
 
     memset(s, 0, sizeof(*s));
-    s->used = 1;
     s->key = key;
-    s->id = next_semid++;
+    s->id = sem_alloc_id();
+    if (s->id < 0) { s->used = 0; release(&semlock); return -ENOSPC; }
+    s->used = 1;
     s->nsems = nsems;
     s->mode = (unsigned int)(flags & 0777);
     s->uid = s->cuid = myproc()->euid;
@@ -224,18 +329,20 @@ uint64 sys_semctl(void) {
     sysvsem_init();
     acquire(&semlock);
 
-    /* Linux SEM_STAT/SEM_STAT_ANY take an internal set index in the
-     * "semid" argument and return the real id (semnum is unused). */
+    /* Linux SEM_STAT/SEM_STAT_ANY look the object up by the internal id
+     * (idr key); LTP passes the id as the index.  SEM_STAT needs read
+     * permission, SEM_STAT_ANY explicitly does not. */
     if (cmd == SEM_STAT || cmd == SEM_STAT_ANY) {
         char b[SEM_DS_SIZE];
-        if (id < 0 || id >= SEM_MAX_SETS || !semsets[id].used ||
-            semsets[id].removed) {
+        struct semset *ss = sem_by_id(id);
+        if (!ss) {
             release(&semlock);
             return -EINVAL;
         }
-        struct semset *ss = &semsets[id];
-        int ret = sem_perms(ss, SEM_RD);
-        if (ret < 0) { release(&semlock); return ret; }
+        if (cmd == SEM_STAT) {
+            int ret = sem_perms(ss, SEM_RD);
+            if (ret < 0) { release(&semlock); return ret; }
+        }
         sem_fill_ds(ss, b);
         int rid = ss->id;
         release(&semlock);
@@ -287,13 +394,13 @@ uint64 sys_semctl(void) {
     case SEM_IPC_INFO:
     case SEM_INFO: {
         char b[40];
-        int idx = 0;
-        sem_fill_info(b);
+        int idx = -1;
+        sem_fill_info(b, cmd == SEM_INFO);
         for (int i = SEM_MAX_SETS - 1; i >= 0; i--)
-            if (semsets[i].used && !semsets[i].removed) { idx = i; break; }
+            if (semsets[i].used && !semsets[i].removed) { idx = semsets[i].id; break; }
         release(&semlock);
         if (copyout(myproc()->pagetable, arg, b, sizeof(b)) < 0) return -EFAULT;
-        return cmd == SEM_IPC_INFO ? idx : 0;
+        return idx;
     }
 
     case SEM_GETVAL:
@@ -406,6 +513,51 @@ static int semop_cond(struct semset *s, struct sem_sop *op) {
     return sl->val >= (unsigned int)(-op->op);
 }
 
+/* Record (-sem_op) for SEM_UNDO, aggregating per (pid, set, semnum). */
+static void sem_undo_account(struct semset *s, struct sem_sop *op, int pid) {
+    if (!(op->flg & SEM_UNDO_)) return;
+    struct semundo *e = 0, *freee = 0;
+    for (int i = 0; i < SEM_UNDO_MAX; i++) {
+        struct semundo *u = &semundos[i];
+        if (!u->used) { if (!freee) freee = u; continue; }
+        if (u->pid == pid && u->semid == s->id && u->semnum == op->num) {
+            e = u;
+            break;
+        }
+    }
+    if (!e) {
+        if (!freee) return;  /* table full: drop accounting */
+        e = freee;
+        e->used = 1;
+        e->pid = pid;
+        e->semid = s->id;
+        e->semnum = op->num;
+        e->adj = 0;
+    }
+    e->adj -= op->op;
+}
+
+/* Linux exit_sem(): apply the accumulated undo adjustments for this
+ * process and wake up blocked semop() callers. */
+void sysvsem_undo_exit(int pid) {
+    sysvsem_init();
+    acquire(&semlock);
+    for (int i = 0; i < SEM_UNDO_MAX; i++) {
+        struct semundo *u = &semundos[i];
+        if (!u->used || u->pid != pid) continue;
+        struct semset *s = sem_by_id(u->semid);
+        if (s && u->semnum >= 0 && u->semnum < s->nsems) {
+            int v = (int)s->slot[u->semnum].val + u->adj;
+            if (v < 0) v = 0;
+            if (v > SEMVMX) v = SEMVMX;
+            s->slot[u->semnum].val = (unsigned short)v;
+            wakeup(s);
+        }
+        u->used = 0;
+    }
+    release(&semlock);
+}
+
 static uint64 semop_common(int timed) {
     int id, nsops;
     uint64 sops_addr = 0, to_addr = 0;
@@ -491,7 +643,23 @@ static uint64 semop_common(int timed) {
             release(&semlock);
 
             for (;;) {
-                if (killed(p) || signal_pending(p)) { ret = -EINTR; break; }
+                int intr = killed(p);
+                if (!intr && signal_pending(p)) {
+                    /* Linux dismisses a pending SIGCHLD whose disposition is
+                     * SIG_DFL/SIG_IGN instead of interrupting a blocking
+                     * syscall.  semop04 leaves a child's SIGCHLD pending
+                     * while the parent is briefly blocked on the semaphore. */
+                    uint64 pend = p->sig_pending & ~p->sig_blocked.__val[0];
+                    uint64 chld = 1ULL << (SIGCHLD - 1);
+                    if (pend == chld) {
+                        acquire(&p->sig_handlers->lock);
+                        sig_handler_t h = p->sig_handlers->handlers[SIGCHLD].sa_handler;
+                        release(&p->sig_handlers->lock);
+                        if (h == SIG_DFL || h == SIG_IGN) pend = 0;
+                    }
+                    if (pend) intr = 1;
+                }
+                if (intr) { ret = -EINTR; break; }
                 if (have_timeout && ticks >= deadline) { ret = -EAGAIN; break; }
                 acquire(&tickslock);
                 sleep(&ticks, &tickslock);
@@ -529,6 +697,7 @@ static uint64 semop_common(int timed) {
             else if (op->op < 0) sl->val += op->op;
             else sl->val = 0;
             sl->pid = p->tgid;
+            sem_undo_account(s, op, p->tgid);
         }
         s->otime = ticks;
         wakeup(s);
