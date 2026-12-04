@@ -400,10 +400,29 @@ void sig_handler_entry(struct proc *p, int signum, struct sigaction *sa) {
         return;
     }
     memset(buf, 0, SIGFRAME_SIZE);
-    // siginfo_t: si_signo, si_errno, si_code
+    /*
+     * siginfo_t: si_signo, si_errno, si_code, then the _rt union at offset
+     * 16.  SI_MESGQ deliveries (POSIX mqueue notification) carry si_pid,
+     * si_uid and si_value there; every other signal keeps SI_USER.
+     */
+    int si_code = 0;
+    uint64 si_value = 0;
+    int si_pid = 0, si_uid = 0;
+    if (p->sigq_signo == signum) {
+        si_code = p->sigq_code;
+        si_value = p->sigq_value;
+        si_pid = p->sigq_pid;
+        si_uid = p->sigq_uid;
+        p->sigq_signo = 0;
+    }
     *(int *)(buf + 0) = signum;
     *(int *)(buf + 4) = 0;
-    *(int *)(buf + 8) = 0;   /* SI_USER */
+    *(int *)(buf + 8) = si_code;
+    if (si_code == SI_MESGQ) {
+        *(int *)(buf + 16) = si_pid;
+        *(int *)(buf + 20) = si_uid;
+        *(uint64 *)(buf + 24) = si_value;
+    }
     // ucontext_t
     uint8 *uc = buf + SIGFRAME_UC_OFF;
     *(uint64 *)(uc + UC_SIGMASK_OFF) = ctx->old_mask.__val[0];
@@ -579,6 +598,7 @@ void sig_reset_on_exec(struct proc *p) {
         }
     }
     p->sig_pending = 0;
+    p->sigq_signo = 0;
     p->sig_context = 0;
 }
 
@@ -621,6 +641,32 @@ int send_signal(int pid, int sig) {
     for (p = proc; p < &proc[NPROC]; p++) {
         acquire(&p->lock);
         if (p->state != UNUSED && p->pid == pid) {
+            int notify = signal_wake(p, sig);
+            release(&p->lock);
+            if (notify) proc_wake_parent(p);
+            return 0;
+        }
+        release(&p->lock);
+    }
+    return -ESRCH;
+}
+
+/*
+ * mq_notify(SIGEV_SIGNAL) delivery.  The kernel signal is process-directed
+ * (Linux uses PIDTYPE_TGID) and carries a SI_MESGQ siginfo payload; the
+ * per-signal payload slot is consumed by sig_handler_entry().
+ */
+int send_signal_mesgq(int pid, int sig, uint64 value, int spid, int suid) {
+    if (!sig_valid(sig)) return -EINVAL;
+    struct proc *p;
+    for (p = proc; p < &proc[NPROC]; p++) {
+        acquire(&p->lock);
+        if (p->state != UNUSED && p->pid == pid) {
+            p->sigq_signo = sig;
+            p->sigq_code = SI_MESGQ;
+            p->sigq_value = value;
+            p->sigq_pid = spid;
+            p->sigq_uid = suid;
             int notify = signal_wake(p, sig);
             release(&p->lock);
             if (notify) proc_wake_parent(p);

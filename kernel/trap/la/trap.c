@@ -362,9 +362,18 @@ void usertrap(void) {
             }
         }
         if (!vmatrylazytouch(va)) {
-            printf("vma lazy touch failed: badv=%lx era=%lx pid=%d tid=%d\n",
-                   va, r_csr_era(), p->pid, p->tid);
-            goto unexpected_scause;
+            /* Linux delivers SIGSEGV for an unresolvable user fault.  The
+             * old path set p->killed, so the child exited with status 255
+             * and LTP (e.g. fstat03) saw the wrong event.  Match RV:
+             * queue SIGSEGV and let sig_deliver() apply the default action
+             * or run a user handler. */
+            if (p->fault_reports < 3) {
+                printf("vma lazy touch failed: badv=%lx era=%lx pid=%d tid=%d\n",
+                       va, r_csr_era(), p->pid, p->tid);
+                p->fault_reports++;
+            }
+            p->sig_pending |= (1ULL << (SIGSEGV - 1));
+            goto page_fault_done;
         }
     }
 #endif

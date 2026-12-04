@@ -7,13 +7,25 @@
 #define AF_UNIX 1
 #define SOCK_STREAM 1
 #define SOCK_DGRAM 2
+#define SOCK_RAW 3
+#define SOCK_SEQPACKET 5
 /* Linux socket(2)/accept4(2) type flags. */
 #define SOCK_NONBLOCK 0x800
 #define SOCK_CLOEXEC  0x80000
 
-#define SOCK_MAX 64
+#define UNIX_PATH_MAX 108
+#define UNIX_BIND_MAX 64
+
+#define SOCK_MAX 512
 #define SOCKBUF_N 40
 #define SOCKBUF_SIZE 65536
+/* AF_UNIX socketpair rings.  hackbench opens 10 groups x 20 pairs (plus the
+ * ready/wake pairs) before it forks, i.e. >400 endpoints alive at once, so
+ * the 40-entry network ring pool is far too small (v20.2 lost all four
+ * cyclictest groups on -ENOMEM).  Socketpairs only need pipe-sized staging,
+ * so this separate pool costs 2 MB instead of 26 MB at 64 KB per ring. */
+#define UNIXBUF_N 512
+#define UNIXBUF_SIZE 4096
 #define UDPQ_N 512
 #define UDPQ_MAX 256
 #define UDPQ_DATA 4096
@@ -29,9 +41,15 @@ struct sockaddr_in {
     char sin_zero[8];
 };
 
+struct sockaddr_un {
+    uint16 sun_family;
+    char sun_path[UNIX_PATH_MAX];
+};
+
 struct sockbuf {
     struct spinlock lock;
-    char data[SOCKBUF_SIZE];
+    char *data;   /* ring storage: sb_data[] (network) or unixbuf_data[] */
+    uint32 cap;   /* ring capacity in bytes, always a power of two */
     uint32 r;
     uint32 w;
     int closed;
@@ -63,6 +81,28 @@ struct socket {
     int nonblock;
     int peer_connected;
     int reuseaddr;
+    int reuseport;
+    int keepalive;
+    int linger_on;
+    int linger_sec;
+    int sndbuf;
+    int rcvbuf;
+
+    /* AF_UNIX pathname/abstract binding (for getsockname/connect lookup). */
+    char unix_path[UNIX_PATH_MAX];
+    int unix_pathlen;
+    int unix_abstract;
+
+    /* SO_PEERCRED of the connected peer. */
+    int peer_pid;
+    int peer_uid;
+    int peer_gid;
+
+    /* MSG_MORE staging: stream bytes or a datagram under construction. */
+    struct sockbuf *wpend;
+    struct udp_pkt *dpending;
+    uint32 pend_addr;
+    uint16 pend_port;
 
     /* Stream ring buffers: write into tx, read from rx. */
     struct sockbuf *rx;
@@ -88,20 +128,27 @@ struct socket *socket_alloc(int type);
 void socket_close(struct socket *s);
 int socket_read(struct socket *s, uint64 addr, int n);
 int socket_write(struct socket *s, uint64 addr, int n);
+int socket_write_flags(struct socket *s, uint64 addr, int n, int flags);
 int socket_poll(struct socket *s, short events);
 int socket_nonblock(struct socket *s, int on);
 /* /proc/net/netstat: accept/connect/close/ring/UDP counters for debugging. */
 int netstat_text(char *buf, int cap);
 
 uint64 sys_socket(void);
+uint64 sys_socketpair(void);
 uint64 sys_bind(void);
 uint64 sys_listen(void);
 uint64 sys_accept(void);
+uint64 sys_accept4(void);
 uint64 sys_connect(void);
 uint64 sys_getsockname(void);
 uint64 sys_getpeername(void);
 uint64 sys_sendto(void);
 uint64 sys_recvfrom(void);
+uint64 sys_sendmsg(void);
+uint64 sys_recvmsg(void);
+uint64 sys_sendmmsg(void);
+uint64 sys_recvmmsg(void);
 uint64 sys_setsockopt(void);
 uint64 sys_getsockopt(void);
 uint64 sys_sock_shutdown(void);

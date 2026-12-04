@@ -517,8 +517,12 @@ static int cow_child_map(pagetable_t new, uint64 va, pte_t *pte, int shared) {
 #endif
         return 0;
     }
-    if (shared)
-        return mappages(new, va, PGSIZE, pa, flags);
+    if (shared) {
+        if (mappages(new, va, PGSIZE, pa, flags) != 0)
+            return -1;
+        page_ref_inc(pa);
+        return 0;
+    }
     if (flags & (COW_WRITE_BITS | PTE_COW)) {
         if (flags & COW_WRITE_BITS) {
             *pte = (*pte & ~COW_WRITE_BITS) | PTE_COW;

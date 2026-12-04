@@ -6,6 +6,7 @@
 #include "defs.h"
 #include "futex.h"
 #include "lib/list.h"
+#include "kalloc.h"
 #include "errno.h"
 #include "time.h"
 
@@ -14,6 +15,23 @@ struct futex_bucket futex_table[FUTEX_HASHSIZE];
 
 // Hash function for futex addresses
 static uint32 futex_hash(uint64 uaddr) { return (uaddr >> 2) % FUTEX_HASHSIZE; }
+
+/*
+ * Absolute futex deadlines are expressed in the caller's clock
+ * (CLOCK_MONOTONIC / CLOCK_REALTIME == rdtime()/FREQUENCY), not in the
+ * kernel's real-time timebase.  On LA the user clock advances 10x faster
+ * than wall time (FREQUENCY 10 MHz vs TIMEBASE_FREQ 100 MHz); using
+ * timespec_to_ticks() there produced a deadline ten times too far away and
+ * futex_wait_bitset()/futex_waitv() hung until the test watchdog.  Relative
+ * FUTEX_WAIT timeouts stay on timespec_to_ticks(): they are durations.
+ */
+static uint64 futex_abs_ticks(int64 sec, int64 nsec) {
+    uint64 cycles;
+    if (sec < 0) sec = 0;
+    if (nsec < 0) nsec = 0;
+    cycles = (uint64)sec * FREQUENCY + (uint64)nsec * FREQUENCY / 1000000000ULL;
+    return (cycles + TIMER_TICK_CYCLES - 1) / TIMER_TICK_CYCLES;
+}
 
 // Initialize futex subsystem
 void futex_init(void) {
@@ -55,7 +73,8 @@ static uint64 futex_wait_common(uint64 uaddr, uint32 val, uint32 bitset, uint64 
         uint64 nticks;
         if (copyin(p->pagetable, (char *)&ts, timeout_uaddr, sizeof(ts)) < 0) return -EFAULT;
         if (ts.tv_sec < 0 || ts.tv_nsec < 0 || ts.tv_nsec >= 1000000000) return -EINVAL;
-        nticks = timespec_to_ticks(ts.tv_sec, ts.tv_nsec);
+        nticks = absolute ? futex_abs_ticks(ts.tv_sec, ts.tv_nsec)
+                          : timespec_to_ticks(ts.tv_sec, ts.tv_nsec);
         timed = 1;
         deadline = absolute ? nticks : (uint64)ticks + nticks;
     }
@@ -213,8 +232,10 @@ static uint64 futex_requeue_common(uint64 uaddr, int nr_wake, int nr_requeue, ui
     uint32 cur;
     int woken = 0, requeued = 0;
 
-    if (nr_wake < 0) nr_wake = 0x7fffffff;
-    if (nr_requeue < 0) nr_requeue = 0x7fffffff;
+    /* Linux rejects negative wake/requeue counts; the old clamp silently
+     * accepted FUTEX_CMP_REQUEUE(1, -1) that LTP futex_cmp_requeue02
+     * expects to fail with EINVAL. */
+    if (nr_wake < 0 || nr_requeue < 0) return -EINVAL;
 
     if (b1 == b2) {
         acquire(&b1->lock);
@@ -282,7 +303,7 @@ static uint64 futex_requeue_common(uint64 uaddr, int nr_wake, int nr_requeue, ui
         release(&b2->lock);
     }
 
-    return woken;
+    return woken + requeued;
 }
 
 uint64 futex_requeue(uint64 uaddr, int nr_wake, int nr_requeue, uint64 uaddr2) {
@@ -296,4 +317,142 @@ uint64 futex_cmp_requeue(uint64 uaddr, int nr_wake, int nr_requeue, uint64 uaddr
 
 uint64 futex_wake_bitset(uint64 uaddr, int nr_wake, uint32 bitset) {
     return futex_wake_common(uaddr, nr_wake, bitset);
+}
+
+/*
+ * FUTEX_WAITV (asm-generic 449): wait on up to 128 futex words and return
+ * the index of the first one that was woken.
+ *
+ * The generic futex waiter is embedded in a per-call array and linked into
+ * the ordinary hash buckets, so FUTEX_WAKE from another thread finds it.
+ * The sleeping process parks on the global tick channel and rescans the
+ * array every tick; this keeps the multi-address wakeup path independent of
+ * any per-waiter sleep channel (a wakeup() aimed at a single waiter cannot
+ * lose the multi-futex event, it only costs up to one 10 ms tick of
+ * latency).
+ */
+uint64 futex_waitv(uint64 waiters, uint32 nr_futexes, uint32 flags, uint64 timeout_uaddr,
+                   int clockid) {
+    struct proc *p = myproc();
+    struct futex_waiter *ws;
+    uint64 ret = 0;
+    uint64 deadline = 0;
+    int timed = 0, wake_index = -1;
+
+    (void)flags;
+    (void)clockid;
+
+    if (nr_futexes == 0 || nr_futexes > FUTEX_WAITV_MAX) return -EINVAL;
+
+    if (timeout_uaddr) {
+        struct timespec ts;
+        if (copyin(p->pagetable, (char *)&ts, timeout_uaddr, sizeof(ts)) < 0)
+            return -EFAULT;
+        if (ts.tv_sec < 0 || ts.tv_nsec < 0 || ts.tv_nsec >= 1000000000)
+            return -EINVAL;
+        deadline = futex_abs_ticks(ts.tv_sec, ts.tv_nsec);
+        timed = 1;
+    }
+
+    ws = (struct futex_waiter *)kmalloc(sizeof(*ws) * (uint64)nr_futexes);
+    if (ws == 0) return -ENOMEM;
+    memset(ws, 0, sizeof(*ws) * (uint64)nr_futexes);
+
+    /* Validate every entry before any waiter becomes visible ABI-wide. */
+    for (uint32 i = 0; i < nr_futexes; i++) {
+        struct futex_waitv_user wv;
+        uint32 cur;
+
+        if (copyin(p->pagetable, (char *)&wv,
+                   waiters + (uint64)i * sizeof(wv), sizeof(wv)) < 0) {
+            ret = -EFAULT;
+            goto out_free;
+        }
+        if (!(wv.flags & FUTEX_32) ||
+            (wv.flags & ~(uint32)(FUTEX_32 | FUTEX_PRIVATE_FLAG))) {
+            ret = -EINVAL;
+            goto out_free;
+        }
+        if (wv.uaddr & 3) {
+            ret = -EINVAL;
+            goto out_free;
+        }
+        /* Linux cannot have a mapping at address 0 (mmap_min_addr); the
+         * LTP futex_waitv01 NULL-address case expects EFAULT.  This kernel's
+         * lazy-touch path can make copyin(0) succeed, so reject it here. */
+        if (wv.uaddr == 0) {
+            ret = -EFAULT;
+            goto out_free;
+        }
+        if (copyin(p->pagetable, (char *)&cur, wv.uaddr, sizeof(cur)) < 0) {
+            ret = -EFAULT;
+            goto out_free;
+        }
+        if (cur != (uint32)wv.val) {
+            ret = -EAGAIN;
+            goto out_free;
+        }
+
+        ws[i].uaddr = wv.uaddr;
+        ws[i].p = p;
+        ws[i].val = (uint32)wv.val;
+        ws[i].bitset = FUTEX_BITSET_MATCH_ANY;
+        ws[i].woken = 0;
+        list_init(&ws[i].list);
+    }
+
+    for (uint32 i = 0; i < nr_futexes; i++) {
+        struct futex_bucket *b = &futex_table[futex_hash(ws[i].uaddr)];
+        acquire(&b->lock);
+        list_add(&ws[i].list, &b->waiters);
+        release(&b->lock);
+    }
+
+    for (;;) {
+        for (uint32 i = 0; i < nr_futexes; i++) {
+            if (ws[i].woken) {
+                wake_index = (int)i;
+                break;
+            }
+        }
+        if (wake_index >= 0) break;
+
+        if (timed && (int64)(deadline - (uint64)ticks) <= 0) {
+            ret = -ETIMEDOUT;
+            break;
+        }
+        if (p->killed || signal_pending(p)) {
+            ret = -EINTR;
+            break;
+        }
+
+        acquire(&tickslock);
+        if (!timed || (int64)(deadline - (uint64)ticks) > 0)
+            sleep(&ticks, &tickslock);
+        release(&tickslock);
+    }
+
+    /* Unlink every waiter from the bucket that currently owns it.  A
+     * concurrent requeue may change uaddr and move the node, so re-check
+     * the hash after taking the lock and retry if the target changed. */
+    for (uint32 i = 0; i < nr_futexes; i++) {
+        for (;;) {
+            struct futex_bucket *b = &futex_table[futex_hash(ws[i].uaddr)];
+            acquire(&b->lock);
+            if (b != &futex_table[futex_hash(ws[i].uaddr)]) {
+                release(&b->lock);
+                continue;
+            }
+            ws[i].woken = 1;
+            list_del(&ws[i].list);
+            release(&b->lock);
+            break;
+        }
+    }
+
+    if (wake_index >= 0) ret = (uint64)wake_index;
+
+out_free:
+    kfree(ws);
+    return ret;
 }

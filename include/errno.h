@@ -52,7 +52,13 @@
 /* Additional commonly used error codes */
 #define ENODATA 61 /* No data available */
 #define ENOTSUP 95 /* Not supported */
+#define EOPNOTSUPP 95 /* Operation not supported on transport endpoint */
+#define EDQUOT 122 /* Disk quota exceeded */
+#define ENOKEY 126 /* Required key not available */
+#define EKEYEXPIRED 127 /* Key has expired */
+#define EKEYREVOKED 128 /* Key has been revoked */
 #define EOVERFLOW 75 /* Value too large for defined data type */
+#define EMSGSIZE 90 /* Message too long */
 #define ESTALE 116 /* Stale file handle */
 #define ETIMEDOUT 110 /* Connection timed out */
 

@@ -33,6 +33,7 @@
 #define SYS_pwrite64 68
 #define SYS_statfs 43
 #define SYS_fstatfs 44
+#define SYS_truncate 45
 #define SYS_fstat 80
 #define SYS_utimensat 88
 #define SYS_shutdown 300
@@ -96,6 +97,9 @@
 #define SYS_set_robust_list 99
 #define SYS_get_robust_list 100
 #define SYS_futex 98
+#define SYS_futex_waitv 449
+#define SYS_eventfd2 19
+#define SYS_eventfd 290
 
 #define SYS_readlinkat 78
 #define SYS_clock_gettime 113
@@ -105,6 +109,17 @@
 #define SYS_fstatat 79
 #define SYS_ioctl 29
 #define SYS_syslog 116
+
+/* Linux generic (asm-generic) event syscalls */
+#define SYS_epoll_create1 20
+#define SYS_epoll_ctl 21
+#define SYS_epoll_pwait 22
+#define SYS_epoll_pwait2 441
+#define SYS_signalfd4 74
+#define SYS_signalfd 282
+#define SYS_timerfd_create 85
+#define SYS_timerfd_settime 86
+#define SYS_timerfd_gettime 87
 
 #define SYS_faccessat 48
 #define SYS_sysinfo 179
@@ -179,8 +194,18 @@
 #define SYS_capget 90
 #define SYS_capset 91
 
+// Keyrings (asm-generic numbers)
+#define SYS_add_key 217
+#define SYS_request_key 218
+#define SYS_keyctl 219
+
+// fanotify (asm-generic numbers)
+#define SYS_fanotify_init 262
+#define SYS_fanotify_mark 263
+
 // IPv4 loopback sockets
 #define SYS_socket 198
+#define SYS_socketpair 199
 #define SYS_bind 200
 #define SYS_listen 201
 #define SYS_accept 202
@@ -192,3 +217,22 @@
 #define SYS_setsockopt 208
 #define SYS_getsockopt 209
 #define SYS_sock_shutdown 210
+
+/* inotify (asm-generic 26-28) */
+#define SYS_inotify_init1 26
+#define SYS_inotify_add_watch 27
+#define SYS_inotify_rm_watch 28
+
+/* POSIX message queues (asm-generic 180-185) */
+#define SYS_mq_open 180
+#define SYS_mq_unlink 181
+#define SYS_mq_timedsend 182
+#define SYS_mq_timedreceive 183
+#define SYS_mq_notify 184
+#define SYS_mq_getsetattr 185
+
+#define SYS_sendmsg 211
+#define SYS_recvmsg 212
+#define SYS_accept4 242
+#define SYS_recvmmsg 243
+#define SYS_sendmmsg 269

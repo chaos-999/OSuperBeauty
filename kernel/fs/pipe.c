@@ -26,6 +26,7 @@ int pipealloc(struct file **f0, struct file **f1) {
     pi->writeopen = 1;
     pi->nwrite = 0;
     pi->nread = 0;
+    pi->slot_bytes = 0;
     initlock(&pi->lock, "pipe");
     (*f0)->f_type = FD_PIPE;
     (*f0)->f_flags = O_RDONLY;
@@ -59,7 +60,7 @@ void pipeclose(struct pipe *pi, int writable) {
         release(&pi->lock);
 }
 
-int pipewrite(struct pipe *pi, uint64 addr, int n) {
+int pipewrite(struct pipe *pi, uint64 addr, int n, int nonblock) {
     int i = 0;
     struct proc *pr = myproc();
 
@@ -77,6 +78,10 @@ int pipewrite(struct pipe *pi, uint64 addr, int n) {
             return -EINTR;
         }
         if (pi->nwrite == pi->nread + PIPESIZE) {
+            if (nonblock) {
+                release(&pi->lock);
+                return -EAGAIN;
+            }
             if (pi->rwait == 1 && pi->rwaiter)
                 wakeup_one(pi->rwaiter, &pi->nread);
             else if (pi->rwait)
@@ -109,7 +114,7 @@ int pipewrite(struct pipe *pi, uint64 addr, int n) {
     return i;
 }
 
-int piperead(struct pipe *pi, uint64 addr, int n) {
+int piperead(struct pipe *pi, uint64 addr, int n, int nonblock) {
     int i;
     struct proc *pr = myproc();
     char ch;
@@ -118,6 +123,10 @@ int piperead(struct pipe *pi, uint64 addr, int n) {
         if (killed(pr)) {
             release(&pi->lock);
             return -1;
+        }
+        if (nonblock) {
+            release(&pi->lock);
+            return -EAGAIN;
         }
         if (signal_pending(pr)) {
             release(&pi->lock);

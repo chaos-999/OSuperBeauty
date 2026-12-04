@@ -39,14 +39,33 @@ struct file_vnode {
 #define FD_PROC_MAPS 10
 #define FD_PROC_STAT 11
 #define FD_PROC_NETSTAT 12
+#define FD_PROC_STATUS 20
+#define FD_PROC_TASKDIR 21
 
 int proc_synthetic_type(const char *path);
 int proc_synthetic_read(struct file *f, uint64 addr, int n);
+int proc_task_dir_open(const char *path, int *tgid);
+int proc_task_getdents(struct file *f, char *buf, int len);
 
 struct socket;
 
 struct file {
-    enum { FD_NONE, FD_PIPE, FD_REG, FD_DEVICE, FD_SOCKET, FD_MEMFD, FD_FIFO } f_type;
+    enum {
+        FD_NONE,
+        FD_PIPE,
+        FD_REG,
+        FD_DEVICE,
+        FD_SOCKET,
+        FD_MEMFD,
+        FD_FIFO,
+        FD_MQ = 7,
+        FD_EPOLL = 13,
+        FD_TIMERFD = 14,
+        FD_SIGNALFD = 15,
+        FD_EVENTFD = 16,
+        FD_INOTIFY = 17,
+        FD_FANOTIFY = 19
+    } f_type;
     uint8 f_mode; /* 访问模式 */
     int f_flags;  /* 进程打开的时候的标志 (扩展为int以支持更多标志位) */
     uint64 f_pos; /* 偏移量 */

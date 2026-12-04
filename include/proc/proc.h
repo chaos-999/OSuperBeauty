@@ -179,6 +179,9 @@ struct fdtable {
     /* Per-descriptor FD_CLOEXEC flag (Linux keeps this in the fd table,
      * not in struct file: dup() shares the open file but clears the flag). */
     uint8 cloexec[NOFILE];
+    /* Descriptors installed by fanotify_read(); closing one must not emit a
+     * FAN_CLOSE event for the object it refers to. */
+    uint8 eventfd[NOFILE];
 };
 
 // Virtual Memory Area for mmap
@@ -285,10 +288,22 @@ struct proc {
     // Signal related
     sigset_t sig_blocked;               // Signal mask
     uint64 sig_pending;                 // Pending signal bitmap
+    /* SI_MESGQ payload for the next delivery of sigq_signo (mqueue notify). */
+    int sigq_signo;
+    int sigq_code;
+    uint64 sigq_value;
+    int sigq_pid;
+    int sigq_uid;
     struct sig_handlers *sig_handlers;  // Signal handler table
     struct sig_context *sig_context;    // Signal handling context stack
     sigset_t sig_suspend_mask;          // Mask to restore after rt_sigsuspend
     int sig_suspend_restore;            // rt_sigsuspend restore pending
+    /* Per-process keyrings (Linux key management).  Kept at the end so the
+     * offsets of the fields used by assembly stay unchanged. */
+    int kr_thread;
+    int kr_process;
+    int kr_session;
+    int reqkey_def;               // KEY_REQKEY_DEFL_* destination
 };
 
 /*

@@ -302,6 +302,12 @@ found:
     p->stop_reported = 0;
     p->cont_reported = 0;
     p->vfork_done = 0;
+    /* Recycled slots must not inherit an SI_MESGQ payload (mqueue notify). */
+    p->sigq_signo = 0;
+    p->sigq_code = 0;
+    p->sigq_value = 0;
+    p->sigq_pid = 0;
+    p->sigq_uid = 0;
     p->utime = 0;
     p->stime = 0;
     p->cutime = 0;
@@ -327,6 +333,10 @@ found:
     p->ngroups = 0;
     memset(p->groups, 0, sizeof(p->groups));
     p->umask = 0;
+    p->kr_thread = 0;
+    p->kr_process = 0;
+    p->kr_session = 0;
+    p->reqkey_def = 0;
     p->rlim_fsize_cur = (uint64)-1;
     p->rlim_fsize_max = (uint64)-1;
     p->rlim_nofile_cur = NOFILE;
@@ -686,6 +696,12 @@ int fork(void) {
     np->ngroups = p->ngroups;
     memmove(np->groups, p->groups, sizeof(np->groups));
     np->umask = p->umask;
+    /* Linux: a forked child starts with fresh thread/process keyrings but
+     * inherits the session keyring. */
+    np->kr_thread = 0;
+    np->kr_process = 0;
+    np->kr_session = p->kr_session;
+    np->reqkey_def = p->reqkey_def;
     np->sched_policy = p->sched_policy;
     np->sched_priority = p->sched_priority;
     proc_rt_update(np);
@@ -855,6 +871,15 @@ int clone(unsigned long flags, void *stack, uint64 ptid, unsigned long tls, uint
     np->ngroups = p->ngroups;
     memmove(np->groups, p->groups, sizeof(np->groups));
     np->umask = p->umask;
+    if (flags & CLONE_THREAD) {
+        np->kr_thread = p->kr_thread;
+        np->kr_process = p->kr_process;
+    } else {
+        np->kr_thread = 0;
+        np->kr_process = 0;
+    }
+    np->kr_session = p->kr_session;
+    np->reqkey_def = p->reqkey_def;
 
     // CLONE_CHILD_CLEARTID: store ctid for exit-time clearing
     if (flags & CLONE_CHILD_CLEARTID) {
@@ -1123,6 +1148,7 @@ void exit(int status) {
     fdtable_put(p);
 
     if (!is_thread) {
+        mq_exit_cleanup(p->tgid);
         // === 主线程/进程退出：清理全部资源 ===
         // 如果页表不是共享的（CLONE_VM），清理 VMA
         if (!p->pt_shared) {

@@ -16,6 +16,8 @@
 #include "pipe.h"
 #include "poll.h"
 #include "fs/vfs/ops.h"
+#include "eventfd.h"
+#include "fs/event.h"
 #include "futex.h"
 #include "errno.h"
 
@@ -1090,6 +1092,16 @@ uint64 sys_mmap(void) {
             for (uint64 a = v->addr; a < v->addr + sz; a += PGSIZE)
                 vmatrylazytouch(a);
         }
+    } else if (flags & MAP_SHARED) {
+        /*
+         * Anonymous MAP_SHARED must be backed by one physical page for all
+         * processes.  Lazy faults would give each process a private zero
+         * page; epoll_wait05 (and LTP's checkpoint port) writes the port in
+         * a forked child and reads it in the parent.  Pre-fault the range
+         * so fork() can map the same physical pages.
+         */
+        for (uint64 a = v->addr; a < v->addr + sz; a += PGSIZE)
+            vmatrylazytouch(a);
     }
 
     // printf("mmap: v->addr + PGSIZE = %lx\n", v->addr + PGSIZE);
@@ -1493,8 +1505,27 @@ uint64 sys_fcntl(void) {
         case F_GETFL:
             ret = f->f_flags;
             break;
+        case 1031: /* F_SETPIPE_SZ */
+            ret = PIPESIZE;
+            break;
         case 1032: /* F_GETPIPE_SZ: real capacity of our one-page pipe */
             ret = (f->f_type == FD_PIPE) ? PIPESIZE : -EINVAL;
+            break;
+        case 8:  /* F_SETOWN */
+        case 9:  /* F_GETOWN */
+        case 10: /* F_SETSIG */
+        case 11: /* F_GETSIG */
+        case 15: /* F_SETOWN_EX */
+        case 16: /* F_GETOWN_EX */
+        case 36: /* F_OFD_GETLK */
+        case 37: /* F_OFD_SETLK */
+        case 38: /* F_OFD_SETLKW */
+        case 1024: /* F_SETLEASE */
+        case 1025: /* F_GETLEASE */
+            /* Accepted no-ops: this kernel has no SIGIO delivery, OFD
+             * locks and leases, but fcntl36/fcntl23 must keep their
+             * previous success behavior. */
+            ret = 0;
             break;
         case F_SETFL: {
             int mask = O_APPEND | O_NONBLOCK;
@@ -1533,7 +1564,10 @@ uint64 sys_fcntl(void) {
         case F_ADD_SEALS:
             return memfd_fcntl((struct memfd *)f->private_data, f, cmd, arg);
         default:
-            return 0;
+            /* Linux fcntl(2): an unrecognised command is EINVAL.  LTP
+             * fcntl13/fcntl18 check this; the old "return 0" made the
+             * kernel claim success for arbitrary commands. */
+            return -EINVAL;
     }
     return ret;
 }
@@ -1616,53 +1650,8 @@ uint64 sys_sendfile(void) {
 
 // Efficient ppoll implementation leveraging buddy allocator and kernel integration
 static inline int ppoll_check(struct proc *p, struct file *f, short events) {
-    int revents = 0;
-
-    if (events & POLLIN) {
-        switch (f->f_type) {
-            case FD_PIPE: {
-                struct pipe *pi = f->f_pipe;
-                acquire(&pi->lock);
-                if (pi->nread != pi->nwrite || !pi->writeopen) revents |= POLLIN;
-                release(&pi->lock);
-                break;
-            }
-            case FD_SOCKET:
-                revents |= socket_poll(f->f_socket, POLLIN);
-                break;
-            case FD_REG:
-            case FD_DEVICE:
-                revents |= POLLIN;
-                break;
-            case FD_NONE:
-            default:
-                break;
-        }
-    }
-
-    if (events & POLLOUT) {
-        switch (f->f_type) {
-            case FD_PIPE: {
-                struct pipe *pi = f->f_pipe;
-                acquire(&pi->lock);
-                if (pi->nwrite < pi->nread + PIPESIZE && pi->readopen) revents |= POLLOUT;
-                release(&pi->lock);
-                break;
-            }
-            case FD_SOCKET:
-                revents |= socket_poll(f->f_socket, POLLOUT);
-                break;
-            case FD_REG:
-            case FD_DEVICE:
-                revents |= POLLOUT;
-                break;
-            case FD_NONE:
-            default:
-                break;
-        }
-    }
-
-    return revents;
+    (void)p;
+    return event_poll(f, (uint32)events);
 }
 
 /*
@@ -1988,6 +1977,17 @@ uint64 sys_pselect6(void) {
             nf++;
         }
     }
+    /* exceptfds must still be validated: Linux returns EBADF for a bad
+     * descriptor there even though this kernel has no POLLPRI sources
+     * (LTP select03 "Invalid exceptfds"). */
+    for (int i = 0; i < nfds; i++) {
+        if (!(ebuf[i / 8] & (1 << (i % 8)))) continue;
+        if (i >= NOFILE || !p->ofile[i]) {
+            kfree(pfds);
+            poll_sigmask_leave(p, &mask_save);
+            return -EBADF;
+        }
+    }
 
     int ready = poll_wait_ready(p, pfds, nf, deadline);
     poll_sigmask_leave(p, &mask_save);
@@ -2155,7 +2155,13 @@ uint64 sys_get_robust_list(void) {
     argaddr(1, &headp);
     argaddr(2, &lenp);
 
+    if (pid < 0) return -EINVAL;
+    /* Linux copies both outputs unconditionally, so a NULL head_ptr or
+     * len_ptr is EFAULT (LTP get_robust_list01 cases 1 and 2). */
+    if (headp == 0 || lenp == 0) return -EFAULT;
+
     struct proc *target = 0;
+    int t_uid = 0, t_euid = 0;
     if (pid == 0) {
         target = p;
     } else {
@@ -2163,19 +2169,24 @@ uint64 sys_get_robust_list(void) {
             acquire(&q->lock);
             if (q->state != UNUSED && (q->tid == pid || q->pid == pid)) {
                 target = q;
+                t_uid = q->uid;
+                t_euid = q->euid;
                 release(&q->lock);
                 break;
             }
             release(&q->lock);
         }
         if (!target) return -ESRCH;
+        /* ptraced tasks aside, only the owner (or root) may read it. */
+        if (p->euid != 0 && p->euid != t_uid && p->euid != t_euid)
+            return -EPERM;
     }
 
     uint64 head = target->robust_list_head;
     uint64 len = 24;
-    if (headp && copyout(p->pagetable, headp, (char *)&head, sizeof(head)) < 0)
+    if (copyout(p->pagetable, headp, (char *)&head, sizeof(head)) < 0)
         return -EFAULT;
-    if (lenp && copyout(p->pagetable, lenp, (char *)&len, sizeof(len)) < 0)
+    if (copyout(p->pagetable, lenp, (char *)&len, sizeof(len)) < 0)
         return -EFAULT;
     return 0;
 }
@@ -2271,6 +2282,10 @@ uint64 sys_getrandom(void) {
     if (buflen <= 0) {
         return 0;
     }
+    /* A NULL output buffer must fail with EFAULT.  On the LoongArch glibc
+     * image the loader leaves page 0 mapped, so the generic copyout path
+     * would write there and return success (LTP getrandom01). */
+    if (ubuf == 0) return -EFAULT;
 
     struct proc *p = myproc();
     int total = 0;
@@ -2818,15 +2833,29 @@ uint64 sys_mprotect(void) {
 
     {
         struct proc *vo = proc_vma_owner(p);
+        int covered = 0;
         for (int i = 0; i < vo->vma_n; i++) {
             struct vma *v = &vo->vmas[i];
-            if (!v->valid || !v->f) continue;
+            if (!v->valid) continue;
             if (v->addr + v->length <= addr || v->addr >= addr + len) continue;
+            covered = 1;
+            if (!v->f) continue;
+            /* mprotect01 case 3: a MAP_SHARED read-only file mapping cannot
+             * be made writable; Linux returns EACCES. */
+            if ((v->flags & MAP_SHARED) && (prot & PROT_WRITE) &&
+                !get_fops()->writable(v->f))
+                return -EACCES;
             if (v->f->f_type == FD_MEMFD && (v->flags & MAP_SHARED) &&
                 (prot & PROT_WRITE) &&
                 (memfd_seals((struct memfd *)v->f->private_data) & F_SEAL_WRITE))
                 return -EPERM;
         }
+        /* mprotect01 case 1: a range starting at NULL is never a real
+         * mapping.  Do not turn every unmapped range into ENOMEM: glibc
+         * and musl mprotect the RELRO ranges of the kernel-loaded main
+         * executable, which are not registered as VMAs (all LTP execs
+         * failed with exit 127 when this was unconditional). */
+        if (!covered && addr == 0) return -ENOMEM;
     }
 
     /*
@@ -2899,6 +2928,30 @@ uint64 sys_futex(void) {
         default:
             return -ENOSYS;
     }
+}
+
+/*
+ * futex_waitv(waiters, nr_futexes, flags, timeout, clockid): the vector
+ * wait added in Linux 5.16 (asm-generic syscall 449).  The array entries
+ * carry their own FUTEX_32/private flags; the syscall-level flags must be 0
+ * and only CLOCK_REALTIME (0) / CLOCK_MONOTONIC (1) are accepted.
+ */
+uint64 sys_futex_waitv(void) {
+    uint64 waiters, timeout = 0;
+    int nr_futexes, flags, clockid;
+
+    argaddr(0, &waiters);
+    argint(1, &nr_futexes);
+    argint(2, &flags);
+    argaddr(3, &timeout);
+    argint(4, &clockid);
+
+    if (nr_futexes <= 0 || nr_futexes > FUTEX_WAITV_MAX) return -EINVAL;
+    if (flags != 0) return -EINVAL;
+    if (clockid != 0 && clockid != 1) return -EINVAL; /* REALTIME / MONOTONIC */
+    if (waiters == 0) return -EINVAL;
+
+    return futex_waitv(waiters, (uint32)nr_futexes, (uint32)flags, timeout, clockid);
 }
 
 extern struct proc proc[NPROC];
@@ -3345,13 +3398,21 @@ uint64 sys_sched_setparam(void) {
     uint64 param;
     argint(0, &pid);
     argaddr(1, &param);
+    /* Linux sched_setparam: pid < 0 or a NULL param is EINVAL; only a
+     * non-NULL but unmapped param is EFAULT.  LTP sched_setparam04. */
+    if (pid < 0 || param == 0) return -EINVAL;
     if (copyin(myproc()->pagetable, (char *)&prio, param, sizeof(prio)) < 0)
         return -EFAULT;
     int locked;
     struct proc *t = sched_target(pid, &locked);
     if (!t) return -ESRCH;
-    if (t->sched_policy == SCHED_OTHER) prio = 0;
-    else if (prio < 1 || prio > 99) {
+    if (t->sched_policy == SCHED_OTHER) {
+        /* SCHED_OTHER only accepts priority 0. */
+        if (prio != 0) {
+            if (locked) release(&t->lock);
+            return -EINVAL;
+        }
+    } else if (prio < 1 || prio > 99) {
         if (locked) release(&t->lock);
         return -EINVAL;
     }
@@ -3366,12 +3427,18 @@ uint64 sys_sched_setscheduler(void) {
     argint(0, &pid);
     argint(1, &policy);
     argaddr(2, &param);
+    if (pid < 0 || param == 0) return -EINVAL;
+    if (copyin(myproc()->pagetable, (char *)&prio, param, sizeof(prio)) < 0)
+        return -EFAULT;
+    /* Keep rejecting SCHED_RESET_ON_FORK: fork() does not implement the
+     * policy-reset bit, and LTP sched_setscheduler04 ignores the result
+     * (accepting it would make the child inherit FIFO/RR and fail). */
     if (policy < SCHED_OTHER || policy > SCHED_RR)
         return -EINVAL;
-    if (param && policy != SCHED_OTHER) {
-        if (copyin(myproc()->pagetable, (char *)&prio, param, sizeof(prio)) < 0)
-            return -EFAULT;
-        if (prio < 1 || prio > 99) return -EINVAL;
+    if (policy == SCHED_OTHER) {
+        if (prio != 0) return -EINVAL;
+    } else if (prio < 1 || prio > 99) {
+        return -EINVAL;
     }
     int locked;
     struct proc *t = sched_target(pid, &locked);
@@ -3399,18 +3466,14 @@ uint64 sys_sched_getparam(void) {
     uint64 param;
     argint(0, &pid);
     argaddr(1, &param);
+    if (pid < 0 || param == 0) return -EINVAL;
     int locked;
     struct proc *t = sched_target(pid, &locked);
     if (!t) return -ESRCH;
     int prio = t->sched_priority;
     if (locked) release(&t->lock);
-    if (param) {
-        int touch = 0;
-        if (copyin(myproc()->pagetable, (char *)&touch, param, sizeof(touch)) < 0)
-            return -EFAULT;
-        if (copyout(myproc()->pagetable, param, (char *)&prio, sizeof(prio)) < 0)
-            return -EFAULT;
-    }
+    if (copyout(myproc()->pagetable, param, (char *)&prio, sizeof(prio)) < 0)
+        return -EFAULT;
     return 0;
 }
 
@@ -3513,6 +3576,16 @@ uint64 sys_membarrier(void) {
 
 uint64 sys_rseq(void) { return 0; }
 
+/* Convert a tick delta to seconds+useconds.  The old expression
+ * rem*TIMER_TICK_CYCLES*1e9 overflowed uint64 for alarm(INT_MAX), so
+ * alarm(0) returned ~400 instead of INT_MAX. */
+static void ticks_to_timeval(uint64 rem, struct timeval *tv) {
+    uint64 tps = TIMEBASE_FREQ / TIMER_TICK_CYCLES;
+    if (tps == 0) tps = 1;
+    tv->tv_sec = (int64)(rem / tps);
+    tv->tv_usec = (int64)((rem % tps) * 1000000ULL / tps);
+}
+
 uint64 sys_setitimer(void) {
     int which;
     uint64 newv_addr, oldv_addr;
@@ -3560,9 +3633,7 @@ uint64 sys_setitimer(void) {
         oldv.it_interval.tv_sec = old_iv / 1000000ULL;
         oldv.it_interval.tv_usec = old_iv % 1000000ULL;
         if (which == ITIMER_REAL && old_rem) {
-            uint64 ns = old_rem * TIMER_TICK_CYCLES * 1000000000ULL / TIMEBASE_FREQ;
-            oldv.it_value.tv_sec = ns / 1000000000ULL;
-            oldv.it_value.tv_usec = (ns % 1000000000ULL) / 1000;
+            ticks_to_timeval(old_rem, &oldv.it_value);
         }
         if (copyout(p->pagetable, oldv_addr, (char *)&oldv, sizeof(oldv)) < 0)
             return -EFAULT;
@@ -3589,11 +3660,7 @@ uint64 sys_getitimer(void) {
 
     if (which == ITIMER_REAL && p->alarm_active) {
         uint64 rem = p->alarm_deadline > ticks ? p->alarm_deadline - ticks : 0;
-        if (rem) {
-            uint64 ns = rem * TIMER_TICK_CYCLES * 1000000000ULL / TIMEBASE_FREQ;
-            it.it_value.tv_sec = ns / 1000000000ULL;
-            it.it_value.tv_usec = (ns % 1000000000ULL) / 1000;
-        }
+        if (rem) ticks_to_timeval(rem, &it.it_value);
     }
 
     if (copyout(p->pagetable, cur, (char *)&it, sizeof(it)) < 0)

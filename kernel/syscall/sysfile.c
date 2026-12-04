@@ -21,20 +21,25 @@
 #include "fs/vfs/ops.h"
 #include "fs/vfs_ext4_ext.h"
 #include "fs/ext4/ext4.h"
+#include "fanotify.h"
 
 /* Linux asm-generic open(2) flag values (the internal O_DIRECTORY/O_CLOEXEC
  * defines predate the Linux ABI and are not what user binaries pass). */
 #define LINUX_O_DIRECTORY 0x10000
 #define LINUX_O_NOFOLLOW  0x20000
+#define AT_SYMLINK_FOLLOW 0x400
 #define K_S_IFMT          0170000
 #define K_S_IFDIR         0040000
 #define K_S_IFLNK         0120000
 
 #include "ioctl.h"
 #include "pipe.h"
+#include "eventfd.h"
 #include "errno.h"
+#include "net/socket.h"
 
 static uint64 chmod_path(const char *absolute_path, int mode);
+static uint64 openat_common(int dirfd, char *path, int flags, int omode);
 
 // Minimal substring check for kernel (no libc)
 static inline int k_str_contains(const char *s, const char *pat) {
@@ -191,6 +196,7 @@ int fdalloc(struct file *f) {
         if (p->ofile[fd] == 0) {
             p->ofile[fd] = f;
             p->files->cloexec[fd] = 0;
+            p->files->eventfd[fd] = 0;
             return fd;
         }
     }
@@ -206,6 +212,7 @@ int fdalloc2(struct file *f, int start) {
         if (p->ofile[fd] == 0) {
             p->ofile[fd] = f;
             p->files->cloexec[fd] = 0;
+            p->files->eventfd[fd] = 0;
             return fd;
         }
     }
@@ -291,8 +298,11 @@ uint64 sys_close(void) {
     struct file *f;
 
     if (argfd(0, &fd, &f) < 0) return -EBADF;
+    int fano_evfd = myproc()->files->eventfd[fd];
     myproc()->ofile[fd] = 0;
     myproc()->files->cloexec[fd] = 0;
+    myproc()->files->eventfd[fd] = 0;
+    if (!fano_evfd) fanotify_close_event(f);
     /* POSIX record locks are per (process, inode): closing any fd for the
      * file drops them all, even if other descriptors remain open. */
     posix_lock_release(f, myproc()->pid);
@@ -303,16 +313,32 @@ uint64 sys_close(void) {
 uint64 sys_statfs(void) {
     uint64 path_addr, buf_addr;
     char path[MAXPATH];
+    struct proc *p = myproc();
     argaddr(0, &path_addr);
     argaddr(1, &buf_addr);
-    if (fetchstr(path_addr, path, sizeof(path)) < 0) return -EFAULT;
-    filesystem_t *fs = get_fs_from_path(path);
+    if (fetchstr(path_addr, path, sizeof(path)) < 0) {
+        /* Distinguish a bad user pointer from a path that is merely
+         * longer than MAXPATH (statfs02 expects ENAMETOOLONG). */
+        char c;
+        if (copyin(p->pagetable, &c, path_addr, 1) < 0) return -EFAULT;
+        return -ENAMETOOLONG;
+    }
+    if (path[0] == 0) return -ENOENT;
+    char absolute_path[MAXPATH] = {0};
+    get_absolute_path(path, p->cwd.path, absolute_path);
+    filesystem_t *fs = get_fs_from_path(absolute_path);
     if (!fs || !fs->fs_op || !fs->fs_op->statfs) return -ENOENT;
+    if (fs->type == EXT4 &&
+        strncmp(absolute_path, "/proc", 5) != 0 &&
+        strncmp(absolute_path, "/sys", 4) != 0) {
+        int pr = vfs_ext_statfs_check(absolute_path);
+        if (pr < 0) return pr;
+    }
     struct statfs st;
     memset(&st, 0, sizeof(st));
     int r = fs->fs_op->statfs(fs, &st);
     if (r < 0) return r;
-    if (copyout(myproc()->pagetable, buf_addr, (char *)&st, sizeof(st)) < 0) return -EFAULT;
+    if (copyout(p->pagetable, buf_addr, (char *)&st, sizeof(st)) < 0) return -EFAULT;
     return 0;
 }
 
@@ -435,47 +461,152 @@ uint64 sys_statx(void) {
 uint64 sys_linkat(void) {
     char newpath[MAXPATH], oldpath[MAXPATH];
     int olddirfd, newdirfd, flags;
+    struct proc *p = myproc();
 
     if (argstr(1, oldpath, MAXPATH) < 0 || argstr(3, newpath, MAXPATH) < 0) {
-        return -1;
+        return -ENAMETOOLONG;
     }
     argint(0, &olddirfd);
     argint(2, &newdirfd);
     argint(4, &flags);
 
-    // 检查 dirfd 的有效性
-    if (olddirfd != AT_FDCWD &&
-        (olddirfd < 0 || olddirfd >= NOFILE || myproc()->ofile[olddirfd] == 0)) {
-        return -1;
+    /* Linux: only AT_SYMLINK_FOLLOW is accepted. */
+    if (flags & ~AT_SYMLINK_FOLLOW)
+        return -EINVAL;
+
+    /*
+     * Resolve each side relative to its dirfd.  An absolute pathname makes
+     * the kernel ignore dirfd entirely (including an invalid one), which
+     * LTP linkat01 cases 14/15/18/19 exercise.  A valid but non-directory
+     * dirfd is ENOTDIR; an invalid one is EBADF.
+     */
+    char old_abs[MAXPATH] = {0}, new_abs[MAXPATH] = {0};
+    const char *old_base = p->cwd.path, *new_base = p->cwd.path;
+
+    if (oldpath[0] != '/') {
+        if (olddirfd != AT_FDCWD) {
+            if (olddirfd < 0 || olddirfd >= NOFILE || p->ofile[olddirfd] == 0)
+                return -EBADF;
+            if (!ext4_is_dir_handle(p->ofile[olddirfd]->f_extfile))
+                return -ENOTDIR;
+            old_base = p->ofile[olddirfd]->f_path;
+        }
     }
-    if (newdirfd != AT_FDCWD &&
-        (newdirfd < 0 || newdirfd >= NOFILE || myproc()->ofile[newdirfd] == 0)) {
-        return -1;
+    if (newpath[0] != '/') {
+        if (newdirfd != AT_FDCWD) {
+            if (newdirfd < 0 || newdirfd >= NOFILE || p->ofile[newdirfd] == 0)
+                return -EBADF;
+            if (!ext4_is_dir_handle(p->ofile[newdirfd]->f_extfile))
+                return -ENOTDIR;
+            new_base = p->ofile[newdirfd]->f_path;
+        }
     }
 
-    struct filesystem *fs = get_fs_from_path(oldpath);
-    if (fs == NULL) {
-        return -1;
-    }
-    if (fs->type == EXT4) {
-        const char *old_path =
-            olddirfd == AT_FDCWD ? myproc()->cwd.path : myproc()->ofile[olddirfd]->f_path;
-        const char *new_path =
-            newdirfd == AT_FDCWD ? myproc()->cwd.path : myproc()->ofile[newdirfd]->f_path;
-        char oldpath_abs[MAXPATH] = {0};
-        char newpath_abs[MAXPATH] = {0};
-        get_absolute_path(oldpath, old_path, oldpath_abs);
-        get_absolute_path(newpath, new_path, newpath_abs);
-        int lr = vfs_ext_link(oldpath_abs, newpath_abs);
-        if (strcmp(myproc()->name, "git") == 0) {
-            // printf("DEBUG: sys_linkat '%s' -> '%s' flags=%d ret=%d\n", oldpath_abs, newpath_abs,
-            // flags, lr);
-        }
-        if (lr < 0) {
-            return -1;
-        }
+    get_absolute_path(oldpath, old_base, old_abs);
+    get_absolute_path(newpath, new_base, new_abs);
+
+    /* /proc and /sys are not on the ext4 device: cross-device link. */
+    if (!strncmp(old_abs, "/proc/", 6) || !strncmp(old_abs, "/sys/", 5) ||
+        !strncmp(new_abs, "/proc/", 6) || !strncmp(new_abs, "/sys/", 5))
+        return -EXDEV;
+
+    /*
+     * linkat(2) does not follow a source symlink unless AT_SYMLINK_FOLLOW
+     * is given.  vfs_ext_stat() with nofollow=1 gives the link itself, and
+     * linking a directory is EPERM.
+     */
+    struct kstat st;
+    int sr = vfs_ext_stat(old_abs, &st, (flags & AT_SYMLINK_FOLLOW) ? 0 : 1);
+    if (sr < 0)
+        return sr;
+    if ((st.st_mode & K_S_IFMT) == K_S_IFDIR)
+        return -EPERM;
+
+    int lr = vfs_ext_link(old_abs, new_abs);
+    if (lr < 0)
+        return lr;
+    return 0;
+}
+
+/* 1 if an intermediate component of the absolute path exists and is not a
+ * directory.  lwext4 folds this into ENOENT; Linux (and LTP truncate03 /
+ * rmdir02) reports ENOTDIR. */
+static int path_intermediate_notdir(const char *absolute_path) {
+    char tmp[MAXPATH];
+    strncpy(tmp, absolute_path, MAXPATH - 1);
+    tmp[MAXPATH - 1] = 0;
+    for (int i = 1; tmp[i]; i++) {
+        if (tmp[i] != '/')
+            continue;
+        char save = tmp[i];
+        tmp[i] = 0;
+        struct kstat st;
+        int r = vfs_ext_stat(tmp, &st, 0);
+        tmp[i] = save;
+        if (r == 0 && (st.st_mode & K_S_IFMT) != K_S_IFDIR)
+            return 1;
     }
     return 0;
+}
+
+uint64 sys_truncate(void) {
+    uint64 path_addr, length;
+    char path[MAXPATH];
+    struct proc *p = myproc();
+
+    argaddr(0, &path_addr);
+    argaddr(1, &length);
+
+    if (copyinstr(p->pagetable, path, path_addr, MAXPATH) < 0) {
+        char c;
+        /* Distinguish a bad user pointer (EFAULT) from an over-long path
+         * (ENAMETOOLONG), as truncate03 checks both. */
+        if (copyin(p->pagetable, &c, path_addr, 1) < 0)
+            return -EFAULT;
+        return -ENAMETOOLONG;
+    }
+    if (path[0] == 0)
+        return -ENOENT;
+
+    char absolute_path[MAXPATH] = {0};
+    get_absolute_path(path, p->cwd.path, absolute_path);
+
+    /*
+     * Linux truncate(2): resolve the final path, then require write access
+     * to the inode (truncate03 uses seteuid(nobody) against a 0444 file).
+     */
+    struct kstat st;
+    int sr = vfs_ext_stat(absolute_path, &st, 0);
+    if (sr < 0) {
+        if (sr == -ENOENT && path_intermediate_notdir(absolute_path))
+            return -ENOTDIR;
+        return sr;
+    }
+    if ((st.st_mode & K_S_IFMT) == K_S_IFDIR)
+        return -EISDIR;
+    /* Following a symlink loop leaves the link itself; Linux reports ELOOP. */
+    if ((st.st_mode & K_S_IFMT) == K_S_IFLNK)
+        return -ELOOP;
+
+    int perm = open_permission_check(absolute_path, O_WRONLY);
+    if (perm < 0)
+        return perm;
+
+    /* Extending beyond RLIMIT_FSIZE is EFBIG for non-root processes. */
+    if (p->euid != 0 && length > p->rlim_fsize_cur)
+        return -EFBIG;
+
+    /* Reuse the open path so the ext4 handle, ownership and mode checks
+     * match ftruncate(2). */
+    uint64 fd = openat_common(AT_FDCWD, path, O_WRONLY, 0);
+    if ((int64)fd < 0)
+        return fd;
+    struct file *f = p->ofile[fd];
+    uint64 r = vfs_ext_ftruncate(f, length);
+    get_fops()->close(f);
+    p->ofile[fd] = 0;
+    p->files->cloexec[fd] = 0;
+    return r;
 }
 
 uint64 sys_unlinkat(void) {
@@ -635,6 +766,53 @@ static uint64 open_proc_self_fd(const char *s, int flags, int omode) {
 
 static uint64 openat_common(int dirfd, char *path, int flags, int omode);
 
+/* eventfd(2) and eventfd2(2) share one implementation; the legacy syscall
+ * simply has no flags argument.  The descriptor is readable and writable
+ * regardless of the creation flags (Linux creates the anon inode O_RDWR). */
+static uint64 eventfd_create(uint32 initval, int flags) {
+    struct eventfd *ev;
+    struct file *f;
+    int fd;
+
+    if (flags & ~EFD_FLAGS_MASK) return -EINVAL;
+
+    ev = eventfd_alloc(initval, flags);
+    if (ev == 0) return -ENFILE;
+
+    f = filealloc();
+    if (f == 0) {
+        eventfd_free(ev);
+        return -ENFILE;
+    }
+    f->f_type = FD_EVENTFD;
+    f->f_mode = O_RDWR;
+    f->f_flags = O_RDWR | (flags & O_NONBLOCK);
+    f->private_data = ev;
+    strcpy(f->f_path, "/anon_inode:[eventfd]");
+
+    fd = fdalloc(f);
+    if (fd < 0) {
+        fileclose(f);
+        return -EMFILE;
+    }
+    if (flags & EFD_CLOEXEC)
+        myproc()->files->cloexec[fd] = 1;
+    return fd;
+}
+
+uint64 sys_eventfd(void) {
+    int initval;
+    argint(0, &initval);
+    return eventfd_create((uint32)initval, 0);
+}
+
+uint64 sys_eventfd2(void) {
+    int initval, flags;
+    argint(0, &initval);
+    argint(1, &flags);
+    return eventfd_create((uint32)initval, flags);
+}
+
 uint64 sys_openat(void) {
     char path[MAXPATH];
     int dirfd, flags, omode;
@@ -661,6 +839,8 @@ static int is_synthetic_file(const char *path) {
         || !strcmp(path, "/dev/urandom")
         || !strcmp(path, "/dev/random")
         || !strcmp(path, "/proc/sys/kernel/pid_max")
+        || !strcmp(path, "/proc/sys/kernel/core_pattern")
+        || !strcmp(path, "/proc/sys/kernel/tainted")
         || !strcmp(path, "/proc/sys/kernel/msgmni")
         || !strcmp(path, "/proc/sys/kernel/msgmax")
         || !strcmp(path, "/proc/sys/kernel/msgmnb")
@@ -668,10 +848,30 @@ static int is_synthetic_file(const char *path) {
         || !strcmp(path, "/proc/sys/kernel/sem_next_id")
         || !strcmp(path, "/proc/sys/kernel/shm_next_id")
         || !strcmp(path, "/proc/sys/kernel/sem")
+        || !strcmp(path, "/proc/sys/kernel/keys/maxkeys")
+        || !strcmp(path, "/proc/sys/kernel/keys/maxbytes")
+        || !strcmp(path, "/proc/sys/kernel/keys/root_maxkeys")
+        || !strcmp(path, "/proc/sys/kernel/keys/root_maxbytes")
+        || !strcmp(path, "/proc/sys/kernel/keys/gc_delay")
+        || !strcmp(path, "/proc/sys/kernel/keys/persistent_keyring_expiry")
         || !strcmp(path, "/proc/sysvipc/msg")
         || !strcmp(path, "/proc/sysvipc/sem")
         || !strcmp(path, "/proc/sys/fs/pipe-user-pages-soft")
         || !strcmp(path, "/proc/sys/fs/pipe-user-pages-hard")
+        || !strcmp(path, "/proc/sys/fs/mqueue/queues_max")
+        || !strcmp(path, "/proc/sys/fs/mqueue/msg_max")
+        || !strcmp(path, "/proc/sys/fs/mqueue/msgsize_max")
+        || !strcmp(path, "/proc/sys/fs/mqueue/msg_default")
+        || !strcmp(path, "/proc/sys/fs/mqueue/msgsize_default")
+        || !strcmp(path, "/proc/sys/fs/mqueue/msg_default")
+        || !strcmp(path, "/proc/sys/fs/mqueue/msgsize_default")
+        || !strcmp(path, "/proc/sys/fs/inotify/max_queued_events")
+        || !strcmp(path, "/proc/sys/fs/inotify/max_user_instances")
+        || !strcmp(path, "/proc/sys/fs/inotify/max_user_watches")
+        || !strcmp(path, "/proc/sys/fs/aio-max-nr")
+        || !strcmp(path, "/proc/sys/fs/aio-nr")
+        || !strcmp(path, "/proc/sys/fs/epoll/max_user_watches")
+        || !strcmp(path, "/boot/config-4.19.0")
         || !strcmp(path, "/sys/devices/system/cpu/possible")
         || !strcmp(path, "/sys/devices/system/cpu/online")
         || !strcmp(path, "/sys/devices/system/cpu/present")
@@ -691,6 +891,13 @@ static int is_synthetic_file(const char *path) {
  * access(F_OK)/access(W_OK) before reading/writing). */
 static int is_kernel_info_file(const char *path) {
     return !strcmp(path, "/proc/sys/kernel/sem")
+        || !strcmp(path, "/proc/sys/kernel/core_pattern")
+        || !strcmp(path, "/proc/sys/kernel/tainted")
+        || !strcmp(path, "/proc/sys/kernel/keys/maxkeys")
+        || !strcmp(path, "/proc/sys/kernel/keys/maxbytes")
+        || !strcmp(path, "/proc/sys/kernel/keys/root_maxkeys")
+        || !strcmp(path, "/proc/sys/kernel/keys/root_maxbytes")
+        || !strcmp(path, "/proc/sys/kernel/keys/gc_delay")
         || !strcmp(path, "/proc/sys/kernel/msgmni")
         || !strcmp(path, "/proc/sys/kernel/msgmax")
         || !strcmp(path, "/proc/sys/kernel/msgmnb")
@@ -698,7 +905,19 @@ static int is_kernel_info_file(const char *path) {
         || !strcmp(path, "/proc/sys/kernel/sem_next_id")
         || !strcmp(path, "/proc/sys/kernel/shm_next_id")
         || !strcmp(path, "/proc/sysvipc/msg")
-        || !strcmp(path, "/proc/sysvipc/sem");
+        || !strcmp(path, "/proc/sysvipc/sem")
+        || !strcmp(path, "/proc/sys/fs/mqueue/queues_max")
+        || !strcmp(path, "/proc/sys/fs/mqueue/msg_max")
+        || !strcmp(path, "/proc/sys/fs/mqueue/msgsize_max")
+        || !strcmp(path, "/proc/sys/fs/mqueue/msg_default")
+        || !strcmp(path, "/proc/sys/fs/mqueue/msgsize_default")
+        || !strcmp(path, "/proc/sys/fs/inotify/max_queued_events")
+        || !strcmp(path, "/proc/sys/fs/inotify/max_user_instances")
+        || !strcmp(path, "/proc/sys/fs/inotify/max_user_watches")
+        || !strcmp(path, "/proc/sys/fs/aio-max-nr")
+        || !strcmp(path, "/proc/sys/fs/aio-nr")
+        || !strcmp(path, "/proc/sys/fs/epoll/max_user_watches")
+        || !strcmp(path, "/boot/config-4.19.0");
 }
 
 static uint64 openat_common(int dirfd, char *path, int flags, int omode) {
@@ -716,6 +935,26 @@ static uint64 openat_common(int dirfd, char *path, int flags, int omode) {
 
     if (!strncmp(path, "/proc/self/fd/", 14))
         return open_proc_self_fd(path + 14, flags, omode);
+
+    /* /proc/<pid>/task[/] is a synthetic directory whose entries are the
+     * thread ids of that thread group (LTP futex_wake02's opendir). */
+    {
+        int tgid;
+        if (proc_task_dir_open(path, &tgid)) {
+            if ((f = filealloc()) == NULL) return -ENFILE;
+            if ((fd = fdalloc2(f, 0)) < 0) {
+                get_fops()->close(f);
+                return -EMFILE;
+            }
+            f->f_type = FD_PROC_TASKDIR;
+            f->f_owner = tgid;
+            f->f_pos = 0;
+            f->f_flags = flags;
+            strcpy(f->f_path, path);
+            if (flags & 0x80000) myproc()->files->cloexec[fd] = 1;
+            return fd;
+        }
+    }
 
     if (!strcmp(path, "console") || !strcmp(path, "/dev/console")) {
         if ((f = filealloc()) == NULL || (fd = fdalloc(f)) < 0) {
@@ -818,6 +1057,19 @@ static uint64 openat_common(int dirfd, char *path, int flags, int omode) {
             if ((dst.st_mode & K_S_IFMT) != K_S_IFDIR)
                 return -ENOTDIR;
         }
+        /*
+         * Linux open(2) on an existing directory: O_RDONLY is allowed,
+         * O_WRONLY/O_RDWR/O_CREAT/O_TRUNC return EISDIR.  LTP open11
+         * checks all five combinations (including a symlink to a dir).
+         * Before this check O_RDWR on a directory returned a valid fd and
+         * O_CREAT on a directory succeeded instead of EISDIR.
+         */
+        if (flags & (O_WRONLY | O_RDWR | O_CREAT | O_CREATE | O_TRUNC)) {
+            struct kstat dst;
+            if (vfs_ext_stat(absolute_path, &dst, 0) == 0 &&
+                (dst.st_mode & K_S_IFMT) == K_S_IFDIR)
+                return -EISDIR;
+        }
 
         if ((f = filealloc()) == 0) {
             return -1;
@@ -898,12 +1150,27 @@ static uint64 openat_common(int dirfd, char *path, int flags, int omode) {
             if (newmode)
                 chmod_path(absolute_path, newmode);
         }
+        fanotify_open_event(f);
         return fd;
     }
     return -1;
 }
 
-#define AT_SYMLINK_FOLLOW 0x400
+/* Open a path for fanotify's event fd without generating another event.
+ * Returns the struct file (caller owns one reference) or NULL. */
+struct file *fanotify_open_path(const char *path) {
+    char p[MAXPATH];
+    safestrcpy(p, path, sizeof(p));
+    fanotify_suppress_begin();
+    int fd = openat_common(AT_FDCWD, p, O_RDONLY, 0);
+    fanotify_suppress_end();
+    if (fd < 0 || fd >= NOFILE || myproc()->ofile[fd] == 0) return 0;
+    struct file *f = myproc()->ofile[fd];
+    myproc()->ofile[fd] = 0;
+    myproc()->files->cloexec[fd] = 0;
+    myproc()->files->eventfd[fd] = 0;
+    return f;
+}
 #define MAX_HANDLE_SZ 128
 
 struct open_how_user {
@@ -1567,19 +1834,31 @@ uint64 sys_exec(void) {
 
 uint64 sys_pipe2(void) {
     uint64 fdarray;
+    int flags = 0;
     struct file *rf, *wf;
     int fd0, fd1;
     struct proc *p = myproc();
 
     argaddr(0, &fdarray);
+    argint(1, &flags);
     if (fdarray == 0) return -EFAULT;
     if (pipealloc(&rf, &wf) < 0) return -ENFILE;
+    /* pipe2() must keep the open flags it was given: LTP pipe2_01 reads
+     * them back with F_GETFL (O_NONBLOCK/O_DIRECT) and F_GETFD
+     * (O_CLOEXEC).  O_CLOEXEC is 0x80000 in the Linux ABI. */
+    int extra = flags & (O_NONBLOCK | 0x4000 /* O_DIRECT */ | 0x80000 /* O_CLOEXEC */);
+    rf->f_flags = O_RDONLY | (extra & (O_NONBLOCK | 0x4000));
+    wf->f_flags = O_WRONLY | (extra & (O_NONBLOCK | 0x4000));
     fd0 = -1;
     if ((fd0 = fdalloc(rf)) < 0 || (fd1 = fdalloc(wf)) < 0) {
         if (fd0 >= 0) p->ofile[fd0] = 0;
         get_fops()->close(rf);
         get_fops()->close(wf);
         return -EMFILE;
+    }
+    if (extra & 0x80000) {
+        p->files->cloexec[fd0] = 1;
+        p->files->cloexec[fd1] = 1;
     }
     if (copyout(p->pagetable, fdarray, (char *)&fd0, sizeof(fd0)) < 0 ||
         copyout(p->pagetable, fdarray + sizeof(fd0), (char *)&fd1, sizeof(fd1)) < 0) {
@@ -1588,46 +1867,6 @@ uint64 sys_pipe2(void) {
         get_fops()->close(rf);
         get_fops()->close(wf);
         return -EFAULT;
-    }
-    return 0;
-}
-
-/*
- * Minimal AF_UNIX SOCK_STREAM socketpair.
- *
- * hackbench uses each pair one-directionally: the receiver reads fds[0] and
- * the sender writes fds[1] (and each side closes the other end).  A regular
- * xv6 pipe has exactly those semantics, so return [read end, write end].
- * This is deliberately not a full socket layer; AF_INET still needs one.
- */
-uint64 sys_socketpair(void) {
-    int domain, type, protocol;
-    uint64 sv;
-    struct file *rf, *wf;
-    int fd0, fd1;
-    struct proc *p = myproc();
-
-    argint(0, &domain);
-    argint(1, &type);
-    argint(2, &protocol);
-    argaddr(3, &sv);
-    if (domain != 1 /* AF_UNIX */ || (type & 0xf) != 1 /* SOCK_STREAM */)
-        return -EINVAL;
-    if (pipealloc(&rf, &wf) < 0) return -1;
-    fd0 = -1;
-    if ((fd0 = fdalloc(rf)) < 0 || (fd1 = fdalloc(wf)) < 0) {
-        if (fd0 >= 0) p->ofile[fd0] = 0;
-        get_fops()->close(rf);
-        get_fops()->close(wf);
-        return -1;
-    }
-    if (copyout(p->pagetable, sv, (char *)&fd0, sizeof(fd0)) < 0 ||
-        copyout(p->pagetable, sv + sizeof(fd0), (char *)&fd1, sizeof(fd1)) < 0) {
-        p->ofile[fd0] = 0;
-        p->ofile[fd1] = 0;
-        get_fops()->close(rf);
-        get_fops()->close(wf);
-        return -1;
     }
     return 0;
 }
@@ -1769,6 +2008,19 @@ uint64 sys_getdents64(void) {
         kfree(kbuf);
         return n;
     }
+    if (f->f_type == FD_PROC_TASKDIR) {
+        int n = proc_task_getdents(f, kbuf, len);
+        if (n < 0) {
+            kfree(kbuf);
+            return n;
+        }
+        if (copyout(myproc()->pagetable, buf, kbuf, n) < 0) {
+            kfree(kbuf);
+            return -1;
+        }
+        kfree(kbuf);
+        return n;
+    }
     int gdrc = vfs_ext_getdents(f, (struct linux_dirent64 *)kbuf, len);
     if (gdrc < 0) {
         /* Propagate the real errno: returning -1 (EPERM) made LTP's
@@ -1792,9 +2044,9 @@ uint64 sys_getdents64(void) {
  * The basic mount/umount tests only check the syscall return values and the
  * printed lines; they never access the mounted tree.  Before commit 8177619
  * sys_mount simply returned 0, which passed those tests but made LTP creat06
- * believe its tmpfs mount succeeded and then hang in cleanup.  Keep tmpfs and
- * every other fstype fail-fast (ENOTSUP) and only accept the vfat+virtio-disk
- * mount used by the basic tests.
+ * believe its tmpfs mount succeeded and then hang in cleanup.  Keep every
+ * other fstype fail-fast (ENOTSUP), accept the vfat+virtio-disk mount used by
+ * the basic tests, and pass through tmpfs (see tmount_dirs above).
  */
 #define MAX_VMOUNTS 4
 static char vmount_dirs[MAX_VMOUNTS][64];
@@ -1856,6 +2108,28 @@ uint64 sys_readlinkat(void) {
         return -EBADF;
     char absolute_path[MAXPATH] = {0};
     get_absolute_path(path, dirpath, absolute_path);
+    /* Linux readlink(2): bufsiz <= 0 is EINVAL, and every directory in
+     * the path prefix must be searchable (readlink03 case 0 expects
+     * EACCES under a 0444 directory when running as nobody). */
+    if (bufsize <= 0) return -EINVAL;
+    /* A non-directory in the path prefix is ENOTDIR even when the caller
+     * would also lack search permission on it (readlink03 SYM_FILE3). */
+    {
+        int slash = -1;
+        for (int k = 0; absolute_path[k]; k++)
+            if (absolute_path[k] == '/') slash = k;
+        if (slash > 0) {
+            char rparent[MAXPATH];
+            memmove(rparent, absolute_path, slash);
+            rparent[slash] = 0;
+            if (vfs_ext_is_dir(rparent) == -ENOTDIR) return -ENOTDIR;
+        }
+    }
+    {
+        struct proc *rp = myproc();
+        int pr = path_search_allowed(absolute_path, rp->euid, rp->egid);
+        if (pr < 0) return pr;
+    }
     // printf("DEBUG: sys_readlinkat path='%s' (abs='%s'), bufsize=%d\n", path, absolute_path,
     // bufsize);
     int n = vfs_ext_readlink(absolute_path, ubuf, bufsize);
@@ -1875,10 +2149,60 @@ uint64 sys_ioctl(void) {
     int request;
     uint64 arg;
     if (argfd(0, &fd, &f) < 0) {
-        return -1;
+        return -EBADF;
     }
     argint(1, &request);
     argaddr(2, &arg);
+    struct proc *p = myproc();
+    /* Minimal loopback interface ioctls for LTP sockioctl01. */
+    if (request == 0x8905 /* SIOCATMARK */) {
+        if (arg < 0x1000) return -EFAULT;
+        if (f->f_type != FD_SOCKET) return -ENOTTY;
+        if (f->f_socket->type == SOCK_DGRAM) return -ENOTTY;
+        int v = 0;
+        if (copyout(p->pagetable, arg, (char *)&v, sizeof(v)) < 0)
+            return -EFAULT;
+        return 0;
+    }
+    if (request == 0x8912 /* SIOCGIFCONF */) {
+        if (arg < 0x1000) return -EFAULT;
+        struct { int len; int pad; uint64 buf; } ifc;
+        if (copyin(p->pagetable, (char *)&ifc, arg, sizeof(ifc)) < 0)
+            return -EFAULT;
+        char ifr[40];
+        memset(ifr, 0, sizeof(ifr));
+        strncpy(ifr, "lo", 15);
+        struct sockaddr_in *sin = (struct sockaddr_in *)(ifr + 16);
+        sin->sin_family = AF_INET;
+        sin->sin_addr = 0x0100007F;
+        int len = sizeof(ifr);
+        if (ifc.buf && ifc.len >= (int)sizeof(ifr)) {
+            if (copyout(p->pagetable, ifc.buf, ifr, sizeof(ifr)) < 0)
+                return -EFAULT;
+        } else {
+            len = 0;
+        }
+        if (copyout(p->pagetable, arg, (char *)&len, sizeof(len)) < 0)
+            return -EFAULT;
+        return 0;
+    }
+    if (request == 0x8913 /* SIOCGIFFLAGS */) {
+        if (arg < 0x1000) return -EFAULT;
+        char ifr[40];
+        if (copyin(p->pagetable, ifr, arg, sizeof(ifr)) < 0)
+            return -EFAULT;
+        *(short *)(ifr + 16) = 0x49;  /* IFF_UP|IFF_LOOPBACK|IFF_RUNNING */
+        if (copyout(p->pagetable, arg, ifr, sizeof(ifr)) < 0)
+            return -EFAULT;
+        return 0;
+    }
+    if (request == 0x8914 /* SIOCSIFFLAGS */) {
+        if (arg < 0x1000) return -EFAULT;
+        char ifr[40];
+        if (copyin(p->pagetable, ifr, arg, sizeof(ifr)) < 0)
+            return -EFAULT;
+        return 0;
+    }
     switch (request) {
         case TIOCGWINSZ: {
             struct winsize ws;
@@ -2105,6 +2429,7 @@ uint64 sys_lseek(void) {
     if (f->f_type == FD_MEMFD)
         return (uint64)memfd_lseek((struct memfd *)f->private_data, f,
                                    (int64)offset, whence);
+    if (f->f_type == FD_EVENTFD) return -ESPIPE;
 
     int64 result = vfs_ext_lseek(f, (int64)offset, whence);
     return (uint64)result;
@@ -2226,29 +2551,47 @@ uint64 sys_splice(void) {
     argint(4, &len);
     argint(5, &flags);
 
-    if (argfd(0, &fd_in, &f_in) < 0 || argfd(2, &fd_out, &f_out) < 0) return -1;
+    if (argfd(0, &fd_in, &f_in) < 0 || argfd(2, &fd_out, &f_out) < 0) return -EBADF;
 
     if (!((f_in->f_type == FD_PIPE && f_out->f_type == FD_REG) ||
           (f_in->f_type == FD_REG && f_out->f_type == FD_PIPE))) {
-        return -1;
+        return -EINVAL;
     }
 
+    /*
+     * Linux splice(2) error order used by LTP splice03: an unreadable
+     * input file and an O_APPEND output file are EBADF/EINVAL before any
+     * offset argument is inspected.  The old code returned -1 (EPERM) for
+     * every error path, so all 7 cases failed.
+     */
+    if (f_in->f_type == FD_REG && (f_in->f_flags & O_WRONLY))
+        return -EBADF;
+    if (f_out->f_type == FD_REG && (f_out->f_flags & O_APPEND))
+        return -EINVAL;
+
     struct proc *p = myproc();
+    int use_off_in = off_in_addr != 0;
+    int use_off_out = off_out_addr != 0;
 
     if (f_in->f_type == FD_PIPE) {
-        if (off_in_addr != 0) return -1;
-        if (off_out_addr == 0) return -1;
-        if (copyin(p->pagetable, (char *)&off_out, off_out_addr, sizeof(off_t)) < 0) {
-            return -1;
+        if (use_off_in) return -ESPIPE;
+        if (use_off_out) {
+            if (copyin(p->pagetable, (char *)&off_out, off_out_addr, sizeof(off_t)) < 0)
+                return -EFAULT;
+            if (off_out < 0) return -EINVAL;
+        } else {
+            /* Linux: a NULL off_out uses and advances the file position. */
+            off_out = (off_t)f_out->f_pos;
         }
-        if (off_out < 0) return -1;
     } else {
-        if (off_in_addr == 0) return -1;
-        if (copyin(p->pagetable, (char *)&off_in, off_in_addr, sizeof(off_t)) < 0) {
-            return -1;
+        if (use_off_in) {
+            if (copyin(p->pagetable, (char *)&off_in, off_in_addr, sizeof(off_t)) < 0)
+                return -EFAULT;
+            if (off_in < 0) return -EINVAL;
+        } else {
+            off_in = (off_t)f_in->f_pos;
         }
-        if (off_in < 0) return -1;
-        if (off_out_addr != 0) return -1;
+        if (use_off_out) return -ESPIPE;
     }
 
     char *buf = kalloc();
@@ -2288,9 +2631,13 @@ uint64 sys_splice(void) {
             if (bytes_written < bytes_read) break;
         }
 
-        if (copyout(p->pagetable, off_in_addr, (char *)&off_in, sizeof(off_t)) < 0) {
-            kfree(buf);
-            return -1;
+        if (use_off_in) {
+            if (copyout(p->pagetable, off_in_addr, (char *)&off_in, sizeof(off_t)) < 0) {
+                kfree(buf);
+                return -EFAULT;
+            }
+        } else {
+            f_in->f_pos = (uint64)off_in;
         }
     } else {
         while (remaining > 0) {
@@ -2311,9 +2658,13 @@ uint64 sys_splice(void) {
             if (bytes_read < chunk) break;
         }
 
-        if (copyout(p->pagetable, off_out_addr, (char *)&off_out, sizeof(off_t)) < 0) {
-            kfree(buf);
-            return -1;
+        if (use_off_out) {
+            if (copyout(p->pagetable, off_out_addr, (char *)&off_out, sizeof(off_t)) < 0) {
+                kfree(buf);
+                return -EFAULT;
+            }
+        } else {
+            f_out->f_pos = (uint64)off_out;
         }
     }
 
