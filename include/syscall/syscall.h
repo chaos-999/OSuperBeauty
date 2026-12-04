@@ -96,6 +96,7 @@
 #define SYS_times 153
 #define SYS_uname 160
 #define SYS_gettimeofday 169
+#define SYS_settimeofday 170
 #define SYS_getpid 172
 #define SYS_getppid 173
 #define SYS_brk 214
@@ -117,6 +118,7 @@
 #define SYS_ptrace 117
 #define SYS_tkill 130
 #define SYS_tgkill 131
+#define SYS_sigaltstack 132
 #define SYS_rt_sigsuspend 133
 #define SYS_rt_sigaction 134
 #define SYS_rt_sigprocmask 135
@@ -137,6 +139,7 @@
 #define SYS_eventfd 290
 
 #define SYS_readlinkat 78
+#define SYS_clock_settime 112
 #define SYS_clock_gettime 113
 #define SYS_clock_getres 114
 #define SYS_prlimit64 261
@@ -147,6 +150,7 @@
 
 /* Linux generic (asm-generic) event syscalls */
 #define SYS_epoll_create1 20
+#define SYS_epoll_create 21
 #define SYS_epoll_ctl 21
 #define SYS_epoll_pwait 22
 #define SYS_epoll_pwait2 441
@@ -196,6 +200,8 @@
 // Small compatibility syscalls (asm-generic numbers, used by LTP)
 #define SYS_preadv 69
 #define SYS_pwritev 70
+#define SYS_preadv2 286
+#define SYS_pwritev2 287
 #define SYS_personality 92
 #define SYS_sched_setparam 118
 #define SYS_sched_setscheduler 119
@@ -271,3 +277,17 @@
 #define SYS_accept4 242
 #define SYS_recvmmsg 243
 #define SYS_sendmmsg 269
+
+/* Anonymous-fd factories used by LTP's tst_fd iterator (accept03 checks
+ * that accept() rejects every non-socket descriptor with ENOTSOCK/EBADF).
+ * The objects are real file-descriptor types in the Linux ABI; this kernel
+ * only needs their fd identity and close/poll behaviour. */
+#define SYS_perf_event_open 241
+#define SYS_bpf 280
+#define SYS_io_uring_setup 425
+#define SYS_open_tree 428
+#define SYS_fsopen 430
+#define SYS_fspick 433
+#define SYS_pidfd_open 434
+#define SYS_userfaultfd 444
+#define SYS_memfd_secret 447

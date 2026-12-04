@@ -690,9 +690,7 @@ static int epoll_collect(struct epoll_inst *e,
     return n;
 }
 
-uint64 sys_epoll_create1(void) {
-    int flags;
-    argint(0, &flags);
+static uint64 epoll_create_flags(int flags) {
     if (flags & ~EPOLL_CLOEXEC) return -EINVAL;
 
     struct epoll_inst *e = (struct epoll_inst *)kmalloc(sizeof(*e));
@@ -716,6 +714,23 @@ uint64 sys_epoll_create1(void) {
     f->private_data = e;
     if (flags & EPOLL_CLOEXEC) myproc()->files->cloexec[fd] = 1;
     return fd;
+}
+
+uint64 sys_epoll_create1(void) {
+    int flags;
+    argint(0, &flags);
+    return epoll_create_flags(flags);
+}
+
+/* Legacy epoll_create(2): the size argument must be positive; the kernel
+ * has ignored its value since 2.6.  musl's epoll_create() wrapper still
+ * uses this syscall (LTP epoll_create02). */
+uint64 sys_epoll_create(void) {
+    int size;
+    argint(0, &size);
+    if (size <= 0)
+        return -EINVAL;
+    return epoll_create_flags(0);
 }
 
 uint64 sys_epoll_ctl(void) {

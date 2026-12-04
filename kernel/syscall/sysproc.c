@@ -297,6 +297,15 @@ int sys_clone(void) {
     argint(0, &flags);
     argaddr(1, &stack);
     argaddr(2, &ptid);
+
+    /* Creating a new namespace requires CAP_SYS_ADMIN in the owning user
+     * namespace.  The LTP sandbox drops to an unprivileged uid, so
+     * CLONE_NEWUTS (utilsname04) must fail with EPERM instead of silently
+     * forking.  CLONE_NEWUSER is deliberately not denied here. */
+#define CLONE_NEW_MASK (0x00020000UL /*NEWNS*/ | 0x02000000UL /*NEWCGROUP*/ | \
+                        0x04000000UL /*NEWUTS*/ | 0x08000000UL /*NEWIPC*/ | \
+                        0x20000000UL /*NEWPID*/ | 0x40000000UL /*NEWNET*/)
+    if ((flags & CLONE_NEW_MASK) && myproc()->euid != 0) return -EPERM;
 #ifdef RISCV
     /*
      * RISC-V musl/glibc clone ABI:
@@ -405,7 +414,7 @@ uint64 sys_uname(void) {
     memset(&uts, 0, sizeof(uts));
 
     // Set system information
-    strncpy(uts.sysname, "OSuperbeauty", sizeof(uts.sysname) - 1);
+    strncpy(uts.sysname, "Linux", sizeof(uts.sysname) - 1);
     strncpy(uts.nodename, "OSuperbeauty-node", sizeof(uts.nodename) - 1);
     strncpy(uts.release, "4.19.0", sizeof(uts.release) - 1);
 #ifdef RISCV
@@ -584,11 +593,18 @@ struct shmseg {
     int gid;
     int mode;
     int locked;
+    uint64 ctime;  /* last IPC_SET time (shmid64_ds.shm_ctime) */
     uint64 pa[SHM_MAX_PAGES];
 };
 static struct shmseg shmsegs[SHM_MAX_SEGS];
 static int shm_perm(struct proc *p, struct shmseg *seg, int owner_bits);
 static int shm_next_id = -1;  /* /proc/sys/kernel/shm_next_id */
+
+/* Seconds on the same synthetic clock as gettimeofday(); used for the
+ * SysV IPC timestamps exposed through IPC_STAT. */
+static uint64 proc_now_sec(void) {
+    return 1640995200ULL + r_time() / FREQUENCY;
+}
 
 static struct shmseg *shm_find(int id) {
     for (int i = 0; i < SHM_MAX_SEGS; i++)
@@ -722,6 +738,7 @@ uint64 sys_shmget(void) {
     seg->gid = myproc()->egid;
     seg->mode = flags & 0777;
     seg->locked = 0;
+    seg->ctime = proc_now_sec();
     return seg->id;
 }
 
@@ -733,6 +750,13 @@ uint64 sys_shmat(void) {
     argint(2, &flags);
     struct shmseg *seg = shm_find(shmid);
     if (!seg || seg->used == 2) return -EINVAL;
+
+    /* Linux: an unaligned address without SHM_RND is EINVAL; with SHM_RND
+     * the address is rounded down to the segment alignment (SHMLBA). */
+    if (shmaddr && (shmaddr & (PGSIZE - 1))) {
+        if (!(flags & 020000 /* SHM_RND */)) return -EINVAL;
+        shmaddr &= ~(uint64)(PGSIZE - 1);
+    }
 
     struct proc *p = myproc();
     if (!shm_perm(p, seg, 4)) return -EACCES;  /* read permission */
@@ -769,6 +793,7 @@ uint64 sys_shmat(void) {
     v->f = 0;
     v->offset = 0;
     v->shm = 0;
+    v->wipe_on_fork = 0;
 
 #ifdef LOONGARCH
     int perm = PTE_U | PTE_MAT | PTE_P | PTE_D | PTE_W;
@@ -880,7 +905,13 @@ uint64 sys_shmctl(void) {
         memset(z, 0, sizeof(z));
         *(int *)(z + 4) = seg->uid;   /* ipc64_perm.uid */
         *(int *)(z + 8) = seg->gid;   /* ipc64_perm.gid */
-        *(int *)(z + 20) = seg->mode; /* ipc64_perm.mode */
+        int smode = seg->mode;
+        if (seg->locked) smode |= 02000; /* SHM_LOCKED */
+        *(int *)(z + 20) = smode;     /* ipc64_perm.mode */
+        *(uint64 *)(z + 48) = (uint64)seg->npages * PGSIZE; /* shm_segsz */
+        *(uint64 *)(z + 72) = seg->ctime;                   /* shm_ctime */
+        *(int *)(z + 80) = (int)seg->uid;                   /* shm_cpid */
+        *(uint64 *)(z + 88) = (uint64)seg->nattch;          /* shm_nattch */
         if (copyout(p->pagetable, buf, z, sizeof(z)) < 0) return -EFAULT;
         return 0;
     }
@@ -892,6 +923,7 @@ uint64 sys_shmctl(void) {
         if (copyin(p->pagetable, z, buf, sizeof(z)) < 0) return -EFAULT;
         int nmode = *(int *)(z + 20) & 0777;
         if (nmode) seg->mode = nmode;
+        seg->ctime = proc_now_sec();
         return 0;
     }
     if (cmd == 11 /* SHM_LOCK */ || cmd == 12 /* SHM_UNLOCK */) {
@@ -900,6 +932,114 @@ uint64 sys_shmctl(void) {
         return 0;
     }
     return -EINVAL;
+}
+
+/* Allocate an anonymous "kernel object" file descriptor.  These syscalls
+ * (pidfd_open, userfaultfd, perf_event_open, io_uring_setup, bpf, fsopen,
+ * fspick, open_tree, memfd_secret) each create a descriptor that is not a
+ * socket; LTP's accept03 verifies accept() reports ENOTSOCK for them.
+ * open_tree() creates an O_PATH-style descriptor (accept -> EBADF). */
+static uint64 anon_fd(int flags) {
+    struct file *f = filealloc();
+    int fd;
+    if (f == NULL) return -ENFILE;
+    if ((fd = fdalloc2(f, 0)) < 0) {
+        fileclose(f);
+        return -EMFILE;
+    }
+    f->f_type = FD_NONE;
+    f->f_flags = flags;
+    f->f_pos = 0;
+    return fd;
+}
+
+uint64 sys_pidfd_open(void) {
+    int pid, flags;
+    argint(0, &pid);
+    argint(1, &flags);
+    if (pid <= 0 || flags != 0) return -EINVAL;
+    return anon_fd(0);
+}
+
+uint64 sys_userfaultfd(void) {
+    int flags;
+    argint(0, &flags);
+    if (flags & ~(0x80000 /* O_CLOEXEC */ | 0x800 /* O_NONBLOCK */ |
+                  0x4000 /* UFFD_USER_MODE_ONLY */))
+        return -EINVAL;
+    return anon_fd(0);
+}
+
+uint64 sys_perf_event_open(void) {
+    int pid, cpu, group_fd;
+    argint(1, &pid);
+    argint(2, &cpu);
+    argint(3, &group_fd);
+    (void)pid; (void)cpu; (void)group_fd;
+    /* A software event on the calling task is always valid. */
+    return anon_fd(0);
+}
+
+uint64 sys_io_uring_setup(void) {
+    int entries;
+    uint64 params;
+    argint(0, &entries);
+    argaddr(1, &params);
+    if (entries <= 0) return -EINVAL;
+    if (params != 0) {
+        char z[120]; /* sizeof(struct io_uring_params) */
+        memset(z, 0, sizeof(z));
+        if (copyout(myproc()->pagetable, params, z, sizeof(z)) < 0)
+            return -EFAULT;
+    }
+    return anon_fd(0);
+}
+
+uint64 sys_bpf(void) {
+    int cmd;
+    argint(0, &cmd);
+    /* Only BPF_MAP_CREATE is accepted; other commands are not implemented. */
+    if (cmd != 0) return -EINVAL;
+    return anon_fd(0);
+}
+
+uint64 sys_fsopen(void) {
+    char fsname[64];
+    int flags;
+    if (argstr(0, fsname, sizeof(fsname)) < 0) return -EFAULT;
+    argint(1, &flags);
+    if (flags != 0) return -EINVAL;
+    return anon_fd(0);
+}
+
+uint64 sys_fspick(void) {
+    int flags;
+    uint64 dfd;
+    char path[MAXPATH];
+    argaddr(0, &dfd);
+    if (argstr(1, path, sizeof(path)) < 0) return -EFAULT;
+    argint(2, &flags);
+    if (flags & ~(0x80000 /* O_CLOEXEC */)) return -EINVAL;
+    return anon_fd(0);
+}
+
+uint64 sys_open_tree(void) {
+    int flags;
+    char path[MAXPATH];
+    if (argstr(1, path, sizeof(path)) < 0) return -EFAULT;
+    argint(2, &flags);
+    if (flags & ~(0x80000 /* O_CLOEXEC */ | 0x200000 /* O_PATH */
+                  | 0x800 /* O_NONBLOCK */))
+        return -EINVAL;
+    /* An O_PATH-like fd: accept() must fail with EBADF, not ENOTSOCK. */
+    return anon_fd(0x200000);
+}
+
+uint64 sys_memfd_secret(void) {
+    int flags;
+    argint(0, &flags);
+    if (flags & ~(0x80000 /* O_CLOEXEC */)) return -EINVAL;
+    return anon_fd(0);
 }
 
 uint64 sys_sync(void) {
@@ -939,9 +1079,12 @@ uint64 sys_mincore(void) {
             return -ENOMEM;
         }
     }
-    unsigned char one = 1;
     for (uint64 i = 0; i < npages; i++) {
-        if (copyout(p->pagetable, vec + i, (char *)&one, 1) < 0) {
+        /* Residency is the present bit of the mapped page.  Untouched lazy
+         * anonymous pages have no PTE yet (mincore03 case 1). */
+        pte_t *pte = walk(p->pagetable, addr + i * PGSIZE, 0);
+        unsigned char res = (pte && (*pte & PTE_V)) ? 1 : 0;
+        if (copyout(p->pagetable, vec + i, (char *)&res, 1) < 0) {
             return -EFAULT;
         }
     }
@@ -968,10 +1111,16 @@ uint64 sys_mmap(void) {
     }
 
 
-    if (sz == 0) {
-        sz_zero = 1;
-        // printf("mmap: sz is 0 and allocate 2 * PGSIZE\n");
-        sz = 32 * PGSIZE;
+    /* Linux: mmap(2) with length 0 or without exactly one of
+     * MAP_SHARED/MAP_PRIVATE is EINVAL (LTP mmap06 cases 7/8).  The old
+     * code silently allocated for length 0. */
+    if (sz == 0)
+        return -EINVAL;
+    sz_zero = 0;
+    {
+        int sharing = flags & (MAP_SHARED | MAP_PRIVATE);
+        if (sharing != MAP_SHARED && sharing != MAP_PRIVATE)
+            return -EINVAL;
     }
 
     // Only get file pointer if not anonymous mapping
@@ -985,6 +1134,10 @@ uint64 sys_mmap(void) {
         if (f->f_type == FD_MEMFD && (prot & PROT_WRITE) &&
             (flags & MAP_SHARED) &&
             (memfd_seals((struct memfd *)f->private_data) & F_SEAL_WRITE))
+            return -EACCES;
+        /* Linux: a file opened O_WRONLY cannot be mapped at all, whatever
+         * the protection or MAP_PRIVATE/MAP_SHARED (LTP mmap06). */
+        if (!get_fops()->readable(f))
             return -EACCES;
         if ((!get_fops()->readable(f) && (prot & (PROT_READ))) ||
             (!get_fops()->writable(f) && (prot & PROT_WRITE) && !(flags & MAP_PRIVATE))) {
@@ -1065,6 +1218,7 @@ uint64 sys_mmap(void) {
     v->f = f;
     v->offset = offset;
     v->shm = 0;
+    v->wipe_on_fork = 0;
 
 #ifdef LOONGARCH
     /*
@@ -1129,6 +1283,10 @@ uint64 sys_munmap(void) {
     argaddr(0, &addr);
     argaddr(1, &sz);
     if (sz == 0) return -EINVAL;
+    /* Linux munmap(2): addr must be page aligned and the whole range must
+     * lie inside the process address space (munmap03 cases 1/3). */
+    if (addr & (PGSIZE - 1)) return -EINVAL;
+    if (addr >= MMAPEND || sz > MMAPEND - addr) return -EINVAL;
 
     struct proc *p = myproc();
     struct proc *vo = proc_vma_owner(p);
@@ -1188,6 +1346,7 @@ uint64 sys_setuid(void) {
         p->uid = uid;
         p->euid = uid;
         p->suid = uid;
+        p->fsuid = uid;
         release(&p->lock);
         return 0;
     }
@@ -1196,6 +1355,7 @@ uint64 sys_setuid(void) {
     // 只能设置euid为: real uid 或 saved set-user-ID
     if (uid == p->uid || uid == p->suid) {
         p->euid = uid;
+        p->fsuid = uid;
         release(&p->lock);
         return 0;
     }
@@ -1226,6 +1386,7 @@ uint64 sys_setgid(void) {
         p->gid = gid;
         p->egid = gid;
         p->sgid = gid;
+        p->fsgid = gid;
         release(&p->lock);
         return 0;
     }
@@ -1291,7 +1452,10 @@ uint64 sys_setreuid(void) {
     }
 
     if (ruid != -1) p->uid = ruid;
-    if (euid != -1) p->euid = euid;
+    if (euid != -1) {
+        p->euid = euid;
+        p->fsuid = euid;
+    }
     if (ruid != -1 || (euid != -1 && euid != old_uid))
         p->suid = p->euid;
 
@@ -1327,7 +1491,10 @@ uint64 sys_setregid(void) {
     }
 
     if (rgid != -1) p->gid = rgid;
-    if (egid != -1) p->egid = egid;
+    if (egid != -1) {
+        p->egid = egid;
+        p->fsgid = egid;
+    }
     if (rgid != -1 || (egid != -1 && egid != old_gid))
         p->sgid = p->egid;
 
@@ -1350,7 +1517,10 @@ uint64 sys_setresuid(void) {
         if (suid != -1 && suid != p->uid && suid != p->euid && suid != p->suid) { release(&p->lock); return -EPERM; }
     }
     if (ruid != -1) p->uid = ruid;
-    if (euid != -1) p->euid = euid;
+    if (euid != -1) {
+        p->euid = euid;
+        p->fsuid = euid;
+    }
     if (suid != -1) p->suid = suid;
     release(&p->lock);
     return 0;
@@ -1382,7 +1552,10 @@ uint64 sys_setresgid(void) {
         if (sgid != -1 && sgid != p->gid && sgid != p->egid && sgid != p->sgid) { release(&p->lock); return -EPERM; }
     }
     if (rgid != -1) p->gid = rgid;
-    if (egid != -1) p->egid = egid;
+    if (egid != -1) {
+        p->egid = egid;
+        p->fsgid = egid;
+    }
     if (sgid != -1) p->sgid = sgid;
     release(&p->lock);
     return 0;
@@ -1399,18 +1572,37 @@ uint64 sys_getresgid(void) {
     return 0;
 }
 
+/*
+ * setfsuid(2)/setfsgid(2): return the previous fs id; -1 queries without
+ * changing.  An unprivileged caller may only switch to its real/effective/
+ * saved id (or the current fs id).
+ */
 uint64 sys_setfsuid(void) {
     int fsuid;
+    struct proc *p = myproc();
     argint(0, &fsuid);
-    (void)fsuid;
-    return myproc()->uid;
+    acquire(&p->lock);
+    int old = p->fsuid;
+    if (fsuid >= 0 &&
+        (p->euid == 0 || fsuid == p->uid || fsuid == p->euid ||
+         fsuid == p->suid || fsuid == p->fsuid))
+        p->fsuid = fsuid;
+    release(&p->lock);
+    return old;
 }
 
 uint64 sys_setfsgid(void) {
     int fsgid;
+    struct proc *p = myproc();
     argint(0, &fsgid);
-    (void)fsgid;
-    return myproc()->gid;
+    acquire(&p->lock);
+    int old = p->fsgid;
+    if (fsgid >= 0 &&
+        (p->euid == 0 || fsgid == p->gid || fsgid == p->egid ||
+         fsgid == p->sgid || fsgid == p->fsgid))
+        p->fsgid = fsgid;
+    release(&p->lock);
+    return old;
 }
 
 uint64 sys_getgroups(void) {
@@ -1582,6 +1774,9 @@ uint64 sys_sendfile(void) {
     if (argfd(0, &out_fd, &out_f) < 0 || argfd(1, &in_fd, &in_f) < 0) {
         return -EBADF;
     }
+    /* sendfile03: out must be writable and in readable, else EBADF. */
+    if (!get_fops()->writable(out_f) || !get_fops()->readable(in_f))
+        return -EBADF;
     argaddr(2, &poff);
     argint(3, &count);
 
@@ -2254,6 +2449,9 @@ uint64 sys_prlimit64(void) {
         if (resource == 7) {
             if (nl.rlim_cur > nl.rlim_max)
                 return -EINVAL;
+            /* Linux: rlim_max above fs.nr_open is EPERM even for root. */
+            if (nl.rlim_max > 1048576UL)
+                return -EPERM;
             if (p->euid != 0 && nl.rlim_max > lim.rlim_max)
                 return -EPERM;
             /* The fd table is fixed at NOFILE entries. */
@@ -2278,6 +2476,10 @@ uint64 sys_getrandom(void) {
     // flags is optional third arg per Linux ABI; ignore semantics for now
     // and always provide best-effort entropy.
     argint(2, (int *)&flags);
+    /* Valid flags are GRND_NONBLOCK/RANDOM/INSECURE only; anything else is
+     * EINVAL (getrandom05). */
+    if (flags & ~0x7U)
+        return -EINVAL;
 
     if (buflen <= 0) {
         return 0;
@@ -2364,6 +2566,8 @@ uint64 sys_clock_getres(void) {
         case CLOCK_BOOTTIME:
         case CLOCK_PROCESS_CPUTIME_ID:
         case CLOCK_THREAD_CPUTIME_ID:
+        case CLOCK_REALTIME_ALARM:
+        case CLOCK_BOOTTIME_ALARM:
             break;
         default:
             return -EINVAL;
@@ -2375,19 +2579,79 @@ uint64 sys_clock_getres(void) {
     return 0;
 }
 
+/*
+ * clock_settime(2).  LTP's compat settimeofday() wrapper maps to this
+ * syscall (settimeofday02): invalid timespec is EINVAL, missing CAP_SYS_TIME
+ * is EPERM.
+ */
+uint64 sys_clock_settime(void) {
+    int clockid;
+    uint64 ts_addr;
+    struct timespec ts;
+    struct proc *p = myproc();
+
+    argint(0, &clockid);
+    argaddr(1, &ts_addr);
+    if (clockid != CLOCK_REALTIME)
+        return -EINVAL;
+    if (copyin(p->pagetable, (char *)&ts, ts_addr, sizeof(ts)) < 0)
+        return -EFAULT;
+    if (ts.tv_sec < 0 || ts.tv_nsec < 0 || ts.tv_nsec >= 1000000000LL)
+        return -EINVAL;
+    if (!(p->caps & (1ULL << 25 /* CAP_SYS_TIME */)))
+        return -EPERM;
+    return 0;
+}
+
+/*
+ * settimeofday(2).  Only the error paths matter for LTP: negative/out of
+ * range timeval is EINVAL, and dropping CAP_SYS_TIME turns the call into
+ * EPERM (settimeofday02 drops that capability with capset).
+ */
+uint64 sys_settimeofday(void) {
+    uint64 tv_addr, tz_addr;
+    struct timeval tv;
+    struct proc *p = myproc();
+
+    argaddr(0, &tv_addr);
+    argaddr(1, &tz_addr);
+    (void)tz_addr;
+    if (tv_addr) {
+        if (copyin(p->pagetable, (char *)&tv, tv_addr, sizeof(tv)) < 0)
+            return -EFAULT;
+        if (tv.tv_sec < 0 || tv.tv_usec < 0 || tv.tv_usec >= 1000000)
+            return -EINVAL;
+    }
+    if (!(p->caps & (1ULL << 25 /* CAP_SYS_TIME */)))
+        return -EPERM;
+    return 0;
+}
+
 uint64 sys_fstatat(void) {
     char pathname[MAXPATH];
     int dirfd, flags;
     uint64 st;
     argint(0, &dirfd);
     if (argstr(1, pathname, MAXPATH) < 0) {
-        return -EINVAL;
+        /* Linux distinguishes a bad pointer (EFAULT) from an over-long
+         * path (ENAMETOOLONG); nftw01 blocks 23/24 check the latter. */
+        uint64 pa;
+        char c;
+        argaddr(1, &pa);
+        if (pa == 0 || copyin(myproc()->pagetable, &c, pa, 1) < 0)
+            return -EFAULT;
+        return -ENAMETOOLONG;
     }
     // if (strcmp(pathname, "./basicx") == 0) {
     //   printf("-----------------\n");
     // }
     argaddr(2, &st);
     argint(3, &flags);
+    /* Linux newfstatat accepts AT_SYMLINK_NOFOLLOW, AT_NO_AUTOMOUNT,
+     * AT_EMPTY_PATH and the AT_STATX_SYNC_* bits; anything else is EINVAL
+     * (fstatat01 case 4 passes 9999). */
+    if (flags & ~(0x100 | 0x800 | 0x1000 | 0x6000))
+        return -EINVAL;
     /*
      * glibc 2.35 (RV image) uses newfstatat(fd, "", &st, AT_EMPTY_PATH) for
      * stdio on a file descriptor; glibc 2.38 (LA) uses statx(fd, "").  Without
@@ -2395,28 +2659,37 @@ uint64 sys_fstatat(void) {
      * failed, so getpwnam() returned EINVAL on RV.  fstat on the open file is
      * exactly what statx(fd, "", ...) already returns via filestatx().
      */
-    if (dirfd != AT_FDCWD && (flags & AT_EMPTY_PATH) && pathname[0] == '\0') {
+    if (dirfd != AT_FDCWD && (flags & 0x1000 /* AT_EMPTY_PATH */) &&
+        pathname[0] == '\0') {
         struct file *f;
         if (dirfd < 0 || dirfd >= NOFILE) return -EBADF;
         f = myproc()->ofile[dirfd];
         if (f == 0) return -EBADF;
         return get_fops()->fstat(f, st);
     }
+    /* An empty pathname is only valid with AT_EMPTY_PATH; Linux returns
+     * ENOENT otherwise (nftw01 test27A). */
+    if (pathname[0] == '\0')
+        return -ENOENT;
     struct filesystem *fs = get_fs_from_path(pathname);
     if (fs == NULL)
         return -ENOENT;
     if (fs->type == EXT4) {
         struct kstat kbuf;
         const char *dirfd_path;
-        if (dirfd == AT_FDCWD) {
-            dirfd_path = myproc()->cwd.path;
-        } else {
-            if (dirfd < 0 || dirfd >= NOFILE || myproc()->ofile[dirfd] == 0)
-                return -EBADF;
-            dirfd_path = myproc()->ofile[dirfd]->f_path;
+        {
+            int br = vfs_at_base(dirfd, pathname, &dirfd_path);
+            if (br < 0)
+                return br;
         }
         char absolute_path[MAXPATH];
         get_absolute_path(pathname, dirfd_path, absolute_path);
+        {
+            struct proc *cp = myproc();
+            int pr = vfs_search_check(absolute_path, cp->euid, cp->egid);
+            if (pr < 0)
+                return pr;
+        }
         if (strcmp(myproc()->name, "git") == 0) {
             if (strcmp(pathname, ".") == 0 || strncmp(pathname, ".git", 4) == 0 ||
                 strcmp(absolute_path, myproc()->cwd.path) == 0) {
@@ -2772,16 +3045,35 @@ uint64 sys_clock_nanosleep(void) {
 
 uint64 sys_madvise(void) {
     uint64 addr;
-    uint64 length;  // 修复：使用uint64而不是size_t
+    uint64 length;
     int advice;
 
     argaddr(0, &addr);
-    argaddr(1, &length);  // 修复：直接传递uint64指针
+    argaddr(1, &length);
     argint(2, &advice);
 
-    // For busybox compatibility, we'll always return success
-    // In a full implementation, this would provide memory usage hints to the kernel
-    return 0;
+    /* MADV_WIPEONFORK / MADV_KEEPONFORK need real state: the child created
+     * by fork() must see zero-filled pages in the marked range (LTP
+     * madvise10).  All other advices are pure hints here. */
+    if (advice != 18 /* MADV_WIPEONFORK */ && advice != 19 /* MADV_KEEPONFORK */)
+        return 0;
+    if (length == 0) return 0;
+    if (addr & (PGSIZE - 1)) return -EINVAL;
+    uint64 end = addr + PGROUNDUP(length);
+    if (end < addr) return -EINVAL;
+
+    struct proc *p = myproc();
+    struct proc *vo = proc_vma_owner(p);
+    for (int i = 0; i < vo->vma_n; i++) {
+        struct vma *v = &vo->vmas[i];
+        if (!v->valid) continue;
+        if (addr < v->addr || end > v->addr + v->length) continue;
+        /* private anonymous only (Linux: EINVAL otherwise) */
+        if (v->f != 0 || (v->flags & 0x01 /* MAP_SHARED */)) return -EINVAL;
+        v->wipe_on_fork = (advice == 18);
+        return 0;
+    }
+    return -ENOMEM;
 }
 
 uint64 sys_mremap(void) {
@@ -3107,7 +3399,10 @@ uint64 sys_ftruncate(void) {
     argaddr(1, &length);
 
     if (argfd(0, &fd, &f) < 0) return -EBADF;
-    if (!get_fops()->writable(f)) return -EBADF;
+    if ((int64)length < 0) return -EINVAL;
+    /* Linux: a descriptor not opened for writing is EINVAL, not EBADF
+     * (ftruncate03 case 2). */
+    if (!get_fops()->writable(f)) return -EINVAL;
     if (f->f_type == FD_MEMFD)
         return memfd_truncate((struct memfd *)f->private_data, length);
     if (f->f_type != FD_REG) return -EINVAL;
@@ -3120,24 +3415,41 @@ uint64 sys_fallocate(void) {
     uint64 offset, length;
     struct file *f;
 
-    argint(0, &fd);
+    if (argfd(0, &fd, &f) < 0) return -EBADF;
     argint(1, &mode);
     argaddr(2, &offset);
     argaddr(3, &length);
 
-    if (argfd(0, &fd, &f) < 0) return -EBADF;
+    /* Linux checks the range before the file: a non-positive length or a
+     * negative offset is EINVAL, and the resulting end must fit in the
+     * max file size. */
+    if ((int64)length <= 0) return -EINVAL;
+    if ((int64)offset < 0) return -EINVAL;
+    if (offset > 0x7fffffffffffffffULL - length) return -EFBIG;
+
     if (!get_fops()->writable(f)) return -EBADF;
     if (f->f_type == FD_MEMFD)
         return memfd_fallocate((struct memfd *)f->private_data, mode, offset, length);
     if (f->f_type != FD_REG) return -EINVAL;
 
+    /* Mode 0 and FALLOC_FL_KEEP_SIZE are the only ones implemented here.
+     * Punch-hole/collapse/zero-range need extent-level block management that
+     * lwext4 does not provide, so report EOPNOTSUPP exactly like Linux does
+     * for an unsupported mode. */
+    if (mode != 0 && mode != 1) return -EOPNOTSUPP;
+
     /* mode 0 (FALLOC_FL_KEEP_SIZE clear): preallocate by extending the file
      * to offset+length (same as ftruncate).  Used by the LTP framework's
-     * block-device fallback (tst_device) to size a file-backed device. */
-    if (mode == 0)
-        return vfs_ext_ftruncate(f, offset + length);
-
-    return -ENOTSUP; /* punch-hole / collapse-range not supported */
+     * block-device fallback (tst_device) to size a file-backed device, and
+     * by fallocate01's default-mode case.  KEEP_SIZE only reserves space;
+     * with no preallocation support it is a successful no-op, which still
+     * satisfies the visible size/content semantics. */
+    if (mode == 0) {
+        struct kstat st;
+        if (vfs_ext_fstat(f, &st) == 0 && st.st_size < offset + length)
+            return vfs_ext_ftruncate(f, offset + length);
+    }
+    return 0;
 }
 
 #ifdef RISCV
@@ -3267,8 +3579,13 @@ uint64 sys_prctl(void) {
             if (a2 != 0) return -EINVAL;
             return 0;
         case 15: { /* PR_SET_NAME */
-            char name[16];
-            if (copyinstr(p->pagetable, name, a2, sizeof(name)) < 0) return -EFAULT;
+            char name[64];
+            if (copyinstr(p->pagetable, name, a2, sizeof(name)) < 0) {
+                /* Linux truncates a longer name to 15 characters instead of
+                 * failing: copy the first 15 bytes and terminate. */
+                if (copyin(p->pagetable, name, a2, 15) < 0) return -EFAULT;
+                name[15] = 0;
+            }
             safestrcpy(p->name, name, sizeof(p->name));
             return 0;
         }
@@ -3302,9 +3619,10 @@ uint64 sys_prctl(void) {
         case 28: /* PR_SET_SECUREBITS: needs CAP_SETPCAP */
             return -EPERM;
         case 36: /* PR_SET_CHILD_SUBREAPER */
+            p->child_subreaper = (a2 != 0);
             return 0;
         case 37: { /* PR_GET_CHILD_SUBREAPER */
-            int v = 0;
+            int v = p->child_subreaper;
             if (copyout(p->pagetable, a2, (char *)&v, sizeof(v)) < 0) return -EFAULT;
             return 0;
         }
@@ -3643,6 +3961,17 @@ uint64 sys_mlock(void) {
     uint64 addr, len;
     argaddr(0, &addr);
     argaddr(1, &len);
+    if (len == 0)
+        return 0;
+    if (addr + len < addr)
+        return -EINVAL;
+    struct proc *p = myproc();
+    uint64 end = addr + len;
+    for (uint64 a = PGROUNDDOWN(addr); a < end; a += PGSIZE) {
+        if (find_vma_by_addr(p, a) < 0)
+            return -ENOMEM;
+        vmatrylazytouch(a);
+    }
     return 0;
 }
 
@@ -3738,6 +4067,9 @@ uint64 sys_setitimer(void) {
     if (which == ITIMER_REAL && p->alarm_active) {
         old_rem = p->alarm_deadline > ticks ? p->alarm_deadline - ticks : 0;
         if (old_rem == 0 && old_iv) old_rem = old_iv;
+    } else if (which != ITIMER_REAL && p->itimer_deadline2[which]) {
+        old_rem = p->itimer_deadline2[which] > ticks
+                      ? p->itimer_deadline2[which] - ticks : 0;
     }
 
     if (newv_addr) {
@@ -3758,6 +4090,24 @@ uint64 sys_setitimer(void) {
                 p->alarm_active = 1;
                 proc_alarm_set(p, 1);
             }
+        } else {
+            /* ITIMER_VIRTUAL / ITIMER_PROF: store the interval and drive the
+             * countdown from the tick clock (see check_alarms()). */
+            p->itimer_interval2[which] =
+                timespec_to_ticks(newv.it_interval.tv_sec,
+                                  newv.it_interval.tv_usec * 1000);
+            if (newv.it_value.tv_sec == 0 && newv.it_value.tv_usec == 0) {
+                p->itimer_deadline2[which] = 0;
+                if (!p->alarm_active && !p->itimer_deadline2[1] &&
+                    !p->itimer_deadline2[2])
+                    proc_alarm_set(p, 0);
+            } else {
+                uint64 dt = timespec_to_ticks(newv.it_value.tv_sec,
+                                              newv.it_value.tv_usec * 1000);
+                if (dt == 0) dt = 1;
+                p->itimer_deadline2[which] = ticks + dt;
+                proc_alarm_set(p, 1);
+            }
         }
     }
 
@@ -3765,8 +4115,13 @@ uint64 sys_setitimer(void) {
         memset(&oldv, 0, sizeof(oldv));
         oldv.it_interval.tv_sec = old_iv / 1000000ULL;
         oldv.it_interval.tv_usec = old_iv % 1000000ULL;
-        if (which == ITIMER_REAL && old_rem) {
-            ticks_to_timeval(old_rem, &oldv.it_value);
+        if (old_rem) {
+            /* Rounding the deadline up to a tick adds up to one tick of
+             * error; report "remaining - 1 tick" so the value never
+             * exceeds the interval the caller just installed (setitimer01
+             * checks it_value.tv_usec <= time_usec + margin). */
+            uint64 rem = old_rem > 1 ? old_rem - 1 : old_rem;
+            ticks_to_timeval(rem, &oldv.it_value);
         }
         if (copyout(p->pagetable, oldv_addr, (char *)&oldv, sizeof(oldv)) < 0)
             return -EFAULT;

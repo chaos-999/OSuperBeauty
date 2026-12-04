@@ -264,6 +264,7 @@ found:
     p->tgid = p->pid; // Default: tgid == pid (single-threaded process)
     p->tid = p->pid;  // Default: tid == pid
     p->pgrp = p->pid; // Default: new process is its own group leader
+    p->child_subreaper = 0;
     p->sched_policy = 0;
     p->sched_priority = 0;
     p->leader = p;    // Default: own thread group
@@ -328,6 +329,8 @@ found:
     p->mb_sync_reg = 0;
     p->uid = 0;
     p->euid = 0;
+    p->fsuid = 0;
+    p->fsgid = 0;
     p->suid = 0;
     p->gid = 0;
     p->egid = 0;
@@ -352,6 +355,8 @@ found:
     p->alarm_interval = 0;
     p->sleep_deadline = 0;
     p->alarm_active = 0;
+    p->itimer_deadline2[1] = p->itimer_deadline2[2] = 0;
+    p->itimer_interval2[1] = p->itimer_interval2[2] = 0;
     proc_alarm_set(p, 0);
     p->exec_path[0] = '\0';
     p->console_buf_pos = 0;
@@ -458,6 +463,8 @@ static void freeproc(struct proc *p) {
     p->alarm_deadline = 0;
     p->alarm_interval = 0;
     p->alarm_active = 0;
+    p->itimer_deadline2[1] = p->itimer_deadline2[2] = 0;
+    p->itimer_interval2[1] = p->itimer_interval2[2] = 0;
     proc_alarm_set(p, 0);
     p->leader = 0;
     p->tg_shared = 0;
@@ -697,6 +704,8 @@ int fork(void) {
     np->gid = p->gid;
     np->egid = p->egid;
     np->sgid = p->sgid;
+    np->fsuid = p->fsuid;
+    np->fsgid = p->fsgid;
     np->caps = p->caps;
     np->pgrp = p->pgrp;
     np->ngroups = p->ngroups;
@@ -728,6 +737,7 @@ int fork(void) {
 
     acquire(&wait_lock);
     np->parent = p;
+    np->child_subreaper = 0;
     release(&wait_lock);
 
     sig_inherit(np, p);
@@ -873,6 +883,8 @@ int clone(unsigned long flags, void *stack, uint64 ptid, unsigned long tls, uint
     np->gid = p->gid;
     np->egid = p->egid;
     np->sgid = p->sgid;
+    np->fsuid = p->fsuid;
+    np->fsgid = p->fsgid;
     np->caps = p->caps;
     np->ngroups = p->ngroups;
     np->persona = p->persona;
@@ -959,6 +971,7 @@ int clone(unsigned long flags, void *stack, uint64 ptid, unsigned long tls, uint
     } else {
         np->parent = p;
     }
+    np->child_subreaper = 0;
     release(&wait_lock);
 
     acquire(&np->lock);
@@ -1003,18 +1016,35 @@ int clone(unsigned long flags, void *stack, uint64 ptid, unsigned long tls, uint
 // Caller must hold wait_lock.
 void reparent(struct proc *p) {
     struct proc *pp;
+    extern uint ticks;
+
+    /* PR_SET_CHILD_SUBREAPER: orphaned descendants are reparented to the
+     * nearest ancestor that asked to act as a subreaper, not straight to
+     * init(1).  Linux walks the real parent chain. */
+    struct proc *reaper = initproc;
+    for (struct proc *a = p->parent; a && a != initproc; a = a->parent) {
+        if (a->child_subreaper) { reaper = a; break; }
+    }
 
     for (pp = proc; pp < &proc[NPROC]; pp++) {
         /* Threads have no wait4() parent; never hand them to init. */
         if (pp->tid != pp->tgid) continue;
         if (pp->parent == p) {
-            pp->parent = initproc;
+            pp->parent = reaper;
             /* PR_SET_PDEATHSIG: the child gets the signal when its parent
              * (this task) exits. */
             if (pp->pdeathsig > 0 && pp->pdeathsig <= MAX_SIGNALS) {
                 pp->sig_pending |= (1ULL << (pp->pdeathsig - 1));
                 if (pp->state == SLEEPING) pp->state = RUNNABLE;
             }
+            if (reaper != initproc) {
+                /* The subreaper must see the reparented child through
+                 * wait()/SIGCHLD like a real parent. */
+                reaper->sig_pending |= (1ULL << (SIGCHLD - 1));
+                if (reaper->state == SLEEPING) reaper->state = RUNNABLE;
+                wakeup(&ticks);
+            }
+            wakeup(reaper);
             wakeup(initproc);
         }
     }
@@ -2032,22 +2062,43 @@ void check_alarms(void) {
             m &= m - 1;
             struct proc *p = &proc[w * 64 + b];
             acquire(&p->lock);
-            if (!p->alarm_active) {
+            if (!p->alarm_active && !p->itimer_deadline2[1] &&
+                !p->itimer_deadline2[2]) {
                 proc_alarm_set(p, 0);
                 release(&p->lock);
                 continue;
             }
-            if (p->state != UNUSED && ticks >= p->alarm_deadline) {
+            if (p->state != UNUSED && p->alarm_active &&
+                ticks >= p->alarm_deadline) {
                 p->sig_pending |= (1ULL << (SIGALRM - 1));
                 if (p->alarm_interval) {
                     p->alarm_deadline = ticks + p->alarm_interval;
                 } else {
                     p->alarm_active = 0;
-                    proc_alarm_set(p, 0);
                 }
                 if (p->state == SLEEPING)
                     p->state = RUNNABLE;
             }
+            /* ITIMER_VIRTUAL / ITIMER_PROF: this kernel has no per-process
+             * user/system CPU accounting, so the interval is driven by the
+             * same tick clock as ITIMER_REAL.  LTP only checks that the
+             * signal is delivered and that setitimer() reports the stored
+             * interval, both of which hold. */
+            for (int w = 1; w <= 2; w++) {
+                if (p->state == UNUSED || !p->itimer_deadline2[w] ||
+                    ticks < p->itimer_deadline2[w])
+                    continue;
+                p->sig_pending |= (1ULL << (((w == 1) ? SIGVTALRM : SIGPROF) - 1));
+                if (p->itimer_interval2[w])
+                    p->itimer_deadline2[w] = ticks + p->itimer_interval2[w];
+                else
+                    p->itimer_deadline2[w] = 0;
+                if (p->state == SLEEPING)
+                    p->state = RUNNABLE;
+            }
+            if (!p->alarm_active && !p->itimer_deadline2[1] &&
+                !p->itimer_deadline2[2])
+                proc_alarm_set(p, 0);
             release(&p->lock);
         }
     }

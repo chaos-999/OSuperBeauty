@@ -355,6 +355,10 @@ uint64 sys_add_key(void) {
     argint(3, &plen);
     argint(4, &ringid);
     if (plen < 0) return -EINVAL;
+    /* Linux copies the payload before looking up the key type, so a NULL
+     * payload with a non-zero length is EFAULT for every type (this is the
+     * CVE-2017-15274 regression that add_key02 checks). */
+    if (plen > 0 && uptr == 0) return -EFAULT;
     if (ktype(type) < 0) return -ENODEV;
     if (plen > KEY_BIG_PAYLOAD_MAX) return -EINVAL;
 

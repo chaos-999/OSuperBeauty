@@ -41,6 +41,7 @@ struct file_vnode {
 #define FD_PROC_NETSTAT 12
 #define FD_PROC_STATUS 20
 #define FD_PROC_TASKDIR 21
+#define FD_PROC_COMM 22
 
 int proc_synthetic_type(const char *path);
 int proc_synthetic_read(struct file *f, uint64 addr, int n);
