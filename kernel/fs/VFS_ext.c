@@ -455,36 +455,12 @@ int vfs_ext_writeat(struct file *f, int user_addr, const uint64 addr, int n, int
     // Save original file position
     uint64 original_pos = file->fpos;
 
-    // Handle hole filling: if writing beyond current file size, fill with zeros
-    if (offset > file->fsize) {
-        // Seek to current end of file
-        int r = ext4_fseek(file, file->fsize, SEEK_SET);
-        if (r != EOK) {
-            return -r;
-        }
-
-        // Fill the gap with zeros
-        uint64 hole_size = offset - file->fsize;
-        char *zero_buf = kalloc();
-        if (zero_buf == NULL) {
-            return -1;
-        }
-        memset(zero_buf, 0, PGSIZE);
-
-        uint64 remaining_hole = hole_size;
-        while (remaining_hole > 0) {
-            uint64 chunk = (remaining_hole > PGSIZE) ? PGSIZE : remaining_hole;
-            uint64 written;
-            r = ext4_fwrite(file, zero_buf, chunk, &written);
-            if (r != EOK || written != chunk) {
-                kfree(zero_buf);
-                ext4_fseek(file, original_pos, SEEK_SET);
-                return -r ? -r : -1;
-            }
-            remaining_hole -= written;
-        }
-        kfree(zero_buf);
-    }
+    /*
+     * pwrite beyond EOF creates a sparse hole on Linux.  The old code
+     * wrote zero blocks up to the offset, which made SEEK_DATA report data
+     * for the whole range and broke LTP lseek11 (and wasted space).  The
+     * lwext4 writer now allocates only the requested logical blocks.
+     */
 
     int r = ext4_fseek(file, offset, SEEK_SET);
     if (r != EOK) {
@@ -596,6 +572,46 @@ int64 vfs_ext_lseek(struct file *f, int64 offset, int whence) {
         return -EBADF;   // 无效文件或缺少 ext4 底层结构
 
     struct ext4_file *file = (struct ext4_file *)f->f_extfile;
+    /*
+     * SEEK_DATA/SEEK_HOLE (Linux 3.1): walk the extent map in fs-block
+     * units.  A hole is a logical block with no allocated on-disk block.
+     * lseek11 needs real hole information, so do not degenerate to
+     * "everything is data" (generic_file_llseek).
+     */
+    if (whence == SEEK_DATA || whence == SEEK_HOLE) {
+        if (offset < 0)
+            return -EINVAL;
+        uint64 bs = ext4_sb_get_block_size(&file->mp->fs.sb);
+        int64 end = (int64)file->fsize;
+        int64 pos = (int64)offset;
+        if (pos >= end) {
+            if (whence == SEEK_DATA)
+                return -ENXIO;
+            pos = end;
+        } else {
+            while (pos < end) {
+                uint32 lblk = (uint32)(pos / (int64)bs);
+                int mapped = 0;
+                int mr = ext4_fbmap(file, lblk, &mapped);
+                if (mr != EOK)
+                    return -mr;
+                if ((whence == SEEK_DATA && mapped) ||
+                    (whence == SEEK_HOLE && !mapped))
+                    break;
+                pos = (int64)(lblk + 1) * (int64)bs;
+            }
+            if (pos >= end) {
+                if (whence == SEEK_DATA)
+                    return -ENXIO;
+                pos = end;
+            }
+        }
+        int sr = ext4_fseek(file, pos, SEEK_SET);
+        if (sr != EOK)
+            return -sr;
+        f->f_pos = (uint64)pos;
+        return pos;
+    }
     /* ext4_fseek() already takes a signed 64-bit offset and handles
      * SEEK_END + negative offset as size+offset.  The old int truncation
      * turned 0x1ffffffff into -1 and corrupted f_pos (LTP llseek01, then
@@ -949,6 +965,20 @@ static int resolve_link_once(const char *linkpath, char *out, int outsz) {
         strncpy(out, tgt, outsz - 1);
         out[outsz - 1] = '\0';
     }
+    return 0;
+}
+
+/* Resolve every symlink in path (best effort, up to 8 levels).  Used by
+ * fanotify to report/open the object an open() of a symlink refers to. */
+int vfs_ext_resolve_path(const char *path, char *out, int outsz) {
+    char cur[MAXPATH];
+    safestrcpy(cur, path, sizeof(cur));
+    for (int i = 0; i < 8; i++) {
+        char next[MAXPATH];
+        if (resolve_link_once(cur, next, sizeof(next)) != 0) break;
+        safestrcpy(cur, next, sizeof(cur));
+    }
+    safestrcpy(out, cur, outsz);
     return 0;
 }
 
@@ -1590,6 +1620,93 @@ int vfs_ext_readlink(const char *path, uint64 ubuf, size_t bufsize) {
 }
 
 /*
+ * statfs(2) path validation.  lwext4 only needs the mounted filesystem, so
+ * statfs(fd/path) used to succeed for any path.  Walk the components to
+ * report Linux's ENOTDIR/ENOENT, then follow the final symlink chain so a
+ * loop reports ELOOP (LTP statfs02).
+ */
+int vfs_ext_statfs_check(const char *path) {
+    char cur[MAXPATH];
+    int len = 0, i = 0;
+    struct ext4_inode inode;
+    uint32_t ino;
+    struct ext4_sblock *sb = NULL;
+    int rr;
+
+    if (path[0] == '/') {
+        cur[len++] = '/';
+        i = 1;
+    }
+    while (path[i]) {
+        if (path[i] == '/') { i++; continue; }
+        while (path[i] && path[i] != '/') {
+            if (len >= MAXPATH - 1) return -ENAMETOOLONG;
+            cur[len++] = path[i++];
+        }
+        cur[len] = 0;
+        rr = ext4_raw_inode_fill(cur, &ino, &inode);
+        if (rr != EOK) return -ENOENT;
+        if (path[i] == '/') {
+            if (ext4_get_sblock(cur, &sb) != EOK || sb == NULL)
+                return -ENOENT;
+            if (ext4_inode_type(sb, &inode) != EXT4_INODE_MODE_DIRECTORY)
+                return -ENOTDIR;
+            if (len >= MAXPATH - 1) return -ENAMETOOLONG;
+            cur[len++] = '/';
+            cur[len] = 0;
+            i++;
+        }
+    }
+    if (len == 0) return -ENOENT;
+    /*
+     * The ext4 mount root (path "/") is the mount point itself.  lwext4
+     * strips the mount name before opening, which leaves an empty relative
+     * path, so ext4_raw_inode_fill("/") reports ENOENT even though the root
+     * directory inode always exists.  Accept the mount root directly; all
+     * non-root paths still take the raw-inode walk below (statfs02 needs the
+     * ENOENT/ENOTDIR/ELOOP diagnostics there).
+     */
+    if (len == 1 && cur[0] == '/') return 0;
+
+    char resolved[MAXPATH];
+    strncpy(resolved, cur, MAXPATH - 1);
+    resolved[MAXPATH - 1] = 0;
+    for (int depth = 0; depth < 40; depth++) {
+        rr = ext4_raw_inode_fill(resolved, &ino, &inode);
+        if (rr != EOK) return -ENOENT;
+        sb = NULL;
+        if (ext4_get_sblock(resolved, &sb) != EOK || sb == NULL)
+            return -ENOENT;
+        if (ext4_inode_type(sb, &inode) != EXT4_INODE_MODE_SOFTLINK)
+            return 0;
+        char tgt[MAXPATH];
+        size_t rcnt = 0;
+        rr = ext4_readlink(resolved, tgt, sizeof(tgt) - 1, &rcnt);
+        if (rr != EOK) return -ENOENT;
+        tgt[rcnt] = 0;
+        if (tgt[0] == '/') {
+            if (rcnt >= sizeof(resolved)) return -ENAMETOOLONG;
+            strncpy(resolved, tgt, MAXPATH - 1);
+            resolved[MAXPATH - 1] = 0;
+        } else {
+            int slash = -1;
+            for (int k = 0; resolved[k]; k++)
+                if (resolved[k] == '/') slash = k;
+            if (slash < 0) {
+                if (rcnt >= sizeof(resolved)) return -ENAMETOOLONG;
+                strncpy(resolved, tgt, MAXPATH - 1);
+                resolved[MAXPATH - 1] = 0;
+            } else {
+                if ((size_t)slash + 1 + rcnt >= sizeof(resolved))
+                    return -ENAMETOOLONG;
+                memmove(resolved + slash + 1, tgt, rcnt + 1);
+            }
+        }
+    }
+    return -ELOOP;
+}
+
+/*
  * fchmod/fchown must operate on the inode behind the descriptor, not on
  * f_path: the name may already be unlinked (orphan inode) or may now refer
  * to a different file after rename(2).  This mirrors vfs_ext_futimens() and
@@ -1653,7 +1770,9 @@ int vfs_ext_fchown(struct file *f, uint32_t uid, uint32_t gid) {
         ext4_inode_set_gid(ref.inode, gid);
     if (uid != (uint32_t)-1 || gid != (uint32_t)-1) {
         uint32_t m = ext4_inode_get_mode(sb, ref.inode);
-        m &= ~(0x800u | 0x400u); /* S_ISUID | S_ISGID */
+        m &= ~0x800u;            /* S_ISUID is always cleared */
+        if (m & 0x8u)            /* S_IXGRP: group-executable */
+            m &= ~0x400u;        /* ... clears S_ISGID too */
         ext4_inode_set_mode(sb, ref.inode, m);
         ref.dirty = true;
     }
@@ -1668,37 +1787,63 @@ int vfs_ext_ftruncate(struct file *f, uint64 length) {
         return -EBADF;
 
 
+    uint64 old_size = file->fsize;
+
     /*
-     * Linux ftruncate() extends a file with zero bytes.  lwext4's
-     * ext4_ftruncate() only shrinks (it returns EOK for size >= fsize),
-     * so preadv02's 4096-byte file stayed empty and a read into an
-     * invalid buffer returned 0 instead of EFAULT.  Extend explicitly;
-     * the 64 MiB cap keeps a bogus size from filling the disk.
+     * Shrinking inside the last remaining block must zero the bytes from
+     * the new EOF to the end of that block.  lwext4 frees whole blocks but
+     * leaves the partial block tail untouched; a later extension would
+     * otherwise expose stale bytes (LTP truncate02 second subcase).  Do it
+     * while i_size is still the old size, then shrink, so the zero write
+     * cannot grow the file again.
+     */
+    if (length < old_size) {
+        uint64 bs = ext4_sb_get_block_size(&file->mp->fs.sb);
+        uint64 tail_end = (length / bs + 1) * bs;
+        if (tail_end > old_size)
+            tail_end = old_size;
+        if (tail_end > length) {
+            char *zb = kalloc();
+            if (zb == NULL) return -ENOMEM;
+            memset(zb, 0, PGSIZE);
+            uint64 oldpos = file->fpos;
+            ext4_fseek(file, length, SEEK_SET);
+            uint64 left = tail_end - length;
+            while (left > 0) {
+                uint64 chunk = left > PGSIZE ? PGSIZE : left;
+                uint64 w = 0;
+                int wr = ext4_fwrite(file, zb, chunk, &w);
+                if (wr != EOK || w != chunk) {
+                    kfree(zb);
+                    ext4_fseek(file, oldpos, SEEK_SET);
+                    return wr != EOK ? -wr : -EIO;
+                }
+                left -= w;
+            }
+            ext4_fseek(file, oldpos, SEEK_SET);
+            kfree(zb);
+        }
+    }
+
+    /*
+     * Linux ftruncate() extends a file with zero bytes, i.e. a hole.
+     * lwext4's ext4_ftruncate() only shrinks (it returns EOK for
+     * size >= fsize), so growing used to write zero blocks by hand.  That
+     * made the whole range allocated: preadv02 still worked, but
+     * SEEK_DATA/SEEK_HOLE saw no holes (LTP lseek11).  Update i_size only;
+     * ext4_fread() already returns zeros for unallocated blocks.
+     * The 64 MiB cap keeps a bogus size from filling the disk.
      */
     if (length > file->fsize) {
         uint64 grow = length - file->fsize;
         if (grow > 64ULL * 1024 * 1024) return -EFBIG;
-        char *zb = kalloc();
-        if (zb == NULL) return -ENOMEM;
-        memset(zb, 0, PGSIZE);
-        uint64 oldpos = file->fpos;
-        int rr = ext4_fseek(file, file->fsize, SEEK_SET);
-        uint64 left = grow;
-        while (rr == EOK && left > 0) {
-            uint64 chunk = left > PGSIZE ? PGSIZE : left;
-            uint64 written = 0;
-            rr = ext4_fwrite(file, zb, chunk, &written);
-            if (rr != EOK || written == 0) break;
-            left -= written;
-        }
-        ext4_fseek(file, oldpos, SEEK_SET);
-        kfree(zb);
+        int rr = ext4_fsetsize(file, length);
         if (rr != EOK) return -rr;
-        file->fsize = length;
     }
 
     int r = ext4_ftruncate(file, length);
     if (r != EOK) return -1;
+
     if (length < f->f_pos) {
         f->f_pos = length;
         ext4_fseek(file, length, SEEK_SET);

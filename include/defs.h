@@ -46,6 +46,9 @@ int filewrite(struct file *, uint64, int n);
 void fsinit(int);
 void futex_init(void);
 void sysvsem_init(void);
+void keyring_init(void);
+void fanotify_init(void);
+char filewriteable(struct file *f);
 int sysvsem_is_waiting(int pid);
 int sysvsem_proc_text(char *b, int cap);
 int sysvsem_sysctl_text(char *b, int cap);
@@ -91,8 +94,8 @@ void sysvshm_release_proc(struct proc *p);
 // pipe.c
 int pipealloc(struct file **, struct file **);
 void pipeclose(struct pipe *, int);
-int piperead(struct pipe *, uint64, int);
-int pipewrite(struct pipe *, uint64, int);
+int piperead(struct pipe *, uint64, int, int);
+int pipewrite(struct pipe *, uint64, int, int);
 
 // printf.c
 int printf(char *, ...) __attribute__((format(printf, 1, 2)));
@@ -330,3 +333,11 @@ int cow_break(pagetable_t, uint64);
 void page_ref_inc(uint64);
 int page_ref_dec(uint64);
 int page_ref_get(uint64);
+
+/* kernel/syscall/sysmq.c: POSIX message queues */
+void mq_release(void *q);
+int mq_poll(void *q, short events);
+int mq_sysctl_text(const char *path, char *buf, int cap);
+int mq_sysctl_write(const char *path, const char *val);
+
+void mq_exit_cleanup(int tgid);

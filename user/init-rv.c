@@ -98,7 +98,79 @@ static int has_sub(const char *s, const char *t) {
 }
 
 static const char *ltp_tests[] = {
-    "access01", "waitpid01", "getpid01", "pipe11", "sysconf01", "getitimer01", "pathconf01", "getrlimit01", "setreuid03", "stat01", "stat01_64", "fpathconf01", "setresuid01", "setreuid01", "setregid03", "setregid02", "llseek03", "clock_getres01", "confstr01", "chmod01", "gettid02", "clock_gettime02", "clock_nanosleep01", "setregid04", "access02", "fcntl14", "fcntl14_64", "memfd_create01", "memfd_create02", "openat201", "openat203", "name_to_handle_at01", "name_to_handle_at02", "open_by_handle_at01", "open_by_handle_at02", "semget02", "semctl01", "semctl05", "semctl07", "semop02", "semop03", "msgget02", "msgctl01", "msgctl04", "msgsnd02", "msgrcv01", "msgrcv02", "msgrcv07", "mmap04", "getpgid01", "getdents02", "fchmod01", "readv01", "chown05", "fcntl02", "writev07", "fchmodat01", "creat01", "fcntl02_64", "fstat02_64", "ppoll01", "fstat02", "dup202", "setregid01", "getcwd01", "setreuid02", "fcntl05", "mallopt01", "fcntl05_64", "llseek01", "fcntl15", "tgkill03", "setresgid03", "dup204", "clock_nanosleep04", "getrandom02", "lseek01", "chmod03", "fcntl15_64", "waitpid09", "abs01", "dup203", "statx02", "creat08", "kill03", "chdir04", "access03", "fcntl09", "pipe2_01", "faccessat201", "setegid01", "mmap06", "setresgid02", "openat01", "clone08", "dup07", "fstatat01", "setitimer02", "setgroups02", "fcntl29", "dup207", "dup01", "faccessat01", "fchmodat02", "statfs02", "pipe10", "fcntl03", "fallocate02", "fcntl23", "fcntl13", "pipe02", "pipe08", "setresuid04", "open01", "pipe01", "pwrite03", "pipe14", "pwrite01", "pwrite04", "pselect02", "sigaction01", "preadv201", "getgroups01", "fcntl10", "sigaction02", "close01", "getrandom03", "nextafter01", "lchown01", "open10", "fchown05", "shmctl07", "get_robust_list01", "atof01", "preadv01", "gettimeofday01", "unlinkat01", "shmctl02", "setresuid02", "setresuid05", "times03", "setgid03", "getrusage02", "execve03", "readlinkat02", "munmap03", "dup02", "setrlimit01", "dup04", "shmctl08", "getcwd02", "tkill01", "syscall01", "getrusage01", "set_robust_list01", "setreuid06", "memcmp01", "poll01", "rt_sigprocmask02", "setresuid03", "ulimit01", "sysinfo01", "prctl03", "getresgid03", "symlink01", "shmdt02", "getrandom01", "pipe04", "setfsgid02", "setreuid04", "getresuid02", "getrlimit02", "setfsgid01", "fptest01", "getpgrp01", "fdatasync01", "getresuid03", "uname04", "setgid01", "lseek07", "link02", "getresgid02", "memcpy01", "setreuid05", "dup206", "setrlimit02", "setegid02", "times01", "getresuid01", "newuname01", "close02", "prctl05", "memset01", "time01", "fallocate01", "write02", "symlink04", "pread01", "readlink01", "prctl01", "personality02", "tkill02", "getuid03", "fchdir02", "setfsuid03", "faccessat202", "open02", "chown02", "vfork01", "creat03", "setfsuid02", "fchown02", "ftruncate03", "flock06", "write03", "setgid02", "uname01", "writev01", "abort01", "open03", "setpgrp01", "fcntl08", "rmdir01", "write05", "readdir01", "brk02", "getpid02", "read02", "setpgrp02", "fchdir01", "shmat02", "execve01", "sysinfo02", "getresgid01", "setgroups01", "getgid01", "setpgid01", "brk01", "execvp01", "fstat03", "execle01", "setfsuid01", "getrandom04", "execl01", "openat02", "getuid01", "fcntl04", "shmdt01", "getgid03", "execv01", "shmat04", "stat02_64", "pathconf02", "read04", "getppid02", "sbrk01", "getppid01", "getdents01", "geteuid02", "gethostname01", "read01", "getegid02", "unlink05", "string01", "llseek02", "uname02", "setuid03", "mmap09", "execlp01", "getdomainname01", "getgroups03", "fptest02", "geteuid01", "waitid01", "waitid02", "waitid03", "waitid04", "waitid05", "waitid06", "waitid07", "waitid08", "waitid09", "waitid10", "waitid11", "waitpid03", "waitpid04", "waitpid06", "waitpid07", "waitpid08", "waitpid10", "waitpid11", "waitpid12", "waitpid13", "readlink03", "prctl02", "membarrier01", "lseek02", "preadv02", "fcntl36", "alarm02", "alarm03", "fcntl08_64", "fcntl09_64", "fcntl10_64", "fcntl13_64", "fcntl18_64", "fcntl22_64", "fcntl29_64", "fcntl36_64", "fstatfs02", "getegid02_16", "getitimer02", "getpgid02", "madvise10", "mincore01", "mincore02", "mprotect01", "mremap06", "msgctl02", "msgctl03", "msgsnd01", "msgsnd05", "nanosleep04", "openat202", "sched_getaffinity01", "sched_getparam01", "sched_getparam03", "sched_getscheduler01", "sched_getscheduler02", "sched_setparam01", "sched_setparam02", "sched_setparam04", "sched_setscheduler01", "sched_setscheduler04", "select03", "semctl03", "semctl04", "semop01", "setresgid01", "shmt02", "shmt03", "shmt04", "shmt05", "shmt06", "shmt07", "shmt08", "stream05", "wait401", "pwritev02", "pwritev02_64", "writev02", "msgget04", "msgget05", "msgrcv03", "shmget05", "shmget06",
+    "access01", "waitpid01", "getpid01", "pipe11", "sysconf01", "getitimer01", "pathconf01", "getrlimit01",
+    "setreuid03", "stat01", "stat01_64", "fpathconf01", "setresuid01", "setreuid01", "setregid03", "setregid02",
+    "llseek03", "clock_getres01", "confstr01", "chmod01", "gettid02", "clock_gettime02", "clock_nanosleep01", "setregid04",
+    "access02", "fcntl14", "fcntl14_64", "memfd_create01", "memfd_create02", "openat201", "openat203", "name_to_handle_at01",
+    "name_to_handle_at02", "open_by_handle_at01", "open_by_handle_at02", "semget02", "semctl01", "semctl05", "semctl07", "semop02",
+    "semop03", "msgget02", "msgctl01", "msgctl04", "msgsnd02", "msgrcv01", "msgrcv02", "msgrcv07",
+    "mmap04", "getpgid01", "getdents02", "fchmod01", "readv01", "chown05", "fcntl02", "writev07",
+    "fchmodat01", "creat01", "fcntl02_64", "fstat02_64", "ppoll01", "fstat02", "dup202", "setregid01",
+    "getcwd01", "setreuid02", "fcntl05", "mallopt01", "fcntl05_64", "llseek01", "fcntl15", "tgkill03",
+    "setresgid03", "dup204", "clock_nanosleep04", "getrandom02", "lseek01", "chmod03", "fcntl15_64", "waitpid09",
+    "abs01", "dup203", "statx02", "creat08", "kill03", "chdir04", "access03", "fcntl09",
+    "pipe2_01", "faccessat201", "setegid01", "mmap06", "setresgid02", "openat01", "clone08", "dup07",
+    "fstatat01", "setitimer02", "setgroups02", "fcntl29", "dup207", "dup01", "faccessat01", "fchmodat02",
+    "statfs02", "pipe10", "fcntl03", "fallocate02", "fcntl23", "fcntl13", "pipe02", "pipe08",
+    "setresuid04", "open01", "pipe01", "pwrite03", "pipe14", "pwrite01", "pwrite04", "pselect02",
+    "sigaction01", "preadv201", "getgroups01", "fcntl10", "sigaction02", "close01", "getrandom03", "nextafter01",
+    "lchown01", "open10", "fchown05", "shmctl07", "get_robust_list01", "atof01", "preadv01", "gettimeofday01",
+    "unlinkat01", "shmctl02", "setresuid02", "setresuid05", "times03", "setgid03", "getrusage02", "execve03",
+    "readlinkat02", "munmap03", "dup02", "setrlimit01", "dup04", "shmctl08", "getcwd02", "tkill01",
+    "syscall01", "getrusage01", "set_robust_list01", "setreuid06", "memcmp01", "poll01", "rt_sigprocmask02", "setresuid03",
+    "ulimit01", "sysinfo01", "prctl03", "getresgid03", "symlink01", "shmdt02", "getrandom01", "pipe04",
+    "setfsgid02", "setreuid04", "getresuid02", "getrlimit02", "setfsgid01", "fptest01", "getpgrp01", "fdatasync01",
+    "getresuid03", "uname04", "setgid01", "lseek07", "link02", "getresgid02", "memcpy01", "setreuid05",
+    "dup206", "setrlimit02", "setegid02", "times01", "getresuid01", "newuname01", "close02", "prctl05",
+    "memset01", "time01", "fallocate01", "write02", "symlink04", "pread01", "readlink01", "prctl01",
+    "personality02", "tkill02", "getuid03", "fchdir02", "setfsuid03", "faccessat202", "open02", "chown02",
+    "vfork01", "creat03", "setfsuid02", "fchown02", "ftruncate03", "flock06", "write03", "setgid02",
+    "uname01", "writev01", "abort01", "open03", "setpgrp01", "fcntl08", "rmdir01", "write05",
+    "readdir01", "brk02", "getpid02", "read02", "setpgrp02", "fchdir01", "shmat02", "execve01",
+    "sysinfo02", "getresgid01", "setgroups01", "getgid01", "setpgid01", "brk01", "execvp01", "fstat03",
+    "execle01", "setfsuid01", "getrandom04", "execl01", "openat02", "getuid01", "fcntl04", "shmdt01",
+    "getgid03", "execv01", "shmat04", "stat02_64", "pathconf02", "read04", "getppid02", "sbrk01",
+    "getppid01", "getdents01", "geteuid02", "gethostname01", "read01", "getegid02", "unlink05", "string01",
+    "llseek02", "uname02", "setuid03", "mmap09", "execlp01", "getdomainname01", "getgroups03", "fptest02",
+    "geteuid01", "waitid01", "waitid02", "waitid03", "waitid04", "waitid05", "waitid06", "waitid07",
+    "waitid08", "waitid09", "waitid10", "waitid11", "waitpid03", "waitpid04", "waitpid06", "waitpid07",
+    "waitpid08", "waitpid10", "waitpid11", "waitpid12", "waitpid13", "readlink03", "prctl02", "membarrier01",
+    "lseek02", "preadv02", "fcntl36", "alarm02", "alarm03", "fcntl08_64", "fcntl09_64", "fcntl10_64",
+    "fcntl13_64", "fcntl18_64", "fcntl22_64", "fcntl29_64", "fcntl36_64", "fstatfs02", "getegid02_16", "getitimer02",
+    "getpgid02", "madvise10", "mincore01", "mincore02", "mprotect01", "mremap06", "msgctl02", "msgctl03",
+    "msgsnd01", "msgsnd05", "nanosleep04", "openat202", "sched_getaffinity01", "sched_getparam01", "sched_getparam03", "sched_getscheduler01",
+    "sched_getscheduler02", "sched_setparam01", "sched_setparam02", "sched_setparam04", "sched_setscheduler01", "sched_setscheduler04", "select03", "semctl03",
+    "semctl04", "semop01", "setresgid01", "shmt02", "shmt03", "shmt04", "shmt05", "shmt06",
+    "shmt07", "shmt08", "stream05", "wait401", "pwritev02", "pwritev02_64", "writev02", "msgget04",
+    "msgget05", "msgrcv03", "shmget05", "shmget06", "signal04", "signal05", "open11", "signal03",
+    "futex_wake01", "kill11", "futex_wait01", "futex_wake03", "preadv02_64", "preadv202", "pwritev201", "munlock01",
+    "mlock01", "pwritev202", "signal02", "ftruncate01", "fork04", "semget01", "dup3_01", "sendfile03",
+    "clone01", "pwritev01", "nanosleep02", "fork01", "sched_setparam03", "setreuid07", "futex_wait03", "mmap15",
+    "signal01", "getpagesize01", "mincore03", "clone07", "lstat01", "fchmod04", "mprotect04", "mlock04",
+    "dup03", "alarm05", "exit_group01", "mmap02", "fork10", "sendfile02", "rt_sigsuspend01", "alarm06",
+    "clock_gettime04", "fchown03", "fcntl12", "shmt10", "fork08", "settimeofday02", "sched_yield01", "msgget01",
+    "fcntl04_64", "clone05", "sendfile08", "stat02", "statvfs02", "sigwait01", "pipe13", "pipe09",
+    "sighold02", "vma01", "msgsnd06", "msync02", "chown01", "alarm07", "fcntl23_64", "stack_space",
+    "wait02", "fcntl03_64", "wait402", "page02", "set_tid_address01", "mprotect02", "clone06", "faccessat02",
+    "fcntl12_64", "msgrcv08", "setresgid04", "wait01", "exit02", "setrlimit05", "inode01", "dup06",
+    "setrlimit03", "sched_setaffinity01", "chown03", "setuid01", "sigaltstack02", "futex_cmp_requeue02", "mmap05", "futex_wait04",
+    "pselect03", "futex_wait02", "symlinkat01", "getrandom05", "madvise05", "msgrcv06", "symlink02", "mmap19",
+    "mlock03", "mincore04", "fchmod03", "msgrcv05", "fork03", "clone04", "utime07", "setsid01",
+    "thp01", "mprotect05", "tgkill01", "setitimer01", "fchown01", "mmap03", "sendfile06", "personality01",
+    "fcntl33_64", "mprotect03", "pause01", "eventfd01", "eventfd02", "eventfd03", "eventfd04", "eventfd2_01",
+    "eventfd2_02", "eventfd2_03", "futex_wake02", "epoll_create01", "epoll_create02", "epoll_create1_01", "epoll_create1_02", "epoll-ltp",
+    "epoll_ctl01", "epoll_ctl02", "epoll_ctl03", "epoll_ctl04", "epoll_ctl05", "epoll_wait01", "epoll_wait02", "epoll_wait03",
+    "epoll_wait04", "epoll_wait05", "epoll_wait06", "epoll_wait07", "epoll_pwait01", "epoll_pwait02", "epoll_pwait03", "epoll_pwait04",
+    "epoll_pwait05", "timerfd01", "timerfd02", "timerfd_create01", "timerfd_gettime01", "timerfd_settime01", "timerfd_settime02", "signalfd01",
+    "signalfd4_01", "signalfd4_02", "mq_open01", "mq_unlink01", "mq_timedsend01", "mq_timedreceive01", "mq_notify01", "mq_notify02",
+    "inotify_init1_01", "inotify_init1_02", "linkat01", "lseek11", "truncate02", "truncate03", "splice03", "add_key01",
+    "add_key02", "add_key03", "add_key04", "keyctl01", "keyctl02", "keyctl03", "keyctl04", "keyctl05",
+    "keyctl06", "keyctl07", "keyctl08", "request_key01", "request_key02", "request_key03", "request_key04", "request_key05",
+    "fanotify02", "fanotify04", "fanotify08", "fanotify11", "accept01", "accept02", "accept03", "accept4_01",
+    "bind01", "bind02", "bind03", "bind04", "connect01", "getpeername01", "getsockname01", "getsockopt01",
+    "getsockopt02", "listen01", "recv01", "recvfrom01", "recvmmsg01", "recvmsg01", "send01", "sendmmsg01",
+    "sendmmsg02", "sendmsg01", "sendto01", "setsockopt01", "setsockopt03", "setsockopt04", "socket01", "socket02",
+    "socketpair01", "socketpair02", "sockioctl01",
 };
 
 
@@ -152,16 +224,9 @@ static void reap_case_children(void) {
     }
 }
 
-static int is_net_ltp(const char *n) {
-    static const char *net[] = {
-        "getsockname01", "getsockopt02", "recvfrom01", "recvmsg02",
-        "recvmsg03", "sendmsg01", "sendmsg03", "sendto02",
-        "setsockopt03", 0
-    };
-    for (int i = 0; net[i]; i++)
-        if (strcmp(n, net[i]) == 0) return 1;
-    return 0;
-}
+/* B2 implements the socket stack, so the nine formerly-skipped network
+ * cases now run (and five of them are in the 579-case list). */
+static int is_net_ltp(const char *n) { (void)n; return 0; }
 
 
 /* Normalize LTP result markers to the exact ANSI form the official judge
@@ -259,6 +324,18 @@ static void run_ltp_dir(const char *dir, const char *group, const char *libenv) 
         if (pid > 0) {
             int tmo = 75;
             if (strcmp(ltp_tests[i], "mem02") == 0) tmo = 240;
+            /* Slow cases measured by the feature agents (real seconds). */
+            if (strcmp(ltp_tests[i], "setitimer01") == 0) tmo = 360;
+            if (strcmp(ltp_tests[i], "epoll-ltp") == 0 ||
+                strcmp(ltp_tests[i], "timerfd_settime02") == 0)
+                tmo = 180;
+            if (strcmp(ltp_tests[i], "keyctl02") == 0) tmo = 180;
+            if (strcmp(ltp_tests[i], "mq_timedsend01") == 0 ||
+                strcmp(ltp_tests[i], "mq_timedreceive01") == 0)
+                tmo = 1200;
+            else if (ltp_tests[i][0] == 'm' && ltp_tests[i][1] == 'q' &&
+                     ltp_tests[i][2] == '_')
+                tmo = 240;
             if (is_net_ltp(ltp_tests[i])) tmo = 5;
             int done = 0;
             if (is_net_ltp(ltp_tests[i])) {
@@ -578,6 +655,10 @@ void test_pre() {
     linkat(AT_FDCWD, "/musl/busybox", AT_FDCWD, "/bin/sh", 0);
     linkat(AT_FDCWD, "/musl/busybox", AT_FDCWD, "/bin/sleep", 0);
     linkat(AT_FDCWD, "/musl/busybox", AT_FDCWD, "/bin/ls", 0);
+    /* B2 sendmsg01 runs system("ip link set lo up"); busybox provides both
+     * applets and the hardlinks let the loopback setup call succeed. */
+    linkat(AT_FDCWD, "/musl/busybox", AT_FDCWD, "/bin/ip", 0);
+    linkat(AT_FDCWD, "/musl/busybox", AT_FDCWD, "/bin/ifconfig", 0);
     /* The glibc loader searches /lib; LTP's execle01/execve01 helpers are
      * exec'd with a custom environment that has no LD_LIBRARY_PATH. */
     mkdirat(AT_FDCWD, "/lib", 0777);
@@ -620,7 +701,9 @@ void test_pre() {
             "CONFIG_PROC_FS=y\n"
             "CONFIG_EXT4_FS=y\n"
             "CONFIG_64BIT=y\n"
-            "CONFIG_MMU=y\n";
+            "CONFIG_MMU=y\n"
+            "CONFIG_EVENTFD=y\n"
+            "CONFIG_POSIX_MQUEUE=y\n";
         write(cfgfd, cfg, strlen(cfg));
         close(cfgfd);
     }

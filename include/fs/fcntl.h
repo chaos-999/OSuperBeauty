@@ -3,6 +3,7 @@
 #define O_RDWR 0x002
 #define O_CREATE 0x40  // 修改为与测试程序一致
 #define O_CREAT 0x40   // Alias for O_CREATE
+#define O_EXCL 0x80    // Exclusive create (Linux ABI)
 #define O_TRUNC 0x200
 #define O_DIRECTORY 0x004
 #define O_CLOEXEC 0x008
@@ -20,6 +21,8 @@
 #define SEEK_SET 0
 #define SEEK_CUR 1
 #define SEEK_END 2
+#define SEEK_DATA 3
+#define SEEK_HOLE 4
 
 #define F_DUPFD 0
 #define F_GETFD 1

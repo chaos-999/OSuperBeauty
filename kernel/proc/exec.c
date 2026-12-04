@@ -8,6 +8,7 @@
 #include "lib/elf.h"
 #include "fs/vfs/inode.h"
 #include "fs/vfs_ext4_ext.h"
+#include "fanotify.h"
 #include "fs/vfs/ops.h"
 #include "errno.h"
 
@@ -229,6 +230,7 @@ int execve(char *path, char **argv, char **envp) {
         if (vfs_ext_stat(path, &eks, 0) == 0 && (eks.st_mode & 0111) == 0)
             return -EACCES;
     }
+    fanotify_exec_event(path);
     ip->i_op->lock(ip);
 
     // 检查文件的setuid/setgid位
@@ -644,6 +646,10 @@ int execve(char *path, char **argv, char **envp) {
     }
     if ((pagetable = proc_pagetable(p)) == 0) goto bad;
 
+    /* ET_DYN (PIE) images are linked with their first LOAD at vaddr 0.
+     * Mapping them at 0 leaves the NULL page readable/writable (LTP
+     * getrandom01/fstat03 glibc silently succeed).  Match the RV branch. */
+    uint64 load_bias = (elf.type == 3 /* ET_DYN */) ? 0x10000 : 0;
     uint64 first_load_vaddr = 0;
     uint64 start_vaddr = 0;
     int first_load_set = 0;
@@ -658,33 +664,34 @@ int execve(char *path, char **argv, char **envp) {
             continue;
         }
         if (ph.type == ELF_PROG_LOAD) {
-            if (!first_load_set || ph.vaddr < first_load_vaddr) {
-                first_load_vaddr = ph.vaddr;
+            uint64 seg_va = load_bias + ph.vaddr;
+            if (!first_load_set || seg_va < first_load_vaddr) {
+                first_load_vaddr = seg_va;
                 first_load_set = 1;
             }
             if (ph.memsz < ph.filesz) goto bad;
-            if (ph.vaddr + ph.memsz < ph.vaddr) goto bad;
+            if (seg_va + ph.memsz < seg_va) goto bad;
             if (!start_set) {
-                start_vaddr = ph.vaddr;
+                start_vaddr = seg_va;
                 start_set = 1;
             }
 
             uint64 sz1;
 #ifdef LA2K1000
-            if ((sz1 = uvmalloc(pagetable, PGROUNDDOWN(start_vaddr), PGROUNDUP(ph.vaddr + ph.memsz),
+            if ((sz1 = uvmalloc(pagetable, PGROUNDDOWN(start_vaddr), PGROUNDUP(seg_va + ph.memsz),
                                 PTE_P | PTE_W | PTE_PLV | PTE_MAT | PTE_D | PTE_U)) == 0)
 #else
-            if ((sz1 = uvmalloc(pagetable, PGROUNDDOWN(start_vaddr), PGROUNDUP(ph.vaddr + ph.memsz),
+            if ((sz1 = uvmalloc(pagetable, PGROUNDDOWN(start_vaddr), PGROUNDUP(seg_va + ph.memsz),
                                 PTE_P | PTE_W | PTE_PLV | PTE_MAT | PTE_D)) == 0)
 #endif
                 goto bad;
-            start_vaddr = PGROUNDUP(ph.vaddr + ph.memsz);
+            start_vaddr = PGROUNDUP(seg_va + ph.memsz);
             sz = sz1;
 
             uint margin_size = 0;
-            if ((ph.vaddr % PGSIZE) != 0) margin_size = ph.vaddr % PGSIZE;
+            if ((seg_va % PGSIZE) != 0) margin_size = seg_va % PGSIZE;
 
-            if (loadseg(pagetable, PGROUNDDOWN(ph.vaddr), ip, PGROUNDDOWN(ph.off),
+            if (loadseg(pagetable, PGROUNDDOWN(seg_va), ip, PGROUNDDOWN(ph.off),
                         ph.filesz + margin_size) < 0)
                 goto bad;
         }
@@ -775,7 +782,7 @@ int execve(char *path, char **argv, char **envp) {
     alloc_aux(aux, AT_PHENT, elf.phentsize);
     alloc_aux(aux, AT_PHNUM, elf.phnum);
     alloc_aux(aux, AT_BASE, has_interp ? interp_base : 0);
-    alloc_aux(aux, AT_ENTRY, elf.entry);
+    alloc_aux(aux, AT_ENTRY, load_bias + elf.entry);
     alloc_aux(aux, AT_UID, p->uid);
     alloc_aux(aux, AT_EUID, has_setuid ? file_uid : p->euid);
     alloc_aux(aux, AT_GID, p->gid);
@@ -858,7 +865,7 @@ int execve(char *path, char **argv, char **envp) {
     p->interp_end = has_interp ? interp_end : 0;
 
     // 设置寄存器：动态 ELF 从解释器入口开始执行
-    p->trapframe->era = has_interp ? interp_entry : elf.entry;
+    p->trapframe->era = has_interp ? interp_entry : (load_bias + elf.entry);
     p->trapframe->sp = final_sp;
     p->trapframe->a0 = argc;
     p->trapframe->a1 = argv_ptr;
