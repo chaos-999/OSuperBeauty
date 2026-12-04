@@ -42,7 +42,18 @@ int vfs_ext_unlink_file_atomic(const char *path);
 int vfs_ext_rm_target_atomic(const char *path);
 int vfs_ext_orphan_close(struct file *f);
 int vfs_ext_stat(const char *path, struct kstat *st, int nofollow);
+int vfs_ext_stat_resolved(const char *path, struct kstat *st, int nofollow,
+                          char *resolved, int outsz);
+/* Linux path-walk permission/type check: EACCES when an intermediate
+ * directory is not searchable for uid, ENOTDIR when a component is not
+ * a directory.  Absolute path required. */
+int vfs_search_check(const char *absolute_path, int uid, int gid);
+/* Resolve the dirfd of an *at() syscall (EBADF/ENOTDIR/ENOENT rules,
+ * absolute paths ignore dirfd). */
+int vfs_at_base(int dirfd, const char *path, const char **base);
 int vfs_ext_resolve_path(const char *path, char *out, int outsz);
+/* Follow the final-component symlink chain; -ELOOP on a loop. */
+int vfs_ext_follow_final(const char *path, char *out, int outsz);
 int vfs_ext_fstat(struct file *f, struct kstat *st);
 int vfs_ext_utimens(const char *path, const struct timespec *ts);
 int vfs_ext_futimens(struct file *f, const struct timespec *ts);

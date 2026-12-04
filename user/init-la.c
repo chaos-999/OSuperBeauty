@@ -229,6 +229,13 @@ static const char *ltp_tests[] = {
     "mount02", "mount04", "umount01", "mount01", "umount02",
     "mount05", "mount06",
     "mount03",
+    /* B78: image-only fast cases with verified TPASS (LTP 20240524). */
+    "fgetxattr02", "semctl09", "msgctl06", "link04", "mknod01", "flock04",
+    "select01", "unlink07", "lstat02", "pwrite02", "chmod06", "creat06",
+    "flock03", "flock01", "msgctl12", "setgroups03", "open08", "mknod02",
+    "flock02", "pipe2_04", "gettid01", "pipe03", "unlink08", "setpgid02",
+    "setuid04", "open09", "creat04",
+    "statx01", "statx03",
 };
 
 
@@ -324,6 +331,14 @@ static void print_ltp_line(const char *line) {
     printf("%s\n", line);
 }
 
+/* B78: extra image-only cases that need the loop device (LTP falls back
+ * from tmpfs to a block device once mount("tmpfs") returns EINVAL). */
+static int is_b78_dev(const char *n) {
+    return strcmp(n, "chmod06") == 0 || strcmp(n, "creat04") == 0 ||
+           strcmp(n, "creat06") == 0 || strcmp(n, "open08") == 0 ||
+           strcmp(n, "open09") == 0;
+}
+
 static void run_ltp_dir(const char *dir, const char *group, const char *libenv) {
     printf("#### OS COMP TEST GROUP START %s ####\n", group);
     if (chdir(dir) < 0) { printf("#### OS COMP TEST GROUP END %s ####\n", group); return; }
@@ -398,7 +413,8 @@ static void run_ltp_dir(const char *dir, const char *group, const char *libenv) 
                           ltp_tests[i][4] == 't') ||
                          (ltp_tests[i][0] == 'u' && ltp_tests[i][1] == 'm' &&
                           ltp_tests[i][2] == 'o' && ltp_tests[i][3] == 'u' &&
-                          ltp_tests[i][4] == 'n' && ltp_tests[i][5] == 't');
+                          ltp_tests[i][4] == 'n' && ltp_tests[i][5] == 't') ||
+                         is_b78_dev(ltp_tests[i]);
             char **envp = is_mnt ? mntev : (is_pt ? ev_pt : ev);
             execve((char *)bin, av, envp);
             exit(127);
@@ -835,6 +851,32 @@ void test_pre() {
                          "nobody:x:65534:65534:nobody:/:/bin/false\n";
         write(pfd, pw, strlen(pw));
         close(pfd);
+    }
+
+    /* Standard protocol table: glibc's getprotobyname() reads /etc/protocols
+     * (musl has a built-in table), and LTP's asapi_01 checks the IPv6
+     * next-header names.  The image ships no /etc/protocols, so the IPv6
+     * entries were missing and asapi_01 failed 9 TPASS on glibc. */
+    int protofd = openat(AT_FDCWD, "/etc/protocols",
+                         O_CREAT | O_WRONLY | O_TRUNC, 0644);
+    if (protofd >= 0) {
+        const char *protos =
+            "ip\t0\tIP\n"
+            "hopopt\t0\tHOPOPT\n"
+            "icmp\t1\tICMP\n"
+            "igmp\t2\tIGMP\n"
+            "tcp\t6\tTCP\n"
+            "udp\t17\tUDP\n"
+            "ipv6\t41\tIPv6\n"
+            "ipv6-route\t43\tIPv6-Route\n"
+            "ipv6-frag\t44\tIPv6-Frag\n"
+            "esp\t50\tIPSEC-ESP\n"
+            "ah\t51\tIPSEC-AH\n"
+            "ipv6-icmp\t58\tIPv6-ICMP\n"
+            "ipv6-nonxt\t59\tIPv6-NoNxt\n"
+            "ipv6-opts\t60\tIPv6-Opts\n";
+        write(protofd, protos, strlen(protos));
+        close(protofd);
     }
 
     /* Expose the kernel .config that LTP's needs_kconfigs() reads.  The

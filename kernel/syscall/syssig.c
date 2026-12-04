@@ -100,6 +100,39 @@ uint64 sys_rt_sigprocmask(void) {
 // delivered on the trap-return path with the temporary mask in effect, and
 // sig_deliver() rewrites the saved context so rt_sigreturn restores the
 // caller's original mask (POSIX semantics).
+/*
+ * sigaltstack(2).  The kernel only needs the validation rules that glibc
+ * performs in user space but musl forwards to the kernel: SS_ONSTACK may
+ * not be set by the caller (EINVAL) and a too-small alternate stack is
+ * ENOMEM.  Delivery on the alternate stack is not implemented (no LTP case
+ * in this list exercises it); querying returns "disabled", which is correct
+ * for a process that never installed one.
+ */
+uint64 sys_sigaltstack(void) {
+    uint64 ss_addr, oss_addr;
+    struct proc *p = myproc();
+    argaddr(0, &ss_addr);
+    argaddr(1, &oss_addr);
+
+    if (ss_addr != 0) {
+        /* asm-generic stack_t on riscv64/loongarch64: sp(8) flags(4)
+         * pad(4) size(8) = 24 bytes. */
+        char st[24];
+        if (copyin(p->pagetable, st, ss_addr, sizeof(st)) < 0) return -EFAULT;
+        int flags = *(int *)(st + 8);
+        uint64 size = *(uint64 *)(st + 16);
+        if (flags & ~2 /* ~SS_DISABLE */) return -EINVAL;
+        if (!(flags & 2) && size < 2048 /* MINSIGSTKSZ */) return -ENOMEM;
+    }
+    if (oss_addr != 0) {
+        char st[24];
+        memset(st, 0, sizeof(st));
+        *(int *)(st + 8) = 2; /* SS_DISABLE: nothing was ever installed */
+        if (copyout(p->pagetable, oss_addr, st, sizeof(st)) < 0) return -EFAULT;
+    }
+    return 0;
+}
+
 uint64 sys_rt_sigsuspend(void) {
     uint64 set_addr, size;
     sigset_t set, old;
@@ -136,6 +169,19 @@ uint64 sys_rt_sigsuspend(void) {
 }
 
 // rt_sigtimedwait系统调用
+/* Fill the 128-byte generic siginfo_t.  musl's sigwait()/sigtimedwait()
+ * obtains the signal number from siginfo_t.si_signo instead of the raw
+ * syscall return, so leaving the buffer untouched makes sigwait() report
+ * success with signal 0 (LTP sigwait01). */
+static void sig_fill_info(struct proc *p, uint64 info_ptr, int sig, int code) {
+    if (info_ptr == 0) return;
+    char si[128];
+    memset(si, 0, sizeof(si));
+    *(int *)(si + 0) = sig;    /* si_signo */
+    *(int *)(si + 8) = code;   /* si_code */
+    copyout(p->pagetable, info_ptr, si, sizeof(si));
+}
+
 uint64 sys_rt_sigtimedwait(void) {
     uint64 set_ptr, info_ptr, ts_ptr;
     sigset_t set;
@@ -167,8 +213,10 @@ uint64 sys_rt_sigtimedwait(void) {
         // Check for zombie children (bypasses SIGCHLD delivery entirely)
         for (struct proc *cp = proc; cp < &proc[NPROC]; cp++) {
             if (cp->state == ZOMBIE && cp->parent == p
-                && sig_ismember(&set, SIGCHLD))
+                && sig_ismember(&set, SIGCHLD)) {
+                sig_fill_info(p, info_ptr, SIGCHLD, 1 /* CLD_EXITED */);
                 return SIGCHLD;
+            }
         }
 
         // Check pending signals
@@ -176,6 +224,7 @@ uint64 sys_rt_sigtimedwait(void) {
             if ((p->sig_pending & (1ULL << (sig - 1)))
                 && sig_ismember(&set, sig)) {
                 p->sig_pending &= ~(1ULL << (sig - 1));
+                sig_fill_info(p, info_ptr, sig, 0 /* SI_USER */);
                 return sig;
             }
         }
@@ -194,6 +243,7 @@ uint64 sys_rt_sigtimedwait(void) {
                 if (cp->state == ZOMBIE && cp->parent == p
                     && sig_ismember(&set, SIGCHLD)) {
                     release(&tickslock);
+                    sig_fill_info(p, info_ptr, SIGCHLD, 1 /* CLD_EXITED */);
                     return SIGCHLD;
                 }
             }

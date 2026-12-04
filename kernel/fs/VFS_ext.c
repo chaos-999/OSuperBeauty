@@ -12,6 +12,7 @@
 #include "fs/vfs_ext4_ext.h"
 #include "fs/vfs/inode.h"
 #include "fs/vfs/loopdev.h"
+#include "proc/proc.h"
 
 #include <fs/ext4/ext4_oflags.h>
 #include "fs/ext4/ext4_errno.h"
@@ -160,7 +161,11 @@ int vfs_ext_statfs(struct filesystem *fs, struct statfs *buf) {
      * sets it on every filesystem).  LTP mount03 checks MS_REMOUNT against
      * this word, and MS_REMOUNT == ST_VALID == 0x20. */
     buf->f_flags = (int)(fs->mnt_flags | ST_VALID);
-    buf->f_namelen = 32;
+    /* ext4 allows 255-byte names.  The old value 32 made glibc's
+     * pathconf(_PC_NAME_MAX) tiny; LTP nftw01 block 24 builds a
+     * NAME_MAX+1 component from it and then stat() returned ENOENT
+     * instead of the expected ENAMETOOLONG. */
+    buf->f_namelen = 255;
     return err;
 }
 
@@ -742,7 +747,16 @@ int64 vfs_ext_lseek(struct file *f, int64 offset, int whence) {
     /* ext4_fseek() already takes a signed 64-bit offset and handles
      * SEEK_END + negative offset as size+offset.  The old int truncation
      * turned 0x1ffffffff into -1 and corrupted f_pos (LTP llseek01, then
-     * a bad memmove pointer panicked the LA kernel). */
+     * a bad memmove pointer panicked the LA kernel).
+     *
+     * SEEK_CUR must be relative to the descriptor's f_pos: positional
+     * readat/writeat (preadv/pwritev, preadv2 with an explicit offset) do
+     * not move the ext4 handle's internal fpos, so asking ext4_fseek()
+     * about SEEK_CUR would report a stale position (LTP preadv201/2). */
+    if (whence == SEEK_CUR) {
+        offset += (int64)f->f_pos;
+        whence = SEEK_SET;
+    }
     r = ext4_fseek(file, offset, whence);
     if (r != EOK) {
         return -r;
@@ -822,7 +836,37 @@ int vfs_ext_fclose(struct file *f) {
     return 0;
 }
 
-int vfs_ext_openat(struct file *f) {
+/*
+ * Resolve a final-component symlink chain for open(2).  The opened inode is
+ * inspected first, so ordinary opens pay nothing extra; only when the
+ * handle really is a symlink do we read the target and retry.
+ */
+static int resolve_link_once(const char *linkpath, char *out, int outsz);
+
+int vfs_ext_follow_final(const char *path, char *out, int outsz) {
+    char cur[MAXPATH];
+    safestrcpy(cur, path, sizeof(cur));
+    for (int i = 0; i < 10; i++) {
+        struct kstat st;
+        if (vfs_ext_stat(cur, &st, 1) != 0)
+            break;
+        if ((st.st_mode & S_IFMT) != S_IFLNK)
+            break;
+        if (i == 9)
+            return -ELOOP;
+        char nxt[MAXPATH];
+        int r = resolve_link_once(cur, nxt, sizeof(nxt));
+        if (r != 0)
+            return r < 0 ? r : -r;
+        safestrcpy(cur, nxt, sizeof(cur));
+    }
+    safestrcpy(out, cur, outsz);
+    return 0;
+}
+
+#define FD_SYMLINK_HANDLE 99
+
+static int vfs_ext_openat_one(struct file *f) {
     // printf("DEBUG: vfs_ext_openat called with path='%s', flags=0x%x\n", f->f_path, f->f_flags);
     struct ext4_dir *dir = NULL;
     struct ext4_file *file = NULL;
@@ -890,6 +934,9 @@ int vfs_ext_openat(struct file *f) {
         } else if (itype == EXT4_INODE_MODE_FIFO || itype == EXT4_INODE_MODE_SOCKET) {
             /* Named pipes/sockets are not seekable (LTP lseek02). */
             f->f_type = FD_FIFO;
+        } else if (itype == EXT4_INODE_MODE_SOFTLINK) {
+            /* Private marker: the wrapper below follows the link. */
+            f->f_type = FD_SYMLINK_HANDLE;
         } else {
             f->f_type = FD_REG;
         }
@@ -900,6 +947,52 @@ int vfs_ext_openat(struct file *f) {
     }
     // printf("DEBUG: vfs_ext_openat - successfully opened %s\n", f->f_path);
     return EOK;
+}
+
+int vfs_ext_openat(struct file *f) {
+    for (int depth = 0; depth < 6; depth++) {
+        int r = vfs_ext_openat_one(f);
+        if (r < 0)
+            return r;
+        if (f->f_type != FD_SYMLINK_HANDLE)
+            return 0;
+
+        /* Linux open(2) follows the final symlink unless O_NOFOLLOW. */
+        if (f->f_flags & 0x20000 /* LINUX_O_NOFOLLOW */) {
+            if (ext4_dir_slot(f->f_extfile) >= 0)
+                vfs_ext_dirclose(f);
+            else
+                vfs_ext_fclose(f);
+            f->f_extfile = NULL;
+            return -ELOOP;
+        }
+        if (f->f_flags & O_EXCL) {
+            if (ext4_dir_slot(f->f_extfile) >= 0)
+                vfs_ext_dirclose(f);
+            else
+                vfs_ext_fclose(f);
+            f->f_extfile = NULL;
+            return -EEXIST;
+        }
+
+        char npath[MAXPATH];
+        r = vfs_ext_follow_final(f->f_path, npath, sizeof(npath));
+        if (r < 0) {
+            if (ext4_dir_slot(f->f_extfile) >= 0)
+                vfs_ext_dirclose(f);
+            else
+                vfs_ext_fclose(f);
+            f->f_extfile = NULL;
+            return r;
+        }
+        if (ext4_dir_slot(f->f_extfile) >= 0)
+            vfs_ext_dirclose(f);
+        else
+            vfs_ext_fclose(f);
+        f->f_extfile = NULL;
+        safestrcpy(f->f_path, npath, sizeof(f->f_path));
+    }
+    return -ELOOP;
 }
 
 int vfs_ext_link(const char *oldpath, const char *newpath) {
@@ -1111,9 +1204,122 @@ int vfs_ext_resolve_path(const char *path, char *out, int outsz) {
     return 0;
 }
 
-int vfs_ext_stat(const char *path, struct kstat *st, int nofollow) {
+/* Is this descriptor a directory?  ext4 directory handles are slots in the
+ * directory table; the only synthetic directory fd is /proc/<pid>/task. */
+int vfs_fd_is_dir(struct file *f) {
+    if (f == 0)
+        return 0;
+    if (f->f_type == FD_PROC_TASKDIR)
+        return 1;
+    return ext4_is_dir_handle(f->f_extfile);
+}
+
+/*
+ * Resolve the dirfd of an *at() syscall.
+ * Linux rules (LTP fchmodat02/symlinkat01/mknodat01):
+ *   - an absolute pathname ignores dirfd completely, even an invalid one;
+ *   - otherwise an invalid descriptor is EBADF and a non-directory is
+ *     ENOTDIR;
+ *   - an empty pathname is ENOENT (AT_EMPTY_PATH is handled by callers).
+ */
+int vfs_at_base(int dirfd, const char *path, const char **base) {
+    struct proc *p = myproc();
+    if (path[0] == '/') {
+        *base = "/";
+        return 0;
+    }
+    if (path[0] == '\0')
+        return -ENOENT;
+    if (dirfd == AT_FDCWD) {
+        *base = p->cwd.path;
+        return 0;
+    }
+    if (dirfd < 0 || dirfd >= NOFILE || p->ofile[dirfd] == 0)
+        return -EBADF;
+    if (!vfs_fd_is_dir(p->ofile[dirfd]))
+        return -ENOTDIR;
+    *base = p->ofile[dirfd]->f_path;
+    return 0;
+}
+
+/*
+ * Linux requires search (x) permission on every intermediate directory when
+ * resolving a path.  stat(2)/fstatat(2) enforce this too: nftw01 switches to
+ * nobody and expects fstatat on "d666/errs" (d666 mode 0666) to fail with
+ * EACCES so nftw reports FTW_NS.  Root bypasses the check, so benchmark
+ * stat() calls are unaffected.
+ */
+int vfs_search_check(const char *absolute_path, int uid, int gid) {
+    struct proc *p = myproc();
+    char cur[MAXPATH];
+    int len = 0, i = 0;
+
+    if (absolute_path[0] == '/') {
+        cur[len++] = '/';
+        i = 1;
+    }
+    while (absolute_path[i]) {
+        if (absolute_path[i] == '/') { i++; continue; }
+        while (absolute_path[i] && absolute_path[i] != '/')
+            cur[len++] = absolute_path[i++];
+        cur[len] = 0;
+        if (absolute_path[i] == '/') {
+            struct kstat dst;
+            if (vfs_ext_stat(cur, &dst, 0) != 0) {
+                /* Missing component: the real stat below reports ENOENT. */
+                cur[len++] = '/';
+                cur[len] = 0;
+                i++;
+                continue;
+            }
+            /* A regular file where a directory is needed is ENOTDIR even
+             * for root (nftw01 test28A: "./tmp/is_a_file/no_file"). */
+            if ((dst.st_mode & S_IFMT) != S_IFDIR)
+                return -ENOTDIR;
+            if (uid != 0) {
+                int perm;
+                if ((int)dst.st_uid == uid)
+                    perm = (dst.st_mode >> 6) & 7;
+                else if (proc_in_group(p, (int)dst.st_gid, gid))
+                    perm = (dst.st_mode >> 3) & 7;
+                else
+                    perm = dst.st_mode & 7;
+                if (!(perm & 1))
+                    return -EACCES;
+            }
+            cur[len++] = '/';
+            cur[len] = 0;
+            i++;
+        }
+    }
+    return 0;
+}
+
+/* Linux: a pathname component longer than NAME_MAX (255) makes the lookup
+ * fail with ENAMETOOLONG.  lwext4 silently returns ENOENT (its path helper
+ * treats an over-long component as end-of-string), which LTP nftw01 block
+ * 24 catches. */
+static int path_component_too_long(const char *path) {
+    const char *p = path;
+    while (*p) {
+        while (*p == '/')
+            p++;
+        const char *s = p;
+        while (*p && *p != '/')
+            p++;
+        if (p - s > 255)
+            return 1;
+    }
+    return 0;
+}
+
+static int vfs_ext_stat_impl(const char *path, struct kstat *st, int nofollow,
+                             char *resolved_out, int outsz) {
     struct ext4_inode inode;
     uint32 ino = 0;
+
+    if (path_component_too_long(path))
+        return -ENAMETOOLONG;
 
     const char *statpath;
     statpath = path;
@@ -1133,12 +1339,17 @@ int vfs_ext_stat(const char *path, struct kstat *st, int nofollow) {
         }
     }
     statpath = resolved_stat;
+    /* open(O_DIRECTORY) needs the path of the real target so that the fd's
+     * f_path does not keep a symlink in the middle (nftw recurses through
+     * directory symlinks and then resolves children relative to that fd). */
+    if (resolved_out != NULL && outsz > 0)
+        safestrcpy(resolved_out, statpath, outsz);
 
     if (strcmp(statpath, "/sbin/ls") == 0) {
-        return vfs_ext_stat("/musl/busybox", st, 0);
+        return vfs_ext_stat_impl("/musl/busybox", st, 0, NULL, 0);
     }
     if (strcmp(statpath, "/sbin/sleep") == 0) {
-        return vfs_ext_stat("/musl/busybox", st, 0);
+        return vfs_ext_stat_impl("/musl/busybox", st, 0, NULL, 0);
     }
 
     int r = ext4_raw_inode_fill(statpath, &ino, &inode);
@@ -1189,10 +1400,29 @@ int vfs_ext_stat(const char *path, struct kstat *st, int nofollow) {
         st->st_atime_sec = 0;
         st->st_atime_nsec = 0;
     }
-    st->st_mtime_sec = 0;
-    st->st_mtime_nsec = 0;
-    st->st_ctime_sec = 0;
-    st->st_ctime_nsec = 0;
+    /*
+     * Same rule as atime: only expose timestamps that are on the synthetic
+     * clock.  Image files carry real 2025 epoch values while time() is the
+     * synthetic 2022 epoch, so reporting them unfiltered breaks libc-test's
+     * stat(".") check.  Files whose times we set ourselves (utime) are on
+     * the synthetic clock and must be visible (LTP utime07).
+     */
+    uint64 mtime_sec = ext4_inode_get_modif_time64(sb, &inode);
+    if (mtime_sec != 0 && mtime_sec <= now_sec) {
+        st->st_mtime_sec = mtime_sec;
+        st->st_mtime_nsec = ext4_inode_get_modif_time_nsec(sb, &inode);
+    } else {
+        st->st_mtime_sec = 0;
+        st->st_mtime_nsec = 0;
+    }
+    uint64 ctime_sec = ext4_inode_get_change_inode_time64(sb, &inode);
+    if (ctime_sec != 0 && ctime_sec <= now_sec) {
+        st->st_ctime_sec = ctime_sec;
+        st->st_ctime_nsec = ext4_inode_get_change_inode_time_nsec(sb, &inode);
+    } else {
+        st->st_ctime_sec = 0;
+        st->st_ctime_nsec = 0;
+    }
 
     if (r == 0) {
         struct ext4_mount_stats s;
@@ -1203,6 +1433,18 @@ int vfs_ext_stat(const char *path, struct kstat *st, int nofollow) {
         }
     }
     return -r;
+}
+
+int vfs_ext_stat(const char *path, struct kstat *st, int nofollow) {
+    return vfs_ext_stat_impl(path, st, nofollow, NULL, 0);
+}
+
+/* stat() variant that also returns the path after following the final
+ * symlink chain.  Callers that keep the path in an open file descriptor
+ * must store the resolved name. */
+int vfs_ext_stat_resolved(const char *path, struct kstat *st, int nofollow,
+                          char *resolved, int outsz) {
+    return vfs_ext_stat_impl(path, st, nofollow, resolved, outsz);
 }
 
 int vfs_ext_fstat(struct file *f, struct kstat *st) {

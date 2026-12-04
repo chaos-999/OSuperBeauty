@@ -541,9 +541,49 @@ static int proc_task_stat_parse(const char *path, int *tgid, int *tid) {
     return 1;
 }
 
+/*
+ * /proc/<pid>/comm, /proc/self/comm, and the per-thread
+ * /proc/<pid>/task/<tid>/comm forms.  tgid is -1 for "self" and tid is -1
+ * when the path has no task/ component (the main thread).  The kernel
+ * stores the 16-byte task name in proc::name (set by prctl PR_SET_NAME).
+ */
+static int proc_task_comm_parse(const char *path, int *tgid, int *tid) {
+    if (strncmp(path, "/proc/", 6) != 0) return 0;
+    const char *p = path + 6;
+    *tid = -1;
+    if (strncmp(p, "self/", 5) == 0) {
+        *tgid = -1;
+        p += 5;
+    } else {
+        int n = 0;
+        if (*p < '0' || *p > '9') return 0;
+        while (*p >= '0' && *p <= '9') {
+            n = n * 10 + (*p - '0');
+            if (n > 1000000) return 0;
+            p++;
+        }
+        if (*p != '/') return 0;
+        *tgid = n;
+        p++;
+    }
+    if (strncmp(p, "task/", 5) == 0) {
+        p += 5;
+        int t = 0;
+        if (*p < '0' || *p > '9') return 0;
+        while (*p >= '0' && *p <= '9') {
+            t = t * 10 + (*p - '0');
+            if (t > 1000000) return 0;
+            p++;
+        }
+        if (*p != '/') return 0;
+        p++;
+        *tid = t;
+    }
+    return strcmp(p, "comm") == 0;
+}
+
 /* Returns 1 and the thread-group id (-1 for self) for a task directory. */
-int proc_task_dir_open(const char *path, int *tgid) {
-    const char *p;
+int proc_task_dir_open(const char *path, int *tgid) {    const char *p;
     int n = 0;
 
     if (strncmp(path, "/proc/", 6) != 0) return 0;
@@ -621,12 +661,14 @@ int proc_synthetic_type(const char *path) {
     if (strcmp(path, "/proc/net/netstat") == 0) return FD_PROC_NETSTAT;
     int tgid, tid;
     if (proc_task_stat_parse(path, &tgid, &tid)) return FD_PROC_STAT;
+    if (proc_task_comm_parse(path, &tgid, &tid)) return FD_PROC_COMM;
     int pid;
     const char *leaf;
     if (!proc_path_parse(path, &pid, &leaf)) return 0;
     if (strcmp(leaf, "maps") == 0) return FD_PROC_MAPS;
     if (strcmp(leaf, "stat") == 0) return FD_PROC_STAT;
     if (strcmp(leaf, "status") == 0) return FD_PROC_STATUS;
+    if (strcmp(leaf, "comm") == 0) return FD_PROC_COMM;
     return 0;
 }
 
@@ -761,6 +803,33 @@ int proc_synthetic_read(struct file *f, uint64 addr, int n) {
         return m;
     }
     int tgid, tid;
+    if (f->f_type == FD_PROC_COMM && proc_task_comm_parse(f->f_path, &tgid, &tid)) {
+        struct proc *tp;
+        int need_release;
+        if (tid >= 0) {
+            tp = proc_find_tid_locked(tid);
+            need_release = (tp != 0);
+        } else if (tgid >= 0) {
+            tp = proc_find_locked(tgid);
+            need_release = (tp != 0);
+        } else {
+            tp = myproc();
+            need_release = 0;
+        }
+        if (tp == 0) return -1;
+        if (tid >= 0 && tgid >= 0 && tp->tgid != tgid) {
+            release(&tp->lock);
+            return -1;
+        }
+        int clen = snprintf(buf, sizeof(buf), "%s\n", tp->name);
+        if (need_release) release(&tp->lock);
+        if (f->f_pos >= (uint64)clen) return 0;
+        int cm = clen - (int)f->f_pos;
+        if (cm > n) cm = n;
+        if (copyout(myproc()->pagetable, addr, buf + f->f_pos, cm) < 0) return -1;
+        f->f_pos += cm;
+        return cm;
+    }
     if (proc_task_stat_parse(f->f_path, &tgid, &tid)) {
         struct proc *tp = proc_find_tid_locked(tid);
         if (tp == 0) return -1;
@@ -1075,7 +1144,8 @@ int fileread(struct file *f, uint64 addr, int n) {
             inotify_hook_access(f);
         }
     } else if (f->f_type == FD_PROC_MAPS || f->f_type == FD_PROC_STAT ||
-               f->f_type == FD_PROC_NETSTAT || f->f_type == FD_PROC_STATUS) {
+               f->f_type == FD_PROC_NETSTAT || f->f_type == FD_PROC_STATUS ||
+               f->f_type == FD_PROC_COMM) {
         r = proc_synthetic_read(f, addr, n);
     } else if (f->f_type == 9) {
         /*
@@ -1175,9 +1245,13 @@ int filewrite(struct file *f, uint64 addr, int n) {
 
     if (f->f_type == FD_REG) {
         uint64 lim = myproc()->rlim_fsize_cur;
-        if (lim != (uint64)-1 &&
-            (f->f_pos >= lim || (uint64)n > lim - f->f_pos))
-            return -EFBIG;
+        if (lim != (uint64)-1) {
+            if (f->f_pos >= lim) return -EFBIG;
+            /* Linux truncates the write to what RLIMIT_FSIZE allows and
+             * returns the short count (plus SIGXFSZ); setrlimit01 expects
+             * a 26-byte write to return 10 with rlim_cur == 10. */
+            if ((uint64)n > lim - f->f_pos) n = (int)(lim - f->f_pos);
+        }
     }
 
     if (f->f_type == FD_INTERRUPT) return -1;
@@ -1248,9 +1322,10 @@ int filewriteat(struct file *f, uint64 addr, int n, uint64 offset) {
 
     if (f->f_type == FD_REG) {
         uint64 lim = myproc()->rlim_fsize_cur;
-        if (lim != (uint64)-1 &&
-            (offset >= lim || (uint64)n > lim - offset))
-            return -EFBIG;
+        if (lim != (uint64)-1) {
+            if (offset >= lim) return -EFBIG;
+            if ((uint64)n > lim - offset) n = (int)(lim - offset);
+        }
         r = vfs_ext_writeat(f, 0, addr, n, offset);
         if (r > 0) inotify_hook_modify(f);
     } else {
