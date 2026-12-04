@@ -255,6 +255,7 @@ extern uint64 sys_name_to_handle_at(void);
 extern uint64 sys_open_by_handle_at(void);
 extern uint64 sys_capget(void);
 extern uint64 sys_add_key(void);
+extern uint64 sys_ptrace(void);
 extern uint64 sys_request_key(void);
 extern uint64 sys_keyctl(void);
 extern uint64 sys_fanotify_init(void);
@@ -359,6 +360,7 @@ static uint64 (*syscalls[])(void) = {
     [SYS_rt_sigaction] sys_rt_sigaction,
     [SYS_rt_sigprocmask] sys_rt_sigprocmask,
     [SYS_rt_sigsuspend] sys_rt_sigsuspend,
+    [SYS_ptrace] sys_ptrace,
     [SYS_rt_sigtimedwait] sys_rt_sigtimedwait,
     [SYS_rt_sigreturn] sys_rt_sigreturn,
     [SYS_sendfile] sys_sendfile,

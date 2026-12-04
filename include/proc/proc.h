@@ -304,6 +304,11 @@ struct proc {
     int kr_process;
     int kr_session;
     int reqkey_def;               // KEY_REQKEY_DEFL_* destination
+    /* ptrace(2): set by PTRACE_TRACEME, cleared by PTRACE_DETACH/exec failure.
+     * A traced task stops before every signal delivery and after a successful
+     * exec (ptrace_stopped), and only PTRACE_CONT/DETACH resumes those stops. */
+    int ptraced;
+    int ptrace_stopped;
 };
 
 /*
