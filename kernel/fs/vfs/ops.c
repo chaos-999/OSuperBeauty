@@ -9,7 +9,7 @@
 #include "defs.h"
 #include "fs/vfs_ext4_ext.h"
 
-void get_absolute_path(const char *path, const char *cwd, char *absolute_path) {
+void get_absolute_path_raw(const char *path, const char *cwd, char *absolute_path) {
     // debug
     if (path == NULL) {
         strcpy(absolute_path, cwd);
@@ -100,6 +100,17 @@ void get_absolute_path(const char *path, const char *cwd, char *absolute_path) {
         }
         *x = '/';
     }
+}
+
+/* Normal resolution, then follow directory bind aliases.  Every syscall path
+ * goes through here, so an MS_BIND target behaves like the source subtree.
+ * Mount-table operations use get_absolute_path_raw() instead: they must see
+ * the literal path or umount(bind_dst) would resolve to the source. */
+void get_absolute_path(const char *path, const char *cwd, char *absolute_path) {
+    get_absolute_path_raw(path, cwd, absolute_path);
+    char translated[MAXPATH];
+    if (fs_bind_translate(absolute_path, translated, sizeof(translated)))
+        strcpy(absolute_path, translated);
 }
 
 // Paths

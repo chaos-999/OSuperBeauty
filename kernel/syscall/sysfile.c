@@ -1053,6 +1053,21 @@ static uint64 openat_common(int dirfd, char *path, int flags, int omode) {
         if (perm_rc < 0)
             return perm_rc;
 
+        /* B57: Linux may_open_dev() -- opening a char/block device node that
+         * lives on an MS_NODEV mount fails with EACCES.  mount03's MS_NODEV
+         * case creates a block node and expects exactly this.  Only pay for
+         * the extra stat when the mount actually carries MS_NODEV. */
+        {
+            filesystem_t *nfs = get_fs_from_path(absolute_path);
+            if (nfs && (nfs->mnt_flags & MS_NODEV)) {
+                struct kstat ndst;
+                if (vfs_ext_stat(absolute_path, &ndst, 0) == 0 &&
+                    ((ndst.st_mode & S_IFMT) == S_IFBLK ||
+                     (ndst.st_mode & S_IFMT) == S_IFCHR))
+                    return -EACCES;
+            }
+        }
+
         /* O_NOFOLLOW/O_DIRECTORY were ignored, so LTP's rmobj() opened a
          * regular file with O_DIRECTORY|O_NOFOLLOW successfully and then
          * recursed into it (creat08 cleanup: ENOTDIR). */
@@ -1679,6 +1694,23 @@ uint64 sys_execve(void) {
         if (k == MAXPATH) return -ENAMETOOLONG;
     }
 
+    /*
+     * B57: Linux do_open_execat() rejects execve() on a mount with MS_NOEXEC
+     * (EACCES, before any binary-format sniffing).  Without this, LTP
+     * mount03's MS_NOEXEC case gets ENOEXEC from the empty file and glibc's
+     * execvp() falls back to /bin/sh, silently replacing the test child while
+     * its ext2 mount/loop0 stay live; the next mkfs.ext4 then fails and the
+     * whole case breaks (brk=1).  musl has no execvp fallback, which is why
+     * only the glibc group aborted.
+     */
+    {
+        char exec_abs[MAXPATH];
+        get_absolute_path(path, myproc()->cwd.path, exec_abs);
+        filesystem_t *exec_fs = get_fs_from_path(exec_abs);
+        if (exec_fs && (exec_fs->mnt_flags & MS_NOEXEC))
+            return -EACCES;
+    }
+
     // Initialize arrays to track which entries were allocated
     memset(argv, 0, sizeof(argv));
     memset(envp, 0, sizeof(envp));
@@ -2124,10 +2156,11 @@ static int mount_has_child(const char *dir) {
     return 0;
 }
 
-/* Resolve `path` (relative to cwd) into `out`. */
+/* Resolve `path` (relative to cwd) into `out`.  Mount-table operations must
+ * not follow bind aliases: the literal target is what is mounted/unmounted. */
 static void mount_abspath(const char *path, char *out, int n) {
     memset(out, 0, n);
-    get_absolute_path(path, myproc()->cwd.path, out);
+    get_absolute_path_raw(path, myproc()->cwd.path, out);
 }
 
 uint64 sys_mount(void) {
@@ -2164,6 +2197,57 @@ uint64 sys_mount(void) {
 
     mount_abspath(dir, abs_dir, sizeof(abs_dir));
 
+    /* MS_BIND: make the source subtree visible at the destination without
+     * creating a second superblock.  Directory binds are implemented as a
+     * path alias (see fs_bind_translate); file binds stay unsupported. */
+    if (flags & MS_BIND) {
+        if (!have_dev) return -EINVAL;
+        mount_abspath(dev, abs_dev, sizeof(abs_dev));
+        if (abs_dev[0] == 0) return -EINVAL;
+        /* A self bind is a no-op (mount06 binds its tmpdir onto itself so
+         * that it can be made a private mount). */
+        if (strcmp(abs_dev, abs_dir) == 0) return 0;
+        if (mount_path_exists(abs_dev) < 0) return -ENOENT;
+        if (mount_path_exists(abs_dir) < 0) return -ENOENT;
+        if (vfs_ext_is_dir(abs_dev) < 0) return -ENOTDIR;
+        if (vfs_ext_is_dir(abs_dir) < 0) return -ENOTDIR;
+        return (uint64)fs_bind_add(abs_dev, abs_dir, flags);
+    }
+
+    /* MS_MOVE: relocate an existing mount point.  The lwext4 mount-point
+     * name is what path resolution strips, so the move is a rename in both
+     * the VFS mount slot and lwext4's s_mp[] table. */
+    if (flags & MS_MOVE) {
+        if (!have_dev) return -EINVAL;
+        mount_abspath(dev, abs_dev, sizeof(abs_dev));
+        if (abs_dev[0] == 0 || strcmp(abs_dev, abs_dir) == 0) return -EINVAL;
+        filesystem_t *mfs = get_fs_by_mount_point(abs_dev);
+        if (mfs == NULL) return -EINVAL;
+        if (mfs == get_fs_by_mount_point("/")) return -EINVAL; /* not the root */
+        if (mount_path_exists(abs_dir) < 0) return -ENOENT;
+        if (vfs_ext_is_dir(abs_dir) < 0) return -ENOTDIR;
+        if (get_fs_by_mount_point(abs_dir) != NULL) return -EBUSY;
+        if (mount_has_child(abs_dev)) return -EBUSY;
+
+        char oldpath[MAXPATH];
+        strncpy(oldpath, mfs->path, sizeof(oldpath) - 1);
+        oldpath[sizeof(oldpath) - 1] = 0;
+        int mr = vfs_ext_mount_move(mfs, oldpath, abs_dir);
+        if (mr < 0) return (uint64)mr;
+        int sr = fs_mount_set_path(mfs, abs_dir);
+        if (sr < 0) {
+            vfs_ext_mount_move(mfs, abs_dir, oldpath); /* keep both consistent */
+            return (uint64)sr;
+        }
+        return 0;
+    }
+
+    /* Propagation flags (private/slave/shared/unbindable) are accepted and
+     * ignored: the kernel has a single mount namespace.  mount06 needs this
+     * after its self bind. */
+    if (flags & (MS_PRIVATE | MS_SLAVE | MS_SHARED | MS_UNBINDABLE))
+        return 0;
+
     /* MS_REMOUNT: only changes flags of an existing mount. */
     if (flags & MS_REMOUNT) {
         filesystem_t *fs = get_fs_by_mount_point(abs_dir);
@@ -2178,9 +2262,8 @@ uint64 sys_mount(void) {
         return 0;
     }
 
-    /* Bind/move mounts are not implemented; fail them cleanly so tests see a
-     * deterministic errno instead of a bogus success. */
-    if (flags & (MS_BIND | MS_MOVE)) return -EINVAL;
+    /* Bind/move mounts are handled above; nothing else may silently succeed. */
+    if (flags & MS_BIND) return -EINVAL;
 
     if (!have_dev) return -EINVAL;
 
@@ -2257,6 +2340,10 @@ uint64 sys_umount2(void) {
     if (dir[0] == 0) return -ENOENT;
 
     mount_abspath(dir, abs_dir, sizeof(abs_dir));
+
+    /* umount of a bind target removes the alias; the source mount (if any)
+     * stays where it is, matching Linux. */
+    if (fs_bind_remove(abs_dir)) return 0;
 
     for (int i = 0; i < MAX_VMOUNTS; i++) {
         if (vmount_dirs[i][0] && strcmp(vmount_dirs[i], abs_dir) == 0) {

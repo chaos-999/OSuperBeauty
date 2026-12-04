@@ -1,6 +1,7 @@
 #include "fs/vfs/fs.h"
 
 #include <defs.h>
+#include "errno.h"
 
 #include "types.h"
 #include "platform.h"
@@ -35,6 +36,22 @@ static char fs_mount_paths[VFS_MAX_MOUNTS][MAXPATH];
 static int fs_mount_live[VFS_MAX_MOUNTS];
 static int fs_mount_inited;
 
+/*
+ * Directory bind aliases (MS_BIND of a directory).  A bind mount does not
+ * create a second superblock; it makes the same subtree visible at another
+ * path.  Keep an alias table and rewrite paths in get_absolute_path(), so
+ * every syscall sees the source subtree while /proc/mounts still lists the
+ * bind target and umount2() can remove it again.
+ */
+#define VFS_MAX_BINDS 4
+static char fs_bind_src[VFS_MAX_BINDS][MAXPATH];
+static char fs_bind_dst[VFS_MAX_BINDS][MAXPATH];
+static int fs_bind_live[VFS_MAX_BINDS];
+static int fs_bind_dev[VFS_MAX_BINDS];
+static fs_t fs_bind_type[VFS_MAX_BINDS];
+static unsigned long fs_bind_flags[VFS_MAX_BINDS];
+static struct spinlock fs_bind_lock;
+
 static void fs_mounts_init(void) {
     if (fs_mount_inited) return;
     for (int i = 0; i < VFS_MAX_MOUNTS; i++) {
@@ -42,11 +59,17 @@ static void fs_mounts_init(void) {
         memset(&fs_mounts[i], 0, sizeof(fs_mounts[i]));
         fs_mount_paths[i][0] = 0;
     }
+    for (int i = 0; i < VFS_MAX_BINDS; i++) {
+        fs_bind_live[i] = 0;
+        fs_bind_src[i][0] = 0;
+        fs_bind_dst[i][0] = 0;
+    }
     fs_mount_inited = 1;
 }
 
 void init_fs_table(void) {
     initlock(&fs_table_lock, "fs_table_lock");
+    initlock(&fs_bind_lock, "fs_bind_lock");
     for (int i = 0; i < VFS_MAX_FS; i++) {
         fs_table[i] = NULL;
     }
@@ -105,6 +128,161 @@ void fs_mount_free(filesystem_t *fs) {
         }
     }
     release(&fs_table_lock);
+}
+
+/* MS_MOVE: update the VFS-side path of a live mount.  The lwext4 mount point
+ * is renamed by the caller first; this only moves fs->path inside its own
+ * fs_mount_paths[] slot so every reader sees the new location. */
+int fs_mount_set_path(filesystem_t *fs, const char *newpath) {
+    if (fs == NULL || newpath == NULL || newpath[0] != '/') return -EINVAL;
+    int len = 0;
+    while (newpath[len] && len < MAXPATH - 1) len++;
+    if (newpath[len] != 0) return -ENAMETOOLONG;
+
+    fs_mounts_init();
+    int ret = -EINVAL;
+    acquire(&fs_table_lock);
+    for (int i = 0; i < VFS_MAX_MOUNTS; i++) {
+        if (fs_mount_live[i] && &fs_mounts[i] == fs) {
+            memmove(fs_mount_paths[i], newpath, len);
+            fs_mount_paths[i][len] = 0;
+            while (len > 1 && fs_mount_paths[i][len - 1] == '/') fs_mount_paths[i][--len] = 0;
+            fs->path = fs_mount_paths[i];
+            ret = 0;
+            break;
+        }
+    }
+    release(&fs_table_lock);
+    return ret;
+}
+
+/* Register a directory bind.  `src` and `dst` are absolute, normalized paths
+ * like the ones get_absolute_path() produces. */
+int fs_bind_add(const char *src, const char *dst, unsigned long flags) {
+    if (src == NULL || dst == NULL) return -EINVAL;
+    if (src[0] != '/' || dst[0] != '/') return -EINVAL;
+    int slen = strlen(src);
+    int dlen = strlen(dst);
+    if (slen == 0 || dlen == 0) return -EINVAL;
+    /* A path bound onto itself is a no-op here (mount06's parent bind). */
+    if (!strcmp(src, dst)) return 0;
+    /* Refuse recursive aliases; our rewrite has no recursion semantics. */
+    if (!strncmp(dst, src, slen) && (dst[slen] == 0 || dst[slen] == '/')) return -EINVAL;
+    if (!strncmp(src, dst, dlen) && (src[dlen] == 0 || src[dlen] == '/')) return -EINVAL;
+
+    /* Resolve the source mount before taking the bind lock (lock order is
+     * fs_table_lock -> fs_bind_lock, never the reverse). */
+    filesystem_t *sfs = get_fs_from_path(src);
+    int dev = sfs ? sfs->dev : ROOTDEV;
+    fs_t type = sfs ? sfs->type : EXT4;
+
+    fs_mounts_init();
+    int ret = -ENOMEM;
+    acquire(&fs_bind_lock);
+    for (int i = 0; i < VFS_MAX_BINDS; i++) {
+        if (fs_bind_live[i] && !strcmp(fs_bind_dst[i], dst)) {
+            ret = -EBUSY;
+            goto out;
+        }
+    }
+    for (int i = 0; i < VFS_MAX_BINDS; i++) {
+        if (fs_bind_live[i]) continue;
+        memmove(fs_bind_src[i], src, slen + 1);
+        memmove(fs_bind_dst[i], dst, dlen + 1);
+        fs_bind_dev[i] = dev;
+        fs_bind_type[i] = type;
+        fs_bind_flags[i] = flags & ~(MS_BIND | MS_REC | MS_SILENT);
+        fs_bind_live[i] = 1;
+        ret = 0;
+        break;
+    }
+out:
+    release(&fs_bind_lock);
+    return ret;
+}
+
+/* Remove the bind whose target is `dst`; returns 1 when one was removed. */
+int fs_bind_remove(const char *dst) {
+    if (!dst) return 0;
+    fs_mounts_init();
+    int removed = 0;
+    acquire(&fs_bind_lock);
+    for (int i = 0; i < VFS_MAX_BINDS; i++) {
+        if (fs_bind_live[i] && !strcmp(fs_bind_dst[i], dst)) {
+            fs_bind_live[i] = 0;
+            fs_bind_src[i][0] = 0;
+            fs_bind_dst[i][0] = 0;
+            removed = 1;
+            break;
+        }
+    }
+    release(&fs_bind_lock);
+    return removed;
+}
+
+/* Longest-prefix rewrite of an absolute path through the bind table.
+ * Returns 1 and fills `out` when the path is below a live bind target. */
+int fs_bind_translate(const char *path, char *out, int n) {
+    if (path == NULL || out == NULL || n <= 1 || path[0] != '/') return 0;
+    int best = -1, best_len = 0;
+    fs_mounts_init();
+    acquire(&fs_bind_lock);
+    for (int i = 0; i < VFS_MAX_BINDS; i++) {
+        if (!fs_bind_live[i]) continue;
+        const char *dst = fs_bind_dst[i];
+        int len = strlen(dst);
+        if (len <= best_len) continue;
+        if (strncmp(path, dst, len) != 0) continue;
+        if (path[len] != 0 && path[len] != '/') continue;
+        best = i;
+        best_len = len;
+    }
+    if (best < 0) {
+        release(&fs_bind_lock);
+        return 0;
+    }
+    const char *src = fs_bind_src[best];
+    const char *suffix = path + best_len;
+    int slen = strlen(src);
+    if (slen > n - 1) slen = n - 1;
+    memmove(out, src, slen);
+    int room = n - 1 - slen;
+    int xlen = strlen(suffix);
+    if (xlen > room) xlen = room;
+    memmove(out + slen, suffix, xlen);
+    out[slen + xlen] = 0;
+    release(&fs_bind_lock);
+    return 1;
+}
+
+static int fs_bind_count(void) {
+    int n = 0;
+    acquire(&fs_bind_lock);
+    for (int i = 0; i < VFS_MAX_BINDS; i++)
+        if (fs_bind_live[i]) n++;
+    release(&fs_bind_lock);
+    return n;
+}
+
+static int fs_bind_info(int idx, const char **path, int *dev, fs_t *type,
+                        unsigned long *flags) {
+    int n = 0;
+    int r = -1;
+    acquire(&fs_bind_lock);
+    for (int i = 0; i < VFS_MAX_BINDS; i++) {
+        if (!fs_bind_live[i]) continue;
+        if (n == idx) {
+            if (path) *path = fs_bind_dst[i];
+            if (dev) *dev = fs_bind_dev[i];
+            if (type) *type = fs_bind_type[i];
+            if (flags) *flags = fs_bind_flags[i];
+            r = 0;
+            break;
+        }
+        n++;
+    }
+    release(&fs_bind_lock);
+    return r;
 }
 
 filesystem_t *get_fs_by_type(fs_t type) {
@@ -167,7 +345,7 @@ int fs_mount_count(void) {
     for (int i = 0; i < VFS_MAX_MOUNTS; i++)
         if (fs_mount_live[i]) n++;
     release(&fs_table_lock);
-    return n;
+    return n + fs_bind_count();
 }
 
 /* Copy one mount's (path, dev, type, flags) by index; used for /proc/mounts. */
@@ -198,7 +376,9 @@ int fs_mount_info(int idx, const char **path, int *dev, fs_t *type, unsigned lon
         n++;
     }
     release(&fs_table_lock);
-    return r;
+    if (r == 0) return 0;
+    /* Bind aliases follow the real mounts so /proc/mounts lists them. */
+    return fs_bind_info(idx - n, path, dev, type, flags);
 }
 
 static void fs_flags_str(unsigned long flags, char *out, int n) {
@@ -224,7 +404,7 @@ static void fs_flags_str(unsigned long flags, char *out, int n) {
 
 /* Render the live mount table as /proc/mounts text. */
 const char *fs_mounts_text(void) {
-    static char buf[VFS_MAX_MOUNTS * (MAXPATH + 64)];
+    static char buf[(VFS_MAX_MOUNTS + VFS_MAX_BINDS + 2) * (MAXPATH + 64)];
     int pos = 0;
     int n = fs_mount_count();
     buf[0] = 0;
@@ -238,9 +418,9 @@ const char *fs_mounts_text(void) {
         fs_flags_str(flags, fl, sizeof(fl));
         const char *devname = "rootfs";
         if (dev == LOOP_DEVNO) devname = "/dev/loop0";
+        if (pos + MAXPATH + 64 > (int)sizeof(buf)) break;
         pos += snprintf(buf + pos, sizeof(buf) - pos, "%s %s %s %s 0 0\n", devname,
                         path ? path : "/", type == EXT4 ? "ext4" : "vfat", fl);
-        if (pos >= (int)sizeof(buf)) break;
     }
     return buf;
 }

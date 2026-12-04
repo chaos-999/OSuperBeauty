@@ -187,6 +187,117 @@ static int exec_load_interp(pagetable_t pagetable, struct inode *ip,
 }
 #endif /* RISCV || LOONGARCH */
 
+/*
+ * B50: minimal binfmt_script (#! interpreter) support.
+ *
+ * The kernel previously returned -ENOEXEC for every non-ELF file, so
+ * execve() of a shell script only worked when the calling libc retried
+ * with /bin/sh (musl does, glibc's execvp does, LTP's tst_mkfs does not).
+ * This implements the Linux binfmt_script rewrite for up to SB_MAX levels:
+ *
+ *   #!<interp>[ <optional-arg>]\n
+ *   argv = [interp, optional-arg?, script-path, original argv[1..]]
+ *
+ * state->interp/arg are owned by the caller (execve stack frame) and stay
+ * alive for the whole exec.  The original argv is never mutated: sys_execve
+ * kfree()s every element of its own array after execve() returns.
+ *
+ * Return 0 = not a script (run the existing ELF path unchanged),
+ *        1 = *out_path / *out_argv rewritten,
+ *        <0 = errno.
+ */
+#define SB_MAX 2
+
+struct sb_state {
+    char interp[SB_MAX][MAXPATH];
+    char arg[SB_MAX][MAXPATH];
+    char *av[SB_MAX][MAXARG];
+};
+
+static int exec_shebang(char *path, char **argv, struct sb_state *state,
+                        char **out_path, char ***out_argv)
+{
+    char buf[256];
+    char *cur_path = path;
+    char **cur_argv = argv;
+    int level;
+
+    for (level = 0; level < SB_MAX; level++) {
+        struct inode *sip = namei(cur_path);
+        int n;
+
+        if (sip == 0)
+            return 0;               /* missing file: existing -ENOENT path */
+        sip->i_op->lock(sip);
+        n = sip->i_op->read(sip, 0, (uint64)buf, 0, sizeof(buf) - 1);
+        sip->i_op->unlock(sip);
+        if (n < 2 || buf[0] != '#' || buf[1] != '!') {
+            if (level == 0)
+                return 0;           /* regular ELF or plain text */
+            *out_path = cur_path;
+            *out_argv = cur_argv;
+            return 1;
+        }
+        buf[n] = '\0';
+
+        /* The script itself must be executable (Linux does this before
+         * following the interpreter); keeps execve03's 0444 EACCES. */
+        {
+            struct kstat st;
+            if (vfs_ext_stat(cur_path, &st, 0) == 0) {
+                if ((st.st_mode & 0111) == 0) {
+                    return -EACCES;
+                }
+            }
+        }
+
+        char *p = buf + 2;
+        while (*p == ' ' || *p == '\t')
+            p++;
+        char *istart = p;
+        while (*p && *p != ' ' && *p != '\t' && *p != '\n' && *p != '\r')
+            p++;
+        int ilen = p - istart;
+        if (ilen == 0)
+            return -ENOEXEC;
+        if (ilen >= MAXPATH)
+            return -ENAMETOOLONG;
+        memmove(state->interp[level], istart, ilen);
+        state->interp[level][ilen] = '\0';
+
+        char *astart = 0;
+        int alen = 0;
+        while (*p == ' ' || *p == '\t')
+            p++;
+        if (*p && *p != '\n' && *p != '\r') {
+            astart = p;
+            while (*p && *p != '\n' && *p != '\r')
+                p++;
+            alen = p - astart;
+            if (alen >= MAXPATH)
+                return -E2BIG;
+            memmove(state->arg[level], astart, alen);
+            state->arg[level][alen] = '\0';
+        }
+
+        int ai = 0;
+        state->av[level][ai++] = state->interp[level];
+        if (astart)
+            state->av[level][ai++] = state->arg[level];
+        state->av[level][ai++] = cur_path;
+        for (int k = 1; cur_argv[k]; k++) {
+            if (ai >= MAXARG - 1)
+                return -E2BIG;
+            state->av[level][ai++] = cur_argv[k];
+        }
+        state->av[level][ai] = 0;
+
+        cur_argv = state->av[level];
+        cur_path = state->interp[level];
+    }
+    return -ELOOP;
+}
+
 #ifdef RISCV
 int execve(char *path, char **argv, char **envp) {
     char *s, *last;
@@ -204,6 +315,19 @@ int execve(char *path, char **argv, char **envp) {
     int was_shared = p->pt_shared;
     int has_setuid = 0, has_setgid = 0;
     uint file_uid = 0, file_gid = 0;
+    struct sb_state sb;
+    char *sb_path;
+    char **sb_argv;
+
+    {
+        int sr = exec_shebang(path, argv, &sb, &sb_path, &sb_argv);
+        if (sr < 0)
+            return sr;
+        if (sr > 0) {
+            path = sb_path;
+            argv = sb_argv;
+        }
+    }
 
     // printf("VF2DBG: execve path=%s\n", path);
 
@@ -606,6 +730,19 @@ int execve(char *path, char **argv, char **envp) {
     int was_shared = p->pt_shared;
     int has_setuid = 0, has_setgid = 0;
     uint file_uid = 0, file_gid = 0;
+    struct sb_state sb;
+    char *sb_path;
+    char **sb_argv;
+
+    {
+        int sr = exec_shebang(path, argv, &sb, &sb_path, &sb_argv);
+        if (sr < 0)
+            return sr;
+        if (sr > 0) {
+            path = sb_path;
+            argv = sb_argv;
+        }
+    }
 
     if ((ip = namei(path)) == 0) {
         int slash = -1;

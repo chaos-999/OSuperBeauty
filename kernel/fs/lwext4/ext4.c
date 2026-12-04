@@ -438,6 +438,40 @@ Finish:
     return r;
 }
 
+/* MS_MOVE: rename a live mount point.  lwext4 resolves every path by
+ * stripping the longest mount-point prefix, so changing s_mp[].name is all
+ * that is needed for the moved tree to be reachable at the new location. */
+int ext4_mountpoint_rename(const char *old_mount_point, const char *new_mount_point) {
+    struct ext4_mountpoint *mp = 0;
+    size_t old_len, new_len;
+    int i;
+
+    if (!old_mount_point || !new_mount_point)
+        return EINVAL;
+    old_len = strlen(old_mount_point);
+    new_len = strlen(new_mount_point);
+    if (!old_len || !new_len)
+        return EINVAL;
+    if (new_len > CONFIG_EXT4_MAX_MP_NAME)
+        return EINVAL;
+    if (old_mount_point[old_len - 1] != '/' || new_mount_point[new_len - 1] != '/')
+        return EINVAL;
+
+    for (i = 0; i < CONFIG_EXT4_MOUNTPOINTS_COUNT; ++i) {
+        if (!s_mp[i].mounted)
+            continue;
+        if (!strcmp(s_mp[i].name, new_mount_point))
+            return EINVAL;
+        if (!strcmp(s_mp[i].name, old_mount_point))
+            mp = &s_mp[i];
+    }
+    if (!mp)
+        return ENODEV;
+
+    strcpy(mp->name, new_mount_point);
+    return EOK;
+}
+
 static struct ext4_mountpoint *ext4_get_mount(const char *path) {
     struct ext4_mountpoint *best = NULL;
     size_t best_len = 0;

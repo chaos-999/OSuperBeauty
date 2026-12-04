@@ -190,6 +190,25 @@ int vfs_ext_umount(struct filesystem *fs) {
     return EOK;
 }
 
+/* MS_MOVE: move the lwext4 mount point.  The caller updates fs->path after
+ * this succeeds; ext4_mountpoint_rename() refuses a name collision. */
+int vfs_ext_mount_move(struct filesystem *fs, const char *oldpath, const char *newpath) {
+    char oldmp[CONFIG_EXT4_MAX_MP_NAME + 2];
+    char newmp[CONFIG_EXT4_MAX_MP_NAME + 2];
+    int r;
+
+    if (fs == NULL || oldpath == NULL || newpath == NULL) return -EINVAL;
+    r = vfs_ext_mp_name(oldpath, oldmp, sizeof(oldmp));
+    if (r < 0) return r;
+    r = vfs_ext_mp_name(newpath, newmp, sizeof(newmp));
+    if (r < 0) return r;
+
+    acquiresleep(&ext4_mount_sleeplock);
+    r = ext4_mountpoint_rename(oldmp, newmp);
+    releasesleep(&ext4_mount_sleeplock);
+    return r == EOK ? 0 : -r;
+}
+
 int vfs_ext_ioctl(struct file *f, int cmd, void *args) {
     int r = 0;
     struct ext4_file *file = (struct ext4_file *)f->f_extfile;

@@ -976,6 +976,7 @@ const char *synthetic_file_content(const char *path) {
                   "CONFIG_EXT4_FS=y\n"
                   "CONFIG_64BIT=y\n"
                   "CONFIG_MMU=y\n"
+                  "CONFIG_AIO=y\n"
                   "CONFIG_EVENTFD=y\n";
     } else if (strcmp(path, "/sys/devices/system/cpu/possible") == 0 ||
                strcmp(path, "/sys/devices/system/cpu/online") == 0 ||

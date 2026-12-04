@@ -5,3 +5,4 @@
 struct inode *namei(char *path);
 struct inode *nameiparent(char *path, char *name);
 void get_absolute_path(const char *path, const char *cwd, char *absolute_path);
+void get_absolute_path_raw(const char *path, const char *cwd, char *absolute_path);

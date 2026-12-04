@@ -141,6 +141,18 @@ int ext4_mount(const char *dev_name, const char *mount_point, bool read_only);
  * @return  Standard error code */
 int ext4_umount(const char *mount_point);
 
+/**@brief   Rename a live mount point (MS_MOVE).
+ *
+ * The mount point name is what lwext4 strips before resolving a path, so
+ * moving a mount is just a rename here.  Both names must carry the trailing
+ * slash used by ext4_mount().
+ *
+ * @param   old_mount_point Current mount point name.
+ * @param   new_mount_point New mount point name.
+ *
+ * @return  Standard error code */
+int ext4_mountpoint_rename(const char *old_mount_point, const char *new_mount_point);
+
 /**@brief   Starts journaling. Journaling start/stop functions are transparent
  *          and might be used on filesystems without journaling support.
  * @warning Usage:
