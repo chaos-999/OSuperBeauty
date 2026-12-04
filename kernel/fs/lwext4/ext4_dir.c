@@ -464,8 +464,15 @@ int ext4_dir_find_entry(struct ext4_dir_search_result *result,
 	result->dentry = NULL;
 
 #if CONFIG_DIR_INDEX_ENABLE
+	/* "." and ".." live in the first block of an htree directory (the
+	 * index root), not in the hashed leaf blocks.  Linux looks them up
+	 * with a linear search of block 0; without this, looking up ".."
+	 * through an indexed directory returns ENOENT and relative symlink
+	 * targets such as "../dir" cannot be resolved (LTP nftw01). */
+	bool dots = (name_len == 1 && name[0] == '.') ||
+		    (name_len == 2 && name[0] == '.' && name[1] == '.');
 	/* Index search */
-	if ((ext4_sb_feature_com(sb, EXT4_FCOM_DIR_INDEX)) &&
+	if (!dots && (ext4_sb_feature_com(sb, EXT4_FCOM_DIR_INDEX)) &&
 	    (ext4_inode_has_flag(parent->inode, EXT4_INODE_FLAG_INDEX))) {
 		r = ext4_dir_dx_find_entry(result, parent, name_len, name);
 		/* Check if index is not corrupted */

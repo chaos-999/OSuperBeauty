@@ -42,6 +42,7 @@
 
 static uint64 chmod_path(const char *absolute_path, int mode);
 static uint64 openat_common(int dirfd, char *path, int flags, int omode);
+static uint64 mknod_common(int dirfd, char *path, int mode, int dev);
 
 // Minimal substring check for kernel (no libc)
 static inline int k_str_contains(const char *s, const char *pat) {
@@ -90,6 +91,19 @@ static int dirfd_base(int dirfd, const char **base) {
         return -EBADF;
     *base = p->ofile[dirfd]->f_path;
     return 0;
+}
+
+/* Copy a pathname argument, distinguishing EFAULT from ENAMETOOLONG like
+ * Linux's getname() (fchmodat02/fchownat01/mknod06 check both). */
+static int copy_path_arg(int n, char *path) {
+    uint64 pa;
+    char c;
+    argaddr(n, &pa);
+    if (argstr(n, path, MAXPATH) >= 0)
+        return 0;
+    if (pa == 0 || copyin(myproc()->pagetable, &c, pa, 1) < 0)
+        return -EFAULT;
+    return -ENAMETOOLONG;
 }
 
 /*
@@ -274,11 +288,12 @@ uint64 sys_pwrite64(void) {
     argaddr(3, &offset);
     if (argfd(0, 0, &f) < 0) return -EBADF;
     if (n < 0) return -EINVAL;
-    if (f->f_type != FD_REG) {
-        if (f->f_type == FD_MEMFD)
-            return memfd_write((struct memfd *)f->private_data, p, n, offset, 1);
-        return -1;
-    }
+    if ((int64)offset < 0) return -EINVAL;
+    if (f->f_type == FD_MEMFD)
+        return memfd_write((struct memfd *)f->private_data, p, n, offset, 1);
+    if (f->f_type != FD_REG)
+        return -ESPIPE;   /* pipes/sockets have no file offset (pwrite02) */
+    if (!get_fops()->writable(f)) return -EBADF;
     return vfs_ext_writeat(f, 1, p, n, offset);
 }
 
@@ -383,26 +398,46 @@ uint64 sys_statx(void) {
 
     // Linux ABI: statx(dirfd, pathname, flags, mask, statxbuf)
     argint(0, &dirfd);
-    if (argstr(1, pathname, MAXPATH) >= 0) {
-        has_path = 1;
+    {
+        uint64 pa;
+        argaddr(1, &pa);
+        if (argstr(1, pathname, MAXPATH) >= 0) {
+            has_path = 1;
+        } else if (pa != 0) {
+            /* Distinguish a bad pointer from an over-long path; glibc on
+             * LoongArch calls stat() through statx, so nftw01's
+             * ENAMETOOLONG blocks depend on this too. */
+            char c;
+            if (copyin(myproc()->pagetable, &c, pa, 1) < 0)
+                return -EFAULT;
+            return -ENAMETOOLONG;
+        }
     }
     argint(2, &flags);
     argint(3, &mask);
     argaddr(4, &ust);
+    /* statx flags share the fstatat bit set; glibc 2.38 (LA) implements
+     * stat() through statx, so fstatat01's invalid-flags case depends on
+     * this check too. */
+    if (flags & ~(0x100 | 0x800 | 0x1000 | 0x6000))
+        return -EINVAL;
 
     // If pathname provided, handle by-path statx
     if (has_path && pathname[0] != '\0') {
         char absolute_path[MAXPATH] = {0};
         const char *base = NULL;
-        if (dirfd == AT_FDCWD) {
-            base = myproc()->cwd.path;
-        } else {
-            if (dirfd < 0 || dirfd >= NOFILE || myproc()->ofile[dirfd] == 0) {
-                return -1;
-            }
-            base = myproc()->ofile[dirfd]->f_path;
+        {
+            int br = vfs_at_base(dirfd, pathname, &base);
+            if (br < 0)
+                return br;
         }
         get_absolute_path(pathname, base, absolute_path);
+        {
+            struct proc *cp = myproc();
+            int pr = vfs_search_check(absolute_path, cp->euid, cp->egid);
+            if (pr < 0)
+                return pr;
+        }
 
         if (strcmp(myproc()->name, "git") == 0) {
             // printf("DEBUG: sys_statx PATH pid=%d dirfd=%d path='%s' abs='%s' flags=0x%x
@@ -457,8 +492,13 @@ uint64 sys_statx(void) {
         return 0;
     }
 
+    /* An empty pathname is only valid with AT_EMPTY_PATH; otherwise Linux
+     * returns ENOENT before looking at the descriptor. */
+    if (has_path && pathname[0] == '\0' && !(flags & AT_EMPTY_PATH))
+        return -ENOENT;
+
     // Fallback: file-descriptor based statx (original behavior)
-    if (argfd(0, &fd, &f) < 0) return -1;
+    if (argfd(0, &fd, &f) < 0) return -EBADF;
     if (strcmp(myproc()->name, "git") == 0) {
         // printf("DEBUG: sys_statx FD pid=%d fd=%d path='%s' flags=0x%x mask=0x%x\n",
         // myproc()->pid, fd, f ? f->f_path : "<null>", flags, mask);
@@ -628,23 +668,23 @@ uint64 sys_unlinkat(void) {
     int dirfd, flags;
     argint(0, &dirfd);
     argint(2, &flags);
-    if (argstr(1, path, MAXPATH) < 0)
-        return -EFAULT;
+    int cerr = copy_path_arg(1, path);
+    if (cerr < 0)
+        return cerr;
 
-    /* 检查 dirfd 的有效性 */
-    if (dirfd != AT_FDCWD &&
-        (dirfd < 0 || dirfd >= NOFILE || myproc()->ofile[dirfd] == 0))
-        return -EBADF;
     if (flags & ~AT_REMOVEDIR)
         return -EINVAL;
+
+    const char *dirpath;
+    cerr = vfs_at_base(dirfd, path, &dirpath);
+    if (cerr < 0)
+        return cerr;
 
     struct filesystem *fs = get_fs_from_path(path);
     if (fs == NULL)
         return -ENOENT;
 
     if (fs->type == EXT4) {
-        const char *dirpath =
-            dirfd == AT_FDCWD ? myproc()->cwd.path : myproc()->ofile[dirfd]->f_path;
         char absolute_path[MAXPATH] = {0};
         get_absolute_path(path, dirpath, absolute_path);
 
@@ -684,51 +724,77 @@ uint64 sys_unlinkat(void) {
 
 uint64 sys_mknod(void) {
     char path[MAXPATH];
-    int major, minor;
+    int mode, dev;
 
-    argint(1, &major);
-    argint(2, &minor);
-
-    if (argstr(0, path, MAXPATH) < 0) {
-        return -1;
-    }
-
-    struct filesystem *fs = get_fs_from_path(path);
-    if (fs == NULL) {
-        return -1;
-    }
-
-    if (fs->type == EXT4) {
-        char absolute_path[MAXPATH] = {0};
-        get_absolute_path(path, myproc()->cwd.path, absolute_path);
-        uint32 dev = major;
-        int rc = vfs_ext_mknod(absolute_path, T_CHR, dev);
-        if (rc < 0) {
-            return -1;
-        }
-        return 0;
-    }
-    return -1;
+    int cerr = copy_path_arg(0, path);
+    if (cerr < 0)
+        return cerr;
+    argint(1, &mode);
+    argint(2, &dev);
+    return mknod_common(AT_FDCWD, path, mode, dev);
 }
 
 /*
  * mknodat(2): the asm-generic syscall used by mkfifo(3) on both targets.
  * Only filesystem node types are needed here; regular files use open().
  */
-uint64 sys_mknodat(void) {
-    int dirfd, mode, dev;
-    char path[MAXPATH];
+/*
+ * mknod(2)/mknodat(2).  Linux creates a regular file when the type bits are
+ * 0 or S_IFREG, allows FIFO/CHR/BLK/SOCK, and rejects other types.  An
+ * existing name is EEXIST (ext4_mknod would otherwise open it).
+ */
+static uint64 mknod_common(int dirfd, char *path, int mode, int dev) {
+    const char *dirpath;
+    int br = vfs_at_base(dirfd, path, &dirpath);
+    if (br < 0)
+        return br;
+    char absolute_path[MAXPATH] = {0};
+    get_absolute_path(path, dirpath, absolute_path);
 
-    argint(0, &dirfd);
-    argint(2, &mode);
-    argint(3, &dev);
-    if (argstr(1, path, MAXPATH) < 0) return -EFAULT;
+    struct proc *p = myproc();
+    int pr = vfs_search_check(absolute_path, p->euid, p->egid);
+    if (pr < 0)
+        return pr;
 
-    if (dirfd != AT_FDCWD &&
-        (dirfd < 0 || dirfd >= NOFILE || myproc()->ofile[dirfd] == 0))
-        return -EBADF;
+    /* lwext4's O_CREAT creates missing intermediate directories, which is
+     * wrong for mknod(2): a missing parent must be ENOENT (mknod06 case 3). */
+    {
+        char parent[MAXPATH];
+        int slash = -1;
+        for (int i = 0; absolute_path[i]; i++)
+            if (absolute_path[i] == '/')
+                slash = i;
+        if (slash > 0) {
+            memmove(parent, absolute_path, slash);
+            parent[slash] = 0;
+            struct kstat pst;
+            int sr = vfs_ext_stat(parent, &pst, 0);
+            if (sr < 0)
+                return sr;
+            if ((pst.st_mode & S_IFMT) != S_IFDIR)
+                return -ENOTDIR;
+        }
+    }
+
+    struct kstat st;
+    if (vfs_ext_stat(absolute_path, &st, 1) == 0)
+        return -EEXIST;
 
     int type = mode & S_IFMT;
+    if (type == 0 || type == S_IFREG) {
+        uint64 fd = openat_common(AT_FDCWD, absolute_path,
+                                  O_CREAT | O_WRONLY, mode & 07777);
+        if ((int64)fd < 0)
+            return fd;
+        get_fops()->close(p->ofile[fd]);
+        p->ofile[fd] = 0;
+        p->files->cloexec[fd] = 0;
+        chmod_path(absolute_path, mode & 07777);
+        return 0;
+    }
+    if (type == S_IFDIR)
+        return -EPERM;
+
     uint32 ft;
     switch (type) {
         case S_IFIFO: ft = T_FIFO; break;
@@ -738,17 +804,27 @@ uint64 sys_mknodat(void) {
         default: return -EINVAL;
     }
 
-    const char *dirpath = dirfd == AT_FDCWD ? myproc()->cwd.path
-                                            : myproc()->ofile[dirfd]->f_path;
-    char absolute_path[MAXPATH] = {0};
-    get_absolute_path(path, dirpath, absolute_path);
-
     struct filesystem *fs = get_fs_from_path(absolute_path);
-    if (fs == NULL || fs->type != EXT4) return -ENOENT;
+    if (fs == NULL || fs->type != EXT4)
+        return -ENOENT;
 
     int rc = vfs_ext_mknod(absolute_path, ft, (uint32)dev);
-    if (rc < 0) return rc;
+    if (rc < 0)
+        return rc;
     return chmod_path(absolute_path, mode & 07777);
+}
+
+uint64 sys_mknodat(void) {
+    int dirfd, mode, dev;
+    char path[MAXPATH];
+
+    argint(0, &dirfd);
+    argint(2, &mode);
+    argint(3, &dev);
+    int cerr = copy_path_arg(1, path);
+    if (cerr < 0)
+        return cerr;
+    return mknod_common(dirfd, path, mode, dev);
 }
 
 static uint64 open_proc_self_fd(const char *s, int flags, int omode) {
@@ -1054,8 +1130,11 @@ static uint64 openat_common(int dirfd, char *path, int flags, int omode) {
         return -ENOENT;
     if (fs->type == EXT4) {
         const char *dirpath;
-        if (dirfd_base(dirfd, &dirpath) < 0)
-            return -EBADF;
+        {
+            int br = vfs_at_base(dirfd, path, &dirpath);
+            if (br < 0)
+                return br;
+        }
         char absolute_path[MAXPATH] = {0};
         get_absolute_path(path, dirpath, absolute_path);
 
@@ -1089,10 +1168,18 @@ static uint64 openat_common(int dirfd, char *path, int flags, int omode) {
         }
         if (flags & LINUX_O_DIRECTORY) {
             struct kstat dst;
-            if (vfs_ext_stat(absolute_path, &dst, 0) < 0)
+            char resolved[MAXPATH];
+            if (vfs_ext_stat_resolved(absolute_path, &dst, 0, resolved,
+                                      sizeof(resolved)) < 0)
                 return -ENOENT;
             if ((dst.st_mode & K_S_IFMT) != K_S_IFDIR)
                 return -ENOTDIR;
+            /* A directory symlink is opened through its target.  Keeping
+             * the link name in f_path would make every relative lookup
+             * through the returned dirfd walk a symlink as an intermediate
+             * component (nftw01 test3A recursion into left.3). */
+            if (strcmp(resolved, absolute_path) != 0)
+                safestrcpy(absolute_path, resolved, MAXPATH);
         }
         /*
          * Linux open(2) on an existing directory: O_RDONLY is allowed,
@@ -1546,23 +1633,18 @@ uint64 sys_mkdirat(void) {
     argint(0, &dirfd);
     argint(2, (int *)&o_mode);
 
-    if (argstr(1, path, MAXPATH) < 0) {
-        return -1;
-    }
-
-    if (dirfd != AT_FDCWD && (dirfd < 0 || dirfd >= NOFILE || myproc()->ofile[dirfd] == 0)) {
-        return -1;
-    }
+    int cerr = copy_path_arg(1, path);
+    if (cerr < 0) return cerr;
+    const char *dirpath;
+    cerr = vfs_at_base(dirfd, path, &dirpath);
+    if (cerr < 0) return cerr;
 
     filesystem_t *fs = get_fs_from_path(path);
     if (fs == NULL) {
-        // printf("DEBUG: sys_mkdirat - no filesystem found for path='%s'\n", path);
-        return -1;
+        return -ENOENT;
     }
     if (fs->type == EXT4) {
         struct proc *p = myproc();
-        const char *dirpath =
-            (dirfd == AT_FDCWD) ? p->cwd.path : p->ofile[dirfd]->f_path;
         char absolute_path[MAXPATH] = {0};
 
         get_absolute_path(path, dirpath, absolute_path);
@@ -1570,9 +1652,8 @@ uint64 sys_mkdirat(void) {
         int newmode = (int)(o_mode & 07777);
         newmode &= ~(p->umask & 0777);
         int result = vfs_ext_mkdir(absolute_path, newmode);
-        // printf("DEBUG: sys_mkdirat - vfs_ext_mkdir returned %d\n", result);
         if (result < 0) {
-            return -1;
+            return result;
         }
         /* Linux mkdirents inherit the parent GID and S_ISGID in a setgid
          * directory.  Root creates most directories, so this is mostly for
@@ -2423,8 +2504,11 @@ uint64 sys_readlinkat(void) {
         // Let normal flow proceed; this guard avoids false positives
     }
     const char *dirpath;
-    if (dirfd_base(dirfd, &dirpath) < 0)
-        return -EBADF;
+    {
+        int br = vfs_at_base(dirfd, path, &dirpath);
+        if (br < 0)
+            return br;
+    }
     char absolute_path[MAXPATH] = {0};
     get_absolute_path(path, dirpath, absolute_path);
     /* Linux readlink(2): bufsiz <= 0 is EINVAL, and every directory in
@@ -2579,23 +2663,22 @@ uint64 sys_ioctl(void) {
     return 0;
 }
 
-uint64 sys_faccessat(void) {
-    int dirfd, mode, flags;
-    char path[MAXPATH];
-    argint(0, &dirfd);
-    argint(2, &mode);
-    argint(3, &flags);
-    if (argstr(1, path, MAXPATH) < 0) {
-        return -EFAULT;
+static uint64 faccessat_common(int dirfd, char *path, int mode, int flags,
+                               int check_flags) {
+    /* faccessat2 validates mode and flags before anything else. */
+    if (mode & ~7)
+        return -EINVAL;
+    if (check_flags) {
+        if (flags & ~(0x200 /* AT_EACCESS */ | AT_SYMLINK_NOFOLLOW |
+                      0x1000 /* AT_EMPTY_PATH */))
+            return -EINVAL;
+    } else {
+        flags = 0;
     }
     const char *dirpath;
-    if (dirfd == AT_FDCWD) {
-        dirpath = myproc()->cwd.path;
-    } else {
-        if (dirfd < 0 || dirfd >= NOFILE || myproc()->ofile[dirfd] == 0)
-            return -EBADF;
-        dirpath = myproc()->ofile[dirfd]->f_path;
-    }
+    int br = vfs_at_base(dirfd, path, &dirpath);
+    if (br < 0)
+        return br;
     char absolute_path[MAXPATH] = {0};
     get_absolute_path(path, dirpath, absolute_path);
 
@@ -2680,6 +2763,30 @@ uint64 sys_faccessat(void) {
     return 0;
 }
 
+uint64 sys_faccessat(void) {
+    int dirfd, mode;
+    char path[MAXPATH];
+    argint(0, &dirfd);
+    argint(2, &mode);
+    int cerr = copy_path_arg(1, path);
+    if (cerr < 0)
+        return cerr;
+    return faccessat_common(dirfd, path, mode, 0, 0);
+}
+
+/* faccessat2(2) is the only variant with a flags argument. */
+uint64 sys_faccessat2(void) {
+    int dirfd, mode, flags;
+    char path[MAXPATH];
+    argint(0, &dirfd);
+    argint(2, &mode);
+    argint(3, &flags);
+    int cerr = copy_path_arg(1, path);
+    if (cerr < 0)
+        return cerr;
+    return faccessat_common(dirfd, path, mode, flags, 1);
+}
+
 uint64 sys_utimensat(void) {
     int dirfd, flags;
     uint64 path_addr, times_addr;
@@ -2724,14 +2831,15 @@ uint64 sys_utimensat(void) {
         return rc;
     }
 
-    if (argstr(1, path, MAXPATH) < 0)
-        return -EFAULT;
+    int cerr = copy_path_arg(1, path);
+    if (cerr < 0)
+        return cerr;
 
-    /* Check dirfd validity for the path form as well. */
-    if (dirfd != AT_FDCWD && (dirfd < 0 || dirfd >= NOFILE || p->ofile[dirfd] == 0))
-        return -EBADF;
+    const char *dirpath;
+    cerr = vfs_at_base(dirfd, path, &dirpath);
+    if (cerr < 0)
+        return cerr;
 
-    const char *dirpath = dirfd == AT_FDCWD ? p->cwd.path : p->ofile[dirfd]->f_path;
     char absolute_path[MAXPATH] = {0};
     get_absolute_path(path, dirpath, absolute_path);
 
@@ -2742,6 +2850,17 @@ uint64 sys_utimensat(void) {
      */
     if (times_addr && times[0].tv_nsec == UTIME_OMIT && times[1].tv_nsec == UTIME_OMIT)
         return 0;
+
+    /* utimensat/utime follow the final symlink unless AT_SYMLINK_NOFOLLOW
+     * is given; dangling links must become ENOENT and loops ELOOP. */
+    if (!(flags & AT_SYMLINK_NOFOLLOW)) {
+        char resolved[MAXPATH];
+        int fr = vfs_ext_follow_final(absolute_path, resolved, sizeof(resolved));
+        if (fr < 0)
+            return fr;
+        if (strcmp(resolved, absolute_path) != 0)
+            safestrcpy(absolute_path, resolved, MAXPATH);
+    }
 
     uint64 rc = vfs_ext_utimens(absolute_path, times_addr ? times : 0);
     if ((int64)rc == 0) inotify_hook_attrib_path(absolute_path);
@@ -2886,25 +3005,62 @@ uint64 sys_symlinkat(void) {
     char linkpath[MAXPATH];
     int dirfd;
 
-    if (argstr(0, target, MAXPATH) < 0) {
-        return -1;
-    }
+    int cerr = copy_path_arg(0, target);
+    if (cerr < 0)
+        return cerr;
     argint(1, &dirfd);
-    if (argstr(2, linkpath, MAXPATH) < 0) {
-        return -1;
-    }
+    cerr = copy_path_arg(2, linkpath);
+    if (cerr < 0)
+        return cerr;
+    if (target[0] == '\0')
+        return -ENOENT;
 
-    // Resolve linkpath against dirfd (or cwd when AT_FDCWD)
     const char *base;
-    if (dirfd_base(dirfd, &base) < 0)
-        return -EBADF;
+    cerr =vfs_at_base(dirfd, linkpath, &base);
+    if (cerr < 0)
+        return cerr;
     char abs_link[MAXPATH] = {0};
     get_absolute_path(linkpath, base, abs_link);
 
-    // Only EXT4 backed for now
     struct filesystem *fs = get_fs_from_path(abs_link);
     if (fs == NULL || fs->type != EXT4) {
-        return -1;
+        return -ENOENT;
+    }
+
+    /* Linux checks the whole path first: a missing searchable component is
+     * EACCES/ENOTDIR (a removed directory is ENOENT), an existing link name
+     * is EEXIST.  lwext4's create path would otherwise recreate missing
+     * intermediate directories (symlinkat01 case 9). */
+    {
+        struct proc *p = myproc();
+        int pr = vfs_search_check(abs_link, p->euid, p->egid);
+        if (pr < 0)
+            return pr;
+    }
+    {
+        char parent[MAXPATH];
+        int slash = -1;
+        for (int i = 0; abs_link[i]; i++)
+            if (abs_link[i] == '/')
+                slash = i;
+        if (slash > 0) {
+            memmove(parent, abs_link, slash);
+            parent[slash] = 0;
+            struct kstat pst;
+            int sr = vfs_ext_stat(parent, &pst, 0);
+            if (sr < 0)
+                return sr;
+            if ((pst.st_mode & S_IFMT) != S_IFDIR)
+                return -ENOTDIR;
+        }
+    }
+    {
+        struct kstat st;
+        int sr = vfs_ext_stat(abs_link, &st, 1);
+        if (sr == 0)
+            return -EEXIST;
+        if (sr == -ENAMETOOLONG)
+            return sr;
     }
 
     // ext4 stores target as-is (can be relative or absolute)
@@ -3112,17 +3268,15 @@ uint64 sys_fchmodat(void) {
     argint(2, &mode);
     argint(3, &flags);
 
-    if (argstr(1, path, MAXPATH) < 0) {
-        return -EINVAL;
-    }
+    int cerr = copy_path_arg(1, path);
+    if (cerr < 0)
+        return cerr;
 
-    // Check dirfd validity
-    if (dirfd != AT_FDCWD && (dirfd < 0 || dirfd >= NOFILE || myproc()->ofile[dirfd] == 0)) {
-        return -EBADF;
-    }
+    const char *dirpath;
+    cerr = vfs_at_base(dirfd, path, &dirpath);
+    if (cerr < 0)
+        return cerr;
 
-    // Get the directory path
-    const char *dirpath = dirfd == AT_FDCWD ? myproc()->cwd.path : myproc()->ofile[dirfd]->f_path;
     char absolute_path[MAXPATH] = {0};
     get_absolute_path(path, dirpath, absolute_path);
 
@@ -3166,15 +3320,20 @@ uint64 sys_fchownat(void) {
     int dirfd, owner, group, flags;
     char path[MAXPATH];
     argint(0, &dirfd);
-    if (argstr(1, path, MAXPATH) < 0) return -EINVAL;
+    int cerr = copy_path_arg(1, path);
+    if (cerr < 0) return cerr;
     argint(2, &owner);
     argint(3, &group);
     argint(4, &flags);
 
-    if (dirfd != AT_FDCWD && (dirfd < 0 || dirfd >= NOFILE || myproc()->ofile[dirfd] == 0))
-        return -EBADF;
+    /* Linux fchownat accepts only these flags (fchownat01 case 4). */
+    if (flags & ~(AT_SYMLINK_NOFOLLOW | 0x1000 /* AT_EMPTY_PATH */))
+        return -EINVAL;
 
-    const char *dirpath = (dirfd == AT_FDCWD) ? myproc()->cwd.path : myproc()->ofile[dirfd]->f_path;
+    const char *dirpath;
+    cerr = vfs_at_base(dirfd, path, &dirpath);
+    if (cerr < 0) return cerr;
+
     char absolute_path[MAXPATH] = {0};
     get_absolute_path(path, dirpath, absolute_path);
 
@@ -3198,10 +3357,11 @@ uint64 sys_preadv(void) {
     if (iovcnt == 0) return 0;
     /* preadv(2): negative offset is EINVAL. */
     if ((int64)off < 0) return -EINVAL;
-    if (!get_fops()->readable(f)) return -EBADF;
     if (ext4_is_dir_handle(f->f_extfile)) return -EISDIR;
+    /* ESPIPE wins over the access-mode error on pipes, like Linux. */
     if (f->f_type == FD_PIPE || f->f_type == FD_FIFO || f->f_type == FD_SOCKET)
         return -ESPIPE;
+    if (!get_fops()->readable(f)) return -EBADF;
     if (copyin(myproc()->pagetable, (char *)iov, iov_addr,
                sizeof(struct iovec) * iovcnt) < 0)
         return -EFAULT;
@@ -3227,6 +3387,102 @@ uint64 sys_preadv(void) {
     return total;
 }
 
+/*
+ * preadv2(2) / pwritev2(2): same as preadv()/pwritev() with a flags word.
+ * Linux accepts RWF_HIPRI/DSYNC/SYNC/NOWAIT/APPEND and rejects anything
+ * else with EOPNOTSUPP; offset -1 means "use (and advance) the file
+ * position", exactly like readv()/writev().  Buffered files here have no
+ * write-back cache, so RWF_DSYNC/RWF_SYNC are naturally satisfied.
+ */
+#define RWF_SUPPORTED (0x1ULL | 0x2ULL | 0x4ULL | 0x8ULL | 0x10ULL | 0x20ULL)
+
+static uint64 rwv2_common(int is_write) {
+    struct file *f;
+    uint64 iov_addr;
+    int iovcnt, n, flags;
+    int64 off;
+    struct iovec iov[64];
+    uint64 total = 0, cur, sum = 0;
+
+    if (argfd(0, 0, &f) < 0) return -EBADF;
+    argaddr(1, &iov_addr);
+    argint(2, &iovcnt);
+    argaddr(3, (uint64 *)&off);
+    /* Linux ABI: preadv2(fd, vec, vlen, pos_l, pos_h, flags).  On 64-bit
+     * pos_from_hilo() ignores pos_h (arg 5); the flags word is arg 6. */
+    argint(5, &flags);
+
+    if ((uint64)flags & ~RWF_SUPPORTED) return -EOPNOTSUPP;
+    if (iovcnt < 0 || iovcnt > 64) return -EINVAL;
+    if (iovcnt == 0) return 0;
+    if (off < -1) return -EINVAL;
+    if (ext4_is_dir_handle(f->f_extfile)) return -EISDIR;
+    /* Linux reports ESPIPE for a pipe even when the descriptor is the wrong
+     * end (pwritev202 uses the read end and expects ESPIPE, not EBADF);
+     * check the file type before the access mode. */
+    if (f->f_type == FD_PIPE || f->f_type == FD_FIFO || f->f_type == FD_SOCKET)
+        return -ESPIPE;
+    if (is_write) {
+        if (!get_fops()->writable(f)) return -EBADF;
+    } else {
+        if (!get_fops()->readable(f)) return -EBADF;
+    }
+    if (copyin(myproc()->pagetable, (char *)iov, iov_addr,
+               sizeof(struct iovec) * iovcnt) < 0)
+        return -EFAULT;
+    for (int i = 0; i < iovcnt; i++) {
+        if (is_write && iov[i].iov_len < 0) return -EINVAL;
+        if ((uint64)iov[i].iov_len > 0x7ffff000ULL - sum) return -EINVAL;
+        sum += (uint64)iov[i].iov_len;
+    }
+    /* RWF_APPEND means "ignore the offset and append" for pwritev2. */
+    if (is_write && (flags & 0x10ULL) && !ext4_is_dir_handle(f->f_extfile)) {
+        cur = f->f_pos;
+    } else if (off == -1) {
+        cur = f->f_pos;
+    } else {
+        cur = (uint64)off;
+    }
+    for (int i = 0; i < iovcnt; i++) {
+        uint64 len = (uint64)iov[i].iov_len;
+        if (len == 0) continue;
+        if (is_write && len > 0x7ffff000ULL) len = 0x7ffff000ULL;
+        if (is_write) {
+            if (f->f_type == FD_REG)
+                n = vfs_ext_writeat(f, 1, (uint64)iov[i].iov_base, (int)len, cur);
+            else if (f->f_type == FD_MEMFD)
+                n = memfd_write((struct memfd *)f->private_data,
+                                (uint64)iov[i].iov_base, (int)len, cur, 1);
+            else
+                n = get_fops()->writeat(f, (uint64)iov[i].iov_base, (int)len, cur);
+        } else {
+            if (f->f_type == FD_REG)
+                n = vfs_ext_readat(f, 1, (uint64)iov[i].iov_base, len, cur);
+            else if (f->f_type == FD_MEMFD)
+                n = memfd_read((struct memfd *)f->private_data,
+                               (uint64)iov[i].iov_base, len, cur, 1);
+            else
+                n = get_fops()->readat(f, (uint64)iov[i].iov_base, len, cur);
+        }
+        if (n < 0) return (is_write && total > 0) ? (int64)total : n;
+        total += n;
+        cur += n;
+        if ((uint64)n < len) break;
+    }
+    if (off == -1) {
+        f->f_pos = cur;
+        /* Keep the ext4 handle's internal fpos in sync: ordinary read()/
+         * write() go through ext4_fread/ext4_fwrite, which seek from that
+         * copy. */
+        if (f->f_type == FD_REG && f->f_extfile)
+            vfs_ext_lseek(f, (int64)f->f_pos, SEEK_SET);
+    }
+    return total;
+}
+
+uint64 sys_preadv2(void) { return rwv2_common(0); }
+uint64 sys_pwritev2(void) { return rwv2_common(1); }
+
 uint64 sys_pwritev(void) {
     struct file *f;
     uint64 iov_addr, off;
@@ -3241,10 +3497,10 @@ uint64 sys_pwritev(void) {
     if (iovcnt < 0 || iovcnt > 64) return -EINVAL;
     if (iovcnt == 0) return 0;
     if ((int64)off < 0) return -EINVAL;
-    if (!get_fops()->writable(f)) return -EBADF;
     if (ext4_is_dir_handle(f->f_extfile)) return -EISDIR;
     if (f->f_type == FD_PIPE || f->f_type == FD_FIFO || f->f_type == FD_SOCKET)
         return -ESPIPE;
+    if (!get_fops()->writable(f)) return -EBADF;
     if (copyin(myproc()->pagetable, (char *)iov, iov_addr,
                sizeof(struct iovec) * iovcnt) < 0)
         return -EFAULT;
