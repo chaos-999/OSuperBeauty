@@ -802,7 +802,8 @@ int vfs_ext_rm(const char *path) {
 /* Resolve the inode number (and type) of the name itself, without following
  * a final symlink.  Used by unlink/rename so the decision is inode based,
  * not path based (the path can be reused by a new file at any time). */
-int vfs_ext_lstat_ino(const char *path, uint32_t *ino, int *isdir) {
+int vfs_ext_lstat_ino(const char *path, uint32_t *ino, int *isdir,
+                      uint32_t *nlink) {
     struct ext4_inode inode;
     uint32 ino2 = 0;
     struct ext4_sblock *sb = NULL;
@@ -818,6 +819,7 @@ int vfs_ext_lstat_ino(const char *path, uint32_t *ino, int *isdir) {
     *ino = ino2;
     if (isdir)
         *isdir = (ext4_inode_type(sb, &inode) == EXT4_INODE_MODE_DIRECTORY);
+    if (nlink) *nlink = ext4_inode_get_links_cnt(&inode);
     return 0;
 }
 

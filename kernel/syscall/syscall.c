@@ -267,6 +267,22 @@ extern uint64 sys_mq_timedreceive(void);
 extern uint64 sys_mq_notify(void);
 extern uint64 sys_mq_getsetattr(void);
 extern uint64 sys_inotify_init1(void);
+extern uint64 sys_inotify_add_watch(void);
+extern uint64 sys_inotify_rm_watch(void);
+extern uint64 sys_setxattr(void);
+extern uint64 sys_lsetxattr(void);
+extern uint64 sys_fsetxattr(void);
+extern uint64 sys_getxattr(void);
+extern uint64 sys_lgetxattr(void);
+extern uint64 sys_fgetxattr(void);
+extern uint64 sys_listxattr(void);
+extern uint64 sys_llistxattr(void);
+extern uint64 sys_flistxattr(void);
+extern uint64 sys_removexattr(void);
+extern uint64 sys_lremovexattr(void);
+extern uint64 sys_fremovexattr(void);
+extern uint64 sys_process_vm_readv(void);
+extern uint64 sys_process_vm_writev(void);
 
 // An array mapping syscall numbers from syscall.h
 // to the function that handles the system call.
@@ -338,7 +354,6 @@ static uint64 (*syscalls[])(void) = {
     [SYS_setregid] sys_setregid,
     [SYS_fcntl] sys_fcntl,
     [SYS_exit_group] sys_exit_group,
-    [SYS_kills] sys_kills,
     [SYS_tkill] sys_tkill,
     [SYS_tgkill] sys_tgkill,
     [SYS_rt_sigaction] sys_rt_sigaction,
@@ -473,6 +488,22 @@ static uint64 (*syscalls[])(void) = {
     [SYS_mq_notify] sys_mq_notify,
     [SYS_mq_getsetattr] sys_mq_getsetattr,
     [SYS_inotify_init1] sys_inotify_init1,
+    [SYS_inotify_add_watch] sys_inotify_add_watch,
+    [SYS_inotify_rm_watch] sys_inotify_rm_watch,
+    [SYS_setxattr] sys_setxattr,
+    [SYS_lsetxattr] sys_lsetxattr,
+    [SYS_fsetxattr] sys_fsetxattr,
+    [SYS_getxattr] sys_getxattr,
+    [SYS_lgetxattr] sys_lgetxattr,
+    [SYS_fgetxattr] sys_fgetxattr,
+    [SYS_listxattr] sys_listxattr,
+    [SYS_llistxattr] sys_llistxattr,
+    [SYS_flistxattr] sys_flistxattr,
+    [SYS_removexattr] sys_removexattr,
+    [SYS_lremovexattr] sys_lremovexattr,
+    [SYS_fremovexattr] sys_fremovexattr,
+    [SYS_process_vm_readv] sys_process_vm_readv,
+    [SYS_process_vm_writev] sys_process_vm_writev,
 };
 
 void syscall(void) {

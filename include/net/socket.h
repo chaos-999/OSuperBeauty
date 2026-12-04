@@ -3,8 +3,9 @@
 #include "types.h"
 #include "lock/lock.h"
 
-#define AF_INET 2
 #define AF_UNIX 1
+#define AF_INET 2
+#define AF_INET6 10
 #define SOCK_STREAM 1
 #define SOCK_DGRAM 2
 #define SOCK_RAW 3
@@ -41,6 +42,16 @@ struct sockaddr_in {
     char sin_zero[8];
 };
 
+/* Linux sockaddr_in6 layout (28 bytes).  The minimal IPv6 stack maps the
+ * loopback address ::1 onto the same in-kernel 127.0.0.1 endpoint pair. */
+struct sockaddr_in6 {
+    uint16 sin6_family;
+    uint16 sin6_port;
+    uint32 sin6_flowinfo;
+    uint8  sin6_addr[16];
+    uint32 sin6_scope_id;
+};
+
 struct sockaddr_un {
     uint16 sun_family;
     char sun_path[UNIX_PATH_MAX];
@@ -66,6 +77,9 @@ struct udp_pkt {
     uint16 src_port;
     char data[UDPQ_DATA];
     struct udp_pkt *next;
+    /* AF_UNIX datagram sender: recvfrom() needs its bound pathname to
+     * reply.  NULL for IPv4/IPv6 packets. */
+    struct socket *src_sock;
 };
 
 struct socket {

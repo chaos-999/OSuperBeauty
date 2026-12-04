@@ -171,6 +171,82 @@ static const char *ltp_tests[] = {
     "getsockopt02", "listen01", "recv01", "recvfrom01", "recvmmsg01", "recvmsg01", "send01", "sendmmsg01",
     "sendmmsg02", "sendmsg01", "sendto01", "setsockopt01", "setsockopt03", "setsockopt04", "socket01", "socket02",
     "socketpair01", "socketpair02", "sockioctl01",
+    "process_vm_readv01", "process_vm_readv02", "process_vm_readv03", "process_vm_writev01", "process_vm_writev02", "setxattr02", "getxattr01", "lgetxattr01",
+    "lgetxattr02", "listxattr01", "listxattr02", "listxattr03", "flistxattr01", "flistxattr02", "flistxattr03", "llistxattr01",
+    "llistxattr02", "llistxattr03", "removexattr01", "removexattr02", "fgetxattr03",
+    /* v20.4: B16/B17/B19 + rt_sigaction03 */
+    "rt_sigaction02",
+    "rt_sigaction01",
+    "ptrace05",
+    "truncate03_64",
+    "statfs02_64",
+    "preadv202_64",
+    "asapi_01",
+    "mem02",
+    "pwritev201_64",
+    "preadv201_64",
+    "pwritev202_64",
+    "fchownat01",
+    "mlockall01",
+    "mkdirat01",
+    "pwrite02_64",
+    "pwritev01_64",
+    "preadv01_64",
+    "pselect02_64",
+    "stream02",
+    "utsname04",
+    "stream03",
+    "eventfd05",
+    "clone02",
+    "ftruncate01_64",
+    "mknod06",
+    "ftruncate03_64",
+    "fstat03_64",
+    "fstatfs02_64",
+    "sendfile02_64",
+    "truncate02_64",
+    "sendfile03_64",
+    "nftw01",
+    "nftw6401",
+    "mesgq_nstest",
+    "in6_01",
+    "growfiles",
+    "utsname01",
+    "stream04",
+    "proc01",
+    "stream01",
+    "kill09",
+    "writev06",
+    "exit01",
+    "mknodat01",
+    "writev05",
+    "pth_str02",
+    "symlink03",
+    "pread01_64",
+    "lstat01_64",
+    "kill07",
+    "pwrite01_64",
+    "pselect03_64",
+    "pwrite03_64",
+    "pwrite04_64",
+    "pause03",
+    "kill12",
+    "sendfile08_64",
+    "pause02",
+    "mmap01",
+    "sendfile06_64",
+    "fork09",
+    "sigrelse01",
+    "in6_02",
+    "bind05",
+    "recvmsg02",
+    "send02",
+    "sendto02",
+    "inotify01",
+    "inotify02",
+    "inotify04",
+    "inotify10",
+    "rt_sigaction03",
 };
 
 
@@ -312,9 +388,20 @@ static void run_ltp_dir(const char *dir, const char *group, const char *libenv) 
                 int f2 = dup(1);   /* dup the file to stderr as well */
                 (void)f2;
             }
-            char *av[] = {(char *)ltp_tests[i], 0};
+            const char *bin = ltp_tests[i];
+            char *av[3] = {(char *)ltp_tests[i], 0, 0};
+            /* LTP's runtest maps process_vm_{readv,writev}01 to the same
+             * process_vm01 binary with/without -r. */
+            if (strcmp(ltp_tests[i], "process_vm_readv01") == 0) {
+                bin = "process_vm01";
+                av[0] = "process_vm01";
+                av[1] = "-r";
+            } else if (strcmp(ltp_tests[i], "process_vm_writev01") == 0) {
+                bin = "process_vm01";
+                av[0] = "process_vm01";
+            }
             char *ev[] = {(char *)libenv, 0};
-            execve((char *)ltp_tests[i], av, ev);
+            execve((char *)bin, av, ev);
             exit(127);
         }
         /* Per-case watchdog: a test waiting forever for a signal (RV
@@ -336,6 +423,11 @@ static void run_ltp_dir(const char *dir, const char *group, const char *libenv) 
             else if (ltp_tests[i][0] == 'm' && ltp_tests[i][1] == 'q' &&
                      ltp_tests[i][2] == '_')
                 tmo = 240;
+            if (strcmp(ltp_tests[i], "inotify01") == 0 ||
+                strcmp(ltp_tests[i], "inotify02") == 0 ||
+                strcmp(ltp_tests[i], "inotify04") == 0 ||
+                strcmp(ltp_tests[i], "inotify10") == 0)
+                tmo = 300;
             if (is_net_ltp(ltp_tests[i])) tmo = 5;
             int done = 0;
             if (is_net_ltp(ltp_tests[i])) {

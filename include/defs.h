@@ -36,6 +36,7 @@ void fileclose(struct file *);
 struct file *filedup(struct file *);
 int filevalid(struct file *f);
 void fileinit(void);
+void file_rename_update_paths(const char *oldp, const char *newp);
 int fileread(struct file *, uint64, int n);
 const char *synthetic_file_content(const char *path);
 int proc_pid_stat_path(const char *path);

@@ -22,6 +22,7 @@
 #include "errno.h"
 #include "keyring.h"
 #include "fanotify.h"
+#include "fs/vfs/inotify.h"
 
 extern struct proc proc[NPROC];
 
@@ -288,6 +289,8 @@ void fileclose(struct file *f) {
         mq_release(ff.private_data);
     } else if (ff.f_type == FD_FANOTIFY) {
         fanotify_release(ff.private_data);
+    } else if (ff.f_type == FD_INOTIFY) {
+        inotify_release(ff.private_data);
     } else if (ff.f_type == FD_REG || ff.f_type == FD_DEVICE) {
         /*
          *file中需要得到filesystem的类型
@@ -1008,8 +1011,10 @@ int fileread(struct file *f, uint64 addr, int n) {
 
     if (get_fops()->readable(f) == 0) return -EBADF;
     if (f->f_extfile && ext4_is_dir_handle(f->f_extfile)) return -EISDIR;
-    /* POSIX message queue / inotify descriptors are not stream files. */
-    if (f->f_type == FD_MQ || f->f_type == FD_INOTIFY) return -EINVAL;
+    /* POSIX message queues are not stream files; inotify has its own
+     * event-queue read implementation. */
+    if (f->f_type == FD_MQ) return -EINVAL;
+    if (f->f_type == FD_INOTIFY) return inotify_read(f, addr, n);
 
     if (f->f_type == FD_MEMFD) {
         struct memfd *m = (struct memfd *)f->private_data;
@@ -1047,7 +1052,10 @@ int fileread(struct file *f, uint64 addr, int n) {
     } else if (f->f_type == FD_REG) {
         // printf("here1\n");
         r = vfs_ext_read(f, 1, addr, n);
-        if (r > 0) fanotify_access_event(f);
+        if (r > 0) {
+            fanotify_access_event(f);
+            inotify_hook_access(f);
+        }
     } else if (f->f_type == FD_PROC_MAPS || f->f_type == FD_PROC_STAT ||
                f->f_type == FD_PROC_NETSTAT || f->f_type == FD_PROC_STATUS) {
         r = proc_synthetic_read(f, addr, n);
@@ -1180,7 +1188,10 @@ int filewrite(struct file *f, uint64 addr, int n) {
         // printf("filewrite: device write returned %d\n", ret);
     } else if (f->f_type == FD_REG) {
         ret = vfs_ext_write(f, 1, addr, n);
-        if (ret > 0) fanotify_modify_event(f);
+        if (ret > 0) {
+            fanotify_modify_event(f);
+            inotify_hook_modify(f);
+        }
     } else if (f->f_type == FD_FANOTIFY) {
         ret = fanotify_write(f, addr, n);
     } else if (f->f_type == 9) {
@@ -1218,6 +1229,7 @@ int filewriteat(struct file *f, uint64 addr, int n, uint64 offset) {
             (offset >= lim || (uint64)n > lim - offset))
             return -EFBIG;
         r = vfs_ext_writeat(f, 0, addr, n, offset);
+        if (r > 0) inotify_hook_modify(f);
     } else {
         return -1;
     }
@@ -1234,6 +1246,7 @@ int filereadat(struct file *f, uint64 addr, int n, uint64 offset) {
         return memfd_read((struct memfd *)f->private_data, addr, n, offset, 0);
     if (f->f_type == FD_REG) {
         r = vfs_ext_readat(f, 0, addr, n, offset);
+        if (r > 0) inotify_hook_access(f);
     }
     return r;
 }
@@ -1270,6 +1283,39 @@ void fileinit(void) {
     initlock(&ext4_dir_table.lock, "ext4_dir_table");
     initlock(&ext4_file_table.lock, "ext4_file_table");
     memset(ftable.file, 0, sizeof(ftable.file));
+}
+
+/* Rewrite a path prefix after rename(2).  Linux keeps cwd as a dentry, so
+ * relative lookups keep working after the current directory is renamed;
+ * this VFS stores paths as strings, so every cwd and open descriptor under
+ * the renamed subtree must be rewritten.  inotify02 renames its own tmpdir
+ * and then unlinks a file through the old relative name. */
+static void rename_fix_path(char *path, const char *oldp, const char *newp) {
+    int ol = (int)strlen(oldp);
+    if (ol <= 0) return;
+    if (strncmp(path, oldp, ol) != 0) return;
+    if (path[ol] != 0 && path[ol] != '/') return;
+    char tmp[MAXPATH];
+    if ((int)strlen(newp) + (int)strlen(path + ol) >= MAXPATH) return;
+    snprintf(tmp, sizeof(tmp), "%s%s", newp, path + ol);
+    safestrcpy(path, tmp, MAXPATH);
+}
+
+void file_rename_update_paths(const char *oldp, const char *newp) {
+    if (!oldp || !newp || oldp[0] != '/' || newp[0] != '/') return;
+    acquire(&ftable.lock);
+    for (int i = 0; i < NFILE; i++) {
+        struct file *f = &ftable.file[i];
+        if (f->f_count <= 0 || f->f_path[0] != '/') continue;
+        rename_fix_path(f->f_path, oldp, newp);
+    }
+    release(&ftable.lock);
+    for (int i = 0; i < NPROC; i++) {
+        struct proc *p = &proc[i];
+        if (p->state == UNUSED) continue;
+        if (p->cwd.path[0] != '/') continue;
+        rename_fix_path(p->cwd.path, oldp, newp);
+    }
 }
 
 struct ext4_dir *alloc_ext4_dir(void) {
