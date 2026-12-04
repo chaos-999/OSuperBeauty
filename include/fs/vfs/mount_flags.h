@@ -1,6 +1,11 @@
 #pragma once
 /* Linux mount(2) flags (asm-generic).  Only the ones the kernel implements are
  * used by sys_mount(); the rest are accepted and ignored like Linux does. */
+/* statfs(2) f_flags: the low bits alias the MS_* mount flags, and bit 5 is
+ * ST_VALID ("this filesystem returns valid f_flags").  Linux sets it on every
+ * mount; LTP mount03 uses MS_REMOUNT (0x20) to check the remount case. */
+#define ST_VALID 0x0020
+
 #define MS_RDONLY 1
 #define MS_NOSUID 2
 #define MS_NODEV 4

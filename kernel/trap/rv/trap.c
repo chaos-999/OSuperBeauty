@@ -21,8 +21,10 @@ void kernelvec();
 extern int devintr();
 
 static uint64 timer_armed; /* last deadline written to the SBI timer */
+static void sleepq_init(void);
 
 void trapinit(void) {
+    sleepq_init();
     initlock(&tickslock, "time");
     initlock(&interrupt, "interrupt");
     // 设置初始的时钟中断
@@ -379,6 +381,41 @@ void timer_arm(uint64 deadline) {
 
 int sleep_deadline_count;
 
+/* B60: dense queue of sub-tick sleepers.  clockintr() used to scan all
+ * NPROC=512 proc slots on every expired deadline (measured 155-404 us of
+ * guest time per wakeup); the queue is O(sleepers) and typically holds the
+ * 8 cyclictest threads.  sleep_pos[] == -1 means "not queued". */
+int sleep_q[NPROC];
+int sleep_qn;
+int sleep_pos[NPROC];
+
+static void sleepq_init(void) {
+    for (int i = 0; i < NPROC; i++) sleep_pos[i] = -1;
+}
+
+void sleepq_add(struct proc *p) {
+    int i = p - proc;
+    if (i < 0 || i >= NPROC || sleep_pos[i] >= 0) return;
+    sleep_pos[i] = sleep_qn;
+    sleep_q[sleep_qn++] = i;
+}
+
+static void sleepq_del_i(int k) {
+    int i = sleep_q[k];
+    sleep_pos[i] = -1;
+    int last = sleep_q[--sleep_qn];
+    if (k < sleep_qn) {
+        sleep_q[k] = last;
+        sleep_pos[last] = k;
+    }
+}
+
+void sleepq_del(struct proc *p) {
+    int i = p - proc;
+    if (i < 0 || i >= NPROC || sleep_pos[i] < 0) return;
+    sleepq_del_i(sleep_pos[i]);
+}
+
 void clockintr() {
     uint64 now = r_time();
     int ticked = 0;
@@ -408,21 +445,22 @@ void clockintr() {
         }
     }
     uint64 next = timer_next_tick;
-    if (sleep_deadline_count > 0) {
-        for (struct proc *pp = proc; pp < &proc[NPROC]; pp++) {
-            if (pp->sleep_deadline != 0) {
-                if (pp->sleep_deadline <= now) {
-                    /* Wake only the owner of the expired deadline.  The old
-                     * code did wakeup(&ticks), which also roused every other
-                     * clock_nanosleep caller; with 8 RT threads that herd
-                     * dominated the measured latency. */
-                    wakeup_one(pp, &pp->sleep_deadline);
-                } else if (pp->sleep_deadline < next) {
-                    next = pp->sleep_deadline;
-                }
-            }
+    for (int k = sleep_qn - 1; k >= 0; k--) {
+        struct proc *pp = &proc[sleep_q[k]];
+        if (pp->sleep_deadline == 0) { /* defensive */ sleepq_del_i(k); continue; }
+        if (pp->sleep_deadline <= now) {
+            /* Wake only the owner of the expired deadline (the old code did
+             * wakeup(&ticks), rousing every clock_nanosleep caller). */
+            wakeup_one(pp, &pp->sleep_deadline);
+            sleepq_del_i(k);
+        } else if (pp->sleep_deadline < next) {
+            next = pp->sleep_deadline;
         }
     }
+    /* Program the next deadline before wakeup()/check_alarms()/proc locks:
+     * those can take ~1 ms in TCG and used to postpone an earlier deadline. */
+    SBI_SET_TIMER(next);
+    timer_armed = next;
     if (ticked)
         wakeup(&ticks);
     release(&tickslock);
