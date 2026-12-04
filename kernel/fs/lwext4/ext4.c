@@ -439,16 +439,28 @@ Finish:
 }
 
 static struct ext4_mountpoint *ext4_get_mount(const char *path) {
+    struct ext4_mountpoint *best = NULL;
+    size_t best_len = 0;
+
+    /* Longest prefix wins: "/" must not shadow a nested mount such as
+     * "/mntpoint/".  Mount point names always end with '/'. */
     for (size_t i = 0; i < CONFIG_EXT4_MOUNTPOINTS_COUNT; ++i) {
+        size_t len;
 
         if (!s_mp[i].mounted)
             continue;
 
-        if (!strncmp(s_mp[i].name, path, strlen(s_mp[i].name)))
-            return &s_mp[i];
+        len = strlen(s_mp[i].name);
+        if (len <= best_len)
+            continue;
+
+        if (!strncmp(s_mp[i].name, path, len)) {
+            best = &s_mp[i];
+            best_len = len;
+        }
     }
 
-    return NULL;
+    return best;
 }
 
 __unused static int __ext4_journal_start(const char *mount_point) {

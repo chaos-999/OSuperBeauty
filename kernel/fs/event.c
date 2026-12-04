@@ -22,6 +22,7 @@
 #include "fs/vfs/file.h"
 #include "fs/event.h"
 #include "eventfd.h"
+#include "fs/vfs/inotify.h"
 
 #define TFD_TIMER_ABSTIME 1
 #define TFD_TIMER_CANCEL_ON_SET 2
@@ -264,6 +265,8 @@ int event_poll(struct file *f, uint32 events) {
             return eventfd_poll((struct eventfd *)f->private_data, events);
         case FD_MQ:
             return mq_poll(f->private_data, (short)events);
+        case FD_INOTIFY:
+            return inotify_poll(f, events) ? EPOLLIN : 0;
         case FD_PIPE:
             return pipe_poll(f, events);
         case FD_SOCKET:
@@ -292,6 +295,7 @@ int event_file_supports_epoll(struct file *f) {
     switch (f->f_type) {
         case FD_EVENTFD:
         case FD_MQ:
+        case FD_INOTIFY:
         case FD_PIPE:
         case FD_SOCKET:
         case FD_TIMERFD:

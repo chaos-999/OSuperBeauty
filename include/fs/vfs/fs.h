@@ -2,6 +2,7 @@
 
 #include "fs/vfs/inode.h"
 #include "param.h"
+#include "fs/vfs/mount_flags.h"
 #include "lock/lock.h"
 
 #define DIRSIZ 50
@@ -36,6 +37,7 @@ struct filesystem {
     struct filesystem_op *fs_op;
     char *path;
     void *fs_data;
+    unsigned long mnt_flags; /* MS_* flags of this mount */
 };
 
 typedef struct filesystem filesystem_t;
@@ -47,6 +49,11 @@ extern struct spinlock fs_table_lock;
 void filesystem_init(void);
 void init_fs_table(void);
 void fs_init(filesystem_t *fs, int dev, fs_t fs_type, const char *path);
+filesystem_t *fs_mount_alloc(int dev, fs_t type, const char *path, unsigned long flags);
+void fs_mount_free(filesystem_t *fs);
+int fs_mount_count(void);
+int fs_mount_info(int idx, const char **path, int *dev, fs_t *type, unsigned long *flags);
+const char *fs_mounts_text(void);
 
 int fs_mount(filesystem_t *fs, uint64 rwflag, void *data);
 int fs_umount(filesystem_t *fs);

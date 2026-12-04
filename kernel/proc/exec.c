@@ -523,6 +523,10 @@ int execve(char *path, char **argv, char **envp) {
      * get this boost, otherwise the fork loop starves its own parent. */
     sig_reset_on_exec(p);
     proc_fresh_set(p, 1);
+    /* PTRACE_TRACEME: report a SIGTRAP stop after a successful exec,
+     * before the new image gets to run (Linux post-exec ptrace stop). */
+    if (p->ptraced)
+        proc_ptrace_stop(p, SIGTRAP);
     return 0;  // this ends up in a0, the first argument to main(argc, argv)
 
 bad:
@@ -927,6 +931,10 @@ int execve(char *path, char **argv, char **envp) {
      * get this boost, otherwise the fork loop starves its own parent. */
     sig_reset_on_exec(p);
     proc_fresh_set(p, 1);
+    /* PTRACE_TRACEME: report a SIGTRAP stop after a successful exec,
+     * before the new image gets to run (Linux post-exec ptrace stop). */
+    if (p->ptraced)
+        proc_ptrace_stop(p, SIGTRAP);
     return 0;
 
 bad:

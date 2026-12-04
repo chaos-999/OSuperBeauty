@@ -7,6 +7,7 @@
 #include "fs/vfs/fs.h"
 #include "fs/vfs/inode.h"
 #include "fs/vfs_ext4_ext.h"
+#include "fs/vfs/loopdev.h"
 #include "lib/sbi.h"
 
 volatile static int started = 0;
@@ -69,6 +70,7 @@ void main() {
         plicinithart();  // ask PLIC for device interrupts
 
         init_fs_table();  // fs_table init
+        loopdev_init();   // /dev/loop0 RAM block device
         binit();          // buffer cache
         fileinit();       // file table
         inodeinit();      // inode table
@@ -110,6 +112,7 @@ void main() {
         futex_init();   // futex synchronization
 
         init_fs_table();  // fs_table init
+        loopdev_init();   // /dev/loop0 RAM block device
         binit();          // buffer cache
         fileinit();       // file table
         inodeinit();      // inode table

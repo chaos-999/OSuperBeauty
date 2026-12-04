@@ -136,6 +136,7 @@ extern uint64 sys_getegid(void);
 extern uint64 sys_setreuid(void);
 extern uint64 sys_setregid(void);
 extern uint64 sys_fcntl(void);
+extern uint64 sys_flock(void);
 extern uint64 sys_exit_group(void);
 extern uint64 sys_kills(void);
 extern uint64 sys_tkill(void);
@@ -255,6 +256,7 @@ extern uint64 sys_name_to_handle_at(void);
 extern uint64 sys_open_by_handle_at(void);
 extern uint64 sys_capget(void);
 extern uint64 sys_add_key(void);
+extern uint64 sys_ptrace(void);
 extern uint64 sys_request_key(void);
 extern uint64 sys_keyctl(void);
 extern uint64 sys_fanotify_init(void);
@@ -267,6 +269,22 @@ extern uint64 sys_mq_timedreceive(void);
 extern uint64 sys_mq_notify(void);
 extern uint64 sys_mq_getsetattr(void);
 extern uint64 sys_inotify_init1(void);
+extern uint64 sys_inotify_add_watch(void);
+extern uint64 sys_inotify_rm_watch(void);
+extern uint64 sys_setxattr(void);
+extern uint64 sys_lsetxattr(void);
+extern uint64 sys_fsetxattr(void);
+extern uint64 sys_getxattr(void);
+extern uint64 sys_lgetxattr(void);
+extern uint64 sys_fgetxattr(void);
+extern uint64 sys_listxattr(void);
+extern uint64 sys_llistxattr(void);
+extern uint64 sys_flistxattr(void);
+extern uint64 sys_removexattr(void);
+extern uint64 sys_lremovexattr(void);
+extern uint64 sys_fremovexattr(void);
+extern uint64 sys_process_vm_readv(void);
+extern uint64 sys_process_vm_writev(void);
 
 // An array mapping syscall numbers from syscall.h
 // to the function that handles the system call.
@@ -337,13 +355,14 @@ static uint64 (*syscalls[])(void) = {
     [SYS_setreuid] sys_setreuid,
     [SYS_setregid] sys_setregid,
     [SYS_fcntl] sys_fcntl,
+    [SYS_flock] sys_flock,
     [SYS_exit_group] sys_exit_group,
-    [SYS_kills] sys_kills,
     [SYS_tkill] sys_tkill,
     [SYS_tgkill] sys_tgkill,
     [SYS_rt_sigaction] sys_rt_sigaction,
     [SYS_rt_sigprocmask] sys_rt_sigprocmask,
     [SYS_rt_sigsuspend] sys_rt_sigsuspend,
+    [SYS_ptrace] sys_ptrace,
     [SYS_rt_sigtimedwait] sys_rt_sigtimedwait,
     [SYS_rt_sigreturn] sys_rt_sigreturn,
     [SYS_sendfile] sys_sendfile,
@@ -473,6 +492,22 @@ static uint64 (*syscalls[])(void) = {
     [SYS_mq_notify] sys_mq_notify,
     [SYS_mq_getsetattr] sys_mq_getsetattr,
     [SYS_inotify_init1] sys_inotify_init1,
+    [SYS_inotify_add_watch] sys_inotify_add_watch,
+    [SYS_inotify_rm_watch] sys_inotify_rm_watch,
+    [SYS_setxattr] sys_setxattr,
+    [SYS_lsetxattr] sys_lsetxattr,
+    [SYS_fsetxattr] sys_fsetxattr,
+    [SYS_getxattr] sys_getxattr,
+    [SYS_lgetxattr] sys_lgetxattr,
+    [SYS_fgetxattr] sys_fgetxattr,
+    [SYS_listxattr] sys_listxattr,
+    [SYS_llistxattr] sys_llistxattr,
+    [SYS_flistxattr] sys_flistxattr,
+    [SYS_removexattr] sys_removexattr,
+    [SYS_lremovexattr] sys_lremovexattr,
+    [SYS_fremovexattr] sys_fremovexattr,
+    [SYS_process_vm_readv] sys_process_vm_readv,
+    [SYS_process_vm_writev] sys_process_vm_writev,
 };
 
 void syscall(void) {

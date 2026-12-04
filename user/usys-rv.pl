@@ -29,6 +29,7 @@ entry("fstat");
 entry("linkat");
 entry("mkdirat");
 entry("mknod");
+entry("mknodat");
 entry("chdir");
 entry("dup");
 entry("getpid");

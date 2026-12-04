@@ -1,17 +1,42 @@
 #pragma once
 // System call numbers
+//
+// The user ABI is the Linux asm-generic one for all calls taken by libc/LTP.
+// xv6-style helpers used only by the in-kernel init program (kill, sbrk,
+// sleep, uptime, mknod) used to sit on numbers 6/12/13/14/16, which are
+// lsetxattr/llistxattr/flistxattr/removexattr/fremovexattr in asm-generic.
+// Keep those helpers, but move them out of the Linux range.
+#define SYS_kill 129
+#define SYS_sbrk 1200
+#define SYS_sleep 1201
+#define SYS_uptime 1202
+#define SYS_mknod 1203
+
+/* Linux asm-generic extended attributes. */
+#define SYS_setxattr 5
+#define SYS_lsetxattr 6
+#define SYS_fsetxattr 7
+#define SYS_getxattr 8
+#define SYS_lgetxattr 9
+#define SYS_fgetxattr 10
+#define SYS_listxattr 11
+#define SYS_llistxattr 12
+#define SYS_flistxattr 13
+#define SYS_removexattr 14
+#define SYS_lremovexattr 15
+#define SYS_fremovexattr 16
+
+/* Linux asm-generic process_vm_readv/writev. */
+#define SYS_process_vm_readv 270
+#define SYS_process_vm_writev 271
 
 #define SYS_fork 1
 #define SYS_wait 3
-#define SYS_kill 6
-#define SYS_sbrk 12
-#define SYS_sleep 13
-#define SYS_uptime 14
-#define SYS_mknod 16
 #define SYS_getcwd 17
 #define SYS_dup 23
 #define SYS_dup3 24
 #define SYS_fcntl 25
+#define SYS_flock 32
 #define SYS_mknodat 33
 #define SYS_mkdirat 34
 #define SYS_unlinkat 35
@@ -80,6 +105,7 @@
 #define SYS_statx 291
 
 #define SYS_kills 129
+#define SYS_ptrace 117
 #define SYS_tkill 130
 #define SYS_tgkill 131
 #define SYS_rt_sigsuspend 133

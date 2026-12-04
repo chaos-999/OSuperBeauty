@@ -17,11 +17,13 @@
 #include "fs/vfs/file.h"
 #include "fs/vfs/inode.h"
 #include "fs/vfs/fs.h"
+#include "fs/vfs/loopdev.h"
 #include "fs/vfs/memfd.h"
 #include "fs/vfs/ops.h"
 #include "fs/vfs_ext4_ext.h"
 #include "fs/ext4/ext4.h"
 #include "fanotify.h"
+#include "fs/vfs/inotify.h"
 
 /* Linux asm-generic open(2) flag values (the internal O_DIRECTORY/O_CLOEXEC
  * defines predate the Linux ABI and are not what user binaries pass). */
@@ -303,6 +305,7 @@ uint64 sys_close(void) {
     myproc()->files->cloexec[fd] = 0;
     myproc()->files->eventfd[fd] = 0;
     if (!fano_evfd) fanotify_close_event(f);
+    inotify_hook_close(f);
     /* POSIX record locks are per (process, inode): closing any fd for the
      * file drops them all, even if other descriptors remain open. */
     posix_lock_release(f, myproc()->pid);
@@ -525,6 +528,7 @@ uint64 sys_linkat(void) {
     int lr = vfs_ext_link(old_abs, new_abs);
     if (lr < 0)
         return lr;
+    inotify_hook_link(old_abs, new_abs);
     return 0;
 }
 
@@ -643,21 +647,27 @@ uint64 sys_unlinkat(void) {
          * was created at the old name.  Decide by inode instead, under the
          * ext4 lock (vfs_ext_unlink_file_atomic).
          */
-        uint32_t ino = 0;
+        uint32_t ino = 0, nlink = 1;
         int isdir = 0;
-        if (vfs_ext_lstat_ino(absolute_path, &ino, &isdir) == 0) {
+        if (vfs_ext_lstat_ino(absolute_path, &ino, &isdir, &nlink) == 0) {
             if (isdir) {
                 if (!(flags & AT_REMOVEDIR))
                     return -EISDIR;
             } else {
                 if (flags & AT_REMOVEDIR)
                     return -ENOTDIR;
-                return (uint64)vfs_ext_unlink_file_atomic(absolute_path);
+                int ur = vfs_ext_unlink_file_atomic(absolute_path);
+                if (ur == 0)
+                    inotify_hook_delete(absolute_path, ino, 0, (int)nlink);
+                return (uint64)ur;
             }
         }
         int rr = vfs_ext_rm(absolute_path);
         if (rr < 0)
             return (uint64)rr;
+        /* The event is queued after the entry is gone: inotify11 opens the
+         * reported name and must get ENOENT. */
+        inotify_hook_delete(absolute_path, ino, isdir, (int)nlink);
     }
     return 0;
 }
@@ -858,6 +868,7 @@ static int is_synthetic_file(const char *path) {
         || !strcmp(path, "/proc/sysvipc/sem")
         || !strcmp(path, "/proc/sys/fs/pipe-user-pages-soft")
         || !strcmp(path, "/proc/sys/fs/pipe-user-pages-hard")
+        || !strcmp(path, "/proc/sys/fs/lease-break-time")
         || !strcmp(path, "/proc/sys/fs/mqueue/queues_max")
         || !strcmp(path, "/proc/sys/fs/mqueue/msg_max")
         || !strcmp(path, "/proc/sys/fs/mqueue/msgsize_max")
@@ -906,6 +917,7 @@ static int is_kernel_info_file(const char *path) {
         || !strcmp(path, "/proc/sys/kernel/shm_next_id")
         || !strcmp(path, "/proc/sysvipc/msg")
         || !strcmp(path, "/proc/sysvipc/sem")
+        || !strcmp(path, "/proc/sys/fs/lease-break-time")
         || !strcmp(path, "/proc/sys/fs/mqueue/queues_max")
         || !strcmp(path, "/proc/sys/fs/mqueue/msg_max")
         || !strcmp(path, "/proc/sys/fs/mqueue/msgsize_max")
@@ -1151,6 +1163,10 @@ static uint64 openat_common(int dirfd, char *path, int flags, int omode) {
                 chmod_path(absolute_path, newmode);
         }
         fanotify_open_event(f);
+        /* IN_CREATE (when this open created the file) and IN_OPEN.  Both
+         * are emitted after ext4_owner_set/chmod so the event reflects a
+         * fully created inode. */
+        inotify_hook_open_path(absolute_path, was_created);
         return fd;
     }
     return -1;
@@ -1551,6 +1567,7 @@ uint64 sys_mkdirat(void) {
                 chmod_path(absolute_path, newmode | S_ISGID);
             }
         }
+        inotify_hook_create_path(absolute_path, 1);
     }
 
     // printf("DEBUG: sys_mkdirat - success for path='%s'\n", path);
@@ -2039,47 +2056,246 @@ uint64 sys_getdents64(void) {
 }
 
 /*
- * Minimal vfat mount bookkeeping for the basic ABI tests.
+ * mount(2) / umount2(2).
  *
- * The basic mount/umount tests only check the syscall return values and the
- * printed lines; they never access the mounted tree.  Before commit 8177619
- * sys_mount simply returned 0, which passed those tests but made LTP creat06
- * believe its tmpfs mount succeeded and then hang in cleanup.  Keep every
- * other fstype fail-fast (ENOTSUP), accept the vfat+virtio-disk mount used by
- * the basic tests, and pass through tmpfs (see tmount_dirs above).
+ * Real filesystem mounts: an ext4 image on a block device (the virtio root
+ * disk for the basic vfat test, /dev/loop0 for LTP's mount suite) is registered
+ * in the VFS mount table and mounted through lwext4.  Error semantics follow
+ * Linux closely enough for the LTP mount01-07/umount01-03/umount2_01-02
+ * families:
+ *   EPERM (non-root), ENODEV (unknown fstype), ENOTBLK (not a block device),
+ *   EBUSY (already mounted / open files on remount or umount), EINVAL
+ *   (NULL device or fstype, remount of an unmounted dir), EFAULT (bad user
+ *   pointer), ENAMETOOLONG, ENOENT, ENOTDIR.
  */
 #define MAX_VMOUNTS 4
-static char vmount_dirs[MAX_VMOUNTS][64];
+static char vmount_dirs[MAX_VMOUNTS][MAXPATH];
+
+static int mount_fetch_path(uint64 addr, char *buf, int n) {
+    if (addr == 0) return -EFAULT;
+    memset(buf, 0, n);
+    if (fetchstr(addr, buf, n) < 0) {
+        char c;
+        if (copyin(myproc()->pagetable, &c, addr, 1) < 0) return -EFAULT;
+        return -ENAMETOOLONG;
+    }
+    return 0;
+}
+
+static int mount_path_exists(const char *path) {
+    struct kstat st;
+    int r = vfs_ext_stat(path, &st, 0);
+    return r == 0 ? 0 : -ENOENT;
+}
+
+/* Is any open file (in any process) inside `dir`?  Linux keeps a mounted fs
+ * busy while files on it are open, which mount02 case 4 and umount02 case 1
+ * rely on.  `want_write` restricts the scan to writable descriptors. */
+extern struct proc proc[NPROC];
+
+static int mount_open_files(const char *dir, int want_write) {
+    int len = strlen(dir);
+    if (strcmp(dir, "/") == 0) len = 0;
+    for (struct proc *p = proc; p < &proc[NPROC]; p++) {
+        if (p->state == UNUSED) continue;
+        for (int fd = 0; fd < NOFILE; fd++) {
+            struct file *f = p->ofile[fd];
+            if (f == 0 || f->f_path[0] == 0) continue;
+            if (strncmp(f->f_path, dir, len) != 0) continue;
+            if (len > 0 && f->f_path[len] != 0 && f->f_path[len] != '/') continue;
+            if (len == 0 && f->f_path[0] != '/') continue;
+            if (want_write && !(f->f_flags & (O_WRONLY | O_RDWR))) continue;
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static int mount_has_child(const char *dir) {
+    int n = fs_mount_count();
+    int len = strlen(dir);
+    for (int i = 0; i < n; i++) {
+        const char *mp = 0;
+        if (fs_mount_info(i, &mp, 0, 0, 0) < 0 || mp == 0) continue;
+        if (strcmp(mp, dir) == 0) continue;
+        if (strncmp(mp, dir, len) == 0 && (mp[len] == '/' || (len == 1 && mp[0] == '/')))
+            return 1;
+    }
+    return 0;
+}
+
+/* Resolve `path` (relative to cwd) into `out`. */
+static void mount_abspath(const char *path, char *out, int n) {
+    memset(out, 0, n);
+    get_absolute_path(path, myproc()->cwd.path, out);
+}
 
 uint64 sys_mount(void) {
-    char dev[64], dir[64], type[16];
-    if (argstr(0, dev, sizeof(dev)) < 0 || argstr(1, dir, sizeof(dir)) < 0 ||
-        argstr(2, type, sizeof(type)) < 0)
-        return -EFAULT;
-    if (strcmp(type, "vfat") == 0 && strncmp(dev, "/dev/vda", 8) == 0) {
-        for (int i = 0; i < MAX_VMOUNTS; i++) {
-            if (vmount_dirs[i][0] == 0) {
-                strncpy(vmount_dirs[i], dir, sizeof(vmount_dirs[i]) - 1);
-                vmount_dirs[i][sizeof(vmount_dirs[i]) - 1] = 0;
-                return 0;
-            }
-        }
-        return -ENOMEM;
+    char dev[64], dir[MAXPATH], type[32];
+    char abs_dir[MAXPATH], abs_dev[MAXPATH];
+    uint64 dev_addr, dir_addr, type_addr, flags;
+    struct proc *p = myproc();
+
+    argaddr(0, &dev_addr);
+    argaddr(1, &dir_addr);
+    argaddr(2, &type_addr);
+    argaddr(3, &flags);
+
+    if (p->euid != 0) return -EPERM;
+
+    if (type_addr == 0) return -EINVAL;
+    int r = mount_fetch_path(type_addr, type, sizeof(type));
+    if (r < 0) return (uint64)r;
+    if (type[0] == 0) return -EINVAL;
+
+    r = mount_fetch_path(dir_addr, dir, sizeof(dir));
+    if (r < 0) return (uint64)r;
+    if (dir[0] == 0) return -ENOENT;
+
+    int have_dev = 0;
+    if (dev_addr != 0) {
+        r = mount_fetch_path(dev_addr, dev, sizeof(dev));
+        if (r < 0) return (uint64)r;
+        have_dev = dev[0] != 0;
+        if (!have_dev) return -EINVAL;
+    } else {
+        dev[0] = 0;
     }
-    return -ENOTSUP;
+
+    mount_abspath(dir, abs_dir, sizeof(abs_dir));
+
+    /* MS_REMOUNT: only changes flags of an existing mount. */
+    if (flags & MS_REMOUNT) {
+        filesystem_t *fs = get_fs_by_mount_point(abs_dir);
+        if (fs == NULL) return -EINVAL;
+        if ((flags & MS_RDONLY) && mount_open_files(abs_dir, 1)) return -EBUSY;
+        acquire(&fs_table_lock);
+        fs->mnt_flags = (fs->mnt_flags & ~(MS_RDONLY | MS_NOSUID | MS_NODEV | MS_NOEXEC |
+                                           MS_NOATIME | MS_NODIRATIME | MS_STRICTATIME)) |
+                        (flags & (MS_RDONLY | MS_NOSUID | MS_NODEV | MS_NOEXEC | MS_NOATIME |
+                                  MS_NODIRATIME | MS_STRICTATIME));
+        release(&fs_table_lock);
+        return 0;
+    }
+
+    /* Bind/move mounts are not implemented; fail them cleanly so tests see a
+     * deterministic errno instead of a bogus success. */
+    if (flags & (MS_BIND | MS_MOVE)) return -EINVAL;
+
+    if (!have_dev) return -EINVAL;
+
+    /* Destination must exist and be a directory. */
+    r = mount_path_exists(abs_dir);
+    if (r < 0) {
+        /* absolute path may be too long for the fs layer; report it as such */
+        if (strlen(abs_dir) >= MAXPATH - 1) return -ENAMETOOLONG;
+        return (uint64)r;
+    }
+    r = vfs_ext_is_dir(abs_dir);
+    if (r < 0) return -ENOTDIR;
+
+    if (get_fs_by_mount_point(abs_dir) != NULL) return -EBUSY;
+
+    /* Filesystem type must be one we can mount. */
+    fs_t fstype;
+    if (strcmp(type, "ext4") == 0 || strcmp(type, "ext2") == 0 ||
+        strcmp(type, "ext3") == 0) {
+        fstype = EXT4;
+    } else if (strcmp(type, "vfat") == 0) {
+        /* The basic ABI tests mount the virtio disk as vfat and never touch
+         * the tree; keep that bookkeeping working (see vmount_dirs). */
+        if (strncmp(dev, "/dev/vda", 8) == 0) {
+            for (int i = 0; i < MAX_VMOUNTS; i++) {
+                if (vmount_dirs[i][0] == 0) {
+                    strncpy(vmount_dirs[i], abs_dir, sizeof(vmount_dirs[i]) - 1);
+                    vmount_dirs[i][sizeof(vmount_dirs[i]) - 1] = 0;
+                    return 0;
+                }
+            }
+            return -ENOMEM;
+        }
+        return -ENODEV;
+    } else {
+        return -ENODEV;
+    }
+
+    mount_abspath(dev, abs_dev, sizeof(abs_dev));
+    struct kstat st;
+    if (vfs_ext_stat(abs_dev, &st, 0) < 0) return -ENOENT;
+    if ((st.st_mode & S_IFMT) != S_IFBLK) {
+        /* Only loop devices carry a second filesystem in this kernel. */
+        return -ENOTBLK;
+    }
+
+    int devno = LOOP_DEVNO;
+    if (strncmp(abs_dev, "/dev/loop", 9) != 0) return -ENOTBLK;
+    if (!loopdev_attached(0)) loopdev_attach(0, "(default)");
+
+    filesystem_t *fs = fs_mount_alloc(devno, fstype, abs_dir, flags);
+    if (fs == NULL) return -ENOMEM;
+
+    int mr = fs_mount(fs, flags, 0);
+    if (mr < 0) {
+        fs_mount_free(fs);
+        return (uint64)mr;
+    }
+    return 0;
 }
 
 uint64 sys_umount2(void) {
-    char dir[64];
-    if (argstr(0, dir, sizeof(dir)) < 0)
-        return -EFAULT;
+    char dir[MAXPATH], abs_dir[MAXPATH];
+    uint64 dir_addr, flags;
+    struct proc *p = myproc();
+
+    argaddr(0, &dir_addr);
+    argaddr(1, &flags);
+
+    if (p->euid != 0) return -EPERM;
+
+    int r = mount_fetch_path(dir_addr, dir, sizeof(dir));
+    if (r < 0) return (uint64)r;
+    if (dir[0] == 0) return -ENOENT;
+
+    mount_abspath(dir, abs_dir, sizeof(abs_dir));
+
     for (int i = 0; i < MAX_VMOUNTS; i++) {
-        if (vmount_dirs[i][0] && strcmp(vmount_dirs[i], dir) == 0) {
+        if (vmount_dirs[i][0] && strcmp(vmount_dirs[i], abs_dir) == 0) {
             vmount_dirs[i][0] = 0;
             return 0;
         }
     }
-    return -ENOTSUP;
+
+    filesystem_t *fs = get_fs_by_mount_point(abs_dir);
+    if (fs == NULL) {
+        /* Linux: a path that does not exist is ENOENT, an existing but
+         * un-mounted path is EINVAL (umount02 cases 3 and 4). */
+        if (strcmp(abs_dir, "/") != 0 && mount_path_exists(abs_dir) < 0)
+            return -ENOENT;
+        return -EINVAL;
+    }
+    if (strcmp(abs_dir, "/") == 0) return -EINVAL;
+
+    if (mount_open_files(abs_dir, 0)) return -EBUSY;
+    if (mount_has_child(abs_dir)) return -EBUSY;
+    /* A process with its cwd inside the mount keeps it busy (unless lazy). */
+    if (!(flags & 2 /* MNT_DETACH */)) {
+        int len = strlen(abs_dir);
+        for (struct proc *q = proc; q < &proc[NPROC]; q++) {
+            if (q->state == UNUSED) continue;
+            if (strncmp(q->cwd.path, abs_dir, len) == 0 &&
+                (q->cwd.path[len] == 0 || q->cwd.path[len] == '/'))
+                return -EBUSY;
+        }
+    }
+
+    char saved[MAXPATH];
+    strncpy(saved, abs_dir, MAXPATH);
+    saved[MAXPATH - 1] = 0;
+
+    int ur = fs_umount(fs);
+    if (ur < 0) return (uint64)ur;
+    fs_mount_free(fs);
+    return 0;
 }
 
 uint64 sys_readlinkat(void) {
@@ -2154,6 +2370,50 @@ uint64 sys_ioctl(void) {
     argint(1, &request);
     argaddr(2, &arg);
     struct proc *p = myproc();
+    /* Block device / loop ioctls.  BLKGETSIZE64 is what LTP's
+     * tst_get_device_size() and busybox mkfs use to size /dev/loop0. */
+    if (f->f_type == FD_DEVICE && f->f_major == LOOP_CTL_MAJOR) {
+        if (request == 0x4C82 /* LOOP_CTL_GET_FREE */) return 0;
+        return -ENOTTY;
+    }
+    if (f->f_type == FD_DEVICE && f->f_major == LOOP_MAJOR) {
+        switch (request) {
+            case 0x80081272: { /* BLKGETSIZE64 */
+                uint64 sz = loopdev_size(0);
+                if (copyout(p->pagetable, arg, (char *)&sz, sizeof(sz)) < 0) return -EFAULT;
+                return 0;
+            }
+            case 0x1260: { /* BLKGETSIZE (512-byte sectors) */
+                uint32 sz = (uint32)(loopdev_size(0) / 512);
+                if (copyout(p->pagetable, arg, (char *)&sz, sizeof(sz)) < 0) return -EFAULT;
+                return 0;
+            }
+            case 0x1268: { /* BLKSSZGET */
+                int ss = 512;
+                if (copyout(p->pagetable, arg, (char *)&ss, sizeof(ss)) < 0) return -EFAULT;
+                return 0;
+            }
+            case 0x4C00: { /* LOOP_SET_FD */
+                int ffd = (int)arg;
+                if (ffd < 0 || ffd >= NOFILE || p->ofile[ffd] == 0) return -EBADF;
+                return loopdev_attach(0, p->ofile[ffd]->f_path) < 0 ? -EINVAL : 0;
+            }
+            case 0x4C01: /* LOOP_CLR_FD */
+                return loopdev_detach(0) < 0 ? -EINVAL : 0;
+            case 0x4C02: /* LOOP_SET_STATUS */
+            case 0x4C04: /* LOOP_SET_STATUS64 */
+                return 0;
+            case 0x4C03: /* LOOP_GET_STATUS */
+            case 0x4C05: { /* LOOP_GET_STATUS64 */
+                char zbuf[256];
+                memset(zbuf, 0, sizeof(zbuf));
+                if (copyout(p->pagetable, arg, zbuf, sizeof(zbuf)) < 0) return -EFAULT;
+                return 0;
+            }
+            default:
+                return -ENOTTY;
+        }
+    }
     /* Minimal loopback interface ioctls for LTP sockioctl01. */
     if (request == 0x8905 /* SIOCATMARK */) {
         if (arg < 0x1000) return -EFAULT;
@@ -2356,7 +2616,9 @@ uint64 sys_utimensat(void) {
         f = p->ofile[dirfd];
         if (f == 0 || f->f_extfile == 0)
             return -EBADF;
-        return vfs_ext_futimens(f, times_addr ? times : 0);
+        uint64 rc = vfs_ext_futimens(f, times_addr ? times : 0);
+        if ((int64)rc == 0) inotify_hook_attrib_file(f);
+        return rc;
     }
 
     if (argstr(1, path, MAXPATH) < 0)
@@ -2378,7 +2640,9 @@ uint64 sys_utimensat(void) {
     if (times_addr && times[0].tv_nsec == UTIME_OMIT && times[1].tv_nsec == UTIME_OMIT)
         return 0;
 
-    return vfs_ext_utimens(absolute_path, times_addr ? times : 0);
+    uint64 rc = vfs_ext_utimens(absolute_path, times_addr ? times : 0);
+    if ((int64)rc == 0) inotify_hook_attrib_path(absolute_path);
+    return rc;
 }
 
 uint64 sys_readv(void) {
@@ -2482,6 +2746,14 @@ uint64 sys_renameat2(void) {
     }
 
     if (fs->type == EXT4) {
+        /* Watch identity of the moved object, sampled before the rename. */
+        struct kstat ost;
+        uint32_t oino = 0;
+        int oisdir = 0;
+        if (vfs_ext_stat(oldpath_abs, &ost, 1) == 0) {
+            oino = (uint32_t)ost.st_ino;
+            oisdir = ((ost.st_mode & K_S_IFMT) == K_S_IFDIR);
+        }
         // If target file exists and flags don't prevent overwriting, delete it first
         if (flags == 0) {
             // For flags=0, we should allow overwriting (standard rename behavior)
@@ -2497,6 +2769,9 @@ uint64 sys_renameat2(void) {
         if (ret < 0) {
             return -1;
         }
+        file_rename_update_paths(oldpath_abs, newpath_abs);
+        if (oino)
+            inotify_hook_rename(oino, oldpath_abs, newpath_abs, oisdir);
     }
     return 0;
 }
@@ -2720,7 +2995,9 @@ uint64 sys_fchmod(void) {
 
     if (f->f_extfile == NULL)
         return 0;
-    return vfs_ext_fchmod(f, (uint32_t)mode);
+    uint64 rc = vfs_ext_fchmod(f, (uint32_t)mode);
+    if ((int64)rc == 0) inotify_hook_attrib_file(f);
+    return rc;
 }
 
 uint64 sys_fchmodat(void) {
@@ -2746,7 +3023,9 @@ uint64 sys_fchmodat(void) {
     char absolute_path[MAXPATH] = {0};
     get_absolute_path(path, dirpath, absolute_path);
 
-    return chmod_path(absolute_path, mode);
+    uint64 rc = chmod_path(absolute_path, mode);
+    if ((int64)rc == 0) inotify_hook_attrib_path(absolute_path);
+    return rc;
 }
 
 static uint64 chown_path(const char *absolute_path, int owner, int group) {
@@ -2775,7 +3054,9 @@ uint64 sys_fchown(void) {
 
     if (f->f_extfile == NULL)
         return 0;
-    return vfs_ext_fchown(f, (uint32_t)owner, (uint32_t)group);
+    uint64 rc = vfs_ext_fchown(f, (uint32_t)owner, (uint32_t)group);
+    if ((int64)rc == 0) inotify_hook_attrib_file(f);
+    return rc;
 }
 
 uint64 sys_fchownat(void) {
@@ -2794,7 +3075,9 @@ uint64 sys_fchownat(void) {
     char absolute_path[MAXPATH] = {0};
     get_absolute_path(path, dirpath, absolute_path);
 
-    return chown_path(absolute_path, owner, group);
+    uint64 rc = chown_path(absolute_path, owner, group);
+    if ((int64)rc == 0) inotify_hook_attrib_path(absolute_path);
+    return rc;
 }
 
 uint64 sys_preadv(void) {

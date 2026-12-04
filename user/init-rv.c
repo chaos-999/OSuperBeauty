@@ -166,11 +166,101 @@ static const char *ltp_tests[] = {
     "inotify_init1_01", "inotify_init1_02", "linkat01", "lseek11", "truncate02", "truncate03", "splice03", "add_key01",
     "add_key02", "add_key03", "add_key04", "keyctl01", "keyctl02", "keyctl03", "keyctl04", "keyctl05",
     "keyctl06", "keyctl07", "keyctl08", "request_key01", "request_key02", "request_key03", "request_key04", "request_key05",
-    "fanotify02", "fanotify04", "fanotify08", "fanotify11", "accept01", "accept02", "accept03", "accept4_01",
+    "fanotify02", "fanotify04", "fanotify06", "fanotify08", "fanotify11", "accept01", "accept02", "accept03", "accept4_01",
     "bind01", "bind02", "bind03", "bind04", "connect01", "getpeername01", "getsockname01", "getsockopt01",
     "getsockopt02", "listen01", "recv01", "recvfrom01", "recvmmsg01", "recvmsg01", "send01", "sendmmsg01",
     "sendmmsg02", "sendmsg01", "sendto01", "setsockopt01", "setsockopt03", "setsockopt04", "socket01", "socket02",
     "socketpair01", "socketpair02", "sockioctl01",
+    "process_vm_readv01", "process_vm_readv02", "process_vm_readv03", "process_vm_writev01", "process_vm_writev02", "setxattr02", "getxattr01", "lgetxattr01",
+    "lgetxattr02", "listxattr01", "listxattr02", "listxattr03", "flistxattr01", "flistxattr02", "flistxattr03", "llistxattr01",
+    "llistxattr02", "llistxattr03", "removexattr01", "removexattr02", "fgetxattr03",
+    /* v20.4: B16/B17/B19 + rt_sigaction03 */
+    "rt_sigaction02",
+    "rt_sigaction01",
+    "ptrace05",
+    "truncate03_64",
+    "statfs02_64",
+    "preadv202_64",
+    "asapi_01",
+    "mem02",
+    "pwritev201_64",
+    "preadv201_64",
+    "pwritev202_64",
+    "fchownat01",
+    "mlockall01",
+    "mkdirat01",
+    "pwrite02_64",
+    "pwritev01_64",
+    "preadv01_64",
+    "pselect02_64",
+    "stream02",
+    "utsname04",
+    "stream03",
+    "eventfd05",
+    "clone02",
+    "ftruncate01_64",
+    "mknod06",
+    "ftruncate03_64",
+    "fstat03_64",
+    "fstatfs02_64",
+    "sendfile02_64",
+    "truncate02_64",
+    "sendfile03_64",
+    "nftw01",
+    "nftw6401",
+    "mesgq_nstest",
+    "growfiles",
+    "utsname01",
+    "stream04",
+    "proc01",
+    "stream01",
+    "kill09",
+    "writev06",
+    "exit01",
+    "mknodat01",
+    "writev05",
+    "pth_str02",
+    "symlink03",
+    "pread01_64",
+    "lstat01_64",
+    "kill07",
+    "pwrite01_64",
+    "pselect03_64",
+    "pwrite03_64",
+    "pwrite04_64",
+    "pause03",
+    "kill12",
+    "sendfile08_64",
+    "pause02",
+    "mmap01",
+    "sendfile06_64",
+    "fork09",
+    "sigrelse01",
+    "bind05",
+    "recvmsg02",
+    "send02",
+    "sendto02",
+    "inotify01",
+    "inotify02",
+    "inotify04",
+    "inotify10",
+    "rt_sigaction03",
+    "fchownat02",
+    "fcntl18",
+    "fcntl22",
+    "mknod03",
+    "mknod04",
+    "mknod05",
+    "munmap01",
+    "munmap02",
+    "pipe05",
+    "diotest1",
+    "diotest2",
+    "diotest3",
+    "diotest4",
+    "diotest5",
+    "ptrace06",
+    "mount02", "mount04", "umount01", "mount01", "umount02",
 };
 
 
@@ -312,9 +402,42 @@ static void run_ltp_dir(const char *dir, const char *group, const char *libenv) 
                 int f2 = dup(1);   /* dup the file to stderr as well */
                 (void)f2;
             }
-            char *av[] = {(char *)ltp_tests[i], 0};
+            const char *bin = ltp_tests[i];
+            char *av[3] = {(char *)ltp_tests[i], 0, 0};
+            /* LTP's runtest maps process_vm_{readv,writev}01 to the same
+             * process_vm01 binary with/without -r. */
+            if (strcmp(ltp_tests[i], "process_vm_readv01") == 0) {
+                bin = "process_vm01";
+                av[0] = "process_vm01";
+                av[1] = "-r";
+            } else if (strcmp(ltp_tests[i], "process_vm_writev01") == 0) {
+                bin = "process_vm01";
+                av[0] = "process_vm01";
+            }
             char *ev[] = {(char *)libenv, 0};
-            execve((char *)ltp_tests[i], av, ev);
+            /* LTP's runltp always puts testcases/bin on PATH; some tests
+             * (ptrace06's spawn_ptrace_child.h) re-exec themselves with
+             * execlp(argv[0]) and need it.  Only the ptrace cases get the
+             * extra PATH entry so the other cases keep their exact
+             * pre-existing environment. */
+            char *ev_pt[] = {(char *)libenv, "PATH=.:/bin:/usr/bin:/sbin:/usr/sbin", 0};
+            int is_pt = ltp_tests[i][0] == 'p' && ltp_tests[i][1] == 't' &&
+                        ltp_tests[i][2] == 'r' && ltp_tests[i][3] == 'a' &&
+                        ltp_tests[i][4] == 'c' && ltp_tests[i][5] == 'e';
+            /* B38: mount-family cases need a block device and mkfs
+             * on PATH; keep the other cases' env unchanged. */
+            char *mntev[] = {(char *)libenv, "PATH=/bin:/glibc:/musl",
+                             "LTP_DEV=/dev/loop0",
+                             "LTP_DEV_FS_TYPE=ext2", 0};
+            int is_mnt = strcmp(ltp_tests[i], "fanotify06") == 0 ||
+                         (ltp_tests[i][0] == 'm' && ltp_tests[i][1] == 'o' &&
+                          ltp_tests[i][2] == 'u' && ltp_tests[i][3] == 'n' &&
+                          ltp_tests[i][4] == 't') ||
+                         (ltp_tests[i][0] == 'u' && ltp_tests[i][1] == 'm' &&
+                          ltp_tests[i][2] == 'o' && ltp_tests[i][3] == 'u' &&
+                          ltp_tests[i][4] == 'n' && ltp_tests[i][5] == 't');
+            char **envp = is_mnt ? mntev : (is_pt ? ev_pt : ev);
+            execve((char *)bin, av, envp);
             exit(127);
         }
         /* Per-case watchdog: a test waiting forever for a signal (RV
@@ -336,6 +459,11 @@ static void run_ltp_dir(const char *dir, const char *group, const char *libenv) 
             else if (ltp_tests[i][0] == 'm' && ltp_tests[i][1] == 'q' &&
                      ltp_tests[i][2] == '_')
                 tmo = 240;
+            if (strcmp(ltp_tests[i], "inotify01") == 0 ||
+                strcmp(ltp_tests[i], "inotify02") == 0 ||
+                strcmp(ltp_tests[i], "inotify04") == 0 ||
+                strcmp(ltp_tests[i], "inotify10") == 0)
+                tmo = 300;
             if (is_net_ltp(ltp_tests[i])) tmo = 5;
             int done = 0;
             if (is_net_ltp(ltp_tests[i])) {
@@ -677,6 +805,21 @@ void test_pre() {
     /* libc-test shm_open() maps "/name" to "/dev/shm/name"; the image has no
      * /dev (init creates it), so create the POSIX shm directory too. */
     mkdirat(AT_FDCWD, "/dev/shm", 0777);
+    /* B38: loop block device + mkfs helpers for LTP mount/umount tests.
+     * /dev/loop0 is a RAM-backed block device (kernel/fs/vfs/loopdev.c);
+     * mkfs.ext2 is the busybox applet (hard link so argv[0] dispatches).
+     * mkfs.ext4 is a shell wrapper because busybox has no ext4 applet. */
+    mknodat(AT_FDCWD, "/dev/loop0", 0060000 | 0666, 7);
+    mknodat(AT_FDCWD, "/dev/loop-control", 0020000 | 0666, 8);
+    linkat(AT_FDCWD, "/musl/busybox", AT_FDCWD, "/bin/mkfs.ext2", 0);
+    int mkfd = openat(AT_FDCWD, "/bin/mkfs.ext4",
+                      O_CREAT | O_WRONLY | O_TRUNC, 0755);
+    if (mkfd >= 0) {
+        const char *mks =
+            "#!/bin/sh\nexec /musl/busybox mkfs.ext2 \"$@\"\n";
+        write(mkfd, mks, strlen(mks));
+        close(mkfd);
+    }
     /* SysV msg LTP cases (msgget02/msgctl04/msgsnd02) use getpwnam("nobody"). */
     mkdirat(AT_FDCWD, "/etc", 0777);
     int pfd = openat(AT_FDCWD, "/etc/passwd", O_CREAT | O_RDWR | O_TRUNC, 0644);
