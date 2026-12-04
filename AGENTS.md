@@ -63,6 +63,6 @@ Updated 2026-12-04 17:15（**v20.9 官方 Accpted 2513.68**）。先读 `mydocs/
 - **分档事实**：iozone 四格全 20.000 = 20 项全 floor（ratio<1 记 1.0，组 floor 20/上限 40）；iperf 四格全 6.000；cyclictest LA 两格 4.000。头部是 ~2× 档，不是噪声。
 - **到 2600（+86.32）**：iozone 全拿 + LTP 满 = 2605.7；lmbench + iperf/netperf + LTP 满 = 2615.6；单靠 LTP 最多 2529.68。
 - **已知残留**：`pwritev02/pwritev02_64` panic（writev kalloc），永久排除；`writev02`/`fallocate03`/`autogroup01` hang；ext4 随机 panic 未复现、根因未证；UDP_STREAM 启动 flake / TCP_CRR fail 仍是网络 floor。
-- **环境**：WSL 在线（i9 14900HX，官方 run 用）；`/` 25G 可用、`/mnt/data` 117G；8088 share、8111/8112/8113 页面/API、8103 实时评分。
+- **环境**：WSL 在线（i9 14900HX，官方 run 用）；`/` 25G 可用、`/mnt/data` 117G；8088 share、8111/8112/8113 页面/API、8103 实时评分。GitLab `T2026900029912667/OSuperBeauty` 已推送 **main + v20 tags**（2026-12-04 18:40，main `a32b81b`，tag `final-v20.9-local-2513` → `92bf640`）。
 - **证据/页面**：`/tmp/opencode/final-v20.9-run/`（串口+eval+gate json）、`/tmp/opencode/final-v20.6-run/`、`share/final-v20.9.html`、`share/final-v20.6.html`、`share/index.html`、`RANK-GAP-v20.6.md`、`b58-v20.9-exec.sh`/gate。
 - **下一步**：B64 lmbench 分解、B65 iperf/netperf 根因、B66 LTP 尾差 828 raw；v21 优先 lmbench+网络（或 iozone+LTP）冲 2600。不要再把 LTP 数量当主线，不要重跑 2148 旧格式，不要加 pwritev02 族。
