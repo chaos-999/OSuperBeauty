@@ -163,10 +163,12 @@ static const char *ltp_tests[] = {
     "epoll_wait04", "epoll_wait05", "epoll_wait06", "epoll_wait07", "epoll_pwait01", "epoll_pwait02", "epoll_pwait03", "epoll_pwait04",
     "epoll_pwait05", "timerfd01", "timerfd02", "timerfd_create01", "timerfd_gettime01", "timerfd_settime01", "timerfd_settime02", "signalfd01",
     "signalfd4_01", "signalfd4_02", "mq_open01", "mq_unlink01", "mq_timedsend01", "mq_timedreceive01", "mq_notify01", "mq_notify02",
-    "inotify_init1_01", "inotify_init1_02", "linkat01", "lseek11", "truncate02", "truncate03", "splice03", "add_key01",
+    "inotify_init1_01", "inotify_init1_02", "linkat01", "lseek11", "truncate02", "truncate03", "splice03",
+    "io_setup02", "io_destroy02", "io_submit02", "io_submit03", "io_cancel01", "io_getevents01",
+    "add_key01",
     "add_key02", "add_key03", "add_key04", "keyctl01", "keyctl02", "keyctl03", "keyctl04", "keyctl05",
     "keyctl06", "keyctl07", "keyctl08", "request_key01", "request_key02", "request_key03", "request_key04", "request_key05",
-    "fanotify02", "fanotify04", "fanotify06", "fanotify08", "fanotify11", "accept01", "accept02", "accept03", "accept4_01",
+    "fanotify01", "fanotify02", "fanotify04", "fanotify06", "fanotify08", "fanotify11", "accept01", "accept02", "accept03", "accept4_01",
     "bind01", "bind02", "bind03", "bind04", "connect01", "getpeername01", "getsockname01", "getsockopt01",
     "getsockopt02", "listen01", "recv01", "recvfrom01", "recvmmsg01", "recvmsg01", "send01", "sendmmsg01",
     "sendmmsg02", "sendmsg01", "sendto01", "setsockopt01", "setsockopt03", "setsockopt04", "socket01", "socket02",
@@ -261,6 +263,8 @@ static const char *ltp_tests[] = {
     "diotest5",
     "ptrace06",
     "mount02", "mount04", "umount01", "mount01", "umount02",
+    "mount05", "mount06",
+    "mount03",
 };
 
 
@@ -429,7 +433,8 @@ static void run_ltp_dir(const char *dir, const char *group, const char *libenv) 
             char *mntev[] = {(char *)libenv, "PATH=/bin:/glibc:/musl",
                              "LTP_DEV=/dev/loop0",
                              "LTP_DEV_FS_TYPE=ext2", 0};
-            int is_mnt = strcmp(ltp_tests[i], "fanotify06") == 0 ||
+            int is_mnt = strcmp(ltp_tests[i], "fanotify01") == 0 ||
+                         strcmp(ltp_tests[i], "fanotify06") == 0 ||
                          (ltp_tests[i][0] == 'm' && ltp_tests[i][1] == 'o' &&
                           ltp_tests[i][2] == 'u' && ltp_tests[i][3] == 'n' &&
                           ltp_tests[i][4] == 't') ||
@@ -781,6 +786,10 @@ void test_pre() {
     /* Needed by busybox job-control test before the later lmbench setup. */
     mkdirat(AT_FDCWD, "/bin", 0777);
     linkat(AT_FDCWD, "/musl/busybox", AT_FDCWD, "/bin/sh", 0);
+    /* B51: LTP SAFE_CP() runs system("cp ...") from mount03's setup; the
+     * busybox applet must be linked before LTP.  creat07 (the case that
+     * hung when /bin/cp existed) is explicitly skipped below. */
+    linkat(AT_FDCWD, "/musl/busybox", AT_FDCWD, "/bin/cp", 0);
     linkat(AT_FDCWD, "/musl/busybox", AT_FDCWD, "/bin/sleep", 0);
     linkat(AT_FDCWD, "/musl/busybox", AT_FDCWD, "/bin/ls", 0);
     /* B2 sendmsg01 runs system("ip link set lo up"); busybox provides both

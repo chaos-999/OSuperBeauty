@@ -18,6 +18,7 @@ int vfs_ext4_init(void);
 // fs operations
 int vfs_ext_mount(struct filesystem *fs, uint64_t rwflag, void *data);
 int vfs_ext_umount(struct filesystem *fs);
+int vfs_ext_mount_move(struct filesystem *fs, const char *oldpath, const char *newpath);
 int vfs_ext_fstat(struct file *f, struct kstat *st);
 int vfs_ext_flush(struct filesystem *fs);
 

@@ -30,8 +30,17 @@
 #define SYS_process_vm_readv 270
 #define SYS_process_vm_writev 271
 
-#define SYS_fork 1
-#define SYS_wait 3
+/* asm-generic puts io_setup..io_getevents on 0..4; fork/wait are xv6-only
+ * init helpers and must move out of the Linux range. */
+#define SYS_fork 1204
+#define SYS_wait 1205
+#define SYS_io_setup 0
+#define SYS_io_destroy 1
+#define SYS_io_submit 2
+#define SYS_io_cancel 3
+#define SYS_io_getevents 4
+#define SYS_io_pgetevents 292
+#define SYS_io_pgetevents_time64 416
 #define SYS_getcwd 17
 #define SYS_dup 23
 #define SYS_dup3 24

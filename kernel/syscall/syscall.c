@@ -255,6 +255,12 @@ extern uint64 sys_openat2(void);
 extern uint64 sys_name_to_handle_at(void);
 extern uint64 sys_open_by_handle_at(void);
 extern uint64 sys_capget(void);
+extern uint64 sys_io_setup(void);
+extern uint64 sys_io_destroy(void);
+extern uint64 sys_io_submit(void);
+extern uint64 sys_io_cancel(void);
+extern uint64 sys_io_getevents(void);
+extern uint64 sys_io_pgetevents(void);
 extern uint64 sys_add_key(void);
 extern uint64 sys_ptrace(void);
 extern uint64 sys_request_key(void);
@@ -480,6 +486,13 @@ static uint64 (*syscalls[])(void) = {
     [SYS_open_by_handle_at] sys_open_by_handle_at,
     [SYS_capget] sys_capget,
     [SYS_add_key] sys_add_key,
+    [SYS_io_setup] sys_io_setup,
+    [SYS_io_destroy] sys_io_destroy,
+    [SYS_io_submit] sys_io_submit,
+    [SYS_io_cancel] sys_io_cancel,
+    [SYS_io_getevents] sys_io_getevents,
+    [SYS_io_pgetevents] sys_io_pgetevents,
+    [SYS_io_pgetevents_time64] sys_io_pgetevents,
     [SYS_request_key] sys_request_key,
     [SYS_keyctl] sys_keyctl,
     [SYS_fanotify_init] sys_fanotify_init,
@@ -515,7 +528,7 @@ void syscall(void) {
     struct proc *p = myproc();
 
     num = p->trapframe->a7;
-    if (num > 0 && num < NELEM(syscalls) && syscalls[num]) {
+    if (num >= 0 && num < (int)NELEM(syscalls) && syscalls[num]) {
         // Use num to lookup the system call function for num, call it,
         // and store its return value in p->trapframe->a0
         uint64 ret = syscalls[num]();
