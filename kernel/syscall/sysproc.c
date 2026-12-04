@@ -3502,10 +3502,135 @@ uint64 sys_sched_getaffinity(void) {
     return ksize;
 }
 
+/*
+ * flock(2) -- Linux-compatible whole-file advisory locks.
+ *
+ * flock locks belong to the open file description, not to the process, so
+ * two separate open()s in the same process must conflict.  The existing
+ * POSIX record-lock table is keyed by pid and cannot express that; keep a
+ * small separate table keyed by ext4 inode + struct file *.
+ */
+#define NFLOCK 64
+struct kernel_flock {
+    int used;
+    uint64 ino;
+    struct file *owner;
+    int type; /* LOCK_SH or LOCK_EX */
+};
+static struct kernel_flock kflocks[NFLOCK];
+static struct spinlock kflock_lock;
+
+void kernel_flock_init(void) {
+    memset(kflocks, 0, sizeof(kflocks));
+    initlock(&kflock_lock, "flock");
+}
+
+static uint64 flock_ino(struct file *f) {
+    struct ext4_file *ef;
+    if (f == NULL || f->f_type != FD_REG || f->f_extfile == NULL)
+        return 0;
+    ef = (struct ext4_file *)f->f_extfile;
+    return ef->inode;
+}
+
+static void flock_drop_owner_locked(struct file *f) {
+    for (int i = 0; i < NFLOCK; i++)
+        if (kflocks[i].used && kflocks[i].owner == f)
+            kflocks[i].used = 0;
+}
+
+void kernel_flock_close(struct file *f) {
+    acquire(&kflock_lock);
+    flock_drop_owner_locked(f);
+    release(&kflock_lock);
+}
+
+uint64 sys_flock(void) {
+    int fd, op, type;
+    struct file *f;
+    uint64 ino;
+
+    argint(0, &fd);
+    argint(1, &op);
+    if (argfd(0, &fd, &f) < 0)
+        return -EBADF;
+    if (op & ~(LOCK_SH | LOCK_EX | LOCK_UN | LOCK_NB))
+        return -EINVAL;
+
+    type = op & (LOCK_SH | LOCK_EX | LOCK_UN);
+    if (type == 0)
+        return -EINVAL;
+    ino = flock_ino(f);
+
+    acquire(&kflock_lock);
+    if (type == LOCK_UN) {
+        flock_drop_owner_locked(f);
+        release(&kflock_lock);
+        return 0;
+    }
+    release(&kflock_lock);
+
+    for (;;) {
+        int conflict = 0, slot = -1, exist = -1;
+
+        acquire(&kflock_lock);
+        for (int i = 0; i < NFLOCK; i++) {
+            struct kernel_flock *l = &kflocks[i];
+            if (!l->used)
+                continue;
+            if (l->owner == f) {
+                exist = i;
+                continue;
+            }
+            if (l->ino == ino &&
+                (type == LOCK_EX || l->type == LOCK_EX))
+                conflict = 1;
+        }
+        if (!conflict) {
+            if (exist >= 0) {
+                kflocks[exist].type = type;
+                release(&kflock_lock);
+                return 0;
+            }
+            for (int i = 0; i < NFLOCK; i++)
+                if (!kflocks[i].used) { slot = i; break; }
+            if (slot < 0) {
+                release(&kflock_lock);
+                return -ENOLCK;
+            }
+            kflocks[slot].used = 1;
+            kflocks[slot].ino = ino;
+            kflocks[slot].owner = f;
+            kflocks[slot].type = type;
+            release(&kflock_lock);
+            return 0;
+        }
+        release(&kflock_lock);
+
+        if (op & LOCK_NB)
+            return -EWOULDBLOCK;
+        /* Blocking flock: poll once per tick. */
+        acquire(&tickslock);
+        sleep(&ticks, &tickslock);
+        release(&tickslock);
+    }
+}
+
 uint64 sys_personality(void) {
     uint64 persona;
+    struct proc *p = myproc();
+
     argaddr(0, &persona);
-    return 0;
+    /* Linux: personality(0xffffffff) queries; any other value sets the
+     * per-task personality and returns the previous one.  All personality
+     * bits are accepted (the kernel only acts on a few, but LTP
+     * personality01 checks the read-back value). */
+    if (persona != 0xffffffffULL) {
+        uint64 old = p->persona;
+        p->persona = persona;
+        return old;
+    }
+    return p->persona;
 }
 
 uint64 sys_mlock(void) {

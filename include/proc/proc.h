@@ -309,6 +309,9 @@ struct proc {
      * exec (ptrace_stopped), and only PTRACE_CONT/DETACH resumes those stops. */
     int ptraced;
     int ptrace_stopped;
+    /* personality(2) state: per-task, inherited by fork/clone and kept
+     * across execve (Linux only clears PER_CLEAR_ON_SETID on setuid). */
+    uint64 persona;
 };
 
 /*

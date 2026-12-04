@@ -166,7 +166,7 @@ static const char *ltp_tests[] = {
     "inotify_init1_01", "inotify_init1_02", "linkat01", "lseek11", "truncate02", "truncate03", "splice03", "add_key01",
     "add_key02", "add_key03", "add_key04", "keyctl01", "keyctl02", "keyctl03", "keyctl04", "keyctl05",
     "keyctl06", "keyctl07", "keyctl08", "request_key01", "request_key02", "request_key03", "request_key04", "request_key05",
-    "fanotify02", "fanotify04", "fanotify08", "fanotify11", "accept01", "accept02", "accept03", "accept4_01",
+    "fanotify02", "fanotify04", "fanotify06", "fanotify08", "fanotify11", "accept01", "accept02", "accept03", "accept4_01",
     "bind01", "bind02", "bind03", "bind04", "connect01", "getpeername01", "getsockname01", "getsockopt01",
     "getsockopt02", "listen01", "recv01", "recvfrom01", "recvmmsg01", "recvmsg01", "send01", "sendmmsg01",
     "sendmmsg02", "sendmsg01", "sendto01", "setsockopt01", "setsockopt03", "setsockopt04", "socket01", "socket02",
@@ -260,7 +260,7 @@ static const char *ltp_tests[] = {
     "diotest4",
     "diotest5",
     "ptrace06",
-
+    "mount02", "mount04", "umount01", "mount01", "umount02",
 };
 
 
@@ -424,7 +424,19 @@ static void run_ltp_dir(const char *dir, const char *group, const char *libenv) 
             int is_pt = ltp_tests[i][0] == 'p' && ltp_tests[i][1] == 't' &&
                         ltp_tests[i][2] == 'r' && ltp_tests[i][3] == 'a' &&
                         ltp_tests[i][4] == 'c' && ltp_tests[i][5] == 'e';
-            char **envp = is_pt ? ev_pt : ev;
+            /* B38: mount-family cases need a block device and mkfs
+             * on PATH; keep the other cases' env unchanged. */
+            char *mntev[] = {(char *)libenv, "PATH=/bin:/glibc:/musl",
+                             "LTP_DEV=/dev/loop0",
+                             "LTP_DEV_FS_TYPE=ext2", 0};
+            int is_mnt = strcmp(ltp_tests[i], "fanotify06") == 0 ||
+                         (ltp_tests[i][0] == 'm' && ltp_tests[i][1] == 'o' &&
+                          ltp_tests[i][2] == 'u' && ltp_tests[i][3] == 'n' &&
+                          ltp_tests[i][4] == 't') ||
+                         (ltp_tests[i][0] == 'u' && ltp_tests[i][1] == 'm' &&
+                          ltp_tests[i][2] == 'o' && ltp_tests[i][3] == 'u' &&
+                          ltp_tests[i][4] == 'n' && ltp_tests[i][5] == 't');
+            char **envp = is_mnt ? mntev : (is_pt ? ev_pt : ev);
             execve((char *)bin, av, envp);
             exit(127);
         }
@@ -793,6 +805,21 @@ void test_pre() {
     /* libc-test shm_open() maps "/name" to "/dev/shm/name"; the image has no
      * /dev (init creates it), so create the POSIX shm directory too. */
     mkdirat(AT_FDCWD, "/dev/shm", 0777);
+    /* B38: loop block device + mkfs helpers for LTP mount/umount tests.
+     * /dev/loop0 is a RAM-backed block device (kernel/fs/vfs/loopdev.c);
+     * mkfs.ext2 is the busybox applet (hard link so argv[0] dispatches).
+     * mkfs.ext4 is a shell wrapper because busybox has no ext4 applet. */
+    mknodat(AT_FDCWD, "/dev/loop0", 0060000 | 0666, 7);
+    mknodat(AT_FDCWD, "/dev/loop-control", 0020000 | 0666, 8);
+    linkat(AT_FDCWD, "/musl/busybox", AT_FDCWD, "/bin/mkfs.ext2", 0);
+    int mkfd = openat(AT_FDCWD, "/bin/mkfs.ext4",
+                      O_CREAT | O_WRONLY | O_TRUNC, 0755);
+    if (mkfd >= 0) {
+        const char *mks =
+            "#!/bin/sh\nexec /musl/busybox mkfs.ext2 \"$@\"\n";
+        write(mkfd, mks, strlen(mks));
+        close(mkfd);
+    }
     /* SysV msg LTP cases (msgget02/msgctl04/msgsnd02) use getpwnam("nobody"). */
     mkdirat(AT_FDCWD, "/etc", 0777);
     int pfd = openat(AT_FDCWD, "/etc/passwd", O_CREAT | O_RDWR | O_TRUNC, 0644);

@@ -303,6 +303,7 @@ found:
     p->cont_reported = 0;
     p->ptraced = 0;
     p->ptrace_stopped = 0;
+    p->persona = 0;
     p->vfork_done = 0;
     /* Recycled slots must not inherit an SI_MESGQ payload (mqueue notify). */
     p->sigq_signo = 0;
@@ -687,6 +688,7 @@ int fork(void) {
 
     np->clear_child_tid = 0;
     np->robust_list_head = 0;
+    np->persona = p->persona;
     np->uid = p->uid;
     np->euid = p->euid;
     np->suid = p->suid;
@@ -871,6 +873,7 @@ int clone(unsigned long flags, void *stack, uint64 ptid, unsigned long tls, uint
     np->sgid = p->sgid;
     np->caps = p->caps;
     np->ngroups = p->ngroups;
+    np->persona = p->persona;
     memmove(np->groups, p->groups, sizeof(np->groups));
     np->umask = p->umask;
     if (flags & CLONE_THREAD) {

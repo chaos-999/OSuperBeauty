@@ -78,6 +78,7 @@ int fstat(int fd, struct kstat *);
 int linkat(int, const char *, int, const char *, int);
 int mkdirat(int, const char *, int);
 int mknod(const char *, short, short);
+int mknodat(int, const char *, int, int);
 int chdir(const char *);
 int dup(int);
 int getpid(void);

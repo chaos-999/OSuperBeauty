@@ -11,6 +11,7 @@
 #include "fs/vfs_ext4_blockdev_ext.h"
 #include "fs/vfs_ext4_ext.h"
 #include "fs/vfs/inode.h"
+#include "fs/vfs/loopdev.h"
 
 #include <fs/ext4/ext4_oflags.h>
 #include "fs/ext4/ext4_errno.h"
@@ -83,29 +84,55 @@ int vfs_ext4_init(void) {
     return 0;
 }
 
+/* lwext4 mount points are stored with a trailing slash ("/", "/mnt/"). */
+static int vfs_ext_mp_name(const char *path, char *out, int n) {
+    int len = 0;
+    if (path == 0) return -EINVAL;
+    while (path[len] && len < n - 2) len++;
+    if (len >= n - 2) return -ENAMETOOLONG;
+    memmove(out, path, len);
+    if (len == 0 || out[len - 1] != '/') out[len++] = '/';
+    out[len] = 0;
+    return 0;
+}
+
 int vfs_ext_mount(struct filesystem *fs, uint64_t rwflag, void *data) {
     int r = 0;
     struct vfs_ext4_blockdev *vbdev = vfs_ext4_blockdev_create(fs->dev);
+    const char *devname = (fs->dev == LOOP_DEVNO) ? "loop0" : DEV_NAME;
+    char mp[CONFIG_EXT4_MAX_MP_NAME + 2];
 
     if (vbdev == NULL) {
         r = -ENOMEM;
         goto out;
     }
 
-    r = ext4_mount(DEV_NAME, fs->path, false);
+    r = vfs_ext_mp_name(fs->path, mp, sizeof(mp));
+    if (r < 0) {
+        vfs_ext4_blockdev_destroy(vbdev);
+        goto out;
+    }
+
+    acquiresleep(&ext4_mount_sleeplock);
+    r = ext4_mount(devname, mp, (rwflag & MS_RDONLY) != 0 ? true : false);
     if (r != EOK) {
-        printf("ext4_mount failed: %d\n", r);
+        printf("ext4_mount failed: %d (dev=%s mp=%s)\n", r, devname, mp);
+        releasesleep(&ext4_mount_sleeplock);
         vfs_ext4_blockdev_destroy(vbdev);
         goto out;
     } else {
-        r = ext4_mount_setup_locks(fs->path, &vfs_ext4_mp_locks);
+        r = ext4_mount_setup_locks(mp, &vfs_ext4_mp_locks);
         if (r != EOK) {
             printf("ext4_mount_setup_locks failed: %d\n", r);
-            ext4_umount(fs->path);
+            ext4_umount(mp);
+            releasesleep(&ext4_mount_sleeplock);
             vfs_ext4_blockdev_destroy(vbdev);
             goto out;
         }
-        ext4_get_sblock(fs->path, (struct ext4_sblock **)(&(fs->fs_data)));
+        /* The block device (not the superblock) has to survive until umount;
+         * vfs_ext_umount() destroys it through fs->fs_data. */
+        fs->fs_data = vbdev;
+        releasesleep(&ext4_mount_sleeplock);
     }
 out:
     return r;
@@ -129,7 +156,7 @@ int vfs_ext_statfs(struct filesystem *fs, struct statfs *buf) {
     buf->f_ffree = sb->free_inodes_count;
     buf->f_frsize = ext4_sb_get_block_size(sb);
     buf->f_fsid.val[0] = 2;
-    buf->f_flags = 0;
+    buf->f_flags = (int)fs->mnt_flags;
     buf->f_namelen = 32;
     return err;
 }
@@ -143,20 +170,23 @@ struct filesystem_op ext4_fs_op = {
 int vfs_ext_umount(struct filesystem *fs) {
     int r = 0;
     struct vfs_ext4_blockdev *vbdev = fs->fs_data;
+    char mp[CONFIG_EXT4_MAX_MP_NAME + 2];
 
     if (vbdev == NULL) {
         r = -ENOMEM;
         return r;
     }
+    r = vfs_ext_mp_name(fs->path, mp, sizeof(mp));
+    if (r < 0) return r;
 
     acquiresleep(&ext4_mount_sleeplock);
-    r = ext4_umount(fs->path);
+    r = ext4_umount(mp);
+    if (r == EOK) vfs_ext4_blockdev_destroy(vbdev);
     releasesleep(&ext4_mount_sleeplock);
+    fs->fs_data = NULL;
     if (r != EOK) {
         return r;
     }
-
-    vfs_ext4_blockdev_destroy(vbdev);
     return EOK;
 }
 
@@ -568,6 +598,20 @@ int64 vfs_ext_lseek(struct file *f, int64 offset, int whence) {
         f->f_pos = (uint64)pos;
         return pos;
     }
+    if (f->f_type == FD_DEVICE && f->f_major == LOOP_MAJOR) {
+        int64 size = (int64)loopdev_size(0);
+        int64 base;
+        switch (whence) {
+            case SEEK_SET: base = 0; break;
+            case SEEK_CUR: base = (int64)f->f_pos; break;
+            case SEEK_END: base = size; break;
+            default: return -EINVAL;
+        }
+        int64 pos = base + offset;
+        if (pos < 0) return -EINVAL;
+        f->f_pos = (uint64)pos;
+        return pos;
+    }
     if (f->f_type == FD_NONE || f->f_extfile == NULL)
         return -EBADF;   // 无效文件或缺少 ext4 底层结构
 
@@ -757,7 +801,7 @@ int vfs_ext_openat(struct file *f) {
         struct ext4_sblock *sb = NULL;
         ext4_get_sblock(f->f_path, &sb);
         int itype = ext4_inode_type(sb, &inode);
-        if (itype == EXT4_INODE_MODE_CHARDEV) {
+        if (itype == EXT4_INODE_MODE_CHARDEV || itype == EXT4_INODE_MODE_BLOCKDEV) {
             f->f_type = FD_DEVICE;
             f->f_major = ext4_inode_get_dev(&inode);
         } else if (itype == EXT4_INODE_MODE_FIFO || itype == EXT4_INODE_MODE_SOCKET) {
@@ -1033,7 +1077,13 @@ int vfs_ext_stat(const char *path, struct kstat *st, int nofollow) {
     st->st_nlink = ext4_inode_get_links_cnt(&inode);
     st->st_uid = ext4_inode_get_uid(&inode);
     st->st_gid = ext4_inode_get_gid(&inode);
-    st->st_rdev = 0;
+    /* Block devices must expose their device number: busybox mkfs.ext2 runs
+     * find_mount_point(), which treats a block device with st_rdev == 0 and a
+     * mount entry whose fsname cannot be stat'ed as "already mounted".  Char
+     * devices keep the old 0 to leave /dev/null (libc-test) untouched. */
+    st->st_rdev = ((st->st_mode & 0170000) == 0060000)
+                      ? (uint64)ext4_inode_get_dev(&inode)
+                      : 0;
     // Use helper to get correct (possibly 64-bit) size with proper endianness
     st->st_size = ext4_inode_get_size(sb, &inode);
     /*

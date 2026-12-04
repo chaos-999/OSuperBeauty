@@ -21,29 +21,33 @@
 #include "proc/proc.h"
 #include "fs/stat.h"
 #include "fs/vfs/file.h"
+#include "fs/vfs/ops.h"
 #include "fs/vfs_ext4_ext.h"
 #include "fs/fcntl.h"
 #include "fanotify.h"
 #include "defs.h"
 #include "errno.h"
 
-#define FANO_GROUPS 8
+#define FANO_GROUPS 16
 #define FANO_MARKS 32
 #define FANO_EVENTS 64
 
 struct fano_mark {
     int used;
+    int kind; /* 0 inode, 1 mount, 2 filesystem */
     uint64 ino;
     uint64 dev;
     int isdir;
     uint64 mask;
     uint64 ignore;
+    uint64 ignore_surv;
+    char anchor[MAXPATH];
 };
 
 struct fano_event {
     uint64 mask;
     int pid;
-    struct file *file; /* kept reference, installed as event->fd on read */
+    char path[MAXPATH];
 };
 
 struct fano_group {
@@ -129,6 +133,12 @@ static void fano_abs(const char *path, char *out, int cap) {
         snprintf(raw, sizeof(raw), "%s/%s", myproc()->cwd.path, path);
     }
     fano_norm(raw, out, cap);
+    /* Resolve through the VFS mount layer exactly like open(2) does, so a
+     * mark on a path inside a mount names the same inode the event hooks
+     * report.  get_absolute_path() is the same resolver every syscall uses. */
+    char resolved[MAXPATH];
+    get_absolute_path(out, "/", resolved);
+    safestrcpy(out, resolved, cap);
 }
 
 static void fano_parent(const char *path, char *out, int cap) {
@@ -176,6 +186,12 @@ uint64 sys_fanotify_init(void) {
                                               FAN_REPORT_NAME | FAN_REPORT_TARGET_FID |
                                               0x0c);
     if (unknown) return -EINVAL;
+    /* FID records are not implemented; reject the FID family instead of
+     * emitting events that a FID consumer cannot parse.  LTP's FID cases
+     * then take their documented TCONF path. */
+    if ((uint32)flags & (FAN_REPORT_FID | FAN_REPORT_DIR_FID |
+                         FAN_REPORT_NAME | FAN_REPORT_TARGET_FID))
+        return -EINVAL;
 
     struct fano_group *g = 0;
     acquire(&fano_glock);
@@ -241,8 +257,9 @@ uint64 sys_fanotify_mark(void) {
     (void)dfd;
 
     uint32 mflags = (uint32)flags;
-    if (mflags & (FAN_MARK_MOUNT | FAN_MARK_FILESYSTEM)) return -EINVAL;
     if ((mflags & FAN_MARK_ADD) && (mflags & FAN_MARK_REMOVE)) return -EINVAL;
+    int kind = (mflags & FAN_MARK_FILESYSTEM) ? 2 :
+               ((mflags & FAN_MARK_MOUNT) ? 1 : 0);
 
     if (mflags & FAN_MARK_FLUSH) {
         acquire(&g->lock);
@@ -264,12 +281,22 @@ uint64 sys_fanotify_mark(void) {
     int isdir = ((st.st_mode & 0170000) == 0040000);
     if ((mflags & FAN_MARK_ONLYDIR) && !isdir) return -ENOTDIR;
 
+    /* A mount mark on a file watches the mount that contains it: use the
+     * parent directory as the mark anchor, so events on any file below it
+     * match through the ancestor walk in fano_group_mask(). */
+    char anchor[MAXPATH];
+    safestrcpy(anchor, abs, sizeof(anchor));
+    if (kind == 1 && !isdir) {
+        fano_parent(abs, anchor, sizeof(anchor));
+        if (vfs_ext_stat(anchor, &st, 0) < 0) return -ENOENT;
+    }
+
     acquire(&g->lock);
     if (mflags & FAN_MARK_ADD) {
         struct fano_mark *mk = 0;
         for (int i = 0; i < FANO_MARKS; i++) {
             if (g->marks[i].used && g->marks[i].ino == st.st_ino &&
-                g->marks[i].dev == st.st_dev) {
+                g->marks[i].dev == st.st_dev && g->marks[i].kind == kind) {
                 mk = &g->marks[i];
                 break;
             }
@@ -287,18 +314,31 @@ uint64 sys_fanotify_mark(void) {
             }
             memset(mk, 0, sizeof(*mk));
             mk->used = 1;
+            mk->kind = kind;
             mk->ino = st.st_ino;
             mk->dev = st.st_dev;
             mk->isdir = isdir;
+            safestrcpy(mk->anchor, anchor, sizeof(mk->anchor));
         }
-        if (mflags & FAN_MARK_IGNORED_MASK) mk->ignore |= mask;
-        else mk->mask |= mask;
+        if (mflags & FAN_MARK_IGNORED_MASK) {
+            mk->ignore |= mask;
+            if (mflags & FAN_MARK_IGNORED_SURV_MODIFY)
+                mk->ignore_surv |= mask;
+            else
+                mk->ignore_surv &= ~mask;
+        } else {
+            mk->mask |= mask;
+        }
     } else if (mflags & FAN_MARK_REMOVE) {
         for (int i = 0; i < FANO_MARKS; i++) {
             struct fano_mark *mk = &g->marks[i];
             if (!mk->used || mk->ino != st.st_ino || mk->dev != st.st_dev) continue;
-            mk->mask &= ~mask;
-            if (mask & FAN_MARK_IGNORED_MASK) mk->ignore &= ~mask;
+            if (mflags & FAN_MARK_IGNORED_MASK) {
+                mk->ignore &= ~mask;
+                mk->ignore_surv &= ~mask;
+            } else {
+                mk->mask &= ~mask;
+            }
             if (!mk->mask && !mk->ignore) mk->used = 0;
             break;
         }
@@ -314,21 +354,47 @@ uint64 sys_fanotify_mark(void) {
 /* event emission                                                      */
 /* ------------------------------------------------------------------ */
 
-static uint64 fano_group_mask(struct fano_group *g, uint64 ino, uint64 dev, int isdir,
-                              uint64 pino, uint64 pdev, uint64 bits) {
-    uint64 out = 0;
+static uint64 fano_group_mask(struct fano_group *g, const char *obj_path, uint64 ino,
+                              uint64 dev, int isdir, uint64 pino, uint64 pdev,
+                              uint64 bits) {
+    uint64 mask_all = 0, ignore_all = 0;
     for (int i = 0; i < FANO_MARKS; i++) {
         struct fano_mark *mk = &g->marks[i];
         if (!mk->used) continue;
         int self = (mk->ino == ino && mk->dev == dev);
         int child = (mk->isdir && (mk->mask & FAN_EVENT_ON_CHILD) &&
                      mk->ino == pino && mk->dev == pdev);
-        if (!self && !child) continue;
+        int match = self || child;
+        if (mk->kind == 2) {
+            match = 1; /* single ext4 filesystem: whole-fs mark */
+        } else if (mk->kind == 1) {
+            /* mount mark: the anchor directory or any descendant */
+            if (!match) {
+                char cur[MAXPATH];
+                safestrcpy(cur, obj_path, sizeof(cur));
+                for (int depth = 0; depth < 32 && !match; depth++) {
+                    struct kstat ast;
+                    if (vfs_ext_stat(cur, &ast, 1) < 0) break;
+                    if (ast.st_ino == mk->ino && ast.st_dev == mk->dev)
+                        match = 1;
+                    int slash = -1;
+                    for (int k = 0; cur[k]; k++)
+                        if (cur[k] == '/') slash = k;
+                    if (slash <= 0) break;
+                    cur[slash] = 0;
+                }
+            }
+        }
+        if (!match) continue;
         if (isdir && !(mk->mask & FAN_ONDIR)) continue;
-        uint64 allowed = mk->mask & ~mk->ignore;
-        out |= allowed & bits;
+        if (bits & FAN_MODIFY) mk->ignore &= mk->ignore_surv;
+        /* Merge all marks that cover this object before deciding: an
+         * inode ignore mark must suppress the event delivered by the
+         * mount mark of the same group (fanotify06). */
+        mask_all |= mk->mask;
+        ignore_all |= mk->ignore;
     }
-    return out;
+    return mask_all & ~ignore_all & bits;
 }
 
 /* Common emitter.  obj_path is the object's path; the inode data has already
@@ -352,7 +418,7 @@ static void fano_emit(const char *obj_path, uint64 ino, uint64 dev, int isdir,
         struct fano_group *g = &groups[i];
         if (!g->used) continue;
         acquire(&g->lock);
-        uint64 m = fano_group_mask(g, ino, dev, isdir, pino, pdev, bits);
+        uint64 m = fano_group_mask(g, obj_path, ino, dev, isdir, pino, pdev, bits);
         if (m) {
             if (g->count >= FANO_EVENTS) {
                 /* drop when full; all exercised cases stay far below this */
@@ -360,10 +426,7 @@ static void fano_emit(const char *obj_path, uint64 ino, uint64 dev, int isdir,
                 struct fano_event *ev = &g->ev[g->tail];
                 ev->mask = m;
                 ev->pid = (g->init_flags & FAN_REPORT_TID) ? p->tid : pid;
-                ev->file = 0;
-                if (f && g->owner_tgid == p->tgid) {
-                    ev->file = filedup(f);
-                }
+                safestrcpy(ev->path, obj_path, sizeof(ev->path));
                 g->tail = (g->tail + 1) % FANO_EVENTS;
                 g->count++;
                 wakeup(&g->count);
@@ -455,8 +518,8 @@ int fanotify_read(struct file *f, uint64 addr, int n) {
     if (max <= 0) return -EINVAL;
     if (max > 16) max = 16;
     struct fanotify_event_metadata out[16];
-    struct file *drop[16];
-    int ndrop = 0, cnt = 0;
+    struct fano_event batch[16];
+    int cnt = 0;
 
     acquire(&g->lock);
     while (cnt < max) {
@@ -473,37 +536,48 @@ int fanotify_read(struct file *f, uint64 addr, int n) {
             }
             continue;
         }
-        struct fano_event *ev = &g->ev[g->head];
+        batch[cnt++] = g->ev[g->head];
         g->head = (g->head + 1) % FANO_EVENTS;
         g->count--;
+    }
+    release(&g->lock);
+    if (cnt == 0) return -EAGAIN;
 
-        struct fanotify_event_metadata *md = &out[cnt];
+    /* Open each object outside the group lock: a fresh descriptor with
+     * offset 0, like Linux's fanotify event fd (a dup of the generating
+     * file would share its offset and break reads in the listener). */
+    int opened = 0;
+    for (int i = 0; i < cnt; i++) {
+        struct fanotify_event_metadata *md = &out[i];
         memset(md, 0, sizeof(*md));
         md->event_len = sizeof(*md);
         md->vers = FANOTIFY_METADATA_VERSION;
         md->metadata_len = sizeof(*md);
-        md->mask = ev->mask;
-        md->pid = (uint32)ev->pid;
+        md->mask = batch[i].mask;
+        md->pid = (uint32)batch[i].pid;
         md->fd = FAN_NOFD;
-        if (ev->file) {
-            int fd = fdalloc(ev->file);
+        struct file *ef = fanotify_open_path(batch[i].path);
+        if (ef) {
+            int fd = fdalloc(ef);
             if (fd >= 0) {
-                ev->file = 0;
                 md->fd = fd;
                 myproc()->files->eventfd[fd] = 1;
+                opened++;
             } else {
-                drop[ndrop++] = ev->file;
-                ev->file = 0;
+                get_fops()->close(ef);
             }
         }
-        cnt++;
     }
-    release(&g->lock);
-    for (int i = 0; i < ndrop; i++) get_fops()->close(drop[i]);
-    if (cnt == 0) return -EAGAIN;
     if (copyout(myproc()->pagetable, addr, (char *)out,
-                cnt * (int)sizeof(struct fanotify_event_metadata)) < 0)
+                cnt * (int)sizeof(struct fanotify_event_metadata)) < 0) {
+        for (int i = 0; i < cnt; i++)
+            if (out[i].fd >= 0 && out[i].fd < NOFILE && myproc()->ofile[out[i].fd]) {
+                get_fops()->close(myproc()->ofile[out[i].fd]);
+                myproc()->ofile[out[i].fd] = 0;
+            }
         return -EFAULT;
+    }
+    (void)opened;
     return cnt * (int)sizeof(struct fanotify_event_metadata);
 }
 
@@ -517,23 +591,13 @@ int fanotify_write(struct file *f, uint64 addr, int n) {
 void fanotify_release(void *arg) {
     struct fano_group *g = (struct fano_group *)arg;
     if (!g) return;
-    struct file *drop[FANO_EVENTS];
-    int ndrop = 0;
 
     acquire(&fano_glock);
     acquire(&g->lock);
-    for (int i = 0; i < FANO_EVENTS; i++) {
-        if (g->ev[i].file) {
-            drop[ndrop++] = g->ev[i].file;
-            g->ev[i].file = 0;
-        }
-    }
     g->head = g->tail = g->count = 0;
     fano_clear_marks_locked(g);
     g->used = 0;
     release(&g->lock);
     if (fano_active > 0) fano_active--;
     release(&fano_glock);
-
-    for (int i = 0; i < ndrop; i++) get_fops()->close(drop[i]);
 }
