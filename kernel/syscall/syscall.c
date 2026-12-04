@@ -136,6 +136,7 @@ extern uint64 sys_getegid(void);
 extern uint64 sys_setreuid(void);
 extern uint64 sys_setregid(void);
 extern uint64 sys_fcntl(void);
+extern uint64 sys_flock(void);
 extern uint64 sys_exit_group(void);
 extern uint64 sys_kills(void);
 extern uint64 sys_tkill(void);
@@ -354,6 +355,7 @@ static uint64 (*syscalls[])(void) = {
     [SYS_setreuid] sys_setreuid,
     [SYS_setregid] sys_setregid,
     [SYS_fcntl] sys_fcntl,
+    [SYS_flock] sys_flock,
     [SYS_exit_group] sys_exit_group,
     [SYS_tkill] sys_tkill,
     [SYS_tgkill] sys_tgkill,

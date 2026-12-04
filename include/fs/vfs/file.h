@@ -110,6 +110,8 @@ struct kflock {
 };
 
 void posix_lock_init(void);
+void kernel_flock_init(void);
+void kernel_flock_close(struct file *f);
 int posix_lock_getlk(struct file *f, struct kflock *fl);
 int posix_lock_setlk(struct file *f, struct kflock *fl, int wait);
 void posix_lock_release(struct file *f, int pid);

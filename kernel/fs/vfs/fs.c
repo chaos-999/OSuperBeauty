@@ -6,8 +6,10 @@
 #include "platform.h"
 #include "param.h"
 #include "fs/vfs_ext4_ext.h"
+#include "fs/vfs_ext4_blockdev_ext.h"
 #include "defs.h"
 #include "fs/vfs/ops.h"
+#include "fs/vfs/loopdev.h"
 
 filesystem_t *fs_table[VFS_MAX_FS];
 filesystem_op_t *fs_ops_table[VFS_MAX_FS] = {
@@ -21,11 +23,34 @@ filesystem_t ext4_fs;
 
 struct spinlock fs_table_lock;
 
+/*
+ * Mount table.  fs_table[] is keyed by filesystem type and only holds the
+ * root filesystem (that is what get_fs_by_type() is used for).  Additional
+ * mounts of the same type live in fs_mounts[]; each one keeps its own path,
+ * device number and statfs flags.
+ */
+#define VFS_MAX_MOUNTS 4
+static filesystem_t fs_mounts[VFS_MAX_MOUNTS];
+static char fs_mount_paths[VFS_MAX_MOUNTS][MAXPATH];
+static int fs_mount_live[VFS_MAX_MOUNTS];
+static int fs_mount_inited;
+
+static void fs_mounts_init(void) {
+    if (fs_mount_inited) return;
+    for (int i = 0; i < VFS_MAX_MOUNTS; i++) {
+        fs_mount_live[i] = 0;
+        memset(&fs_mounts[i], 0, sizeof(fs_mounts[i]));
+        fs_mount_paths[i][0] = 0;
+    }
+    fs_mount_inited = 1;
+}
+
 void init_fs_table(void) {
     initlock(&fs_table_lock, "fs_table_lock");
     for (int i = 0; i < VFS_MAX_FS; i++) {
         fs_table[i] = NULL;
     }
+    fs_mounts_init();
     printf("init_fs_table finished\n");
 }
 
@@ -36,8 +61,188 @@ void fs_init(filesystem_t *fs, int dev, fs_t fs_type, const char *path) {
     fs->type = fs_type;
     fs->path = (char *)path;
     fs->fs_op = fs_ops_table[fs_type];
+    fs->mnt_flags = 0;
     release(&fs_table_lock);
     printf("fs_init done\n");
+}
+
+/* Allocate a secondary mount slot.  The root fs stays in ext4_fs/fs_table[]. */
+filesystem_t *fs_mount_alloc(int dev, fs_t type, const char *path, unsigned long flags) {
+    fs_mounts_init();
+    filesystem_t *ret = NULL;
+    acquire(&fs_table_lock);
+    for (int i = 0; i < VFS_MAX_MOUNTS; i++) {
+        if (fs_mount_live[i]) continue;
+        int len = 0;
+        while (path[len] && len < MAXPATH - 1) len++;
+        memmove(fs_mount_paths[i], path, len);
+        fs_mount_paths[i][len] = 0;
+        /* strip a trailing slash except for the root itself */
+        while (len > 1 && fs_mount_paths[i][len - 1] == '/') fs_mount_paths[i][--len] = 0;
+
+        fs_mounts[i].dev = dev;
+        fs_mounts[i].type = type;
+        fs_mounts[i].fs_op = fs_ops_table[type];
+        fs_mounts[i].path = fs_mount_paths[i];
+        fs_mounts[i].fs_data = 0;
+        fs_mounts[i].mnt_flags = flags;
+        fs_mount_live[i] = 1;
+        ret = &fs_mounts[i];
+        break;
+    }
+    release(&fs_table_lock);
+    return ret;
+}
+
+void fs_mount_free(filesystem_t *fs) {
+    fs_mounts_init();
+    acquire(&fs_table_lock);
+    for (int i = 0; i < VFS_MAX_MOUNTS; i++) {
+        if (fs_mount_live[i] && &fs_mounts[i] == fs) {
+            fs_mount_live[i] = 0;
+            fs->path = 0;
+            break;
+        }
+    }
+    release(&fs_table_lock);
+}
+
+filesystem_t *get_fs_by_type(fs_t type) {
+    if (type >= 0 && type < VFS_MAX_FS && fs_table[type]) {
+        return fs_table[type];
+    }
+    return NULL;
+}
+
+filesystem_t *get_fs_by_mount_point(const char *mp) {
+    fs_mounts_init();
+    filesystem_t *found = NULL;
+    if (mp == NULL) return NULL;
+    if (mp[0] == '/' && mp[1] == 0) {
+        return fs_table[EXT4] ? fs_table[EXT4] : &ext4_fs;
+    }
+    acquire(&fs_table_lock);
+    for (int i = 0; i < VFS_MAX_MOUNTS; i++) {
+        if (fs_mount_live[i] && fs_mounts[i].path && !strcmp(fs_mounts[i].path, mp)) {
+            found = &fs_mounts[i];
+            break;
+        }
+    }
+    release(&fs_table_lock);
+    return found;
+}
+
+/* Longest matching mount point for an absolute path. */
+struct filesystem *get_fs_from_path(const char *path) {
+    char abs_path[MAXPATH] = {0};
+    get_absolute_path(path, "/", abs_path);
+    if (abs_path[0] == 0) strcpy(abs_path, "/");
+
+    fs_mounts_init();
+    filesystem_t *best = fs_table[EXT4] ? fs_table[EXT4] : &ext4_fs;
+    int best_len = 1; /* "/" */
+    acquire(&fs_table_lock);
+    for (int i = 0; i < VFS_MAX_MOUNTS; i++) {
+        if (!fs_mount_live[i] || !fs_mounts[i].path) continue;
+        const char *mp = fs_mounts[i].path;
+        int len = strlen(mp);
+        if (len == 0) continue;
+        if (strncmp(abs_path, mp, len) != 0) continue;
+        if (abs_path[len] != 0 && abs_path[len] != '/') continue;
+        if (len > best_len) {
+            best_len = len;
+            best = &fs_mounts[i];
+        }
+    }
+    if (best == NULL) best = get_fs_by_mount_point("/");
+    release(&fs_table_lock);
+    return best;
+}
+
+/* Number of live mounts (for /proc/mounts). */
+int fs_mount_count(void) {
+    fs_mounts_init();
+    int n = 1; /* root */
+    acquire(&fs_table_lock);
+    for (int i = 0; i < VFS_MAX_MOUNTS; i++)
+        if (fs_mount_live[i]) n++;
+    release(&fs_table_lock);
+    return n;
+}
+
+/* Copy one mount's (path, dev, type, flags) by index; used for /proc/mounts. */
+int fs_mount_info(int idx, const char **path, int *dev, fs_t *type, unsigned long *flags) {
+    fs_mounts_init();
+    int n = 0;
+    int r = -1;
+    if (idx == 0) {
+        filesystem_t *root = fs_table[EXT4] ? fs_table[EXT4] : &ext4_fs;
+        if (path) *path = "/";
+        if (dev) *dev = ROOTDEV;
+        if (type) *type = EXT4;
+        if (flags) *flags = root->mnt_flags;
+        return 0;
+    }
+    idx--;
+    acquire(&fs_table_lock);
+    for (int i = 0; i < VFS_MAX_MOUNTS; i++) {
+        if (!fs_mount_live[i]) continue;
+        if (n == idx) {
+            if (path) *path = fs_mounts[i].path;
+            if (dev) *dev = fs_mounts[i].dev;
+            if (type) *type = fs_mounts[i].type;
+            if (flags) *flags = fs_mounts[i].mnt_flags;
+            r = 0;
+            break;
+        }
+        n++;
+    }
+    release(&fs_table_lock);
+    return r;
+}
+
+static void fs_flags_str(unsigned long flags, char *out, int n) {
+    int pos = 0;
+    out[0] = 0;
+#define APPEND(s)                                                              \
+    do {                                                                       \
+        const char *__s = (s);                                                 \
+        if (pos && pos < n - 1) out[pos++] = ',';                              \
+        while (*__s && pos < n - 1) out[pos++] = *__s++;                       \
+        out[pos] = 0;                                                          \
+    } while (0)
+    APPEND(flags & MS_RDONLY ? "ro" : "rw");
+    if (flags & MS_NOSUID) APPEND("nosuid");
+    if (flags & MS_NODEV) APPEND("nodev");
+    if (flags & MS_NOEXEC) APPEND("noexec");
+    if (flags & MS_NOATIME) APPEND("noatime");
+    if (flags & MS_NODIRATIME) APPEND("nodiratime");
+    if (flags & MS_STRICTATIME) APPEND("strictatime");
+    APPEND("relatime");
+#undef APPEND
+}
+
+/* Render the live mount table as /proc/mounts text. */
+const char *fs_mounts_text(void) {
+    static char buf[VFS_MAX_MOUNTS * (MAXPATH + 64)];
+    int pos = 0;
+    int n = fs_mount_count();
+    buf[0] = 0;
+    for (int i = 0; i < n; i++) {
+        const char *path = 0;
+        int dev = 0;
+        fs_t type = EXT4;
+        unsigned long flags = 0;
+        if (fs_mount_info(i, &path, &dev, &type, &flags) < 0) continue;
+        char fl[128];
+        fs_flags_str(flags, fl, sizeof(fl));
+        const char *devname = "rootfs";
+        if (dev == LOOP_DEVNO) devname = "/dev/loop0";
+        pos += snprintf(buf + pos, sizeof(buf) - pos, "%s %s %s %s 0 0\n", devname,
+                        path ? path : "/", type == EXT4 ? "ext4" : "vfat", fl);
+        if (pos >= (int)sizeof(buf)) break;
+    }
+    return buf;
 }
 
 void filesystem_init(void) {
@@ -50,7 +255,7 @@ void filesystem_init(void) {
 }
 
 int fs_mount(filesystem_t *fs, uint64 rwflag, void *data) {
-    if (fs->fs_op->mount) {
+    if (fs->fs_op && fs->fs_op->mount) {
         int ret = fs->fs_op->mount(fs, rwflag, data);
         printf("fs_mount done: %d\n", ret);
         return ret;
@@ -58,44 +263,10 @@ int fs_mount(filesystem_t *fs, uint64 rwflag, void *data) {
     return -1;
 }
 
-int fs_umount(filesystem_t *fs) { return 0; }
-
-filesystem_t *get_fs_by_type(fs_t type) {
-    if (fs_table[type]) {
-        return fs_table[type];
+int fs_umount(filesystem_t *fs) {
+    if (fs->fs_op && fs->fs_op->umount) {
+        int ret = fs->fs_op->umount(fs);
+        if (ret < 0) return ret;
     }
-    return NULL;
-}
-
-filesystem_t *get_fs_by_mount_point(const char *mp) {
-    for (int i = 0; i < VFS_MAX_FS; i++) {
-        if (fs_table[i] && fs_table[i]->path && !strcmp(fs_table[i]->path, mp)) {
-            return fs_table[i];
-        }
-    }
-    return NULL;
-}
-
-struct filesystem *get_fs_from_path(const char *path) {
-    char abs_path[MAXPATH] = {0};
-    get_absolute_path(path, "/", abs_path);
-
-    size_t len = strlen(abs_path);
-    char *pstart = abs_path, *pend = abs_path + len - 1;
-    while (pend > pstart) {
-        if (*pend == '/') {
-            *pend = '\0';
-            filesystem_t *fs = get_fs_by_mount_point(pstart);
-            if (fs) {
-                return fs;
-            }
-        }
-        pend--;
-    }
-
-    if (pend == pstart) {
-        return get_fs_by_mount_point("/");
-    }
-
-    return NULL;
+    return 0;
 }
