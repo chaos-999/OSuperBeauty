@@ -235,6 +235,7 @@ static const char *ltp_tests[] = {
     "flock03", "flock01", "msgctl12", "setgroups03", "open08", "mknod02",
     "flock02", "pipe2_04", "gettid01", "pipe03", "unlink08", "setpgid02",
     "setuid04", "open09", "creat04",
+    "statx01", "statx03",
 };
 
 
