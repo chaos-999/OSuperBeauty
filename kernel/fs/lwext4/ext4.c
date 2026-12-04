@@ -497,6 +497,21 @@ static struct ext4_mountpoint *ext4_get_mount(const char *path) {
     return best;
 }
 
+/*
+ * MS_REMOUNT support: Linux keeps a single superblock and only flips the
+ * read-only state when the remount changes MS_RDONLY.  mount03 mounts the
+ * loop device MS_RDONLY, then remounts it read-write and expects a fresh
+ * file creation to succeed; before this the lwext4 mount stayed read-only
+ * for the rest of its life and open(O_CREAT) returned EROFS.
+ */
+int ext4_set_read_only(const char *mount_point, bool read_only) {
+    struct ext4_mountpoint *mp = ext4_get_mount(mount_point);
+    if (!mp)
+        return ENOENT;
+    mp->fs.read_only = read_only;
+    return EOK;
+}
+
 __unused static int __ext4_journal_start(const char *mount_point) {
     int r = EOK;
     struct ext4_mountpoint *mp = ext4_get_mount(mount_point);

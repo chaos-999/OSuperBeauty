@@ -134,6 +134,14 @@ void ext4_init_mountpoints(void);
  * @return Standard error code */
 int ext4_mount(const char *dev_name, const char *mount_point, bool read_only);
 
+/**@brief   Change the read-only state of an existing mount (MS_REMOUNT).
+ *
+ * @param   mount_point Mount point name with the trailing slash.
+ * @param   read_only New state.
+ *
+ * @return Standard error code */
+int ext4_set_read_only(const char *mount_point, bool read_only);
+
 /**@brief   Umount operation.
  *
  * @param   mount_point Mount point.

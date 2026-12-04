@@ -352,6 +352,7 @@ found:
     p->alarm_interval = 0;
     p->sleep_deadline = 0;
     p->alarm_active = 0;
+    proc_alarm_set(p, 0);
     p->exec_path[0] = '\0';
     p->console_buf_pos = 0;
     memset(p->console_buf, 0, sizeof(p->console_buf));
@@ -457,6 +458,7 @@ static void freeproc(struct proc *p) {
     p->alarm_deadline = 0;
     p->alarm_interval = 0;
     p->alarm_active = 0;
+    proc_alarm_set(p, 0);
     p->leader = 0;
     p->tg_shared = 0;
     p->sched_policy = 0;
@@ -1989,23 +1991,65 @@ void wakeup(void *chan) {
 // For each process whose alarm deadline has passed, mark SIGALRM pending
 // and wake it if it is blocked in a sleep so it can run its handler (or
 // the default action) on return to user space.
-void check_alarms(void) {
-    struct proc *p;
+/* Alarm mask: check_alarms() used to take all 512 proc locks on every
+ * 10 ms tick (~1.1 ms of guest time in TCG, measured in B60), delaying
+ * every timer wakeup by that amount.  Keep an exact bitmap so the tick
+ * path is O(1) when no ITIMER_REAL is armed (the common case). */
+uint64 alarm_mask[NPROC / 64];
+int alarm_count;
 
-    for (p = proc; p < &proc[NPROC]; p++) {
-        acquire(&p->lock);
-        if (p->state != UNUSED && p->alarm_active && ticks >= p->alarm_deadline) {
-            p->sig_pending |= (1ULL << (SIGALRM - 1));
-            if (p->alarm_interval) {
-                /* periodic timer: re-arm for the next interval */
-                p->alarm_deadline = ticks + p->alarm_interval;
-            } else {
-                p->alarm_active = 0;
+static int bsf64(uint64 x) {
+    int n = 0;
+    if ((x & 0xffffffffULL) == 0) { n += 32; x >>= 32; }
+    if ((x & 0xffffULL) == 0) { n += 16; x >>= 16; }
+    if ((x & 0xffULL) == 0) { n += 8; x >>= 8; }
+    if ((x & 0xfULL) == 0) { n += 4; x >>= 4; }
+    if ((x & 0x3ULL) == 0) { n += 2; x >>= 2; }
+    if ((x & 0x1ULL) == 0) n += 1;
+    return n;
+}
+
+void proc_alarm_set(struct proc *p, int on) {
+    int i = p - proc;
+    if (i < 0 || i >= NPROC) return;
+    uint64 b = 1ULL << (i & 63);
+    int was = (alarm_mask[i >> 6] & b) != 0;
+    if (on && !was) {
+        alarm_mask[i >> 6] |= b;
+        alarm_count++;
+    } else if (!on && was) {
+        alarm_mask[i >> 6] &= ~b;
+        alarm_count--;
+    }
+}
+
+void check_alarms(void) {
+    if (alarm_count == 0) return;
+    for (int w = 0; w < NPROC / 64; w++) {
+        uint64 m = alarm_mask[w];
+        while (m) {
+            int b = bsf64(m);
+            m &= m - 1;
+            struct proc *p = &proc[w * 64 + b];
+            acquire(&p->lock);
+            if (!p->alarm_active) {
+                proc_alarm_set(p, 0);
+                release(&p->lock);
+                continue;
             }
-            if (p->state == SLEEPING)
-                p->state = RUNNABLE;
+            if (p->state != UNUSED && ticks >= p->alarm_deadline) {
+                p->sig_pending |= (1ULL << (SIGALRM - 1));
+                if (p->alarm_interval) {
+                    p->alarm_deadline = ticks + p->alarm_interval;
+                } else {
+                    p->alarm_active = 0;
+                    proc_alarm_set(p, 0);
+                }
+                if (p->state == SLEEPING)
+                    p->state = RUNNABLE;
+            }
+            release(&p->lock);
         }
-        release(&p->lock);
     }
 }
 

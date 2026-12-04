@@ -156,9 +156,30 @@ int vfs_ext_statfs(struct filesystem *fs, struct statfs *buf) {
     buf->f_ffree = sb->free_inodes_count;
     buf->f_frsize = ext4_sb_get_block_size(sb);
     buf->f_fsid.val[0] = 2;
-    buf->f_flags = (int)fs->mnt_flags;
+    /* ST_VALID tells statfs(2) callers that f_flags is meaningful (Linux
+     * sets it on every filesystem).  LTP mount03 checks MS_REMOUNT against
+     * this word, and MS_REMOUNT == ST_VALID == 0x20. */
+    buf->f_flags = (int)(fs->mnt_flags | ST_VALID);
     buf->f_namelen = 32;
     return err;
+}
+
+/*
+ * MS_REMOUNT: change MS_RDONLY on the live lwext4 mount.  The filesystem was
+ * opened read-only at mount(2) time (mount03 mounts it MS_RDONLY first), and
+ * only flipping the VFS mount flags is not enough: every lwext4 write path
+ * checks mp->fs.read_only and returned EROFS to the remount test's
+ * open(O_CREAT).
+ */
+int vfs_ext_remount(const char *path, unsigned long flags) {
+    char mp[CONFIG_EXT4_MAX_MP_NAME + 2];
+    int r = vfs_ext_mp_name(path, mp, sizeof(mp));
+    if (r < 0) return r;
+    acquiresleep(&ext4_mount_sleeplock);
+    r = ext4_set_read_only(mp, (flags & MS_RDONLY) != 0);
+    releasesleep(&ext4_mount_sleeplock);
+    if (r != EOK) return -r;
+    return 0;
 }
 
 struct filesystem_op ext4_fs_op = {
@@ -237,6 +258,41 @@ int vfs_ext_ioctl(struct file *f, int cmd, void *args) {
     return r;
 }
 
+/* Synthetic wall clock used by vfs_ext_time_now()/gettimeofday. */
+static uint64 vfs_ext_now_sec(void) {
+    return 1640995200ULL + TIME2NS(rdtime()) / 1000000000ULL;
+}
+
+/*
+ * atime policy (Linux): MS_NOATIME disables every atime update, MS_NODIRATIME
+ * keeps directory atimes frozen and MS_STRICTATIME updates on each access.
+ * The default is relatime; the only inodes that need an update there are the
+ * ones created by this kernel (atime == 0), because timestamps copied from
+ * the image are newer than the synthetic wall clock and a read must not move
+ * them backwards.
+ */
+static void vfs_ext_touch_atime(struct file *f, int isdir) {
+    unsigned long flags = 0;
+    filesystem_t *fs;
+    uint64 atime = 0;
+
+    if (f == NULL || f->f_path[0] != '/') return;
+    if (f->f_atime_checked) return;
+    f->f_atime_checked = 1;
+
+    fs = get_fs_from_path(f->f_path);
+    if (fs) flags = fs->mnt_flags;
+    if (flags & MS_NOATIME) return;
+    if (isdir && (flags & MS_NODIRATIME)) return;
+
+    if (!(flags & MS_STRICTATIME)) {
+        if (ext4_atime_get(f->f_path, &atime) != EOK) return;
+        if (atime != 0) return; /* relatime: already touched once */
+    }
+    /* A read-only mount rejects the update; atime simply stays as it was. */
+    ext4_atime_set(f->f_path, vfs_ext_now_sec());
+}
+
 int vfs_ext_read(struct file *f, int user_addr, const uint64 addr, int n) {
     uint64 byteread = 0;
     struct ext4_file *file = (struct ext4_file *)f->f_extfile;
@@ -251,6 +307,13 @@ int vfs_ext_read(struct file *f, int user_addr, const uint64 addr, int n) {
         return -EIO;
     }
     int r = 0;
+    /*
+     * Linux updates the access time when a read is issued, not only when
+     * bytes come back (file_accessed() runs before the transfer).  Doing it
+     * up front also covers a short/zero-byte read of a just-created file;
+     * mount03's atime cases compare fstat() before and after this read.
+     */
+    vfs_ext_touch_atime(f, 0);
     if (n <= 0)
         return 0;
     /* Reads may be short; cap the kernel bounce buffer so a huge userspace
@@ -324,6 +387,7 @@ int vfs_ext_readat(struct file *f, int user_addr, const uint64 addr, int n, int 
         return -EIO;
     }
 
+    vfs_ext_touch_atime(f, 0);
     if (n <= 0)
         return 0;
     if (offset < 0)
@@ -1106,14 +1170,25 @@ int vfs_ext_stat(const char *path, struct kstat *st, int nofollow) {
     // Use helper to get correct (possibly 64-bit) size with proper endianness
     st->st_size = ext4_inode_get_size(sb, &inode);
     /*
-     * Path-based stat keeps reporting zero timestamps.  The kernel clock is
-     * uptime-based (time() returns seconds since boot) while the image's
-     * on-disk times are real epoch values; exposing them here makes
-     * libc-test's stat(".") check "st_ctime <= time(0)" fail.  fstat() on an
-     * open file uses vfs_ext_fstat(), which does report the real values.
+     * Path-based stat keeps mtime/ctime at zero: the kernel clock is
+     * uptime-based (time() returns seconds since the synthetic 2022 epoch)
+     * while the image's on-disk times are real 2025 epoch values, so
+     * exposing them here makes libc-test's stat(".") check
+     * "st_ctime <= time(0)" fail.  atime is different: once a read has
+     * updated it (see vfs_ext_touch_atime) it is on the same synthetic
+     * clock, so report it when it cannot be an image timestamp from the
+     * future.  LTP mount03's MS_STRICTATIME case reads a directory and
+     * compares the before/after stat() atime.
      */
-    st->st_atime_sec = 0;
-    st->st_atime_nsec = 0;
+    uint64 atime_sec = ext4_inode_get_access_time64(sb, &inode);
+    uint64 now_sec = vfs_ext_now_sec();
+    if (atime_sec != 0 && atime_sec <= now_sec) {
+        st->st_atime_sec = atime_sec;
+        st->st_atime_nsec = ext4_inode_get_access_time_nsec(sb, &inode);
+    } else {
+        st->st_atime_sec = 0;
+        st->st_atime_nsec = 0;
+    }
     st->st_mtime_sec = 0;
     st->st_mtime_nsec = 0;
     st->st_ctime_sec = 0;
@@ -1274,6 +1349,7 @@ int vfs_ext_getdents(struct file *f, struct linux_dirent64 *dirp, int count) {
      */
     if (ext4_file_is_orphan(f->f_extfile))
         return -ENOENT;
+    vfs_ext_touch_atime(f, 1);
     {
         struct ext4_dir *dir = (struct ext4_dir *)f->f_extfile;
         struct ext4_inode_ref iref;

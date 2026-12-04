@@ -227,6 +227,7 @@ struct file *filealloc(void) {
             f->private_data = 0;
             f->f_ip = 0;
             f->f_owner = 0;
+            f->f_atime_checked = 0;
             f->f_count = 1;
             release(&ftable.lock);
             return f;

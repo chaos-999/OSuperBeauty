@@ -434,6 +434,16 @@ uint64 sys_statx(void) {
         stx.stx_size = kst.st_size;
         stx.stx_blksize = kst.st_blksize;
         stx.stx_blocks = kst.st_blocks;
+        /* Timestamps: path stat keeps mtime/ctime at zero (see
+         * vfs_ext_stat), but atime is real once a read/readdir updated it.
+         * LoongArch libcs call stat(2) through statx; without these fields
+         * mount03's MS_STRICTATIME directory check always read zero. */
+        stx.stx_atime.tv_sec = kst.st_atime_sec;
+        stx.stx_atime.tv_nsec = kst.st_atime_nsec;
+        stx.stx_mtime.tv_sec = kst.st_mtime_sec;
+        stx.stx_mtime.tv_nsec = kst.st_mtime_nsec;
+        stx.stx_ctime.tv_sec = kst.st_ctime_sec;
+        stx.stx_ctime.tv_nsec = kst.st_ctime_nsec;
         // Report that we filled common fields
         stx.stx_mask = 0x7ff;  // broad mask; adequate for tools like git
 
@@ -2253,6 +2263,12 @@ uint64 sys_mount(void) {
         filesystem_t *fs = get_fs_by_mount_point(abs_dir);
         if (fs == NULL) return -EINVAL;
         if ((flags & MS_RDONLY) && mount_open_files(abs_dir, 1)) return -EBUSY;
+        /* Keep the lwext4 superblock state in sync: a ro mount that is
+         * remounted rw must accept opens with O_CREAT (mount03 case 4). */
+        if (fs->type == EXT4) {
+            int rr = vfs_ext_remount(abs_dir, flags);
+            if (rr < 0) return (uint64)rr;
+        }
         acquire(&fs_table_lock);
         fs->mnt_flags = (fs->mnt_flags & ~(MS_RDONLY | MS_NOSUID | MS_NODEV | MS_NOEXEC |
                                            MS_NOATIME | MS_NODIRATIME | MS_STRICTATIME)) |

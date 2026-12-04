@@ -348,6 +348,20 @@ void usertrap(void) {
         {
             uint64 ecode = (r_csr_estat() & CSR_ESTAT_ECODE) >> 16;
             pte_t *cpte = walk(p->pagetable, PGROUNDDOWN(va), 0);
+            /*
+             * A store into a mapping without PROT_WRITE is a real SIGSEGV
+             * (Linux: mprotect02's child writes to a PROT_READ MAP_SHARED
+             * file page).  The RISC-V handler has the same check for
+             * scause 15; without it the write page fault was answered by
+             * mapping the page read-only again and the child looped.
+             */
+            if (ecode == 0x2 || ecode == 0x4) {
+                struct vma *pv = findvma(p, va);
+                if (pv && !(pv->prot & PROT_WRITE)) {
+                    p->sig_pending |= (1ULL << (SIGSEGV - 1));
+                    goto page_fault_done;
+                }
+            }
             if ((ecode == 0x2 || ecode == 0x4) && cpte && (*cpte & PTE_V) &&
                 (*cpte & PTE_COW)) {
                 if (cow_break(p->pagetable, va) == 0)

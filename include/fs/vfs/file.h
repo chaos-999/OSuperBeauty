@@ -71,7 +71,7 @@ struct file {
     uint64 f_pos; /* 偏移量 */
     uint16 f_count;
     short f_major;
-
+    char f_atime_checked; /* relatime: first read of this open checked atime */
     void *private_data;   /* 隐私数据 */
     int f_owner;          /* 拥有file的进程 */
     struct inode *f_ip;   /* FD_REG and FD_DEVICE */

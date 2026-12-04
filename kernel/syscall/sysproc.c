@@ -2705,6 +2705,7 @@ uint64 sys_clock_nanosleep(void) {
             extern int sleep_deadline_count;
             sp->sleep_deadline = target_time;
             sleep_deadline_count++;
+            sleepq_add(sp);
             timer_arm(target_time);
             while (rdtime() < target_time) {
                 if (killed(sp) || signal_pending(sp)) {
@@ -2715,6 +2716,7 @@ uint64 sys_clock_nanosleep(void) {
             }
             sp->sleep_deadline = 0;
             sleep_deadline_count--;
+            sleepq_del(sp);
             release(&tickslock);
             if (intr) {
                 int rv = nsleep_write_rem(sp, rem_addr, flags, start_time,
@@ -2883,6 +2885,10 @@ uint64 sys_mprotect(void) {
     // Flush TLB to ensure changes take effect
 #ifdef RISCV
     sfence_vma();
+#else
+    /* LoongArch keeps the old writable TLB entry otherwise: mprotect03's
+     * child kept writing through a protection that was already removed. */
+    asm volatile("invtlb 0x0,$zero,$zero");
 #endif
     // #ifdef LOONGARCH
     //     asm volatile("invtlb 0x0,$zero,$zero");
@@ -3743,12 +3749,14 @@ uint64 sys_setitimer(void) {
                                                   newv.it_interval.tv_usec * 1000);
             if (newv.it_value.tv_sec == 0 && newv.it_value.tv_usec == 0) {
                 p->alarm_active = 0;
+                proc_alarm_set(p, 0);
             } else {
                 uint64 dt = timespec_to_ticks(newv.it_value.tv_sec,
                                               newv.it_value.tv_usec * 1000);
                 if (dt == 0) dt = 1;
                 p->alarm_deadline = ticks + dt;
                 p->alarm_active = 1;
+                proc_alarm_set(p, 1);
             }
         }
     }
