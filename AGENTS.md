@@ -50,18 +50,19 @@ These are working rules for this repository and the OScourse evaluation.
 
 ## Current official state (durable handoff)
 
-Updated 2026-12-03 20:12（final-v19 本地 2148 / 规范化 judge 2175.55）。**先读 `mydocs/77-final-v19-2148-2175.md`、`mydocs/76-final-v18i-1881.md`、`mydocs/75-final-v18h-1904.md`、`mydocs/74-final-v18g-1907.md`。**
+Updated 2026-12-04 17:15（**v20.9 官方 Accpted 2513.68**）。先读 `mydocs/77-final-v19-2148-2175.md`、`/tmp/opencode/round2/b10-rank/RANK-GAP-v20.6.md`。
 
-- **官方最高：WSL `final-v18g` Accpted 1907**（12-03，1h10m，panic 0）；WSL 已下线，v18i/v19 没有官方 verdict。
-- **最终提交：`final-v19`**（v18i + 15 路 agent patch + 277 LTP）。
-  - 真实本地 harness：**Accpted 2148**（18:37:20→20:08:23，panic 0，21/19 组，LTP RESULT 554 行，deadline 0）。
-  - 同一串口应用 init `print_ltp_line` 规范化后重跑官方 judge：**2175.55**。
-  - LTP raw（规范化）：musl 2074/2074=4148（337.58）；glibc 2093/2091=4184（339.06）；合计 676.64。
-  - 旧格式 glibc judge 只认 `\x1b[1;32mTPASS: \x1b[0m`，glibc 的 `TPASS\x1b[0m  :` 被漏计 316/315；init 只改输出格式，不新增/篡改 TPASS。
-- **v19 patch 集**：S1 waitpid/tgkill、S2 creds/access/creat08、S3 ppoll/clock_nanosleep、S4 fcntl/locks + LA s8、S5 SysV sem + glibc semtimedop NULL、S6 SysV msg、S7 memfd/openat2/handle、C1 /proc+pgrp、N1 socket EINTR、X1 getdents64 panic + VFS 槽泄漏；v18i 的 ext4 hardening + 网络吞吐保留。
-- LTP 277 = top50 + B1 实测 44 + B2 LA 196（去重/去 panic）+ features；LA per-case 900s、组 deadline 12000 guest。
-- 分支/tag：`final-v19-local-2148-norm2175`、`final-v18i-local-1881`、`final-v18h-official-1904`、`final-v18g-official-1907`、`final-v15-local-1789`。main 顺序 v15→v18g→v18h→v18i→v19。
-- **已知残留**：`pwritev02/pwritev02_64` panic（writev kalloc），永久排除；`writev02`/`fallocate03`/`autogroup01` hang；ext4 随机 panic 未复现但根因未证；UDP_STREAM 启动 flake / TCP_CRR fail 仍是网络 floor。
-- **WSL 已下线**（用户要求不再派任务）。磁盘 18G free（88%），D1 监控 PID 3385030；8088 静态 share + 8103 实时评分。
-- 网页：`final-v19.html`（2148/2175.55）、`final-v18i.html`、`index.html`；8103 API。
-- 下一步：WSL 恢复则补 v19 官方（预期 2175.55）；否则保持 v19。不要重跑 2148 旧格式，不要加 pwritev02 族。
+- **官方成绩链**：v20.6 **Accpted 2499.16** → v20.9 **Accpted 2513.68**（+14.52；LTP +12.33，non-LTP +2.19）。
+- **v20.9 事实**：`REMOTE_EVAL_END 17:10:45 +0800 rc=0 wall=6204s`；23/23 组；rv/la 均 all_done；panic/kerneltrap/deadline 0；tag `final-v20.9-local-2513` → `92bf640`，main 已 ff-merge。
+  - LTP raw：glibc 9639（rv 4824 + la 4815）、musl 9533（rv 4757 + la 4776）；折算 983.50/1000。
+  - non-LTP 1530.18。LTP 折算公式：每 lib `min(500, 500*log10(1+9*raw/10000))`。
+- **v20.9 patch 集**：B50/B51/B53/B56/B57 + B62 mount/mprotect + B60 timer；init 701；gcc13 重建（LSX=0）。v20.7 分支 `final-v20.9-local` 的源码 = `9e55dc9` + B62/B60。
+- **排行榜（17:03 快照，76 队/75 有效）**：榜一 **2699.64**，Top10 2660.84，**Top20 2524.91**；v20.9 插入 = **第 21/75**，距 Top20 **11.23**，距榜一 185.96。异常行：醉生梦 14330.76（旧提交未封顶，重算 2352.76）。
+- **重要修正**：`2527.7` 只是「我们 non-LTP 不动 + LTP 拉满」的上限，**不是评分模型上限**；家族最大值之和 1706.65 + LTP 1000 = **2706.65**，榜一 2699.64 已证明可达。LTP 只剩 16.50 分，2528 之后全是 benchmark 性能。
+- **gap 分解（v20.9 → 榜一，可加）**：iozone +75.52（37.2%）、lmbench +52.53（25.9%）、iperf +20.99、LTP +16.50、libcbench +13.17、netperf +11.90；cyclictest 我们 **+2.46 领先**。basic/busybox/libctest/lua 已满分。
+- **分档事实**：iozone 四格全 20.000 = 20 项全 floor（ratio<1 记 1.0，组 floor 20/上限 40）；iperf 四格全 6.000；cyclictest LA 两格 4.000。头部是 ~2× 档，不是噪声。
+- **到 2600（+86.32）**：iozone 全拿 + LTP 满 = 2605.7；lmbench + iperf/netperf + LTP 满 = 2615.6；单靠 LTP 最多 2529.68。
+- **已知残留**：`pwritev02/pwritev02_64` panic（writev kalloc），永久排除；`writev02`/`fallocate03`/`autogroup01` hang；ext4 随机 panic 未复现、根因未证；UDP_STREAM 启动 flake / TCP_CRR fail 仍是网络 floor。
+- **环境**：WSL 在线（i9 14900HX，官方 run 用）；`/` 25G 可用、`/mnt/data` 117G；8088 share、8111/8112/8113 页面/API、8103 实时评分。
+- **证据/页面**：`/tmp/opencode/final-v20.9-run/`（串口+eval+gate json）、`/tmp/opencode/final-v20.6-run/`、`share/final-v20.9.html`、`share/final-v20.6.html`、`share/index.html`、`RANK-GAP-v20.6.md`、`b58-v20.9-exec.sh`/gate。
+- **下一步**：B64 lmbench 分解、B65 iperf/netperf 根因、B66 LTP 尾差 828 raw；v21 优先 lmbench+网络（或 iozone+LTP）冲 2600。不要再把 LTP 数量当主线，不要重跑 2148 旧格式，不要加 pwritev02 族。
