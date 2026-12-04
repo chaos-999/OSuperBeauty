@@ -33,7 +33,8 @@ int vfs_ext_writeat(struct file *f, int is_user_addr, const uint64 addr, int n, 
 int vfs_ext_fflush(struct file *f);
 int vfs_ext_link(const char *oldpath, const char *newpath);
 int vfs_ext_rm(const char *path);
-int vfs_ext_lstat_ino(const char *path, uint32_t *ino, int *isdir);
+int vfs_ext_lstat_ino(const char *path, uint32_t *ino, int *isdir,
+                      uint32_t *nlink);
 int vfs_ext_rm_keep(const char *path);
 int vfs_ext_unlink_file_atomic(const char *path);
 int vfs_ext_rm_target_atomic(const char *path);

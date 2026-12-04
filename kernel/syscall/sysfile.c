@@ -22,6 +22,7 @@
 #include "fs/vfs_ext4_ext.h"
 #include "fs/ext4/ext4.h"
 #include "fanotify.h"
+#include "fs/vfs/inotify.h"
 
 /* Linux asm-generic open(2) flag values (the internal O_DIRECTORY/O_CLOEXEC
  * defines predate the Linux ABI and are not what user binaries pass). */
@@ -303,6 +304,7 @@ uint64 sys_close(void) {
     myproc()->files->cloexec[fd] = 0;
     myproc()->files->eventfd[fd] = 0;
     if (!fano_evfd) fanotify_close_event(f);
+    inotify_hook_close(f);
     /* POSIX record locks are per (process, inode): closing any fd for the
      * file drops them all, even if other descriptors remain open. */
     posix_lock_release(f, myproc()->pid);
@@ -525,6 +527,7 @@ uint64 sys_linkat(void) {
     int lr = vfs_ext_link(old_abs, new_abs);
     if (lr < 0)
         return lr;
+    inotify_hook_link(old_abs, new_abs);
     return 0;
 }
 
@@ -643,21 +646,27 @@ uint64 sys_unlinkat(void) {
          * was created at the old name.  Decide by inode instead, under the
          * ext4 lock (vfs_ext_unlink_file_atomic).
          */
-        uint32_t ino = 0;
+        uint32_t ino = 0, nlink = 1;
         int isdir = 0;
-        if (vfs_ext_lstat_ino(absolute_path, &ino, &isdir) == 0) {
+        if (vfs_ext_lstat_ino(absolute_path, &ino, &isdir, &nlink) == 0) {
             if (isdir) {
                 if (!(flags & AT_REMOVEDIR))
                     return -EISDIR;
             } else {
                 if (flags & AT_REMOVEDIR)
                     return -ENOTDIR;
-                return (uint64)vfs_ext_unlink_file_atomic(absolute_path);
+                int ur = vfs_ext_unlink_file_atomic(absolute_path);
+                if (ur == 0)
+                    inotify_hook_delete(absolute_path, ino, 0, (int)nlink);
+                return (uint64)ur;
             }
         }
         int rr = vfs_ext_rm(absolute_path);
         if (rr < 0)
             return (uint64)rr;
+        /* The event is queued after the entry is gone: inotify11 opens the
+         * reported name and must get ENOENT. */
+        inotify_hook_delete(absolute_path, ino, isdir, (int)nlink);
     }
     return 0;
 }
@@ -1151,6 +1160,10 @@ static uint64 openat_common(int dirfd, char *path, int flags, int omode) {
                 chmod_path(absolute_path, newmode);
         }
         fanotify_open_event(f);
+        /* IN_CREATE (when this open created the file) and IN_OPEN.  Both
+         * are emitted after ext4_owner_set/chmod so the event reflects a
+         * fully created inode. */
+        inotify_hook_open_path(absolute_path, was_created);
         return fd;
     }
     return -1;
@@ -1551,6 +1564,7 @@ uint64 sys_mkdirat(void) {
                 chmod_path(absolute_path, newmode | S_ISGID);
             }
         }
+        inotify_hook_create_path(absolute_path, 1);
     }
 
     // printf("DEBUG: sys_mkdirat - success for path='%s'\n", path);
@@ -2356,7 +2370,9 @@ uint64 sys_utimensat(void) {
         f = p->ofile[dirfd];
         if (f == 0 || f->f_extfile == 0)
             return -EBADF;
-        return vfs_ext_futimens(f, times_addr ? times : 0);
+        uint64 rc = vfs_ext_futimens(f, times_addr ? times : 0);
+        if ((int64)rc == 0) inotify_hook_attrib_file(f);
+        return rc;
     }
 
     if (argstr(1, path, MAXPATH) < 0)
@@ -2378,7 +2394,9 @@ uint64 sys_utimensat(void) {
     if (times_addr && times[0].tv_nsec == UTIME_OMIT && times[1].tv_nsec == UTIME_OMIT)
         return 0;
 
-    return vfs_ext_utimens(absolute_path, times_addr ? times : 0);
+    uint64 rc = vfs_ext_utimens(absolute_path, times_addr ? times : 0);
+    if ((int64)rc == 0) inotify_hook_attrib_path(absolute_path);
+    return rc;
 }
 
 uint64 sys_readv(void) {
@@ -2482,6 +2500,14 @@ uint64 sys_renameat2(void) {
     }
 
     if (fs->type == EXT4) {
+        /* Watch identity of the moved object, sampled before the rename. */
+        struct kstat ost;
+        uint32_t oino = 0;
+        int oisdir = 0;
+        if (vfs_ext_stat(oldpath_abs, &ost, 1) == 0) {
+            oino = (uint32_t)ost.st_ino;
+            oisdir = ((ost.st_mode & K_S_IFMT) == K_S_IFDIR);
+        }
         // If target file exists and flags don't prevent overwriting, delete it first
         if (flags == 0) {
             // For flags=0, we should allow overwriting (standard rename behavior)
@@ -2497,6 +2523,9 @@ uint64 sys_renameat2(void) {
         if (ret < 0) {
             return -1;
         }
+        file_rename_update_paths(oldpath_abs, newpath_abs);
+        if (oino)
+            inotify_hook_rename(oino, oldpath_abs, newpath_abs, oisdir);
     }
     return 0;
 }
@@ -2720,7 +2749,9 @@ uint64 sys_fchmod(void) {
 
     if (f->f_extfile == NULL)
         return 0;
-    return vfs_ext_fchmod(f, (uint32_t)mode);
+    uint64 rc = vfs_ext_fchmod(f, (uint32_t)mode);
+    if ((int64)rc == 0) inotify_hook_attrib_file(f);
+    return rc;
 }
 
 uint64 sys_fchmodat(void) {
@@ -2746,7 +2777,9 @@ uint64 sys_fchmodat(void) {
     char absolute_path[MAXPATH] = {0};
     get_absolute_path(path, dirpath, absolute_path);
 
-    return chmod_path(absolute_path, mode);
+    uint64 rc = chmod_path(absolute_path, mode);
+    if ((int64)rc == 0) inotify_hook_attrib_path(absolute_path);
+    return rc;
 }
 
 static uint64 chown_path(const char *absolute_path, int owner, int group) {
@@ -2775,7 +2808,9 @@ uint64 sys_fchown(void) {
 
     if (f->f_extfile == NULL)
         return 0;
-    return vfs_ext_fchown(f, (uint32_t)owner, (uint32_t)group);
+    uint64 rc = vfs_ext_fchown(f, (uint32_t)owner, (uint32_t)group);
+    if ((int64)rc == 0) inotify_hook_attrib_file(f);
+    return rc;
 }
 
 uint64 sys_fchownat(void) {
@@ -2794,7 +2829,9 @@ uint64 sys_fchownat(void) {
     char absolute_path[MAXPATH] = {0};
     get_absolute_path(path, dirpath, absolute_path);
 
-    return chown_path(absolute_path, owner, group);
+    uint64 rc = chown_path(absolute_path, owner, group);
+    if ((int64)rc == 0) inotify_hook_attrib_path(absolute_path);
+    return rc;
 }
 
 uint64 sys_preadv(void) {
