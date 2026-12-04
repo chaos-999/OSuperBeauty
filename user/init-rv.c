@@ -265,6 +265,12 @@ static const char *ltp_tests[] = {
     "mount02", "mount04", "umount01", "mount01", "umount02",
     "mount05", "mount06",
     "mount03",
+    /* B78: image-only fast cases with verified TPASS (LTP 20240524). */
+    "fgetxattr02", "semctl09", "msgctl06", "link04", "mknod01", "flock04",
+    "select01", "unlink07", "lstat02", "pwrite02", "chmod06", "creat06",
+    "flock03", "flock01", "msgctl12", "setgroups03", "open08", "mknod02",
+    "flock02", "pipe2_04", "gettid01", "pipe03", "unlink08", "setpgid02",
+    "setuid04", "open09", "creat04",
 };
 
 
@@ -359,6 +365,14 @@ static void print_ltp_line(const char *line) {
     printf("%s\n", line);
 }
 
+/* B78: extra image-only cases that need the loop device (LTP falls back
+ * from tmpfs to a block device once mount("tmpfs") returns EINVAL). */
+static int is_b78_dev(const char *n) {
+    return strcmp(n, "chmod06") == 0 || strcmp(n, "creat04") == 0 ||
+           strcmp(n, "creat06") == 0 || strcmp(n, "open08") == 0 ||
+           strcmp(n, "open09") == 0;
+}
+
 static void run_ltp_dir(const char *dir, const char *group, const char *libenv) {
     printf("#### OS COMP TEST GROUP START %s ####\n", group);
     if (chdir(dir) < 0) {
@@ -440,7 +454,8 @@ static void run_ltp_dir(const char *dir, const char *group, const char *libenv) 
                           ltp_tests[i][4] == 't') ||
                          (ltp_tests[i][0] == 'u' && ltp_tests[i][1] == 'm' &&
                           ltp_tests[i][2] == 'o' && ltp_tests[i][3] == 'u' &&
-                          ltp_tests[i][4] == 'n' && ltp_tests[i][5] == 't');
+                          ltp_tests[i][4] == 'n' && ltp_tests[i][5] == 't') ||
+                         is_b78_dev(ltp_tests[i]);
             char **envp = is_mnt ? mntev : (is_pt ? ev_pt : ev);
             execve((char *)bin, av, envp);
             exit(127);
