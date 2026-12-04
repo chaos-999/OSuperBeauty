@@ -194,6 +194,7 @@ struct vma {
     uint64 offset;   // offset in file
     int valid;       // 1 if this VMA is valid, 0 if free
     int shm;         // SysV shm slot+1 for a shmat() mapping, 0 otherwise
+    int wipe_on_fork; // MADV_WIPEONFORK: child sees zero pages
 };
 
 // Per-process state
@@ -228,6 +229,8 @@ struct proc {
     int mb_sync_reg;       // membarrier private sync-core registration
     uint64 alarm_deadline; // Absolute tick when ITIMER_REAL should fire SIGALRM
     uint64 alarm_interval; // ITIMER_REAL repeat interval in ticks (0 = one-shot)
+    uint64 itimer_deadline2[3]; // ITIMER_VIRTUAL/PROF next expiry (ticks, 0=off)
+    uint64 itimer_interval2[3]; // ITIMER_VIRTUAL/PROF repeat interval (ticks)
     uint64 sleep_deadline; // RV: absolute r_time() deadline for sub-tick clock_nanosleep
     int alarm_active;      // 1 if an ITIMER_REAL alarm is pending
     int pid;               // Process ID 
@@ -276,6 +279,9 @@ struct proc {
     int gid;                      // Real group ID
     int egid;                     // Effective group ID
     int sgid;                     // Saved set-group-ID
+    int child_subreaper;          // PR_SET_CHILD_SUBREAPER
+    int fsuid;                    // File-system UID (setfsuid)
+    int fsgid;                    // File-system GID (setfsgid)
     uint64 caps;                 // Effective capability bits (CAP_* << id)
     int ngroups;                  // Supplementary group count
     int groups[NGROUPS_MAX];      // Supplementary group IDs

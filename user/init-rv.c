@@ -839,6 +839,32 @@ void test_pre() {
         close(pfd);
     }
 
+    /* Standard protocol table: glibc's getprotobyname() reads /etc/protocols
+     * (musl has a built-in table), and LTP's asapi_01 checks the IPv6
+     * next-header names.  The image ships no /etc/protocols, so the IPv6
+     * entries were missing and asapi_01 failed 9 TPASS on glibc. */
+    int protofd = openat(AT_FDCWD, "/etc/protocols",
+                         O_CREAT | O_WRONLY | O_TRUNC, 0644);
+    if (protofd >= 0) {
+        const char *protos =
+            "ip\t0\tIP\n"
+            "hopopt\t0\tHOPOPT\n"
+            "icmp\t1\tICMP\n"
+            "igmp\t2\tIGMP\n"
+            "tcp\t6\tTCP\n"
+            "udp\t17\tUDP\n"
+            "ipv6\t41\tIPv6\n"
+            "ipv6-route\t43\tIPv6-Route\n"
+            "ipv6-frag\t44\tIPv6-Frag\n"
+            "esp\t50\tIPSEC-ESP\n"
+            "ah\t51\tIPSEC-AH\n"
+            "ipv6-icmp\t58\tIPv6-ICMP\n"
+            "ipv6-nonxt\t59\tIPv6-NoNxt\n"
+            "ipv6-opts\t60\tIPv6-Opts\n";
+        write(protofd, protos, strlen(protos));
+        close(protofd);
+    }
+
     /* Expose the kernel .config that LTP's needs_kconfigs() reads.  The
      * kernel is built without Kconfig, so the init creates the boot config
      * for uname -r == 4.19.0.  Only implemented features are advertised. */

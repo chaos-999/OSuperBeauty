@@ -108,6 +108,7 @@ extern uint64 sys_brk(void);
 extern uint64 sys_clone(void);
 extern uint64 sys_clone3(void);
 extern uint64 sys_gettimeofday(void);
+extern uint64 sys_settimeofday(void);
 extern uint64 sys_nanosleep(void);
 extern uint64 sys_wait4(void);
 extern uint64 sys_waitid(void);
@@ -143,6 +144,16 @@ extern uint64 sys_tkill(void);
 extern uint64 sys_tgkill(void);
 extern uint64 sys_rt_sigaction(void);
 extern uint64 sys_rt_sigprocmask(void);
+extern uint64 sys_sigaltstack(void);
+extern uint64 sys_perf_event_open(void);
+extern uint64 sys_bpf(void);
+extern uint64 sys_io_uring_setup(void);
+extern uint64 sys_open_tree(void);
+extern uint64 sys_fsopen(void);
+extern uint64 sys_fspick(void);
+extern uint64 sys_pidfd_open(void);
+extern uint64 sys_userfaultfd(void);
+extern uint64 sys_memfd_secret(void);
 extern uint64 sys_rt_sigsuspend(void);
 extern uint64 sys_rt_sigtimedwait(void);
 extern uint64 sys_rt_sigreturn(void);
@@ -150,6 +161,7 @@ extern uint64 sys_sendfile(void);
 extern uint64 sys_pselect6(void);
 extern uint64 sys_ppoll(void);
 extern uint64 sys_epoll_create1(void);
+extern uint64 sys_epoll_create(void);
 extern uint64 sys_epoll_ctl(void);
 extern uint64 sys_epoll_pwait(void);
 extern uint64 sys_epoll_pwait2(void);
@@ -165,12 +177,14 @@ extern uint64 sys_get_robust_list(void);
 extern uint64 sys_readlinkat(void);
 extern uint64 sys_clock_gettime(void);
 extern uint64 sys_clock_getres(void);
+extern uint64 sys_clock_settime(void);
 extern uint64 sys_prlimit64(void);
 extern uint64 sys_getrandom(void);
 extern uint64 sys_fstatat(void);
 extern uint64 sys_ioctl(void);
 extern uint64 sys_syslog(void);
 extern uint64 sys_faccessat(void);
+extern uint64 sys_faccessat2(void);
 extern uint64 sys_fchdir(void);
 extern uint64 sys_mincore(void);
 extern uint64 sys_sysinfo(void);
@@ -182,6 +196,8 @@ extern uint64 sys_renameat2(void);
 extern uint64 sys_madvise(void);
 extern uint64 sys_preadv(void);
 extern uint64 sys_pwritev(void);
+extern uint64 sys_preadv2(void);
+extern uint64 sys_pwritev2(void);
 extern uint64 sys_personality(void);
 extern uint64 sys_sched_setparam(void);
 extern uint64 sys_sched_setscheduler(void);
@@ -333,6 +349,7 @@ static uint64 (*syscalls[])(void) = {
     [SYS_clone] sys_clone,
     [SYS_clone3] sys_clone3,
     [SYS_gettimeofday] sys_gettimeofday,
+    [SYS_settimeofday] sys_settimeofday,
     [SYS_nanosleep] sys_nanosleep,
     [SYS_wait4] sys_wait4,
     [SYS_waitid] sys_waitid,
@@ -367,6 +384,16 @@ static uint64 (*syscalls[])(void) = {
     [SYS_tgkill] sys_tgkill,
     [SYS_rt_sigaction] sys_rt_sigaction,
     [SYS_rt_sigprocmask] sys_rt_sigprocmask,
+    [SYS_sigaltstack] sys_sigaltstack,
+    [SYS_perf_event_open] sys_perf_event_open,
+    [SYS_bpf] sys_bpf,
+    [SYS_io_uring_setup] sys_io_uring_setup,
+    [SYS_open_tree] sys_open_tree,
+    [SYS_fsopen] sys_fsopen,
+    [SYS_fspick] sys_fspick,
+    [SYS_pidfd_open] sys_pidfd_open,
+    [SYS_userfaultfd] sys_userfaultfd,
+    [SYS_memfd_secret] sys_memfd_secret,
     [SYS_rt_sigsuspend] sys_rt_sigsuspend,
     [SYS_ptrace] sys_ptrace,
     [SYS_rt_sigtimedwait] sys_rt_sigtimedwait,
@@ -375,6 +402,7 @@ static uint64 (*syscalls[])(void) = {
     [SYS_pselect6] sys_pselect6,
     [SYS_ppoll] sys_ppoll,
     [SYS_epoll_create1] sys_epoll_create1,
+    [SYS_epoll_create] sys_epoll_create,
     [SYS_epoll_ctl] sys_epoll_ctl,
     [SYS_epoll_pwait] sys_epoll_pwait,
     [SYS_epoll_pwait2] sys_epoll_pwait2,
@@ -390,6 +418,7 @@ static uint64 (*syscalls[])(void) = {
     [SYS_readlinkat] sys_readlinkat,
     [SYS_clock_gettime] sys_clock_gettime,
     [SYS_clock_getres] sys_clock_getres,
+    [SYS_clock_settime] sys_clock_settime,
     [SYS_prlimit64] sys_prlimit64,
     [SYS_getrandom] sys_getrandom,
     [SYS_fstatat] sys_fstatat,
@@ -456,6 +485,8 @@ static uint64 (*syscalls[])(void) = {
     [SYS_get_mempolicy] sys_get_mempolicy,
 [SYS_preadv] sys_preadv,
     [SYS_pwritev] sys_pwritev,
+    [SYS_preadv2] sys_preadv2,
+    [SYS_pwritev2] sys_pwritev2,
     [SYS_personality] sys_personality,
     [SYS_sched_setparam] sys_sched_setparam,
     [SYS_sched_setscheduler] sys_sched_setscheduler,
@@ -471,7 +502,7 @@ static uint64 (*syscalls[])(void) = {
     [SYS_munlockall] sys_munlockall,
     [SYS_membarrier] sys_membarrier,
     [SYS_rseq] sys_rseq,
-    [SYS_faccessat2] sys_faccessat,
+    [SYS_faccessat2] sys_faccessat2,
     [SYS_fchdir] sys_fchdir,
     [SYS_mincore] sys_mincore,
 [SYS_setitimer] sys_setitimer,

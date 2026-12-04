@@ -543,6 +543,22 @@ static int cow_map_va(pagetable_t old, pagetable_t new, uint64 va, int shared) {
     return cow_child_map(new, va, pte, shared);
 }
 
+/* MAP the child's page as a fresh zero page (MADV_WIPEONFORK). */
+static int wipe_map_va(pagetable_t old, pagetable_t new, uint64 va) {
+    pte_t *pte = walk(old, va, 0);
+    if (pte == 0 || (*pte & PTE_V) == 0)
+        return 0;  /* never touched: the child zero-faults anyway */
+    void *mem = kalloc();
+    if (mem == 0)
+        return -1;
+    memset(mem, 0, PGSIZE);
+    if (mappages(new, va, PGSIZE, (uint64)mem, PTE_W | PTE_R | PTE_U) != 0) {
+        kfree(mem);
+        return -1;
+    }
+    return 0;
+}
+
 int uvmcopy(pagetable_t old, pagetable_t new, uint64 sz) {
     uint64 i;
 
@@ -555,6 +571,12 @@ int uvmcopy(pagetable_t old, pagetable_t new, uint64 sz) {
         for (int vi = 0; vi < pp->vma_n; vi++) {
             struct vma *v = &pp->vmas[vi];
             if (!v->valid) continue;
+            if (v->wipe_on_fork) {
+                for (i = v->addr; i < v->addr + v->length; i += PGSIZE)
+                    if (wipe_map_va(old, new, i) != 0)
+                        goto err;
+                continue;
+            }
             for (i = v->addr; i < v->addr + v->length; i += PGSIZE)
                 if (cow_map_va(old, new, i, (v->flags & MAP_SHARED) != 0) != 0)
                     goto err;
