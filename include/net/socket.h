@@ -16,9 +16,16 @@
 #define UNIX_PATH_MAX 108
 #define UNIX_BIND_MAX 64
 
-#define SOCK_MAX 64
+#define SOCK_MAX 512
 #define SOCKBUF_N 40
 #define SOCKBUF_SIZE 65536
+/* AF_UNIX socketpair rings.  hackbench opens 10 groups x 20 pairs (plus the
+ * ready/wake pairs) before it forks, i.e. >400 endpoints alive at once, so
+ * the 40-entry network ring pool is far too small (v20.2 lost all four
+ * cyclictest groups on -ENOMEM).  Socketpairs only need pipe-sized staging,
+ * so this separate pool costs 2 MB instead of 26 MB at 64 KB per ring. */
+#define UNIXBUF_N 512
+#define UNIXBUF_SIZE 4096
 #define UDPQ_N 512
 #define UDPQ_MAX 256
 #define UDPQ_DATA 4096
@@ -41,7 +48,8 @@ struct sockaddr_un {
 
 struct sockbuf {
     struct spinlock lock;
-    char data[SOCKBUF_SIZE];
+    char *data;   /* ring storage: sb_data[] (network) or unixbuf_data[] */
+    uint32 cap;   /* ring capacity in bytes, always a power of two */
     uint32 r;
     uint32 w;
     int closed;

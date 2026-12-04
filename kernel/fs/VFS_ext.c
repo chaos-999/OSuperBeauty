@@ -1658,6 +1658,15 @@ int vfs_ext_statfs_check(const char *path) {
         }
     }
     if (len == 0) return -ENOENT;
+    /*
+     * The ext4 mount root (path "/") is the mount point itself.  lwext4
+     * strips the mount name before opening, which leaves an empty relative
+     * path, so ext4_raw_inode_fill("/") reports ENOENT even though the root
+     * directory inode always exists.  Accept the mount root directly; all
+     * non-root paths still take the raw-inode walk below (statfs02 needs the
+     * ENOENT/ENOTDIR/ELOOP diagnostics there).
+     */
+    if (len == 1 && cur[0] == '/') return 0;
 
     char resolved[MAXPATH];
     strncpy(resolved, cur, MAXPATH - 1);
