@@ -126,7 +126,11 @@ struct unix_bind {
 
 static struct socket sock_pool[SOCK_MAX];
 static struct sockbuf sb_pool[SOCKBUF_N];
+static char sb_data[SOCKBUF_N][SOCKBUF_SIZE];
 static int sb_used[SOCKBUF_N];
+static struct sockbuf unixbuf_pool[UNIXBUF_N];
+static char unixbuf_data[UNIXBUF_N][UNIXBUF_SIZE];
+static int unixbuf_used[UNIXBUF_N];
 static struct binding bind_tab[BIND_MAX];
 static struct unix_bind unix_tab[UNIX_BIND_MAX];
 static struct udp_pkt udp_pool[UDPQ_N];
@@ -180,10 +184,11 @@ int netstat_text(char *buf, int cap) {
         ns.close_udp, ns.udp_send, ns.udp_recv, ns.udp_drop_qfull,
         ns.udp_drop_pool, ns.udp_recv_wait, ns.udp_recv_eintr);
     /* Live pool occupancy: a leak shows up as nonzero at group end. */
-    int su = 0, sbu = 0, bu = 0, uu = 0, maxq = 0;
+    int su = 0, sbu = 0, ubu = 0, bu = 0, uu = 0, maxq = 0;
     acquire(&socklock);
     for (int i = 0; i < SOCK_MAX; i++) if (sock_pool[i].used) su++;
     for (int i = 0; i < SOCKBUF_N; i++) if (sb_used[i]) sbu++;
+    for (int i = 0; i < UNIXBUF_N; i++) if (unixbuf_used[i]) ubu++;
     for (int i = 0; i < BIND_MAX; i++) if (bind_tab[i].s) bu++;
     for (int i = 0; i < UDPQ_N; i++) if (udp_used[i]) uu++;
     for (int i = 0; i < SOCK_MAX; i++)
@@ -191,9 +196,10 @@ int netstat_text(char *buf, int cap) {
             maxq = sock_pool[i].qlen;
     release(&socklock);
     return n + snprintf(buf + n, cap - n,
-        "Pools: sock_used %d/%d sockbuf_used %d/%d bind_used %d/%d "
-        "udp_pkt_used %d/%d max_qlen %d\n",
-        su, SOCK_MAX, sbu, SOCKBUF_N, bu, BIND_MAX, uu, UDPQ_N, maxq);
+        "Pools: sock_used %d/%d sockbuf_used %d/%d unixbuf_used %d/%d "
+        "bind_used %d/%d udp_pkt_used %d/%d max_qlen %d\n",
+        su, SOCK_MAX, sbu, SOCKBUF_N, ubu, UNIXBUF_N, bu, BIND_MAX,
+        uu, UDPQ_N, maxq);
 }
 
 
@@ -203,6 +209,7 @@ void socket_init(void) {
     initlock(&socklock, "sock");
     memset(sock_pool, 0, sizeof(sock_pool));
     memset(sb_used, 0, sizeof(sb_used));
+    memset(unixbuf_used, 0, sizeof(unixbuf_used));
     memset(bind_tab, 0, sizeof(bind_tab));
     memset(unix_tab, 0, sizeof(unix_tab));
     memset(udp_used, 0, sizeof(udp_used));
@@ -222,6 +229,20 @@ static int user_ptr_bad(uint64 a) {
     return a < 0x1000 || a >= 0x0000800000000000ULL;
 }
 
+static void sb_init_ring(struct sockbuf *sb, char *data, uint32 cap) {
+    sb->data = data;
+    sb->cap = cap;
+    sb->r = 0;
+    sb->w = 0;
+    sb->closed = 0;
+    sb->refs = 1;
+    sb->rwait = 0;
+    sb->wwait = 0;
+    sb->rwaitp = 0;
+    sb->wwaitp = 0;
+    initlock(&sb->lock, "sockbuf");
+}
+
 static struct sockbuf *sb_alloc(void) {
     struct sockbuf *sb = 0;
     acquire(&socklock);
@@ -234,15 +255,24 @@ static struct sockbuf *sb_alloc(void) {
     }
     release(&socklock);
     if (!sb) return 0;
-    sb->r = 0;
-    sb->w = 0;
-    sb->closed = 0;
-    sb->refs = 1;
-    sb->rwait = 0;
-    sb->wwait = 0;
-    sb->rwaitp = 0;
-    sb->wwaitp = 0;
-    initlock(&sb->lock, "sockbuf");
+    sb_init_ring(sb, sb_data[sb - sb_pool], SOCKBUF_SIZE);
+    return sb;
+}
+
+/* AF_UNIX socketpair rings: pipe-sized, separate pool (see UNIXBUF_N). */
+static struct sockbuf *sb_alloc_unix(void) {
+    struct sockbuf *sb = 0;
+    acquire(&socklock);
+    for (int i = 0; i < UNIXBUF_N; i++) {
+        if (!unixbuf_used[i]) {
+            unixbuf_used[i] = 1;
+            sb = &unixbuf_pool[i];
+            break;
+        }
+    }
+    release(&socklock);
+    if (!sb) return 0;
+    sb_init_ring(sb, unixbuf_data[sb - unixbuf_pool], UNIXBUF_SIZE);
     return sb;
 }
 
@@ -252,6 +282,12 @@ static void sb_free(struct sockbuf *sb) {
     for (int i = 0; i < SOCKBUF_N; i++) {
         if (sb == &sb_pool[i]) {
             sb_used[i] = 0;
+            break;
+        }
+    }
+    for (int i = 0; i < UNIXBUF_N; i++) {
+        if (sb == &unixbuf_pool[i]) {
+            unixbuf_used[i] = 0;
             break;
         }
     }
@@ -433,7 +469,7 @@ static int sb_write(struct sockbuf *sb, const char *p, int n, int nonblock) {
             release(&sb->lock);
             return total > 0 ? total : -EPIPE;
         }
-        while (sb->w - sb->r == SOCKBUF_SIZE) {
+        while (sb->w - sb->r == sb->cap) {
             if (sb->closed || nonblock) {
                 release(&sb->lock);
                 return total > 0 ? total : (sb->closed ? -EPIPE : -EAGAIN);
@@ -458,10 +494,10 @@ static int sb_write(struct sockbuf *sb, const char *p, int n, int nonblock) {
                 return total > 0 ? total : -EINTR;
             }
         }
-        uint32 space = SOCKBUF_SIZE - (sb->w - sb->r);
+        uint32 space = sb->cap - (sb->w - sb->r);
         uint32 chunk = (uint32)n < space ? (uint32)n : space;
-        uint32 pos = sb->w % SOCKBUF_SIZE;
-        uint32 first = SOCKBUF_SIZE - pos;
+        uint32 pos = sb->w & (sb->cap - 1);
+        uint32 first = sb->cap - pos;
         if (first > chunk) first = chunk;
         memmove(sb->data + pos, p, first);
         if (chunk > first) memmove(sb->data, p + first, chunk - first);
@@ -519,8 +555,8 @@ static int sb_read_flags(struct sockbuf *sb, char *p, int n, int nonblock,
         }
         uint32 avail = sb->w - sb->r;
         uint32 chunk = (uint32)n < avail ? (uint32)n : avail;
-        uint32 pos = sb->r % SOCKBUF_SIZE;
-        uint32 first = SOCKBUF_SIZE - pos;
+        uint32 pos = sb->r & (sb->cap - 1);
+        uint32 first = sb->cap - pos;
         if (first > chunk) first = chunk;
         memmove(p, sb->data + pos, first);
         if (chunk > first) memmove(p + first, sb->data, chunk - first);
@@ -1222,7 +1258,7 @@ int socket_poll(struct socket *s, short events) {
             rev |= POLLOUT;
         } else if (s->tx) {
             acquire(&s->tx->lock);
-            if (s->tx->w - s->tx->r < SOCKBUF_SIZE) rev |= POLLOUT;
+            if (s->tx->w - s->tx->r < s->tx->cap) rev |= POLLOUT;
             release(&s->tx->lock);
         }
     }
@@ -1399,8 +1435,8 @@ uint64 sys_socketpair(void) {
         a->state = 4;
         b->state = 4;
         if (sock_is_stream(base)) {
-            struct sockbuf *ab = sb_alloc();
-            struct sockbuf *ba = sb_alloc();
+            struct sockbuf *ab = sb_alloc_unix();
+            struct sockbuf *ba = sb_alloc_unix();
             if (!ab || !ba) {
                 if (ab) sb_free(ab);
                 if (ba) sb_free(ba);
