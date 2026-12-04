@@ -8,6 +8,7 @@
 #include "fs/fcntl.h"
 #include "fs/vfs/fs.h"
 #include "fs/vfs/file.h"
+#include "fs/vfs/loopdev.h"
 #include "fs/vfs/memfd.h"
 #include "fs/fcntl.h"
 #include "eventfd.h"
@@ -22,6 +23,7 @@
 #include "errno.h"
 #include "keyring.h"
 #include "fanotify.h"
+#include "fs/vfs/inotify.h"
 
 extern struct proc proc[NPROC];
 
@@ -273,6 +275,10 @@ void fileclose(struct file *f) {
     f->private_data = 0;
     release(&ftable.lock);
 
+    /* flock locks are owned by this open file description and die with its
+     * last reference.  POSIX record locks are handled separately. */
+    kernel_flock_close(f);
+
     if (ff.f_type == FD_PIPE) {
         pipeclose(ff.f_pipe, get_fops()->writable(&ff));
     } else if (ff.f_type == FD_SOCKET) {
@@ -288,6 +294,8 @@ void fileclose(struct file *f) {
         mq_release(ff.private_data);
     } else if (ff.f_type == FD_FANOTIFY) {
         fanotify_release(ff.private_data);
+    } else if (ff.f_type == FD_INOTIFY) {
+        inotify_release(ff.private_data);
     } else if (ff.f_type == FD_REG || ff.f_type == FD_DEVICE) {
         /*
          *file中需要得到filesystem的类型
@@ -908,7 +916,7 @@ const char *synthetic_file_content(const char *path) {
     } else if (strcmp(path, "/proc/filesystems") == 0) {
         content = "nodev\tsysfs\nnodev\tproc\n\text4\n";
     } else if (strcmp(path, "/proc/mounts") == 0) {
-        content = "/dev/vda / ext4 rw,relatime 0 0\n";
+        content = fs_mounts_text();
     } else if (strcmp(path, "/etc/passwd") == 0) {
         content = "root:x:0:0:root:/root:/bin/sh\n"
                   "nobody:x:65534:65534:nobody:/nonexistent:/bin/false\n";
@@ -929,6 +937,11 @@ const char *synthetic_file_content(const char *path) {
         content = "16\n";
     } else if (strcmp(path, "/proc/sys/fs/pipe-user-pages-hard") == 0) {
         content = "0\n";
+    } else if (strcmp(path, "/proc/sys/fs/lease-break-time") == 0) {
+        /* fcntl33's setup backs up this sysctl and writes 45.  The kernel
+         * does not implement leases; returning the Linux default lets the
+         * musl test run its 7 lease checks instead of TBROK in setup. */
+        content = "45\n";
     } else if (strcmp(path, "/proc/sys/fs/mqueue/queues_max") == 0) {
         content = "256\n";
     } else if (strcmp(path, "/proc/sys/fs/mqueue/msg_max") == 0) {
@@ -1008,8 +1021,10 @@ int fileread(struct file *f, uint64 addr, int n) {
 
     if (get_fops()->readable(f) == 0) return -EBADF;
     if (f->f_extfile && ext4_is_dir_handle(f->f_extfile)) return -EISDIR;
-    /* POSIX message queue / inotify descriptors are not stream files. */
-    if (f->f_type == FD_MQ || f->f_type == FD_INOTIFY) return -EINVAL;
+    /* POSIX message queues are not stream files; inotify has its own
+     * event-queue read implementation. */
+    if (f->f_type == FD_MQ) return -EINVAL;
+    if (f->f_type == FD_INOTIFY) return inotify_read(f, addr, n);
 
     if (f->f_type == FD_MEMFD) {
         struct memfd *m = (struct memfd *)f->private_data;
@@ -1042,12 +1057,21 @@ int fileread(struct file *f, uint64 addr, int n) {
     } else if (f->f_type == FD_SOCKET) {
         r = socket_read(f->f_socket, addr, n);
     } else if (f->f_type == FD_DEVICE) {
-        if (f->f_major < 0 || f->f_major >= NDEV || !devsw[f->f_major].read) return -1;
-        r = devsw[f->f_major].read(1, addr, n);
+        if (f->f_major == LOOP_MAJOR) {
+            r = loopdev_uread(0, f->f_pos, addr, n);
+            if (r > 0) f->f_pos += r;
+        } else if (f->f_major < 0 || f->f_major >= NDEV || !devsw[f->f_major].read) {
+            return -1;
+        } else {
+            r = devsw[f->f_major].read(1, addr, n);
+        }
     } else if (f->f_type == FD_REG) {
         // printf("here1\n");
         r = vfs_ext_read(f, 1, addr, n);
-        if (r > 0) fanotify_access_event(f);
+        if (r > 0) {
+            fanotify_access_event(f);
+            inotify_hook_access(f);
+        }
     } else if (f->f_type == FD_PROC_MAPS || f->f_type == FD_PROC_STAT ||
                f->f_type == FD_PROC_NETSTAT || f->f_type == FD_PROC_STATUS) {
         r = proc_synthetic_read(f, addr, n);
@@ -1166,6 +1190,11 @@ int filewrite(struct file *f, uint64 addr, int n) {
     } else if (f->f_type == FD_SOCKET) {
         ret = socket_write(f->f_socket, addr, n);
     } else if (f->f_type == FD_DEVICE) {
+        if (f->f_major == LOOP_MAJOR) {
+            ret = loopdev_uwrite(0, f->f_pos, addr, n);
+            if (ret > 0) f->f_pos += ret;
+            return ret;
+        }
         // printf("filewrite: device write, major=%d, NDEV=%d\n", f->f_major, NDEV);
         if (f->f_major < 0 || f->f_major >= NDEV) {
             // printf("filewrite: invalid major number %d\n", f->f_major);
@@ -1180,7 +1209,10 @@ int filewrite(struct file *f, uint64 addr, int n) {
         // printf("filewrite: device write returned %d\n", ret);
     } else if (f->f_type == FD_REG) {
         ret = vfs_ext_write(f, 1, addr, n);
-        if (ret > 0) fanotify_modify_event(f);
+        if (ret > 0) {
+            fanotify_modify_event(f);
+            inotify_hook_modify(f);
+        }
     } else if (f->f_type == FD_FANOTIFY) {
         ret = fanotify_write(f, addr, n);
     } else if (f->f_type == 9) {
@@ -1218,6 +1250,7 @@ int filewriteat(struct file *f, uint64 addr, int n, uint64 offset) {
             (offset >= lim || (uint64)n > lim - offset))
             return -EFBIG;
         r = vfs_ext_writeat(f, 0, addr, n, offset);
+        if (r > 0) inotify_hook_modify(f);
     } else {
         return -1;
     }
@@ -1234,6 +1267,7 @@ int filereadat(struct file *f, uint64 addr, int n, uint64 offset) {
         return memfd_read((struct memfd *)f->private_data, addr, n, offset, 0);
     if (f->f_type == FD_REG) {
         r = vfs_ext_readat(f, 0, addr, n, offset);
+        if (r > 0) inotify_hook_access(f);
     }
     return r;
 }
@@ -1266,10 +1300,44 @@ struct file_operations *get_fops() { return &file_ops; }
 void fileinit(void) {
     socket_init();
     posix_lock_init();
+    kernel_flock_init();
     initlock(&ftable.lock, "ftable");
     initlock(&ext4_dir_table.lock, "ext4_dir_table");
     initlock(&ext4_file_table.lock, "ext4_file_table");
     memset(ftable.file, 0, sizeof(ftable.file));
+}
+
+/* Rewrite a path prefix after rename(2).  Linux keeps cwd as a dentry, so
+ * relative lookups keep working after the current directory is renamed;
+ * this VFS stores paths as strings, so every cwd and open descriptor under
+ * the renamed subtree must be rewritten.  inotify02 renames its own tmpdir
+ * and then unlinks a file through the old relative name. */
+static void rename_fix_path(char *path, const char *oldp, const char *newp) {
+    int ol = (int)strlen(oldp);
+    if (ol <= 0) return;
+    if (strncmp(path, oldp, ol) != 0) return;
+    if (path[ol] != 0 && path[ol] != '/') return;
+    char tmp[MAXPATH];
+    if ((int)strlen(newp) + (int)strlen(path + ol) >= MAXPATH) return;
+    snprintf(tmp, sizeof(tmp), "%s%s", newp, path + ol);
+    safestrcpy(path, tmp, MAXPATH);
+}
+
+void file_rename_update_paths(const char *oldp, const char *newp) {
+    if (!oldp || !newp || oldp[0] != '/' || newp[0] != '/') return;
+    acquire(&ftable.lock);
+    for (int i = 0; i < NFILE; i++) {
+        struct file *f = &ftable.file[i];
+        if (f->f_count <= 0 || f->f_path[0] != '/') continue;
+        rename_fix_path(f->f_path, oldp, newp);
+    }
+    release(&ftable.lock);
+    for (int i = 0; i < NPROC; i++) {
+        struct proc *p = &proc[i];
+        if (p->state == UNUSED) continue;
+        if (p->cwd.path[0] != '/') continue;
+        rename_fix_path(p->cwd.path, oldp, newp);
+    }
 }
 
 struct ext4_dir *alloc_ext4_dir(void) {

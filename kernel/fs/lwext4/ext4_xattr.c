@@ -1260,8 +1260,11 @@ int ext4_xattr_remove(struct ext4_inode_ref *inode_ref, uint8_t name_index,
 		}
 
 	} else {
-		/* Now remove the entry */
-		ext4_xattr_set_entry(&i, &block_finder.s, false);
+		/* In-inode entry: block_finder.s was never initialised on this
+		 * path, so using it here fed garbage (s->base/s->first) into
+		 * ext4_xattr_set_entry() and panicked on any removexattr() of
+		 * an ibody EA.  The finder for this branch is ibody_finder. */
+		ext4_xattr_set_entry(&i, &ibody_finder.s, false);
 		inode_ref->dirty = true;
 	}
 out:

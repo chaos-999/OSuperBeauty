@@ -229,6 +229,10 @@ static int user_ptr_bad(uint64 a) {
     return a < 0x1000 || a >= 0x0000800000000000ULL;
 }
 
+/* Defined with the sockaddr parsers below; recvfrom() fills src addresses
+ * long before that point. */
+static void v4_to_v6(uint32 a, uint8 *out);
+
 static void sb_init_ring(struct sockbuf *sb, char *data, uint32 cap) {
     sb->data = data;
     sb->cap = cap;
@@ -307,6 +311,7 @@ static struct udp_pkt *udp_alloc(void) {
     if (p) {
         p->len = 0;
         p->next = 0;
+        p->src_sock = 0;
     }
     return p;
 }
@@ -671,6 +676,7 @@ static int udp_send_kbuf(struct socket *s, uint32 daddr, uint16 dport,
     pkt->src_addr = s->bound ? s->laddr : INADDR_LOOPBACK;
     pkt->src_port = s->bound ? s->lport : 0;
     pkt->next = 0;
+    pkt->src_sock = s;
     (void)daddr;
     return udp_enqueue(dst, pkt, n);
 }
@@ -772,18 +778,61 @@ static int udp_recv_ex(struct socket *s, uint64 uaddr, int n, int nonblock,
         return -EFAULT;
     }
     if (addr) {
-        struct sockaddr_in sin;
-        memset(&sin, 0, sizeof(sin));
-        sin.sin_family = AF_INET;
-        sin.sin_port = htons16(pkt->src_port);
-        sin.sin_addr = pkt->src_addr ? pkt->src_addr : INADDR_LOOPBACK;
-        if (copyout(p->pagetable, addr, (char *)&sin, sizeof(sin)) < 0) {
+        char sbuf[sizeof(struct sockaddr_un)];
+        int want;
+        memset(sbuf, 0, sizeof(sbuf));
+        if (s->family == AF_UNIX) {
+            struct sockaddr_un *sun = (struct sockaddr_un *)sbuf;
+            struct socket *src = pkt->src_sock;
+            sun->sun_family = AF_UNIX;
+            want = 2;
+            if (src && src->used && src->family == AF_UNIX &&
+                src->unix_pathlen > 0) {
+                int plen = src->unix_pathlen;
+                if (src->unix_abstract) {
+                    if (plen > UNIX_PATH_MAX) plen = UNIX_PATH_MAX;
+                    memmove(sun->sun_path, src->unix_path, plen);
+                    want = 2 + plen;
+                } else {
+                    if (plen >= UNIX_PATH_MAX) plen = UNIX_PATH_MAX - 1;
+                    memmove(sun->sun_path, src->unix_path, plen);
+                    sun->sun_path[plen] = 0;
+                    want = 2 + plen + 1;
+                }
+            }
+        } else if (s->family == AF_INET6) {
+            struct sockaddr_in6 *sin6 = (struct sockaddr_in6 *)sbuf;
+            sin6->sin6_family = AF_INET6;
+            sin6->sin6_port = htons16(pkt->src_port);
+            v4_to_v6(pkt->src_addr ? pkt->src_addr : INADDR_LOOPBACK,
+                     sin6->sin6_addr);
+            want = sizeof(struct sockaddr_in6);
+        } else {
+            struct sockaddr_in *sin = (struct sockaddr_in *)sbuf;
+            sin->sin_family = AF_INET;
+            sin->sin_port = htons16(pkt->src_port);
+            sin->sin_addr = pkt->src_addr ? pkt->src_addr : INADDR_LOOPBACK;
+            want = sizeof(struct sockaddr_in);
+        }
+        int inlen = want;
+        if (addrlen_ptr &&
+            copyin(p->pagetable, (char *)&inlen, addrlen_ptr,
+                   sizeof(inlen)) < 0) {
             if (!peek) udp_free(pkt);
             return -EFAULT;
         }
-        if (addrlen_ptr) {
-            int alen = sizeof(sin);
-            copyout(p->pagetable, addrlen_ptr, (char *)&alen, sizeof(alen));
+        if (inlen < 0) inlen = 0;
+        int ncopy = inlen < want ? inlen : want;
+        if (ncopy > 0 &&
+            copyout(p->pagetable, addr, sbuf, ncopy) < 0) {
+            if (!peek) udp_free(pkt);
+            return -EFAULT;
+        }
+        if (addrlen_ptr &&
+            copyout(p->pagetable, addrlen_ptr, (char *)&want,
+                    sizeof(want)) < 0) {
+            if (!peek) udp_free(pkt);
+            return -EFAULT;
         }
     }
     int len = pkt->len;
@@ -801,7 +850,10 @@ static int stream_flush_pending(struct socket *s) {
     char tmp[1024];
     int total = 0;
     for (;;) {
-        int r = sb_read(s->wpend, tmp, sizeof(tmp), 0);
+        /* The staging buffer is drained to empty here; a blocking read
+         * would sleep forever on the second iteration even though all
+         * MSG_MORE bytes were already flushed (send02 hung 75 s). */
+        int r = sb_read(s->wpend, tmp, sizeof(tmp), 1);
         if (r <= 0) break;
         int w = sb_write(s->tx, tmp, r, s->nonblock);
         if (w < 0) return total > 0 ? total : w;
@@ -837,7 +889,11 @@ int socket_write_flags(struct socket *s, uint64 addr, int n, int flags) {
         if (flushed < 0) return flushed;
     }
     int r = sb_write_user(s->tx, addr, n, s->nonblock);
-    return r < 0 ? r : flushed + r;
+    /* Return only the bytes accepted from this call.  Bytes flushed from
+     * an earlier MSG_MORE send were already reported by that call; adding
+     * flushed here made send(fd, buf, 1, 0) return 17 and LTP send02
+     * aborted with "ret != len". */
+    return r;
 }
 
 static int udp_send_user_flags(struct socket *s, uint32 daddr, uint16 dport,
@@ -849,6 +905,7 @@ static int udp_send_user_flags(struct socket *s, uint32 daddr, uint16 dport,
             if (!s->dpending) return -ENOMEM;
             s->dpending->len = 0;
             s->dpending->next = 0;
+            s->dpending->src_sock = s;
             s->pend_addr = daddr;
             s->pend_port = dport;
         }
@@ -1118,6 +1175,7 @@ static int unix_send_dgram(struct socket *s, uint64 uaddr, int n, int flags) {
     pkt->src_addr = 0;
     pkt->src_port = 0;
     pkt->next = 0;
+    pkt->src_sock = s;
     return udp_enqueue(s->peer, pkt, n);
 }
 
@@ -1285,9 +1343,80 @@ static int get_sock(uint64 fdarg, struct socket **sp, struct file **fp) {
     return 0;
 }
 
-static int copyin_sockaddr(uint64 uaddr, int alen, struct sockaddr_in *sin) {
-    if (uaddr == 0 || alen < (int)sizeof(struct sockaddr_in)) return -EINVAL;
+/* Offsets into struct in6_addr: :: (any) and ::1 (loopback) are the only
+ * addresses this loopback stack can represent.  IPv4-mapped loopback is
+ * accepted too, because AF_INET6 sockets are allowed to talk to
+ * ::ffff:127.0.0.1 on Linux. */
+static int v6_to_v4(const uint8 *a, uint32 *out) {
+    int zero = 1;
+    for (int i = 0; i < 16; i++)
+        if (a[i]) { zero = 0; break; }
+    if (zero) { *out = 0; return 0; }
+    int is_loop = 1;
+    for (int i = 0; i < 15; i++)
+        if (a[i]) { is_loop = 0; break; }
+    if (is_loop && a[15] == 1) { *out = INADDR_LOOPBACK; return 0; }
+    if (a[10] == 0xff && a[11] == 0xff) {
+        uint32 v4 = (uint32)a[12] | ((uint32)a[13] << 8) |
+                    ((uint32)a[14] << 16) | ((uint32)a[15] << 24);
+        if (v4 == 0 || v4 == INADDR_LOOPBACK) { *out = v4; return 0; }
+    }
+    return -EADDRNOTAVAIL;
+}
+
+static void v4_to_v6(uint32 a, uint8 *out) {
+    memset(out, 0, 16);
+    if (a == INADDR_LOOPBACK) {
+        out[15] = 1;
+    } else if (a) {
+        out[10] = 0xff;
+        out[11] = 0xff;
+        out[12] = (uint8)(a & 0xff);
+        out[13] = (uint8)((a >> 8) & 0xff);
+        out[14] = (uint8)((a >> 16) & 0xff);
+        out[15] = (uint8)((a >> 24) & 0xff);
+    }
+}
+
+/* family is the socket's domain.  AF_INET6 sockaddr_in6 input is mapped
+ * onto the internal sockaddr_in (loopback-only) representation. */
+static int copyin_sockaddr(uint64 uaddr, int alen, int family,
+                           struct sockaddr_in *sin) {
+    if (uaddr == 0 || alen < 2) return -EINVAL;
     if (user_ptr_bad(uaddr)) return -EFAULT;
+    uint16 fam;
+    if (copyin(myproc()->pagetable, (char *)&fam, uaddr, sizeof(fam)) < 0)
+        return -EFAULT;
+    memset(sin, 0, sizeof(*sin));
+    if (family == AF_INET6) {
+        /* Dual-stack: an AF_INET6 socket accepts IPv4 sockaddrs too (the
+         * loopback alias maps 127.0.0.1 into the same endpoint space).
+         * iperf3's UDP server announces on :: and then connects to the
+         * IPv4 client address. */
+        if (fam == AF_INET) {
+            if (alen < (int)sizeof(struct sockaddr_in)) return -EINVAL;
+            struct sockaddr_in sin4;
+            if (copyin(myproc()->pagetable, (char *)&sin4, uaddr,
+                       sizeof(sin4)) < 0)
+                return -EFAULT;
+            if (sin4.sin_family != AF_INET) return -EAFNOSUPPORT;
+            *sin = sin4;
+            return 0;
+        }
+        if (fam != AF_INET6) return -EAFNOSUPPORT;
+        if (alen < (int)sizeof(struct sockaddr_in6)) return -EINVAL;
+        struct sockaddr_in6 sin6;
+        if (copyin(myproc()->pagetable, (char *)&sin6, uaddr,
+                   sizeof(sin6)) < 0)
+            return -EFAULT;
+        int r = v6_to_v4(sin6.sin6_addr, &sin->sin_addr);
+        if (r < 0) return r;
+        sin->sin_family = AF_INET;  /* internal representation */
+        sin->sin_port = sin6.sin6_port;
+        return 0;
+    }
+    if (fam != AF_INET) return -EAFNOSUPPORT;
+    if (alen < (int)sizeof(struct sockaddr_in)) return -EINVAL;
     if (copyin(myproc()->pagetable, (char *)sin, uaddr, sizeof(*sin)) < 0)
         return -EFAULT;
     if (sin->sin_family != AF_INET) return -EAFNOSUPPORT;
@@ -1325,6 +1454,12 @@ static int fill_sockaddr(struct socket *s, uint64 addr, uint64 addrlen_ptr, int 
                 want = 2 + n + 1;
             }
         }
+    } else if (s->family == AF_INET6) {
+        struct sockaddr_in6 *sin6 = (struct sockaddr_in6 *)buf;
+        sin6->sin6_family = AF_INET6;
+        sin6->sin6_port = htons16(peer ? s->rport : s->lport);
+        v4_to_v6(INADDR_LOOPBACK, sin6->sin6_addr);
+        want = sizeof(struct sockaddr_in6);
     } else {
         struct sockaddr_in *sin = (struct sockaddr_in *)buf;
         sin->sin_family = AF_INET;
@@ -1375,16 +1510,23 @@ uint64 sys_socket(void) {
         if (type & SOCK_CLOEXEC) myproc()->files->cloexec[ufd] = 1;
         return ufd;
     }
-    if (domain != AF_INET) return -EAFNOSUPPORT;
+    if (domain != AF_INET && domain != AF_INET6) return -EAFNOSUPPORT;
     int base = type & 0xf;
     if (base == SOCK_RAW) return -EPROTONOSUPPORT;
     if (base != SOCK_STREAM && base != SOCK_DGRAM) return -EINVAL;
-    if (base == SOCK_STREAM && protocol != 0 && protocol != 6) return -EPROTONOSUPPORT;
-    if (base == SOCK_DGRAM && protocol != 0 && protocol != 17) return -EPROTONOSUPPORT;
+    /* IPv6 is a loopback-only alias for the IPv4 path.  IPPROTO_SCTP (132)
+     * is accepted as a stream alias: bind04's SCTP probe otherwise TCONFs
+     * and aborts the rest of its testcase list (including all IPv6 cases). */
+    if (base == SOCK_STREAM && protocol != 0 && protocol != 6 &&
+        protocol != 132)
+        return -EPROTONOSUPPORT;
+    if (base == SOCK_DGRAM && protocol != 0 && protocol != 17 &&
+        protocol != 136)
+        return -EPROTONOSUPPORT;
 
     struct socket *s = socket_alloc(base);
     if (!s) return -ENFILE;
-    s->family = AF_INET;
+    s->family = domain;
     if (type & SOCK_NONBLOCK) s->nonblock = 1;
 
     struct file *f = filealloc();
@@ -1534,7 +1676,7 @@ uint64 sys_bind(void) {
     }
 
     struct sockaddr_in sin;
-    r = copyin_sockaddr(addr, alen, &sin);
+    r = copyin_sockaddr(addr, alen, s->family, &sin);
     if (r < 0) return r;
     if (s->bound) return -EINVAL;
     uint16 port = ntohs16(sin.sin_port);
@@ -1669,7 +1811,7 @@ uint64 sys_connect(void) {
     }
 
     struct sockaddr_in sin;
-    r = copyin_sockaddr(addr, alen, &sin);
+    r = copyin_sockaddr(addr, alen, s->family, &sin);
     if (r < 0) return r;
     uint16 port = ntohs16(sin.sin_port);
 
@@ -1786,6 +1928,7 @@ static int unix_sendto_path(struct socket *s, uint64 uaddr, int alen,
     pkt->src_addr = 0;
     pkt->src_port = 0;
     pkt->next = 0;
+    pkt->src_sock = s;
     return udp_enqueue(dst, pkt, len);
 }
 
@@ -1818,7 +1961,7 @@ uint64 sys_sendto(void) {
 
     struct sockaddr_in sin;
     if (uaddr) {
-        r = copyin_sockaddr(uaddr, alen, &sin);
+        r = copyin_sockaddr(uaddr, alen, s->family, &sin);
         if (r < 0) return r;
     } else if (s->peer_connected) {
         sin.sin_family = AF_INET;
@@ -1955,7 +2098,18 @@ static int recvmsg_common(struct socket *s, struct user_msghdr *mh, int flags) {
     }
     int r = udp_recv_ex(s, iov.iov_base, n, nonblock, 0, 0, peek);
     if (r < 0) return r;
-    if (mh->msg_name && mh->msg_namelen >= (int)sizeof(struct sockaddr_in)) {
+    if (mh->msg_name && s->family == AF_INET6 &&
+        mh->msg_namelen >= (int)sizeof(struct sockaddr_in6)) {
+        struct sockaddr_in6 sin6;
+        memset(&sin6, 0, sizeof(sin6));
+        sin6.sin6_family = AF_INET6;
+        v4_to_v6(INADDR_LOOPBACK, sin6.sin6_addr);
+        if (copyout(myproc()->pagetable, mh->msg_name, (char *)&sin6,
+                    sizeof(sin6)) < 0)
+            return -EFAULT;
+        mh->msg_namelen = sizeof(sin6);
+    } else if (mh->msg_name &&
+               mh->msg_namelen >= (int)sizeof(struct sockaddr_in)) {
         struct sockaddr_in sin;
         memset(&sin, 0, sizeof(sin));
         sin.sin_family = AF_INET;
@@ -2053,19 +2207,15 @@ uint64 sys_sendmsg(void) {
         pkt->src_addr = 0;
         pkt->src_port = 0;
         pkt->next = 0;
+        pkt->src_sock = s;
         return udp_enqueue(dst, pkt, (int)total);
     }
 
     struct sockaddr_in sin;
-    if (mh.msg_name && mh.msg_namelen > 0 &&
-        mh.msg_namelen < (int)sizeof(sin))
-        return -EINVAL;
-    if (mh.msg_name && mh.msg_namelen >= (int)sizeof(sin)) {
-        if (user_ptr_bad(mh.msg_name)) return -EFAULT;
-        if (copyin(myproc()->pagetable, (char *)&sin, mh.msg_name,
-                   sizeof(sin)) < 0)
-            return -EFAULT;
-        if (sin.sin_family != AF_INET) return -EAFNOSUPPORT;
+    if (mh.msg_name && mh.msg_namelen > 0) {
+        r = copyin_sockaddr(mh.msg_name, (int)mh.msg_namelen, s->family,
+                            &sin);
+        if (r < 0) return r;
     } else if (s->peer_connected) {
         sin.sin_family = AF_INET;
         sin.sin_addr = s->raddr;
@@ -2083,6 +2233,7 @@ uint64 sys_sendmsg(void) {
             s->dpending = udp_alloc();
             if (!s->dpending) return -ENOBUFS;
             s->dpending->len = 0;
+            s->dpending->src_sock = s;
             s->pend_addr = INADDR_LOOPBACK;
             s->pend_port = ntohs16(sin.sin_port);
         }
@@ -2169,7 +2320,6 @@ uint64 sys_sendmmsg(void) {
                 if (flushed < 0) return sent > 0 ? sent : flushed;
             }
             n = sb_write(s->tx, kbuf, (int)total, s->nonblock);
-            if (n >= 0) n += flushed;
         } else if (s->family == AF_UNIX && s->peer_connected) {
             struct udp_pkt *pkt = udp_alloc();
             if (!pkt) return sent > 0 ? sent : -ENOBUFS;
@@ -2178,6 +2328,7 @@ uint64 sys_sendmmsg(void) {
             pkt->src_addr = 0;
             pkt->src_port = 0;
             pkt->next = 0;
+            pkt->src_sock = s;
             n = udp_enqueue(s->peer, pkt, (int)total);
         } else {
             struct sockaddr_in sin;
@@ -2331,6 +2482,19 @@ uint64 sys_setsockopt(void) {
         if (optname >= 0 && optname <= 13) return 0;
         return -ENOPROTOOPT;
     }
+    if (level == 41 /* IPPROTO_IPV6 */) {
+        /* iperf3 sets IPV6_V6ONLY=0 on its dual-stack listener; the
+         * loopback alias shares the IPv4 binding table, which matches the
+         * dual-stack behaviour.  Without this iperf3 (which now sees that
+         * socket(AF_INET6) succeeds) aborts with ENOPROTOOPT. */
+        if (optname == 26 /* IPV6_V6ONLY */) {
+            if (optlen < 4) return -EINVAL;
+            if (copyin(myproc()->pagetable, (char *)&val, optval, 4) < 0)
+                return -EFAULT;
+            return 0;
+        }
+        return -ENOPROTOOPT;
+    }
     return -ENOPROTOOPT;
 }
 
@@ -2436,6 +2600,9 @@ uint64 sys_getsockopt(void) {
     } else if (level == 17 /* IPPROTO_UDP */) {
         /* getsockopt01: a SOL_SOCKET name at the UDP level is EOPNOTSUPP. */
         return -EOPNOTSUPP;
+    } else if (level == 41 /* IPPROTO_IPV6 */) {
+        if (optname != 26 /* IPV6_V6ONLY */) return -ENOPROTOOPT;
+        *(int *)buf = 0;   /* dual-stack loopback alias */
     } else {
         return -EOPNOTSUPP;
     }

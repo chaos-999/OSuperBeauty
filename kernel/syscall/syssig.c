@@ -23,6 +23,11 @@ uint64 sys_rt_sigaction(void) {
     argint(0, &signum);
     argaddr(1, &act_addr);
     argaddr(2, &oldact_addr);
+    int sigsetsize;
+    argint(3, &sigsetsize);
+    if (sigsetsize != 8) {
+        return -EINVAL;
+    }
 
     struct sigaction act, oldact;
     struct proc *p = myproc();
