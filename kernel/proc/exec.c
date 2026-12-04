@@ -585,6 +585,11 @@ int execve(char *path, char **argv, char **envp) {
     oldpagetable = p->pagetable;
     uint64 old_interp_start = p->interp_start, old_interp_end = p->interp_end;
     p->pagetable = pagetable;
+#if TRAP_ASID && defined(RISCV)
+    /* New address space: fresh ASID.  Also un-shares a CLONE_VM exec so the
+     * peer keeps its own ASID. */
+    p->asid = proc_asid_alloc();
+#endif
     p->sz = sz;
     p->heap_start = sz;                     // Process size only includes program segments, not stack
     p->interp_start = has_interp ? interp_base : 0;
@@ -1000,6 +1005,11 @@ int execve(char *path, char **argv, char **envp) {
     oldpagetable = p->pagetable;
     uint64 old_interp_start = p->interp_start, old_interp_end = p->interp_end;
     p->pagetable = pagetable;
+#if TRAP_ASID && defined(RISCV)
+    /* New address space: fresh ASID.  Also un-shares a CLONE_VM exec so the
+     * peer keeps its own ASID. */
+    p->asid = proc_asid_alloc();
+#endif
     p->sz = sz;
     p->heap_start = sz;
     p->interp_start = has_interp ? interp_base : 0;

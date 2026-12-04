@@ -38,6 +38,10 @@ uservec:
         
         # save the user registers in TRAPFRAME
         sd ra, 40(a0)
+#if TRAP_PROF
+        rdtime ra
+        sd ra, 512(a0)          # t_entry
+#endif
         sd sp, 48(a0)
         sd gp, 56(a0)
         sd tp, 64(a0)
@@ -67,6 +71,10 @@ uservec:
         sd t4, 264(a0)
         sd t5, 272(a0)
         sd t6, 280(a0)
+#if TRAP_PROF
+        rdtime t2
+        sd t2, 520(a0)          # t_after_saves
+#endif
 
 	# save the user a0 in p->trapframe->a0
         csrr t0, sscratch
@@ -84,15 +92,27 @@ uservec:
         # fetch the kernel page table address, from p->trapframe->kernel_satp.
         ld t1, 0(a0)
 
+#if TRAP_PROF
+        rdtime t2
+        sd t2, 528(a0)          # t_before_sf1
+#endif
         # wait for any previous memory operations to complete, so that
         # they use the user page table.
+#if !TRAP_ASID
         sfence.vma zero, zero
+#endif
 
+#if TRAP_PROF
+        rdtime t2
+        sd t2, 536(a0)          # t_after_sf1 (= before csrw satp)
+#endif
         # install the kernel page table.
         csrw satp, t1
 
         # flush now-stale user entries from the TLB.
+#if !TRAP_ASID
         sfence.vma zero, zero
+#endif
 
         # jump to usertrap(), which does not return
         jr t0
@@ -105,9 +125,24 @@ userret:
         # a0: user page table, for satp.
 
         # switch to the user page table.
+#if !TRAP_ASID
         sfence.vma zero, zero
+#endif
         csrw satp, a0
+
+#if TRAP_PROF
+        # Now the user page table is active, so TRAPFRAME is the real trapframe.
+        li t3, TRAPFRAME
+        rdtime t2
+        sd t2, 576(t3)          # t_out_switched (includes sf1 + csrw satp)
+#endif
+#if !TRAP_ASID
         sfence.vma zero, zero
+#endif
+#if TRAP_PROF
+        rdtime t2
+        sd t2, 584(t3)          # t_out_after_sf2
+#endif
 
         li a0, TRAPFRAME
 
@@ -142,6 +177,12 @@ userret:
         ld t4, 264(a0)
         ld t5, 272(a0)
         ld t6, 280(a0)
+
+#if TRAP_PROF
+        rdtime t2
+        sd t2, 592(a0)          # t_out_exit (before final a0 restore)
+        ld t2, 88(a0)           # re-restore user t2 (clobbered above)
+#endif
 
 	# restore user a0
         ld a0, 112(a0)

@@ -3176,7 +3176,7 @@ uint64 sys_mprotect(void) {
 
     // Flush TLB to ensure changes take effect
 #ifdef RISCV
-    sfence_vma();
+    tlbflush_cur();
 #else
     /* LoongArch keeps the old writable TLB entry otherwise: mprotect03's
      * child kept writing through a protection that was already removed. */

@@ -76,6 +76,11 @@ OBJCOPY_LA = $(TOOLPREFIX_LA)objcopy
 OBJDUMP_LA = $(TOOLPREFIX_LA)objdump
 
 # Common CFLAGS
+TRAP_ASID ?= 0
+TRAP_PROF ?= 0
+# Toggling the switches must rebuild every object: rewrite a tiny header only
+# when its contents change, so the -MD dependencies pick up a new mtime.
+$(shell printf '#define TRAP_BUILD_ASID %s\n#define TRAP_BUILD_PROF %s\n' '$(TRAP_ASID)' '$(TRAP_PROF)' > include/trapflags.h.new; cmp -s include/trapflags.h.new include/trapflags.h || mv include/trapflags.h.new include/trapflags.h; rm -f include/trapflags.h.new)
 CFLAGS_COMMON = -Wall -Werror -O -fno-omit-frame-pointer -ggdb -gdwarf-2
 CFLAGS_COMMON += -MD
 CFLAGS_COMMON += -ffreestanding -fno-common -nostdlib
@@ -92,6 +97,7 @@ CFLAGS_COMMON += -D QEMU
 CFLAGS_RV = $(CFLAGS_COMMON)
 CFLAGS_RV += -mcmodel=medany -mno-relax
 CFLAGS_RV += -D RISCV
+CFLAGS_RV += -D TRAP_ASID=$(TRAP_ASID) -D TRAP_PROF=$(TRAP_PROF)
 
 # LoongArch specific CFLAGS  
 CFLAGS_LA = $(CFLAGS_COMMON)

@@ -252,6 +252,7 @@ struct proc {
     uint64 interp_start;           // Dynamic interpreter (ld.so) load range, if any
     uint64 interp_end;
     pagetable_t pagetable;        // User page table
+    int asid;                     // satp ASID for this address space (TRAP_ASID)
     struct trapframe *trapframe;  // data page for trampoline.S
     struct context context;       // swtch() here to run process
     struct fdtable *files;        // Shared fd table (CLONE_FILES), refcounted

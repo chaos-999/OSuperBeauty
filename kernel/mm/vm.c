@@ -15,6 +15,30 @@
  */
 pagetable_t kernel_pagetable;
 
+#if TRAP_ASID && defined(RISCV)
+uint64 satp_asid_mask;  // probed ASID width (0xffff on QEMU virt)
+#endif
+
+/*
+ * Flush the TLB for the currently running address space only.  With ASIDs
+ * enabled this is one sfence.vma on the process's ASID instead of a full
+ * TLB flush; without ASIDs it keeps the old flush-everything behaviour.
+ */
+void tlbflush_cur(void) {
+#if TRAP_ASID && defined(RISCV)
+    struct proc *p = myproc();
+    if (p) {
+        sfence_vma_asid((uint64)p->asid);
+        return;
+    }
+#endif
+#ifdef RISCV
+    sfence_vma();
+#elif defined(LOONGARCH)
+    asm volatile("invtlb 0x0,$zero,$zero");
+#endif
+}
+
 extern char etext[];  // kernel.ld sets this to end of kernel code.
 
 extern char trampoline[];  // trampoline.S
@@ -91,6 +115,21 @@ void kvminithart() {
     // flush stale entries from the TLB.
     sfence_vma();
     printf("kvminithart finish second sfence_vma\n");
+#if TRAP_ASID
+    /* Probe how many ASID bits this hart implements: write all ones, read
+     * back.  Trap builds must not silently run with ASID==0, because the
+     * trampoline no longer flushes the TLB. */
+    {
+        uint64 orig = r_satp();
+        w_satp(orig | SATP_ASID_MASK);
+        uint64 rb = r_satp();
+        satp_asid_mask = (rb & SATP_ASID_MASK) >> SATP_ASID_SHIFT;
+        w_satp(orig);
+        sfence_vma();
+        printf("B79 satp ASID probe: mask=%lx\n", satp_asid_mask);
+        if (satp_asid_mask == 0) panic("B79: hart has no satp ASID support");
+    }
+#endif
 #endif
 #ifdef LOONGARCH
 #ifndef LA2K1000
@@ -237,6 +276,14 @@ uint64 walkaddr(pagetable_t pagetable, uint64 va) {
 // only used when booting.
 // does not flush TLB or enable paging.
 void kvmmap(pagetable_t kpgtbl, uint64 va, uint64 pa, uint64 sz, uint64 perm) {
+    /*
+     * NOTE (B79): do NOT set PTE_G here.  With ASIDs the kernel always runs
+     * on ASID 0 and nothing flushes on a satp switch, so the kernel's own
+     * translations stay cached without G.  Making the direct map / devices
+     * global would let those entries match user ASIDs at the same VAs
+     * (0x10000000 UART, 0x0c000000 PLIC, 0x80000000+ direct map): a user
+     * mmap there would then hit a U=0 kernel entry and fault spuriously.
+     */
     if (mappages(kpgtbl, va, sz, pa, perm) != 0) panic("kvmmap");
 }
 
@@ -269,6 +316,10 @@ int mappages(pagetable_t pagetable, uint64 va, uint64 size, uint64 pa, uint64 pe
         a += PGSIZE;
         pa += PGSIZE;
     }
+    /* No TLB flush here: mappages only installs new translations.  Stale
+     * entries can only exist after an unmap/protection change, and those
+     * paths flush by ASID themselves.  Flushing per page made fork/exec
+     * (uvmcopy/loadseg map every page) much slower. */
     return 0;
 }
 
@@ -293,6 +344,9 @@ int mappages_try(pagetable_t pagetable, uint64 va, uint64 size, uint64 pa, uint6
         a += PGSIZE;
         pa += PGSIZE;
     }
+#if TRAP_ASID
+    tlbflush_cur();
+#endif
     return 0;
 }
 
@@ -324,6 +378,9 @@ void uvmunmap(pagetable_t pagetable, uint64 va, uint64 npages, int do_free) {
         }
         *pte = 0;
     }
+#if TRAP_ASID
+    tlbflush_cur();
+#endif
 }
 
 // create an empty user page table.
@@ -496,7 +553,9 @@ void uvmfree(pagetable_t pagetable, uint64 sz) {
 #endif
 
 static inline void cow_flush_tlb(void) {
-#ifdef RISCV
+#if TRAP_ASID && defined(RISCV)
+    tlbflush_cur();
+#elif defined(RISCV)
     sfence_vma();
 #elif defined(LOONGARCH)
     asm volatile("invtlb 0x0,$zero,$zero");

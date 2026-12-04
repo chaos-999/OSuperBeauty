@@ -68,6 +68,30 @@ struct proc *initproc;
 int nextpid = 1;
 struct spinlock pid_lock;
 
+#if TRAP_ASID && defined(RISCV)
+/*
+ * Monotonic satp ASID allocator.  ASIDs are never reused while any live
+ * process may still have TLB entries tagged with them; on wrap we flush the
+ * whole TLB first.  The 16-bit space is far larger than NPROC, so a live
+ * collision would require 64k allocations while one process stays alive.
+ */
+static uint64 next_asid;
+struct spinlock asid_lock;
+
+int proc_asid_alloc(void) {
+    acquire(&asid_lock);
+    uint64 max = satp_asid_mask ? satp_asid_mask : 0xFFFF;
+    next_asid++;
+    if (next_asid > max) {
+        next_asid = 1;
+        sfence_vma();  // full flush before any ASID can be reused
+    }
+    int a = (int)next_asid;
+    release(&asid_lock);
+    return a;
+}
+#endif
+
 extern void forkret(void);
 static void freeproc(struct proc *p);
 
@@ -122,6 +146,9 @@ void procinit(void) {
 
     initlock(&pid_lock, "nextpid");
     initlock(&wait_lock, "wait_lock");
+#if TRAP_ASID && defined(RISCV)
+    initlock(&asid_lock, "asid");
+#endif
     for (p = proc; p < &proc[NPROC]; p++) {
         initlock(&p->lock, "proc");
         p->state = UNUSED;
@@ -261,6 +288,11 @@ static struct proc *allocproc(void) {
 
 found:
     p->pid = allocpid();
+#if TRAP_ASID && defined(RISCV)
+    p->asid = proc_asid_alloc();
+#else
+    p->asid = 0;
+#endif
     p->tgid = p->pid; // Default: tgid == pid (single-threaded process)
     p->tid = p->pid;  // Default: tid == pid
     p->pgrp = p->pid; // Default: new process is its own group leader
@@ -775,6 +807,8 @@ int clone(unsigned long flags, void *stack, uint64 ptid, unsigned long tls, uint
         np->rlim_nofile_cur = p->rlim_nofile_cur;
         np->rlim_nofile_max = p->rlim_nofile_max;
         np->pt_shared = 1;
+        /* CLONE_VM shares the page table, hence the same satp ASID. */
+        np->asid = p->asid;
         /*
          * CLONE_VM shares the page table, so the shared TRAPFRAME slot must
          * be re-pointed at whichever proc returns next (both the child and

@@ -91,7 +91,7 @@ int vmatrylazytouch(uint64 va) {
             if (v->prot & PROT_WRITE) *pte |= PTE_W;
             if (v->prot & PROT_EXEC) *pte |= PTE_X | PTE_R;
             *pte |= PTE_U;
-            sfence_vma();
+            tlbflush_cur();
             return 1;
         }
     }
@@ -155,6 +155,66 @@ int vmatrylazytouch(uint64 va) {
 // set up to take exceptions and traps while in the kernel.
 void trapinithart(void) { w_stvec((uint64)kernelvec); }
 
+#if TRAP_PROF
+/*
+ * S0: uservec/userret stamp their own rdtime values into the trapframe page
+ * (offsets 512..615, outside struct trapframe).  usertrap() folds the deltas
+ * into cumulative counters and dumps one report after 200k traps.
+ */
+struct b79_prof {
+    uint64 n;
+    uint64 in_regsave, in_prefix, in_sf1, in_switch;
+    uint64 out_pre, out_rest;
+    uint64 roundtrip;
+};
+static struct b79_prof b79p;
+static int b79p_done;
+static uint64 b79p_prev_entry;
+uint64 b79_prof_t_out;  // set just before entering userret in usertrapret()
+
+static void b79_prof_record(struct proc *p) {
+    uint64 *s = (uint64 *)((char *)p->trapframe + 512);
+    uint64 t_now = r_time();
+    /* uservec: s[0]=entry s[1]=after_saves s[2]=before_sf1 s[3]=after_sf1.
+     * Everything after the csrw satp must not touch the TRAPFRAME VA (the
+     * kernel page table maps that range to the kernel stack), so the switch
+     * cost is measured from here. */
+    if (s[0] && s[3] >= s[0]) {
+        b79p.in_regsave += s[1] - s[0];
+        b79p.in_prefix += s[2] - s[1];
+        b79p.in_sf1 += s[3] - s[2];
+        b79p.in_switch += t_now - s[3];  // csrw satp + sf2 + jr + usertrap prologue
+    }
+    /* userret (previous return): s[8]=after switch s[9]=after sf2 s[10]=exit */
+    if (s[8] && b79_prof_t_out && s[8] >= b79_prof_t_out) {
+        b79p.out_pre += s[8] - b79_prof_t_out;  // usertrapret tail + sf1 + csrw satp
+        b79p.out_rest += s[10] - s[8];          // sf2 + register restores
+        b79p.n++;
+        if (b79p_prev_entry && t_now >= b79p_prev_entry)
+            b79p.roundtrip += t_now - b79p_prev_entry;
+    }
+    b79p_prev_entry = t_now;
+    if (b79p.n >= 200000 && !b79p_done) {
+        b79p_done = 1;
+        uint64 n = b79p.n;
+        printf("\n===== B79 S0 TRAP PROFILE n=%lx (ticks/trap, 10MHz) =====\n", n);
+        printf("uservec  regsave=%lx prefix=%lx sf1=%lx satp+sf2+jr=%lx\n", b79p.in_regsave / n,
+               b79p.in_prefix / n, b79p.in_sf1 / n, b79p.in_switch / n);
+        printf("userret  pre(sf1+satp)=%lx rest(sf2+regs)=%lx\n", b79p.out_pre / n,
+               b79p.out_rest / n);
+        printf("both=%lx roundtrip=%lx kernel_body=%lx\n",
+               (b79p.in_regsave + b79p.in_prefix + b79p.in_sf1 + b79p.in_switch + b79p.out_pre +
+                b79p.out_rest) / n,
+               b79p.roundtrip / n,
+               (b79p.roundtrip -
+                (b79p.in_regsave + b79p.in_prefix + b79p.in_sf1 + b79p.in_switch + b79p.out_pre +
+                 b79p.out_rest)) /
+                   n);
+        printf("===== B79 S0 END (1 tick = 0.1us) =====\n");
+    }
+}
+#endif
+
 //
 // handle an interrupt, exception, or system call from user space.
 // called from trampoline.S
@@ -169,6 +229,10 @@ void usertrap(void) {
     w_stvec((uint64)kernelvec);
 
     struct proc *p = myproc();
+
+#if TRAP_PROF
+    if (!b79p_done) b79_prof_record(p);
+#endif
 
     // save user program counter.
     p->trapframe->epc = r_sepc();
@@ -306,7 +370,7 @@ void usertrapret(void) {
         pte_t *tfpte = walk(p->pagetable, TRAPFRAME, 0);
         if (tfpte && PTE2PA(*tfpte) != (uint64)p->trapframe) {
             *tfpte = PA2PTE((uint64)p->trapframe) | PTE_R | PTE_W | PTE_V;
-            sfence_vma();
+            tlbflush_cur();
         }
 
     }
@@ -331,12 +395,19 @@ void usertrapret(void) {
     w_sepc(p->trapframe->epc);
 
     // tell trampoline.S the user page table to switch to.
+#if TRAP_ASID && defined(RISCV)
+    uint64 satp = MAKE_SATP_ASID(p->pagetable, p->asid);
+#else
     uint64 satp = MAKE_SATP(p->pagetable);
+#endif
 
     // jump to userret in trampoline.S at the top of memory, which
     // switches to the user page table, restores user registers,
     // and switches to user mode with sret.
     uint64 trampoline_userret = TRAMPOLINE + (userret - trampoline);
+#if TRAP_PROF
+    b79_prof_t_out = r_time();
+#endif
     ((void (*)(uint64))trampoline_userret)(satp);
 }
 
