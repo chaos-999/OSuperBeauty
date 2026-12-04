@@ -310,6 +310,7 @@ int clone(unsigned long flags, void *stack, uint64 ptid, unsigned long tls, uint
 #define P_PGID 2
 extern struct spinlock wait_lock;
 void proc_stop(struct proc *p, int sig);
+void proc_ptrace_stop(struct proc *p, int sig);
 void proc_wake_parent(struct proc *p);
 
 uint64 getppid();

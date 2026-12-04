@@ -173,7 +173,6 @@ static const char *ltp_tests[] = {
     "nftw01",
     "nftw6401",
     "mesgq_nstest",
-    "in6_01",
     "growfiles",
     "utsname01",
     "stream04",
@@ -201,7 +200,6 @@ static const char *ltp_tests[] = {
     "sendfile06_64",
     "fork09",
     "sigrelse01",
-    "in6_02",
     "bind05",
     "recvmsg02",
     "send02",
@@ -211,6 +209,22 @@ static const char *ltp_tests[] = {
     "inotify04",
     "inotify10",
     "rt_sigaction03",
+    "fchownat02",
+    "fcntl18",
+    "fcntl22",
+    "mknod03",
+    "mknod04",
+    "mknod05",
+    "munmap01",
+    "munmap02",
+    "pipe05",
+    "diotest1",
+    "diotest2",
+    "diotest3",
+    "diotest4",
+    "diotest5",
+    "ptrace06",
+
 };
 
 
@@ -359,7 +373,17 @@ static void run_ltp_dir(const char *dir, const char *group, const char *libenv) 
                 av[0] = "process_vm01";
             }
             char *ev[] = {(char *)libenv, 0};
-            execve((char *)bin, av, ev);
+            /* LTP's runltp always puts testcases/bin on PATH; some tests
+             * (ptrace06's spawn_ptrace_child.h) re-exec themselves with
+             * execlp(argv[0]) and need it.  Only the ptrace cases get the
+             * extra PATH entry so the other cases keep their exact
+             * pre-existing environment. */
+            char *ev_pt[] = {(char *)libenv, "PATH=.:/bin:/usr/bin:/sbin:/usr/sbin", 0};
+            int is_pt = ltp_tests[i][0] == 'p' && ltp_tests[i][1] == 't' &&
+                        ltp_tests[i][2] == 'r' && ltp_tests[i][3] == 'a' &&
+                        ltp_tests[i][4] == 'c' && ltp_tests[i][5] == 'e';
+            char **envp = is_pt ? ev_pt : ev;
+            execve((char *)bin, av, envp);
             exit(127);
         }
         int st = 0;

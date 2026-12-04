@@ -301,6 +301,8 @@ found:
     p->stop_signal = 0;
     p->stop_reported = 0;
     p->cont_reported = 0;
+    p->ptraced = 0;
+    p->ptrace_stopped = 0;
     p->vfork_done = 0;
     /* Recycled slots must not inherit an SI_MESGQ payload (mqueue notify). */
     p->sigq_signo = 0;
@@ -1442,8 +1444,11 @@ int wait4(int pid, uint64 wstatus_addr, int options) {
                 return rpid;
             }
 
-            /* Job-control events (only when the caller asked for them). */
-            if ((options & WUNTRACED) && pp->state == STOPPED && !pp->stop_reported) {
+            /* Job-control events (only when the caller asked for them), but
+             * a traced child always reports its stops: Linux delivers
+             * ptrace stops through wait4 regardless of WUNTRACED. */
+            if (((options & WUNTRACED) || pp->ptraced) &&
+                pp->state == STOPPED && !pp->stop_reported) {
                 pp->stop_reported = 1;
                 status = (pp->stop_signal << 8) | 0x7f;
             } else if ((options & WCONTINUED) && pp->cont_reported) {
@@ -1638,6 +1643,44 @@ void proc_stop(struct proc *p, int sig) {
     acquire(&p->lock);
     while (p->state == STOPPED && !p->killed)
         sched();
+    release(&p->lock);
+
+    if (p->killed) exit(-1);
+}
+
+/*
+ * ptrace stop (signal-delivery-stop / post-exec SIGTRAP stop).  Unlike a
+ * job-control stop this one is only resumed by the tracer: SIGCONT must not
+ * clear it, and wait4() reports it even without WUNTRACED.  The caller has
+ * no locks held; we sleep inside the trap/syscall path of the tracee until
+ * PTRACE_CONT/PTRACE_DETACH clears ptrace_stopped (or SIGKILL kills us).
+ */
+void proc_ptrace_stop(struct proc *p, int sig) {
+    struct proc *par;
+
+    acquire(&p->lock);
+    if (p->state == ZOMBIE || p->killed) {
+        release(&p->lock);
+        return;
+    }
+    p->ptrace_stopped = 1;
+    p->stop_signal = sig;
+    p->stop_reported = 0;
+    p->cont_reported = 0;
+    p->state = STOPPED;
+    par = p->parent;
+    release(&p->lock);
+
+    if (par) {
+        acquire(&wait_lock);
+        wakeup(par);
+        release(&wait_lock);
+    }
+
+    acquire(&p->lock);
+    while (p->ptrace_stopped && !p->killed)
+        sched();
+    p->ptrace_stopped = 0;
     release(&p->lock);
 
     if (p->killed) exit(-1);

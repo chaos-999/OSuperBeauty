@@ -104,6 +104,7 @@
 #define SYS_statx 291
 
 #define SYS_kills 129
+#define SYS_ptrace 117
 #define SYS_tkill 130
 #define SYS_tgkill 131
 #define SYS_rt_sigsuspend 133

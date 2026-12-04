@@ -471,6 +471,20 @@ int sig_deliver(struct proc *p) {
 
             release(&p->sig_handlers->lock);
 
+            /*
+             * A traced task stops for every signal that is about to be
+             * delivered (Linux signal-delivery-stop) so the tracer can
+             * inspect it; the tracer's PTRACE_CONT decides whether the
+             * signal is delivered.  SIGKILL is not stoppable.  The signal
+             * was consumed above, so a plain PTRACE_CONT (data 0)
+             * suppresses it, as on Linux.
+             */
+            if (p->ptraced && sig != SIGKILL) {
+                proc_ptrace_stop(p, sig);
+                acquire(&p->sig_handlers->lock);
+                continue;
+            }
+
             if (sa->sa_handler == SIG_DFL) {
                 sig_default_action(p, sig);
             } else if (sa->sa_handler != SIG_IGN) {
@@ -616,8 +630,10 @@ static int signal_wake(struct proc *p, int sig) {
         if (sig == SIGKILL) {
             p->state = RUNNABLE;
             resumed = 1;
-        } else if (sig == SIGCONT) {
-            /* Linux consumes the stop; the parent gets one WCONTINUED. */
+        } else if (sig == SIGCONT && !p->ptrace_stopped) {
+            /* Linux consumes the stop; the parent gets one WCONTINUED.
+             * A ptrace stop is only resumed by PTRACE_CONT/PTRACE_DETACH,
+             * so SIGCONT must not clear it (Linux ptrace semantics). */
             p->stop_signal = 0;
             p->stop_reported = 0;
             p->cont_reported = 1;
