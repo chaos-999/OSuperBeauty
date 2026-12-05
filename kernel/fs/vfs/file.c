@@ -8,6 +8,7 @@
 #include "fs/fcntl.h"
 #include "fs/vfs/fs.h"
 #include "fs/vfs/file.h"
+#include "b89prof.h"
 #include "fs/vfs/loopdev.h"
 #include "fs/vfs/memfd.h"
 #include "fs/fcntl.h"
@@ -362,10 +363,25 @@ int filestat(struct file *f, uint64 addr) {
      * stdio falls back to an unbuffered FILE, making 5M putc/getc calls take
      * minutes instead of milliseconds.
      */
+#if B89_PROF
+    uint64 _fa = rdtime();
+#endif
     if (vfs_ext_fstat(f, &st) < 0) {
         return -EBADF;
     }
+#if B89_PROF
+    uint64 _fb = rdtime();
+    b89p_add(5, _fb - _fa);
+#endif
     if (copyout(p->pagetable, addr, (char *)(&st), sizeof(st)) < 0) return -EFAULT;
+#if B89_PROF
+    {
+        uint64 _fc = rdtime();
+        b89p_add(6, _fc - _fb);
+        if (++b89p_nf % 100 == 0)
+            b89p_dump("F", b89p_nf);
+    }
+#endif
     return 0;
 }
 
@@ -400,9 +416,15 @@ int filestatx(struct file *f, uint64 addr) {
         return 0;
     }
     /* Same reason as filestat(): use the open inode, not the path. */
+#if B89_PROF
+    uint64 _sa = rdtime();
+#endif
     if (vfs_ext_fstat(f, &ks) < 0) {
         return -EBADF;
     }
+#if B89_PROF
+    b89p_add(15, rdtime() - _sa);
+#endif
     memset(&sx, 0, sizeof(sx));
     sx.stx_blksize = ks.st_blksize;
     sx.stx_nlink = ks.st_nlink;

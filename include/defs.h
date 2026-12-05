@@ -264,6 +264,7 @@ uint64 sys_mount_ext4fs(void);
 // trap.c
 struct vma *findvma(struct proc *p, uint64 va);
 int vmatrylazytouch(uint64 va);
+int user_prefault(pagetable_t pagetable, uint64 va, uint64 len);
 
 // add
 int waitpid(int pid, uint64 wstatus_addr, int options);

@@ -221,6 +221,7 @@ void ext4_bcache_invalidate_buf(struct ext4_bcache *bc,
 	if (ext4_bcache_test_flag(buf, BC_DIRTY))
 		ext4_bcache_remove_dirty_node(bc, buf);
 
+	ext4_bcache_clear_flag(buf, BC_CSUM_OK);
 	ext4_bcache_clear_dirty(buf);
 }
 

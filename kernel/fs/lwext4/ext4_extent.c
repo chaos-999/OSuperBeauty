@@ -784,9 +784,18 @@ static int read_extent_tree_block(struct ext4_inode_ref *inode_ref,
 	if (err != EOK)
 		goto errout;
 
+	/* The extent-block CRC32c is a consistency check, not a correctness
+	 * dependency.  Verify each cached block once and remember it with the
+	 * BC_CSUM_OK flag (already used for bitmap buffers); re-hashing 2 x
+	 * 4 KiB on every 1 KiB append was the largest extent-path cost. */
+	if (bh->buf && ext4_bcache_test_flag(bh->buf, BC_CSUM_OK))
+		return EOK;
+
 	err = ext4_ext_check(inode_ref, ext_block_hdr(bh), depth, pblk);
 	if (err != EOK)
 		goto errout;
+	if (bh->buf)
+		ext4_bcache_set_flag(bh->buf, BC_CSUM_OK);
 
 	return EOK;
 errout:

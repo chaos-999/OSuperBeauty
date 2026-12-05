@@ -377,11 +377,11 @@ uint64 sys_mq_unlink(void) {
 /*
  * mq_timedsend/mq_timedreceive take an absolute CLOCK_REALTIME deadline.
  * The user-visible clock is rdtime()/FREQUENCY on both architectures, while
- * scheduler ticks are rdtime()/TIMER_TICK_CYCLES.  On RV both are 10 MHz/100
- * Hz so this equals timespec_to_ticks(); on LA the user clock runs at 10 MHz
- * but ticks are 100 Hz at 100 MHz, so a plain timespec_to_ticks() would put
- * every absolute deadline 10x too far in the future.  Convert through the
- * user clock explicitly.
+ * scheduler ticks are rdtime()/TIMER_TICK_CYCLES.  On the legacy LA 10 MHz
+ * build the user clock runs 10x faster than the 100 MHz tick base, so a
+ * plain timespec_to_ticks() would put every absolute deadline 10x too far
+ * in the future.  Convert through the user clock explicitly; with
+ * -DLA_CLOCK_REAL the two scales are equal.
  */
 static uint64 mq_abs_deadline(const struct timespec *ts) {
     /*
