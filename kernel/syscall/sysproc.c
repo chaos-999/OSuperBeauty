@@ -2686,9 +2686,18 @@ uint64 sys_fstatat(void) {
         get_absolute_path(pathname, dirfd_path, absolute_path);
         {
             struct proc *cp = myproc();
-            int pr = vfs_search_check(absolute_path, cp->euid, cp->egid);
-            if (pr < 0)
-                return pr;
+            /*
+             * B89 (from B85): root bypasses search-permission checks, and a
+             * successful lookup already proved every intermediate component
+             * is a directory.  Only walk the prefixes up front for non-root;
+             * on a root failure the check below still produces
+             * ENOTDIR/EACCES with the old error precedence.
+             */
+            if (cp->euid != 0) {
+                int pr = vfs_search_check(absolute_path, cp->euid, cp->egid);
+                if (pr < 0)
+                    return pr;
+            }
         }
         if (strcmp(myproc()->name, "git") == 0) {
             if (strcmp(pathname, ".") == 0 || strncmp(pathname, ".git", 4) == 0 ||
@@ -2699,6 +2708,16 @@ uint64 sys_fstatat(void) {
         }
         int r = vfs_ext_stat(absolute_path, &kbuf, (flags & AT_SYMLINK_NOFOLLOW) ? 1 : 0);
         if (r < 0) {
+            /* Root skipped the up-front prefix walk.  Re-run it *before* the
+             * trailing-slash retry: stat("regular_file/") must stay ENOTDIR
+             * and must not silently degrade into a successful stat of the
+             * file without the slash. */
+            struct proc *cp = myproc();
+            if (cp->euid == 0) {
+                int pr = vfs_search_check(absolute_path, cp->euid, cp->egid);
+                if (pr < 0)
+                    return pr;
+            }
             // Retry only if there's a trailing '/'
             size_t alen = strlen(absolute_path);
             if (alen > 1 && absolute_path[alen - 1] == '/') {

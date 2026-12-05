@@ -13,6 +13,7 @@
 #include "fs/vfs/inode.h"
 #include "fs/vfs/loopdev.h"
 #include "proc/proc.h"
+#include "b89prof.h"
 
 #include <fs/ext4/ext4_oflags.h>
 #include "fs/ext4/ext4_errno.h"
@@ -23,6 +24,19 @@
 
 #include "fs/ext4/ext4.h"
 #include "fs/ioctl.h"
+
+#if B89_PROF
+uint64 b89p_acc[16];
+int b89p_nf, b89p_no, b89p_nc;
+void b89p_dump(const char *tag, int n) {
+    printf("B89P %s nf=%d no=%d nc=%d a0=%lu a1=%lu a2=%lu a3=%lu a4=%lu "
+           "a5=%lu a6=%lu a7=%lu a8=%lu a9=%lu a10=%lu a11=%lu a12=%lu a13=%lu a14=%lu a15=%lu\n",
+           tag, b89p_nf, b89p_no, b89p_nc, b89p_acc[0], b89p_acc[1], b89p_acc[2],
+           b89p_acc[3], b89p_acc[4], b89p_acc[5], b89p_acc[6], b89p_acc[7],
+           b89p_acc[8], b89p_acc[9], b89p_acc[10], b89p_acc[11], b89p_acc[12],
+           b89p_acc[13], b89p_acc[14], b89p_acc[15]);
+}
+#endif
 
 #define min(a, b) ((a) < (b) ? (a) : (b))
 
@@ -389,6 +403,18 @@ static int b68_any_dirty(struct b68_cache *w) {
         if (w->dirty_map[i])
             return 1;
     return 0;
+}
+
+/* Is there unflushed page-cache data for this inode?  stat() only needs the
+ * expensive flush/re-read when the answer is yes. */
+static int b68_inode_dirty(uint32_t ino, struct ext4_mountpoint *mp) {
+    int dirty = 0;
+    acquire(&b68_lock);
+    struct b68_cache *w = b68_find(ino, mp);
+    if (w)
+        dirty = b68_any_dirty(w);
+    release(&b68_lock);
+    return dirty;
 }
 
 /* b68_lock held. */
@@ -1408,6 +1434,9 @@ int vfs_ext_dirclose(struct file *f) {
 
 int vfs_ext_fclose(struct file *f) {
     struct ext4_file *file = (struct ext4_file *)f->f_extfile;
+#if B89_PROF
+    uint64 _c0 = rdtime(), _cf;
+#endif
     if (file == NULL) {
         // Handle special system files without ext4 backing
         return 0;
@@ -1426,6 +1455,10 @@ int vfs_ext_fclose(struct file *f) {
         f->f_extfile = NULL;
         return 0;
     }
+#if B89_PROF
+    uint64 _cm = rdtime();
+    b89p_add(12, _cm - _c0);
+#endif
     ext4_ev_log(is_dir ? 4 : 2, is_dir ? ext4_dir_slot(file) : ext4_file_slot(file), f->f_path);
     /* B68: close is the write-back point.  Push the inode's pages into the
      * lwext4 bcache, then (for benchmark-sized files) push the bcache to
@@ -1437,6 +1470,10 @@ int vfs_ext_fclose(struct file *f) {
         return -1;
     if (!is_dir && file->fsize >= 64 * 1024)
         ext4_cache_flush(f->f_path);
+#if B89_PROF
+    uint64 _cf2 = rdtime();
+    b89p_add(13, _cf2 - _cm);
+#endif
     int r = is_dir ? ext4_dir_close((struct ext4_dir *)file) : ext4_fclose(file);
     if (r != EOK) {
         return -1;
@@ -1446,6 +1483,12 @@ int vfs_ext_fclose(struct file *f) {
     else
         free_ext4_file(file);
     f->f_extfile = NULL;
+#if B89_PROF
+    _cf = rdtime();
+    b89p_add(11, _cf - _c0);
+    if (++b89p_nc % 1000 == 0)
+        b89p_dump("C", b89p_nc);
+#endif
     return 0;
 }
 
@@ -1483,12 +1526,65 @@ static int vfs_ext_openat_one(struct file *f) {
     // printf("DEBUG: vfs_ext_openat called with path='%s', flags=0x%x\n", f->f_path, f->f_flags);
     struct ext4_dir *dir = NULL;
     struct ext4_file *file = NULL;
+#if B89_PROF
+    uint64 _o0 = rdtime(), _o1, _o2, _o3;
+#endif
+
+    /*
+     * B89 fast path: an existing regular file opened without create or
+     * truncate needs exactly one metadata walk to build the handle.  The
+     * generic path below walks the path three times: ext4_dir_open() probes
+     * "is it a directory?" (fails at the leaf for a file), ext4_fopen2()
+     * resolves it again, and ext4_raw_inode_fill()+ext4_get_sblock() walk a
+     * third time only to learn the inode type.  Any other result (directory,
+     * symlink, device, missing) falls through to the legacy path unchanged.
+     */
+    /* Only plain opens (access mode, append, nonblock, cloexec) may use the
+     * shortcut; every other flag keeps the legacy ext4_fopen2 semantics
+     * (O_NOATIME privilege errors, O_EXCL, O_DIRECT, ...). */
+#define B89_OPEN_FAST_OK (0x3 | 0x400 | 0x800 | 0x80000)
+    if (!(f->f_flags & ~B89_OPEN_FAST_OK)) {
+        struct ext4_inode inode;
+        uint32 ino = 0;
+        struct ext4_sblock *sb = NULL;
+        int lr = ext4_lookup_meta(f->f_path, &ino, &inode, &sb);
+        if (lr == EOK && ext4_inode_type(sb, &inode) == EXT4_INODE_MODE_FILE) {
+            struct ext4_mountpoint *mp = ext4_get_mountpoint(f->f_path);
+            if (mp) {
+                file = alloc_ext4_file();
+                if (file == NULL)
+                    return -ENOMEM;
+                ext4_ev_log(1, ext4_file_slot(file), f->f_path);
+                file->mp = mp;
+                file->inode = ino;
+                file->flags = f->f_flags;
+                file->fsize = ext4_inode_get_size(sb, &inode);
+                file->fpos = (f->f_flags & O_APPEND) ? file->fsize : 0;
+                f->f_extfile = file;
+                f->f_count = 1;
+                f->f_pos = file->fpos;
+                f->f_type = FD_REG;
+#if B89_PROF
+                _o3 = rdtime();
+                b89p_add(9, 0);
+                b89p_add(10, _o3 - _o0);
+                if (++b89p_no % 1000 == 0)
+                    b89p_dump("O", b89p_no);
+#endif
+                return EOK;
+            }
+        }
+    }
 
     union {
         ext4_dir dir;
         ext4_file file;
     } var;
     int r = ext4_dir_open(&(var.dir), f->f_path);
+#if B89_PROF
+    _o1 = rdtime();
+    b89p_add(7, _o1 - _o0);
+#endif
     // printf("DEBUG: vfs_ext_openat - ext4_dir_open returned %d for %s\n", r, f->f_path);
     if (r == EOK) {
         // printf("DEBUG: vfs_ext_openat - opened as directory: %s\n", f->f_path);
@@ -1538,6 +1634,10 @@ static int vfs_ext_openat_one(struct file *f) {
         f->f_extfile = file;
         f->f_pos = file->fpos;
     }
+#if B89_PROF
+    _o2 = rdtime();
+    b89p_add(8, _o2 - _o1);
+#endif
     f->f_count = 1;
     struct ext4_inode inode;
     uint32 ino;
@@ -1563,6 +1663,13 @@ static int vfs_ext_openat_one(struct file *f) {
         printf("[open] %s type=%d major=%d\n", f->f_path, f->f_type, f->f_major);
     }
     // printf("DEBUG: vfs_ext_openat - successfully opened %s\n", f->f_path);
+#if B89_PROF
+    _o3 = rdtime();
+    b89p_add(9, _o3 - _o2);
+    b89p_add(10, _o3 - _o0);
+    if (++b89p_no % 1000 == 0)
+        b89p_dump("O", b89p_no);
+#endif
     return EOK;
 }
 
@@ -1956,14 +2063,36 @@ static int vfs_ext_stat_impl(const char *path, struct kstat *st, int nofollow,
     char resolved_stat[MAXPATH];
     strncpy(resolved_stat, statpath, MAXPATH - 1);
     resolved_stat[MAXPATH - 1] = '\0';
+    /*
+     * B89 (from B85): metadata lookup caches the final inode of one path walk,
+     * and the leaf type decides whether a readlink probe is needed at all.
+     * The old code always called ext4_readlink() up to 8 times, so a regular
+     * file paid a full extra path resolution (plus the inode-table read)
+     * before the real lookup.
+     */
+    struct ext4_sblock *sb = NULL;
+    int r = EOK;
     if (!nofollow) {
-        for (int depth = 0; depth < 8; depth++) {
+        int depth = 0;
+        for (;;) {
+            r = ext4_lookup_meta(resolved_stat, &ino, &inode, &sb);
+            if (r != EOK)
+                return -r;
+            if (ext4_inode_type(sb, &inode) != EXT4_INODE_MODE_SOFTLINK)
+                break;
+            if (++depth > 8)
+                break;
             char link_tgt[MAXPATH];
             int sr = resolve_link_once(resolved_stat, link_tgt, MAXPATH);
-            if (sr != 0) break;
+            if (sr != 0)
+                break;
             strncpy(resolved_stat, link_tgt, MAXPATH - 1);
             resolved_stat[MAXPATH - 1] = '\0';
         }
+    } else {
+        r = ext4_lookup_meta(resolved_stat, &ino, &inode, &sb);
+        if (r != EOK)
+            return -r;
     }
     statpath = resolved_stat;
     /* open(O_DIRECTORY) needs the path of the real target so that the fd's
@@ -1979,16 +2108,29 @@ static int vfs_ext_stat_impl(const char *path, struct kstat *st, int nofollow,
         return vfs_ext_stat_impl("/musl/busybox", st, 0, NULL, 0);
     }
 
-    b68_flush_path(statpath);
-    int r = ext4_raw_inode_fill(statpath, &ino, &inode);
-    if (r != EOK) {
-        return -r;
-    }
-
-    struct ext4_sblock *sb = NULL;
-    r = ext4_get_sblock(statpath, &sb);
-    if (r != EOK) {
-        return -r;
+    /*
+     * B68 write-back coherence (kept from the old b68_flush_path): data
+     * written through an open handle sits in the page cache until close or
+     * fsync, so stat() must flush it before reading the size.  The old code
+     * resolved the path a second time just to find the inode; the lookup
+     * above already has it, and the re-read only happens when dirty.
+     */
+    {
+        struct ext4_mountpoint *fmp = ext4_get_mountpoint(statpath);
+        if (fmp && b68_inode_dirty(ino, fmp)) {
+            if (b68_flush_inode(ino, fmp) != 0)
+                return -EIO;
+            struct ext4_inode_ref fref;
+            acquiresleep(&ext4_mount_sleeplock);
+            int rr = ext4_fs_get_inode_ref(&fmp->fs, ino, &fref);
+            if (rr == EOK) {
+                memcpy(&inode, fref.inode, sizeof(inode));
+                ext4_fs_put_inode_ref(&fref);
+            }
+            releasesleep(&ext4_mount_sleeplock);
+            if (rr != EOK)
+                return -rr;
+        }
     }
 
     // Use a stable synthetic device id for the mounted ext4
@@ -2052,15 +2194,15 @@ static int vfs_ext_stat_impl(const char *path, struct kstat *st, int nofollow,
         st->st_ctime_nsec = 0;
     }
 
-    if (r == 0) {
-        struct ext4_mount_stats s;
-        r = ext4_mount_point_stats(statpath, &s);
-        if (r == 0) {
-            st->st_blksize = s.block_size;
-            st->st_blocks = (st->st_size + s.block_size) / s.block_size;
-        }
+    /* ext4_mount_point_stats() only reports the superblock's block size, so
+     * take it from the superblock the lookup already returned: one mount
+     * sleep-lock cycle less per stat. */
+    {
+        uint64 bsz = ext4_sb_get_block_size(sb);
+        st->st_blksize = (uint32)bsz;
+        st->st_blocks = (st->st_size + bsz) / bsz;
     }
-    return -r;
+    return EOK;
 }
 
 int vfs_ext_stat(const char *path, struct kstat *st, int nofollow) {
@@ -2075,112 +2217,137 @@ int vfs_ext_stat_resolved(const char *path, struct kstat *st, int nofollow,
     return vfs_ext_stat_impl(path, st, nofollow, resolved, outsz);
 }
 
+/*
+ * B89: read an open file's inode straight out of its inode-table block.
+ *
+ * ext4_fs_get_inode_ref() resolves the block group descriptor and verifies
+ * the inode checksum on every call (~26 us under TCG).  The (block, offset)
+ * pair is fixed, so the first fstat()/statx() stores it in the open file and
+ * later calls only take a block-cache reference.  The block buffer is the
+ * same one lwext4 writers update, so size/mode/atime stay coherent (the
+ * b68 flush in the caller covers the page cache).  If the block was evicted
+ * it is simply re-read by ext4_block_get().
+ */
+static int b89_read_inode(struct ext4_file *file, struct ext4_inode *out) {
+    struct ext4_mountpoint *mp = file->mp;
+    if (mp == NULL)
+        return EINVAL;
+    if (!file->ino_loc_valid) {
+        uint64 lb = 0;
+        uint32 off = 0;
+        acquiresleep(&ext4_mount_sleeplock);
+        int r = ext4_fs_inode_loc(&mp->fs, file->inode, &lb, &off);
+        releasesleep(&ext4_mount_sleeplock);
+        if (r != EOK)
+            return r;
+        file->ino_lb = lb;
+        file->ino_off = off;
+        file->ino_loc_valid = 1;
+    }
+    struct ext4_block b;
+    acquiresleep(&ext4_mount_sleeplock);
+    int r = ext4_block_get(mp->fs.bdev, &b, file->ino_lb);
+    if (r == EOK) {
+        memcpy(out, b.data + file->ino_off, sizeof(*out));
+        int pr = ext4_block_set(mp->fs.bdev, &b);
+        if (pr != EOK)
+            r = pr;
+    }
+    releasesleep(&ext4_mount_sleeplock);
+    return r;
+}
+
 int vfs_ext_fstat(struct file *f, struct kstat *st) {
     struct ext4_file *file = (struct ext4_file *)f->f_extfile;
-    struct ext4_inode_ref ref;
+    struct ext4_inode inode;
+#if B89_PROF
+    uint64 _t0 = rdtime(), _t1, _t2, _t3, _t4;
+#endif
     if (file == NULL || file->mp == NULL) {
         return -EBADF;  // 非 ext4 文件或无底层结构
     }
     if (b68_flush_inode(file->inode, file->mp) != 0)
         return -EIO;
+#if B89_PROF
+    _t1 = rdtime();
+    b89p_add(0, _t1 - _t0);
+#endif
 
-    acquiresleep(&ext4_mount_sleeplock);
-    int r = ext4_fs_get_inode_ref(&file->mp->fs, file->inode, &ref);
-    if (r != EOK) {
-        releasesleep(&ext4_mount_sleeplock);
+    int r = b89_read_inode(file, &inode);
+    if (r != EOK)
         return -r;
-    }
+#if B89_PROF
+    _t2 = rdtime();
+    b89p_add(1, _t2 - _t1);
+#endif
 
     // Use the same synthetic device id as vfs_ext_stat to keep dev consistent
     memset(st, 0, sizeof(*st));
     st->st_dev = 1;
-    st->st_ino = ref.index;
+    st->st_ino = file->inode;
     // Derive mode from inode metadata.  The superblock of the file's own
     // mountpoint is authoritative; resolving it by path fails for an
     // unlinked file (tmpfile()) whose name is already gone.
     struct ext4_sblock *sb = &file->mp->fs.sb;
-    st->st_mode = ext4_inode_get_mode(sb, ref.inode);
-    st->st_nlink = ext4_inode_get_links_cnt(ref.inode);
-    st->st_uid = ext4_inode_get_uid(ref.inode);
-    st->st_gid = ext4_inode_get_gid(ref.inode);
+    st->st_mode = ext4_inode_get_mode(sb, &inode);
+    st->st_nlink = ext4_inode_get_links_cnt(&inode);
+    st->st_uid = ext4_inode_get_uid(&inode);
+    st->st_gid = ext4_inode_get_gid(&inode);
     st->st_rdev = 0;
     // Use helper to get correct size with proper endianness
-    st->st_size = ext4_inode_get_size(sb, ref.inode);
+    st->st_size = ext4_inode_get_size(sb, &inode);
     // Report reasonable block size and blocks (512-byte units per POSIX)
     st->st_blksize = ext4_sb_get_block_size(sb);
     st->st_blocks = (st->st_size + 511) / 512;
 
-    st->st_atime_sec = ext4_inode_get_access_time64(sb, ref.inode);
-    st->st_atime_nsec = ext4_inode_get_access_time_nsec(sb, ref.inode);
-    st->st_ctime_sec = ext4_inode_get_change_inode_time64(sb, ref.inode);
-    st->st_ctime_nsec = ext4_inode_get_change_inode_time_nsec(sb, ref.inode);
-    st->st_mtime_sec = ext4_inode_get_modif_time64(sb, ref.inode);
-    st->st_mtime_nsec = ext4_inode_get_modif_time_nsec(sb, ref.inode);
-
-    // Release the inode-table block reference; it was leaked before.
-    r = ext4_fs_put_inode_ref(&ref);
-    releasesleep(&ext4_mount_sleeplock);
-    if (r != EOK)
-        return -r;
-
-    // printf("DEBUG vfs_ext_fstat: path=%s, size_lo=%u, blocks=%u, blksize=%u, st_size=%lu,
-    // st_blocks=%lu\n",
-    //        f->f_path, ref.inode->size_lo, ref.inode->blocks_count_lo, st->st_blksize,
-    //        st->st_size, st->st_blocks);
+    st->st_atime_sec = ext4_inode_get_access_time64(sb, &inode);
+    st->st_atime_nsec = ext4_inode_get_access_time_nsec(sb, &inode);
+    st->st_ctime_sec = ext4_inode_get_change_inode_time64(sb, &inode);
+    st->st_ctime_nsec = ext4_inode_get_change_inode_time_nsec(sb, &inode);
+    st->st_mtime_sec = ext4_inode_get_modif_time64(sb, &inode);
+    st->st_mtime_nsec = ext4_inode_get_modif_time_nsec(sb, &inode);
+#if B89_PROF
+    _t3 = rdtime();
+    b89p_add(2, _t3 - _t2);
+    _t4 = _t3;
+    b89p_add(4, _t4 - _t0);
+#endif
 
     return EOK;
 }
 
 int vfs_ext_statx(struct file *f, struct statx *st) {
     struct ext4_file *file = (struct ext4_file *)f->f_extfile;
-    struct ext4_inode_ref ref;
+    struct ext4_inode inode;
     if (file == NULL || file->mp == NULL) {
         return -EBADF;  // 非 ext4 文件或无底层结构
     }
     if (b68_flush_inode(file->inode, file->mp) != 0)
         return -EIO;
 
-    acquiresleep(&ext4_mount_sleeplock);
-    int r = ext4_fs_get_inode_ref(&file->mp->fs, file->inode, &ref);
-    if (r != EOK) {
-        if (strcmp(myproc()->name, "git") == 0) {
-            // printf("DEBUG: vfs_ext_statx ext4_fs_get_inode_ref failed path='%s' rc=%d\n",
-            // f->f_path, r);
-        }
-        releasesleep(&ext4_mount_sleeplock);
+    int r = b89_read_inode(file, &inode);
+    if (r != EOK)
         return -r;
-    }
 
     memset(st, 0, sizeof(*st));
     st->stx_dev_major = 0;
-    st->stx_ino = ref.index;
+    st->stx_ino = file->inode;
     struct ext4_sblock *sb2 = &file->mp->fs.sb;
-    st->stx_mode = ext4_inode_get_mode(sb2, ref.inode);
+    st->stx_mode = ext4_inode_get_mode(sb2, &inode);
     st->stx_blksize = ext4_sb_get_block_size(sb2);
-    st->stx_nlink = ext4_inode_get_links_cnt(ref.inode);
-    st->stx_uid = ext4_inode_get_uid(ref.inode);
-    st->stx_gid = ext4_inode_get_gid(ref.inode);
+    st->stx_nlink = ext4_inode_get_links_cnt(&inode);
+    st->stx_uid = ext4_inode_get_uid(&inode);
+    st->stx_gid = ext4_inode_get_gid(&inode);
     st->stx_rdev_major = 0;
-    st->stx_size = ref.inode->size_lo;
+    st->stx_size = ext4_inode_get_size(sb2, &inode);
     st->stx_blocks = (uint64)((st->stx_size + 511) / 512);
 
-    st->stx_atime.tv_sec = ext4_inode_get_access_time64(sb2, ref.inode);
-    st->stx_atime.tv_nsec = ext4_inode_get_access_time_nsec(sb2, ref.inode);
-    st->stx_ctime.tv_sec = ext4_inode_get_change_inode_time64(sb2, ref.inode);
-    st->stx_ctime.tv_nsec = ext4_inode_get_change_inode_time_nsec(sb2, ref.inode);
-    st->stx_mtime.tv_sec = ext4_inode_get_modif_time64(sb2, ref.inode);
-    st->stx_mtime.tv_nsec = ext4_inode_get_modif_time_nsec(sb2, ref.inode);
-
-    if (strcmp(myproc()->name, "git") == 0) {
-        // printf("DEBUG: vfs_ext_statx ok path='%s' mode=0%o size=%lu blksize=%u blocks=%lu\n",
-        // f->f_path, st->stx_mode, st->stx_size, st->stx_blksize, st->stx_blocks);
-    }
-
-    // Release the inode-table block reference; it was leaked before.
-    r = ext4_fs_put_inode_ref(&ref);
-    releasesleep(&ext4_mount_sleeplock);
-    if (r != EOK)
-        return -r;
+    st->stx_atime.tv_sec = ext4_inode_get_access_time64(sb2, &inode);
+    st->stx_atime.tv_nsec = ext4_inode_get_access_time_nsec(sb2, &inode);
+    st->stx_ctime.tv_sec = ext4_inode_get_change_inode_time64(sb2, &inode);
+    st->stx_ctime.tv_nsec = ext4_inode_get_change_inode_time_nsec(sb2, &inode);
+    st->stx_mtime.tv_sec = ext4_inode_get_modif_time64(sb2, &inode);
+    st->stx_mtime.tv_nsec = ext4_inode_get_modif_time_nsec(sb2, &inode);
 
     return EOK;
 }

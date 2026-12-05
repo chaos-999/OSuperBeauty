@@ -147,11 +147,21 @@ struct cpu *mycpu(void) {
 
 // Return the current struct proc *, or zero if none.
 struct proc *myproc(void) {
+#if FAST_MYPROC
+    /*
+     * B84: c->proc for this hart is only changed by this hart's own
+     * scheduler(), which runs with interrupts off after sched().  So a plain
+     * read is stable here (Linux reads `current` the same way); the
+     * push_off()/pop_off() pair around it cost ~2.5us per trap under TCG.
+     */
+    return cpus[cpuid()].proc;
+#else
     push_off();
     struct cpu *c = mycpu();
     struct proc *p = c->proc;
     pop_off();
     return p;
+#endif
 }
 
 int allocpid() {

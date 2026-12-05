@@ -75,6 +75,15 @@ typedef struct ext4_file {
 
     /**@brief   Actual file position.*/
     uint64_t fpos;
+
+    /* B89: cached location of this inode inside the inode table, so fstat()
+     * can read the live inode block without a block-group + inode-table
+     * lookup on every call.  The mapping ino -> (lb_id, offset) is fixed for
+     * the lifetime of a mount; the block contents are read from the shared
+     * block cache, so the values stay coherent with writers. */
+    uint64_t ino_lb;
+    uint32_t ino_off;
+    uint32_t ino_loc_valid;
 } ext4_file;
 
 /*****************************DIRECTORY DESCRIPTOR***************************/
@@ -435,6 +444,8 @@ uint64_t ext4_fsize(ext4_file *file);
  *
  * @return  Standard error code.*/
 int ext4_raw_inode_fill(const char *path, uint32_t *ret_ino, struct ext4_inode *inode);
+int ext4_lookup_meta(const char *path, uint32_t *ret_ino,
+                     struct ext4_inode *inode, struct ext4_sblock **ret_sb);
 
 /**@brief Check if inode exists.
  *

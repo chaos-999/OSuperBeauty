@@ -1086,6 +1086,11 @@ static int ext4_generic_open2(ext4_file *f, const char *path, int flags, int fty
         f->fsize = ext4_inode_get_size(sb, ref.inode);
         f->inode = ref.index;
         f->fpos = 0;
+        /* B89: a handle built here (file or directory, on-stack union
+         * included) must not inherit a stale inode location. */
+        f->ino_lb = 0;
+        f->ino_off = 0;
+        f->ino_loc_valid = 0;
 
         if (f->flags & O_APPEND)
             f->fpos = f->fsize;
@@ -2267,6 +2272,120 @@ static int ext4_trans_put_inode_ref(struct ext4_mountpoint *mp, struct ext4_inod
     else
         ext4_trans_stop(mp);
 
+    return r;
+}
+
+/*
+ * B89 (from B85): metadata lookup for stat()/lstat().
+ *
+ * Unlike ext4_raw_inode_fill() this walks the path exactly once and copies the
+ * already-loaded final inode, so a stat() no longer pays two full path walks
+ * (one in generic_open2, one in get_inode_ref) plus a separate readlink probe.
+ * An intermediate component that is not a directory reports ENOTDIR, matching
+ * Linux and the VFS search check.
+ */
+int ext4_lookup_meta(const char *path, uint32_t *ret_ino,
+                     struct ext4_inode *inode, struct ext4_sblock **ret_sb) {
+    int r;
+    int len;
+    bool is_goal = false;
+    uint32_t next_inode;
+    uint32_t imode = EXT4_INODE_MODE_DIRECTORY;
+    struct ext4_mountpoint *mp = ext4_get_mount(path);
+    struct ext4_dir_search_result result;
+    struct ext4_inode_ref ref;
+
+    if (!mp)
+        return ENOENT;
+
+    EXT4_MP_LOCK(mp);
+
+    struct ext4_fs *const fs = &mp->fs;
+    struct ext4_sblock *const sb = &mp->fs.sb;
+
+    /*Skip mount point*/
+    path += strlen(mp->name);
+
+    r = ext4_fs_get_inode_ref(fs, EXT4_INODE_ROOT_INDEX, &ref);
+    if (r != EOK) {
+        EXT4_MP_UNLOCK(mp);
+        return r;
+    }
+
+    while (1) {
+        len = ext4_path_check(path, &is_goal);
+        if (!len) {
+            if (is_goal)
+                break;
+            r = ENOENT;
+            break;
+        }
+
+        r = ext4_dir_find_entry(&result, &ref, path, len);
+        if (r != EOK) {
+            ext4_dir_destroy_result(&ref, &result);
+            break;
+        }
+
+        next_inode = ext4_dir_en_get_inode(result.dentry);
+        if (ext4_sb_feature_incom(sb, EXT4_FINCOM_FILETYPE)) {
+            uint8_t t = ext4_dir_en_get_inode_type(sb, result.dentry);
+            imode = ext4_fs_correspond_inode_mode(t);
+        } else {
+            struct ext4_inode_ref child_ref;
+            r = ext4_fs_get_inode_ref(fs, next_inode, &child_ref);
+            if (r != EOK) {
+                ext4_dir_destroy_result(&ref, &result);
+                break;
+            }
+            imode = ext4_inode_type(sb, child_ref.inode);
+            ext4_fs_put_inode_ref(&child_ref);
+        }
+
+        r = ext4_dir_destroy_result(&ref, &result);
+        if (r != EOK)
+            break;
+
+        if (imode != EXT4_INODE_MODE_DIRECTORY && !is_goal) {
+            /* A regular file in the middle of the path is ENOTDIR (Linux and
+             * the VFS search check).  An intermediate symlink keeps the old
+             * generic_open2 result (ENOENT): this kernel does not follow
+             * intermediate links, and stat must report the same errno as
+             * before so LTP error-code checks stay stable. */
+            r = (imode == EXT4_INODE_MODE_SOFTLINK) ? ENOENT : ENOTDIR;
+            break;
+        }
+
+        r = ext4_fs_put_inode_ref(&ref);
+        if (r != EOK)
+            break;
+
+        r = ext4_fs_get_inode_ref(fs, next_inode, &ref);
+        if (r != EOK)
+            break;
+
+        if (is_goal)
+            break;
+
+        path += len + 1;
+    }
+
+    if (r == EOK) {
+        if (ret_ino)
+            *ret_ino = ref.index;
+        if (inode)
+            memcpy(inode, ref.inode, sizeof(struct ext4_inode));
+        if (ret_sb)
+            *ret_sb = sb;
+    }
+
+    {
+        int pr = ext4_fs_put_inode_ref(&ref);
+        if (r == EOK)
+            r = pr;
+    }
+
+    EXT4_MP_UNLOCK(mp);
     return r;
 }
 
