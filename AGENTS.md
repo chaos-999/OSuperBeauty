@@ -4,7 +4,7 @@ These are working rules for this repository and the OScourse evaluation.
 
 ## 运行纪律（2026-12-05 事故教训，硬约束）
 
-- **官方 grader 镜像 `zhouzhouyi/os-contest:20260510` 永久保留，任何情况下不得删除**（即使当前没有容器在跑）。误删后的恢复方式：`docker pull docker.1ms.run/zhouzhouyi/os-contest:20260510`，再 `docker tag` 回官方名；`docker.m.daocloud.io` 白名单会拒绝该镜像，不要用。本机有代理 `127.0.0.1:7890`，但 Docker daemon 需单独配置，优先用上面的 mirror。
+- **官方 grader 镜像 `zhouzhouyi/os-contest:20260510` 永久保留，任何情况下不得删除**（即使当前没有容器在跑）。误删后的恢复方式（2026-12-05 实测）：付费源 `7d1irb9kej1zj9f6ll.xuanyuan.run` 用 `/tmp/opencode/oci_pull2.py` 并行拉 blob（带 `sha256:` 前缀、去重、逐个校验）→ 组 OCI → `skopeo copy ... docker-archive:/mnt/data/os.tar` → `docker load`；skopeo 1.4.1 的 Docker API 1.22 与 daemon 29 不兼容，`docker load` 不认 OCI layout，直接 `docker pull` 会被 registry-mirror 重定向卡死。`docker.m.daocloud.io` 白名单会拒绝该镜像，不要用。
 - **每次官方/WSL 跑完必须清理解压镜像**：删除 submit 目录和 `final-*` 目录下的 `sdcard-*.img`、`sdcard-*.img.gz` 副本；保留 `eval-*.log`、`os_serial_out_*.txt`、`REPORT*.md`。跑前和跑后都执行 `df -h`，`/` 可用空间保持 **>20G**。
 - **大件一律放 `/mnt/data`**（第二块 ext4，>100G）：官方 submit、解压镜像、scratch、归档。`/` 只放源码、报告、`share/`；不要把 8G 解压镜像写进 `/tmp` 或 `/`。
 - **跑前检查资源，不得强跑**：`free -h`、`df -h / /mnt/data`、`pgrep -c qemu`、`docker ps`。内存/磁盘紧张时先清理再跑；WSL 使用前必须确认没有其他用户的程序在跑。
@@ -12,6 +12,21 @@ These are working rules for this repository and the OScourse evaluation.
 - **交付 gate**：只有 `Accpted`、23/23 组、`panic=0`、`kerneltrap=0`、`deadline=0`、`rc=0`、`wall<7200s` 全部通过，才允许 tag/main/push；不得把预测写成官方成绩。
 - **tag 必须指向官方源码 commit**；main 合并如遇 init 冲突（B78 与 v21 历史），用干净源码另起提交，不强行 merge 一个带测试 init 的树。
 - **内核红线**：持自旋锁/关中断路径禁止触发用户页缺页或文件 I/O（B80 F1/F2 已复现 `panic: acquire` / `panic: sched locks`）。VFS page cache 只在 RV 启用；LA 用 pre-B82 的 `*_la_legacy.c` ext4 路径。任何带 panic/hang 的版本不交付。
+
+## 构建纪律（2026-12-05 起，硬约束）
+
+- **RV/LA 一律用官方镜像里的工具链编译，不用宿主 gcc**：
+
+```bash
+docker run --rm -v "$TREE":/w -w /w --entrypoint sh zhouzhouyi/os-contest:20260510 -c '
+  export PATH=/opt/gcc-13.2.0-loongarch64-linux-gnu/bin:/opt/riscv64-linux-musl-cross/bin:$PATH
+  make kernel-rv kernel-la -j12 TOOLPREFIX_RV=riscv64-linux-musl-'
+```
+
+- 镜像内版本：LA = gcc 13.2.0（`/opt/gcc-13.2.0-loongarch64-linux-gnu`），RV = gcc 11.2.1（`/opt/riscv64-linux-musl-cross`）。
+- **宿主 gcc 15.1.0 禁止编 LA**：会自动向量化出 LSX（`vld/vst`），内核不保存向量状态 → `kerneltrap`。已复现：PC `ext4_buf_lru_remove+0x74` 的 `vld`；同一份 `be8b9db` 用宿主 gcc15 编也 panic。v21.6b 的 LA 必须用 gcc13 重编。
+- 每次编完必须验证：`check-lsx.sh kernel-la`；且 `initcode_start..initcode_end` 之外的 `.text` 向量指令数为 0（init 内的是嵌入数据/字符串，不是代码）。
+- 其它能放进镜像的操作（解压镜像、跑 QEMU、harness）也优先用镜像，宿主只做编排。
 
 ## Evidence first
 
