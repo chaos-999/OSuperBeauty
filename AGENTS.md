@@ -79,7 +79,15 @@ docker run --rm -v "$TREE":/w -w /w --entrypoint sh zhouzhouyi/os-contest:202605
 
 ## Current official state (durable handoff)
 
-Updated 2026-12-05 13:10（**v21 官方 Accpted 2523.78**；2570 目标进行中）。先读 `mydocs/77-final-v19-2148-2175.md`、`/tmp/opencode/round2/b10-rank/RANK-GAP-v20.6.md`。
+Updated 2026-12-06 05:35（**v21.11 官方 Accpted 2552.19**；2570 目标进行中）。先读 `mydocs/77-final-v19-2148-2175.md`、`/tmp/opencode/round2/b10-rank/RANK-GAP-v20.6.md`。
+
+- **2026-12-06 最新**：v21.11 本地官方（i7-8750H 原生，干净环境、governor=performance、cpuset 0-5）**Accpted 2552.19**（verdict `2552`，wall 4342s，23/23 组，panic/kerneltrap/deadline/rc 全 0，LTP 1000.00）。tag `final-v21.11-local-2552` → `7be2f39`，main 已 ff-merge。
+  - 三个变更：①**写穿透**：删掉 `ext4_mount()` 里的 mount 级 `ext4_block_cache_write_back(bd,1)`（B82 遗留）。脏元数据长期不落盘会把 `/musl/ltp/testcases/bin` 的 htree 写坏 → 28 个 case `execve=-ENOENT`/exit 127。修复后 e2fsck htree 错误 15→0，LTP-musl RV raw 4787→5064，LTP 回到 1000。
+  - ②**LA uvm 空洞跳过**（`kernel/mm/vm.c`）：`uvm_hole_end()` 在 2MB 对齐处检查各级 PTE，整段跳过空子树；COW 写保护改为每次 fork 一次 invtlb。LA fork+exit 226ms→3.35ms、execve 221ms→4.2ms；顺带把 LA 的 `Pagefaults` 从 -0.78µs（判 0 分）变成正值（2.00 分）。
+  - ③**path→inode 缓存**（`kernel/fs/VFS_ext.c`）：stat/lstat 与 B89 open 快路径共用 32 项表，只缓存 name→(ino, inode-table 位置)，inode 本体每次从块缓存重读；全局 generation 计数器在 create/unlink/rename/link/mkdir/mknod/symlink/mount/umount 与 O_CREAT|O_TRUNC open 时整体失效，且 lookup 前取的 gen 与插入时不一致则永不命中。RV `Simple stat` 371→93µs、open/close 490→203µs（隔离 A/B），官方 lmbench 四组 172.96→174.34。
+  - 成绩链：v21.8 2535.16 → v21.10 2545.01（LTP +4.24、netperf +4.59）→ **v21.11 2552.19**（+dcache 与干净宿主）。
+  - 证据：`/tmp/opencode/final-v21.11-run/`（eval.log、串口、gate-v21.11.txt）、`/tmp/opencode/final-v21.10-run/`、`/tmp/opencode/agents/dcache/DC-SUMMARY.txt`。
+  - 剩余空间（v21.11）：iozone 93.72/160、lmbench 174.34/288、libcbench 120.99/216、iperf 24/48、cyclictest 19.64/32、netperf 25.49/40。
 
 - **2026-12-06 最新**：v21.6b + B92 本地官方（i7-8750H 原生）**Accpted 2528.92**（verdict `2528`，wall 6070s，23/23，panic/kerneltrap/KALLOC/segv/execfail 全 0）。tag `final-v21.6b-local-2528` → `1b17abf`，main `3136e45` 已 push GitHub + GitLab。
   - B92 根因：`vmaunmap()` 对文件型 `MAP_SHARED` 只回写、不释放页（`vmatrylazytouch` 每页 kalloc 私有页，PTE 清 0 后永久丢失）。lmbench `lat_mmap`/`bw_mmap_rd open2close` 循环 mmap 512K，B82 把 lat_mmap 从 7778µs 降到 634µs → 泄漏率 60MB/s → 790MB/s，一次 trial 耗尽 840MB。修复：回写后释放，跳过 `v->shm`（shmat 段）。最小复现 200 轮 1MB 共享映射：修复前 −51200 页，修复后 ±1 页。
