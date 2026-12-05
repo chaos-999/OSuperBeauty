@@ -19,11 +19,12 @@ static uint32 futex_hash(uint64 uaddr) { return (uaddr >> 2) % FUTEX_HASHSIZE; }
 /*
  * Absolute futex deadlines are expressed in the caller's clock
  * (CLOCK_MONOTONIC / CLOCK_REALTIME == rdtime()/FREQUENCY), not in the
- * kernel's real-time timebase.  On LA the user clock advances 10x faster
- * than wall time (FREQUENCY 10 MHz vs TIMEBASE_FREQ 100 MHz); using
- * timespec_to_ticks() there produced a deadline ten times too far away and
- * futex_wait_bitset()/futex_waitv() hung until the test watchdog.  Relative
- * FUTEX_WAIT timeouts stay on timespec_to_ticks(): they are durations.
+ * kernel's real-time timebase.  The legacy LA build deliberately runs that
+ * clock 10x faster than wall time (FREQUENCY 10 MHz vs TIMEBASE_FREQ
+ * 100 MHz); using timespec_to_ticks() there produced a deadline ten times
+ * too far away and futex_wait_bitset()/futex_waitv() hung until the test
+ * watchdog.  Relative FUTEX_WAIT timeouts stay on timespec_to_ticks():
+ * they are durations.  Under -DLA_CLOCK_REAL both scales are equal.
  */
 static uint64 futex_abs_ticks(int64 sec, int64 nsec) {
     uint64 cycles;
