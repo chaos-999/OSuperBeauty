@@ -875,7 +875,12 @@ void vmaunmap(pagetable_t pagetable, uint64 va, uint64 nbytes, struct vma *v) {
                     get_fops()->writeat(v->f, pa, PGSIZE, v->offset + aoff);
                 }
             }
-            if (!(v->flags & MAP_SHARED)) {
+            /* B92: vmatrylazytouch() allocates a private page for every
+             * file-backed MAP_SHARED fault, so after the write-back above
+             * the page must be freed as well.  Only shmat() VMAs (v->shm)
+             * map pages owned by the shared-memory segment; those are
+             * released by the segment, never here. */
+            if (!(v->flags & MAP_SHARED) || v->shm == 0) {
                 uint64 phy = PTE2PA(*pte);
                 if (page_ref_dec(phy) == 0)
                     kfree((void *)pa);
