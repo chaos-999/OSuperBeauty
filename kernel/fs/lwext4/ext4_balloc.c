@@ -149,6 +149,25 @@ ext4_balloc_verify_bitmap_csum(struct ext4_sblock *sb,
 #define ext4_balloc_verify_bitmap_csum(...) true
 #endif
 
+/* B68: verifies the bitmap checksum only when the buffer was newly loaded.
+ * The checksum is recomputed by ext4_balloc_set_bitmap_csum() after every
+ * bit update, so re-hashing the full 4 KiB bitmap on each allocation only
+ * burned CPU (it was the largest single cost of a 1 KiB iozone write). */
+static bool ext4_balloc_verify_bitmap_csum_buf(struct ext4_sblock *sb,
+					       struct ext4_bgroup *bg,
+					       struct ext4_block *b)
+{
+	bool ok;
+
+	if (b->buf && ext4_bcache_test_flag(b->buf, BC_CSUM_OK))
+		return true;
+
+	ok = ext4_balloc_verify_bitmap_csum(sb, bg, b->data);
+	if (ok && b->buf)
+		ext4_bcache_set_flag(b->buf, BC_CSUM_OK);
+	return ok;
+}
+
 int ext4_balloc_free_block(struct ext4_inode_ref *inode_ref, ext4_fsblk_t baddr)
 {
 	struct ext4_fs *fs;
@@ -189,7 +208,7 @@ int ext4_balloc_free_block(struct ext4_inode_ref *inode_ref, ext4_fsblk_t baddr)
 		return rc;
 	}
 
-	if (!ext4_balloc_verify_bitmap_csum(sb, bg, bitmap_block.data)) {
+	if (!ext4_balloc_verify_bitmap_csum_buf(sb, bg, &bitmap_block)) {
 		ext4_dbg(DEBUG_BALLOC,
 			DBG_WARN "Bitmap checksum failed."
 			"Group: %" PRIu32"\n",
@@ -302,7 +321,7 @@ int ext4_balloc_free_blocks(struct ext4_inode_ref *inode_ref,
 			return rc;
 		}
 
-		if (!ext4_balloc_verify_bitmap_csum(sb, bg, blk.data)) {
+		if (!ext4_balloc_verify_bitmap_csum_buf(sb, bg, &blk)) {
 			ext4_dbg(DEBUG_BALLOC,
 				DBG_WARN "Bitmap checksum failed."
 				"Group: %" PRIu32"\n",
@@ -431,7 +450,7 @@ int ext4_balloc_alloc_block(struct ext4_inode_ref *inode_ref,
 		return r;
 	}
 
-	if (!ext4_balloc_verify_bitmap_csum(sb, bg, b.data)) {
+	if (!ext4_balloc_verify_bitmap_csum_buf(sb, bg, &b)) {
 		ext4_dbg(DEBUG_BALLOC,
 			DBG_WARN "Bitmap checksum failed."
 			"Group: %" PRIu32"\n",
@@ -533,7 +552,7 @@ goal_failed:
 			return r;
 		}
 
-		if (!ext4_balloc_verify_bitmap_csum(sb, bg, b.data)) {
+		if (!ext4_balloc_verify_bitmap_csum_buf(sb, bg, &b)) {
 			ext4_dbg(DEBUG_BALLOC,
 				DBG_WARN "Bitmap checksum failed."
 				"Group: %" PRIu32"\n",
@@ -653,7 +672,7 @@ int ext4_balloc_try_alloc_block(struct ext4_inode_ref *inode_ref,
 		return rc;
 	}
 
-	if (!ext4_balloc_verify_bitmap_csum(sb, bg_ref.block_group, b.data)) {
+	if (!ext4_balloc_verify_bitmap_csum_buf(sb, bg_ref.block_group, &b)) {
 		ext4_dbg(DEBUG_BALLOC,
 			DBG_WARN "Bitmap checksum failed."
 			"Group: %" PRIu32"\n",

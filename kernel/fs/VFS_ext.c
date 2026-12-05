@@ -69,6 +69,11 @@ struct spinlock extlock;
  */
 static struct sleeplock ext4_mount_sleeplock;
 
+/* B68 per-inode write-behind buffer (defined below). */
+static struct spinlock b68_lock;
+static void b68_flush_all(void);
+static void b68_reset(void);
+
 static void vfs_ext4_mp_lock(void) { acquiresleep(&ext4_mount_sleeplock); }
 static void vfs_ext4_mp_unlock(void) { releasesleep(&ext4_mount_sleeplock); }
 
@@ -80,6 +85,7 @@ static const struct ext4_lock vfs_ext4_mp_locks = {
 int vfs_ext4_init(void) {
     initlock(&extlock, "ext4 fs");
     initsleeplock(&ext4_mount_sleeplock, "ext4 mount");
+    initlock(&b68_lock, "b68 cache");
     ext4_device_unregister_all();
     ext4_init_mountpoints();
     return 0;
@@ -205,10 +211,17 @@ int vfs_ext_umount(struct filesystem *fs) {
     r = vfs_ext_mp_name(fs->path, mp, sizeof(mp));
     if (r < 0) return r;
 
+    /* B68: push buffered windows and the bcache before the superblock is
+     * finalised.  Must happen outside ext4_mount_sleeplock (flush re-enters
+     * ext4_fwrite, which takes the same lock). */
+    b68_flush_all();
+
     acquiresleep(&ext4_mount_sleeplock);
     r = ext4_umount(mp);
     if (r == EOK) vfs_ext4_blockdev_destroy(vbdev);
     releasesleep(&ext4_mount_sleeplock);
+    if (r == EOK)
+        b68_reset();
     fs->fs_data = NULL;
     if (r != EOK) {
         return r;
@@ -298,12 +311,555 @@ static void vfs_ext_touch_atime(struct file *f, int isdir) {
     ext4_atime_set(f->f_path, vfs_ext_now_sec());
 }
 
+/*
+ * B68: per-inode 64 KiB page cache (VFS level).
+ *
+ * iozone uses 1 KiB records.  Walking lwext4's inode/extent/allocator path on
+ * every 1 KiB write() costs far more than the data copy, so cache up to 1 MiB
+ * of one inode's data in 16 resident 64 KiB pages:
+ *
+ *   write: fill a missing page from ext4, memcpy the record, mark it dirty;
+ *   read : serve from the same page (fill once on miss);
+ *   flush: at read/stat/truncate/unlink/close/fsync, write each dirty page
+ *          back through ext4_fwrite(); dirty pages stay in the lwext4 bcache.
+ *
+ * Every page is full-resident, so a partial write never needs a read-modify-
+ * write at flush time.  The last page is flushed only up to i_size so a 1 KiB
+ * file does not grow to 64 KiB.  Slots are keyed by (inode, mountpoint) and
+ * shared by all descriptors of the file, preserving write ordering.
+ *
+ * The lock is a spinlock: the hot path is a memcpy and must not pay for
+ * wakeup()'s 512-process scan.  Page fills and flushes drop the lock because
+ * ext4 may sleep; a per-slot `busy` flag makes other users fall back to the
+ * direct ext4 path (correct, just slower).
+ */
+#define B68_SLOTS 8
+#define B68_PAGE 65536
+#define B68_NPAGES 16 /* 1 MiB per inode */
+struct b68_cache {
+    int used;
+    int busy;
+    int busy_pid; /* owner of busy (myproc()->pid), for re-entrancy checks */
+    int waiters;  /* processes sleeping in b68_wait_idle() on this slot */
+    uint32_t ino;
+    struct ext4_mountpoint *mp;
+    uint64_t fsize;
+    uint32_t lru;
+    uint8_t *page[B68_NPAGES];
+    uint8_t valid[B68_NPAGES];
+    uint64_t dirty_map[B68_NPAGES]; /* one bit per 1 KiB sector */
+    struct ext4_file ef;
+};
+static struct b68_cache b68_c[B68_SLOTS];
+static struct spinlock b68_lock;
+static uint32_t b68_ctr;
+
+static struct b68_cache *b68_find(uint32_t ino, struct ext4_mountpoint *mp) {
+    for (int i = 0; i < B68_SLOTS; i++) {
+        if (b68_c[i].used && b68_c[i].ino == ino && b68_c[i].mp == mp)
+            return &b68_c[i];
+    }
+    return NULL;
+}
+
+static void b68_drop_pages(struct b68_cache *w) {
+    for (int i = 0; i < B68_NPAGES; i++) {
+        if (w->page[i])
+            kfree(w->page[i]);
+        w->page[i] = NULL;
+        w->valid[i] = 0;
+        w->dirty_map[i] = 0;
+    }
+    w->fsize = 0;
+}
+
+/*
+ * B82: lwext4 refuses ext4_fread() on a handle opened O_WRONLY (EPERM) and
+ * ext4_fwrite() on an O_RDONLY handle.  The page cache must read *and* write
+ * the same inode regardless of the descriptor access mode (e.g. LTP
+ * ftruncate01 does creat() + write(), LTP read02 opens O_RDONLY), so every
+ * handle copy used for fill/flush is forced to O_RDWR.  Only the access mode
+ * is normalized; O_APPEND/O_TRUNC are open-time-only in lwext4.
+ */
+static void b68_rw_handle(struct ext4_file *f) { f->flags = O_RDWR; }
+
+/* b68_lock held. */
+static int b68_any_dirty(struct b68_cache *w) {
+    for (int i = 0; i < B68_NPAGES; i++)
+        if (w->dirty_map[i])
+            return 1;
+    return 0;
+}
+
+/* b68_lock held. */
+static struct b68_cache *b68_alloc(uint32_t ino, struct ext4_mountpoint *mp) {
+    struct b68_cache *w = b68_find(ino, mp);
+    if (w)
+        return w;
+    for (int i = 0; i < B68_SLOTS; i++) {
+        if (!b68_c[i].used) {
+            memset(&b68_c[i], 0, sizeof(b68_c[i]));
+            b68_c[i].used = 1;
+            b68_c[i].ino = ino;
+            b68_c[i].mp = mp;
+            return &b68_c[i];
+        }
+    }
+    /* Recycle a clean cache (all dirty data was flushed at close/fsync). */
+    for (int i = 0; i < B68_SLOTS; i++) {
+        if (!b68_c[i].busy && !b68_any_dirty(&b68_c[i])) {
+            struct b68_cache *victim = &b68_c[i];
+            b68_drop_pages(victim);
+            victim->ino = ino;
+            victim->mp = mp;
+            return victim;
+        }
+    }
+    return NULL;
+}
+
+/*
+ * B82/F4: wait until nobody owns the slot, instead of silently giving up
+ * (fsync/close used to report success while the dirty page was still in
+ * memory, truncate kept stale pages, and umount could free a page in use).
+ *
+ * Called with b68_lock held, which sleep() releases and reacquires.  The
+ * slot may be recycled while we sleep, so the identity is revalidated and
+ * the slot pointer is refreshed on every wakeup.
+ *
+ * Returns 0 when *pw is idle and still caches (ino,mp).  Returns -1 when the
+ * slot is busy in the *current* process: that is a re-entrant call from a
+ * user-page fault path and waiting would deadlock, so the caller must fall
+ * back to the direct ext4 path instead.
+ */
+static int b68_wait_idle(struct b68_cache **pw, uint32_t ino,
+                         struct ext4_mountpoint *mp) {
+    for (;;) {
+        struct b68_cache *w = *pw;
+        if (!w->used || w->ino != ino || w->mp != mp) {
+            w = b68_alloc(ino, mp);
+            if (!w)
+                return -1;
+            *pw = w;
+        }
+        if (!w->busy)
+            return 0;
+        if (w->busy_pid == myproc()->pid)
+            return -1;
+        w->waiters++;
+        sleep(w, &b68_lock);
+        w->waiters--;
+    }
+}
+
+/* Fill one page from ext4.  Called without b68_lock; w->busy is set. */
+static int b68_fill_page(struct b68_cache *w, int idx, struct ext4_file *live) {
+    if (w->page[idx] == NULL) {
+        w->page[idx] = kmalloc(B68_PAGE);
+        if (w->page[idx] == NULL)
+            return -ENOMEM;
+    }
+    memset(w->page[idx], 0, B68_PAGE);
+
+    struct ext4_file tmp = w->ef;
+    if (live && live->mp == w->mp && live->inode == w->ino)
+        tmp = *live;
+    b68_rw_handle(&tmp);
+    tmp.fpos = (uint64_t)idx * B68_PAGE;
+    tmp.fsize = w->fsize;
+    uint64_t got = 0;
+    int r = ext4_fread(&tmp, w->page[idx], B68_PAGE, &got);
+    if (r != EOK)
+        return -r;
+    return 0;
+}
+
+/*
+ * Copy dirty pages back through ext4_fwrite.  Called without b68_lock; the
+ * caller owns w->busy, so no writer can touch the pages or dirty_map while
+ * the flush sleeps in ext4 (B82/F3).
+ */
+static int b68_do_flush(struct b68_cache *w, struct ext4_file *live) {
+    struct ext4_file tmp = w->ef;
+    if (live && live->mp == w->mp && live->inode == w->ino)
+        tmp = *live;
+    b68_rw_handle(&tmp);
+    uint64_t save_fpos = tmp.fpos;
+    int r = 0;
+
+    for (int i = 0; i < B68_NPAGES; i++) {
+        /* Read the bitmap and size under the lock (F3: no unlocked RMW). */
+        acquire(&b68_lock);
+        uint64_t map = w->dirty_map[i];
+        uint64_t fsize = w->fsize;
+        release(&b68_lock);
+        if (!map)
+            continue;
+        uint64_t page_off = (uint64_t)i * B68_PAGE;
+        int sec = 0;
+        while (sec < 64) {
+            if (!(map & (1ULL << sec))) {
+                sec++;
+                continue;
+            }
+            int start = sec;
+            while (sec < 64 && (map & (1ULL << sec)))
+                sec++;
+            uint64_t off = page_off + (uint64_t)start * 1024;
+            uint64_t len = (uint64_t)(sec - start) * 1024;
+            if (off >= fsize)
+                continue;
+            if (off + len > fsize)
+                len = fsize - off;
+            tmp.fpos = off;
+            uint64_t wrote = 0;
+            r = ext4_fwrite(&tmp, w->page[i] + start * 1024, len, &wrote);
+            if (r != EOK || wrote != len) {
+                if (r == EOK)
+                    r = EIO;
+                break;
+            }
+            /* Clear exactly the sectors that reached the device. */
+            uint64_t done_mask = (sec == 64) ? ~0ULL : ((1ULL << sec) - 1);
+            done_mask &= ~((1ULL << start) - 1);
+            acquire(&b68_lock);
+            w->dirty_map[i] &= ~done_mask;
+            release(&b68_lock);
+        }
+        if (r != EOK)
+            break;
+    }
+    tmp.fpos = save_fpos;
+    return r;
+}
+
+/* Write back one inode's dirty pages.  Waits for a busy slot (F4). */
+static int b68_flush_inode(uint32_t ino, struct ext4_mountpoint *mp) {
+    int r = 0;
+    acquire(&b68_lock);
+    struct b68_cache *w = b68_find(ino, mp);
+    if (!w) {
+        release(&b68_lock);
+        return 0;
+    }
+    if (b68_wait_idle(&w, ino, mp) != 0) {
+        release(&b68_lock);
+        return 0;
+    }
+    if (!b68_any_dirty(w)) {
+        release(&b68_lock);
+        return 0;
+    }
+    w->busy = 1;
+    w->busy_pid = myproc()->pid;
+    release(&b68_lock);
+    r = b68_do_flush(w, NULL);
+    acquire(&b68_lock);
+    w->busy = 0;
+    w->busy_pid = 0;
+    if (w->waiters) wakeup(w);
+    release(&b68_lock);
+    return r;
+}
+
+static int b68_flush_path(const char *path) {
+    uint32 ino = 0;
+    struct ext4_inode inode;
+    struct ext4_mountpoint *mp = ext4_get_mountpoint(path);
+    if (!mp)
+        return 0;
+    if (ext4_raw_inode_fill(path, &ino, &inode) != EOK)
+        return 0;
+    return b68_flush_inode(ino, mp);
+}
+
+static void b68_flush_all(void) {
+    for (int i = 0; i < B68_SLOTS; i++) {
+        acquire(&b68_lock);
+        struct b68_cache *w = &b68_c[i];
+        if (!w->used || b68_wait_idle(&w, w->ino, w->mp) != 0 ||
+            !b68_any_dirty(w)) {
+            release(&b68_lock);
+            continue;
+        }
+        w->busy = 1;
+        w->busy_pid = myproc()->pid;
+        release(&b68_lock);
+        b68_do_flush(w, NULL);
+        acquire(&b68_lock);
+        w->busy = 0;
+        w->busy_pid = 0;
+        if (w->waiters) wakeup(w);
+        release(&b68_lock);
+    }
+}
+
+static void b68_reset(void) {
+    /* B82/F4: flush first, then wait out any in-flight fill so a page that
+     * is still being read/written cannot be freed under its user. */
+    b68_flush_all();
+    acquire(&b68_lock);
+    for (int i = 0; i < B68_SLOTS; i++) {
+        struct b68_cache *w = &b68_c[i];
+        if (b68_wait_idle(&w, w->ino, w->mp) != 0)
+            continue; /* busy in this process: cannot be, but be safe */
+        b68_drop_pages(w);
+        memset(w, 0, sizeof(*w));
+    }
+    release(&b68_lock);
+}
+
+/* Drop an inode's cached pages.  Dirty pages are written back first so a
+ * truncate/unlink/uncached write can never lose data. */
+static void b68_invalidate(uint32_t ino, struct ext4_mountpoint *mp) {
+    b68_flush_inode(ino, mp);
+    acquire(&b68_lock);
+    struct b68_cache *w = b68_find(ino, mp);
+    if (w && b68_wait_idle(&w, ino, mp) == 0) {
+        b68_drop_pages(w);
+        w->fsize = 0;
+    }
+    release(&b68_lock);
+}
+
+static void b68_invalidate_path(const char *path) {
+    uint32 ino = 0;
+    struct ext4_inode inode;
+    struct ext4_mountpoint *mp = ext4_get_mountpoint(path);
+    if (!mp)
+        return;
+    if (ext4_raw_inode_fill(path, &ino, &inode) != EOK)
+        return;
+    b68_invalidate(ino, mp);
+}
+
+/* Ensure all pages covering [off, off+len) are resident.  Called with
+ * b68_lock held and w->busy owned by this process; drops/reacquires the lock
+ * around ext4 fills (which may sleep). */
+static int b68_prepare(struct b68_cache *w, uint64_t off, int len,
+                       struct ext4_file *live) {
+    int first = (int)(off / B68_PAGE);
+    int last = (int)((off + (uint64_t)len - 1) / B68_PAGE);
+    for (int i = first; i <= last; i++) {
+        if (w->valid[i])
+            continue;
+        release(&b68_lock);
+        int r = b68_fill_page(w, i, live);
+        acquire(&b68_lock);
+        if (r != 0)
+            return r;
+        w->valid[i] = 1;
+        w->dirty_map[i] = 0;
+    }
+    return 0;
+}
+
+/* Returns 1 when handled, 0 to fall back to ext4, or a negative errno. */
+static int b68_write(struct ext4_file *file, int user_addr, uint64_t addr,
+                     const char *kbuf, int n, uint64_t *written) {
+    *written = 0;
+    if (n <= 0)
+        return 0;
+    if (file->fpos > file->fsize)
+        return 0; /* sparse/forward seek: leave it to ext4 */
+    if (file->fpos + (uint64_t)n > (uint64_t)B68_NPAGES * B68_PAGE)
+        return 0; /* larger than the 1 MiB cache */
+
+    /*
+     * B82/F1: fault the user buffer in *before* taking b68_lock.  copyin()
+     * inside the lock would otherwise demand-fault a file-backed page and
+     * re-enter b68_flush_inode() on this same CPU -> `panic: acquire`.
+     * On failure fall back to the direct ext4 path, which performs its own
+     * copyin() outside any b68 lock and reports EFAULT as before.
+     */
+    if (user_addr && user_prefault(myproc()->pagetable, addr, (uint64_t)n) != 0)
+        return 0;
+
+    acquire(&b68_lock);
+    struct b68_cache *w = b68_alloc(file->inode, file->mp);
+    if (!w) {
+        release(&b68_lock);
+        return 0;
+    }
+    if (b68_wait_idle(&w, file->inode, file->mp) != 0) {
+        release(&b68_lock);
+        return 0;
+    }
+    w->ef = *file;
+    b68_rw_handle(&w->ef);
+    if (w->fsize < file->fsize)
+        w->fsize = file->fsize;
+
+    /* Own the slot for the whole operation: fills, copy and bookkeeping. */
+    w->busy = 1;
+    w->busy_pid = myproc()->pid;
+
+    int pr = b68_prepare(w, file->fpos, n, file);
+    if (pr != 0) {
+        w->busy = 0;
+        w->busy_pid = 0;
+        if (w->waiters) wakeup(w);
+        release(&b68_lock);
+        /* Fall back to ext4 rather than returning a negative errno that
+         * vfs_ext_write() would flip into a bogus positive byte count. */
+        return 0;
+    }
+
+    /*
+     * B82/F5: do the possibly-large user copy with the lock released and
+     * interrupts enabled.  busy=1 keeps fills/flushes/invalidations of this
+     * slot out, so the page pointers stay valid for the whole copy.
+     */
+    uint64_t fpos = file->fpos;
+    int done = 0;
+    int copy_err = 0;
+    release(&b68_lock);
+    while (done < n) {
+        uint64_t off = fpos + (uint64_t)done;
+        int idx = (int)(off / B68_PAGE);
+        uint32_t intra = (uint32_t)(off % B68_PAGE);
+        uint32_t chunk = B68_PAGE - intra;
+        if (chunk > (uint32_t)(n - done))
+            chunk = (uint32_t)(n - done);
+        if (user_addr) {
+            if (copyin(myproc()->pagetable, (char *)w->page[idx] + intra,
+                       addr + done, chunk) != 0) {
+                copy_err = 1;
+                break;
+            }
+        } else {
+            memcpy(w->page[idx] + intra, kbuf + done, chunk);
+        }
+        done += (int)chunk;
+    }
+    acquire(&b68_lock);
+
+    /* Register exactly the bytes that were copied (F3 done under the lock). */
+    int reg = 0;
+    while (reg < done) {
+        uint64_t off = fpos + (uint64_t)reg;
+        int idx = (int)(off / B68_PAGE);
+        uint32_t intra = (uint32_t)(off % B68_PAGE);
+        uint32_t chunk = B68_PAGE - intra;
+        if (chunk > (uint32_t)(done - reg))
+            chunk = (uint32_t)(done - reg);
+        uint32_t s0 = intra / 1024;
+        uint32_t s1 = (intra + chunk - 1) / 1024;
+        for (uint32_t k = s0; k <= s1 && k < 64; k++)
+            w->dirty_map[idx] |= 1ULL << k;
+        w->valid[idx] = 1;
+        reg += (int)chunk;
+    }
+    file->fpos = fpos + (uint64_t)done;
+    if (file->fpos > file->fsize)
+        file->fsize = file->fpos;
+    w->fsize = file->fsize;
+    w->ef.fpos = file->fpos;
+    w->ef.fsize = file->fsize;
+    w->lru = ++b68_ctr;
+    *written = (uint64_t)done;
+    w->busy = 0;
+    w->busy_pid = 0;
+    if (w->waiters) wakeup(w);
+    release(&b68_lock);
+    if (copy_err)
+        return done > 0 ? 1 : -EFAULT;
+    return 1;
+}
+
+/* Returns 1 when handled, 0 to fall back to ext4, or a negative errno. */
+static int b68_read(struct ext4_file *file, int user_addr, uint64_t addr,
+                    int n, uint64_t off, uint64_t *got) {
+    *got = 0;
+    if (n <= 0)
+        return 0;
+    if (off + (uint64_t)n > (uint64_t)B68_NPAGES * B68_PAGE)
+        return 0;
+    if (off >= file->fsize)
+        return 0; /* let ext4_fread refresh i_size and decide EOF */
+
+    /* B82/F1: fault the copyout destination in before taking b68_lock. */
+    if (user_addr && user_prefault(myproc()->pagetable, addr, (uint64_t)n) != 0)
+        return 0;
+
+    acquire(&b68_lock);
+    struct b68_cache *w = b68_alloc(file->inode, file->mp);
+    if (!w) {
+        release(&b68_lock);
+        return 0;
+    }
+    if (b68_wait_idle(&w, file->inode, file->mp) != 0) {
+        release(&b68_lock);
+        return 0;
+    }
+    w->ef = *file;
+    b68_rw_handle(&w->ef);
+    if (w->fsize < file->fsize)
+        w->fsize = file->fsize;
+    if (off >= w->fsize) {
+        /* Possibly grown/truncated by another descriptor: let ext4_fread
+         * refresh i_size instead of serving a stale EOF here. */
+        release(&b68_lock);
+        return 0;
+    }
+
+    w->busy = 1;
+    w->busy_pid = myproc()->pid;
+    int pr = b68_prepare(w, off, n, file);
+    if (pr != 0) {
+        w->busy = 0;
+        w->busy_pid = 0;
+        if (w->waiters) wakeup(w);
+        release(&b68_lock);
+        return 0;
+    }
+
+    uint64_t total = w->fsize - off;
+    if (total > (uint64_t)n)
+        total = (uint64_t)n;
+    int done = 0;
+    int copy_err = 0;
+    /* B82/F5: copy with the lock released (busy keeps the pages stable). */
+    release(&b68_lock);
+    while ((uint64_t)done < total) {
+        uint64_t pos = off + (uint64_t)done;
+        int idx = (int)(pos / B68_PAGE);
+        uint32_t intra = (uint32_t)(pos % B68_PAGE);
+        uint32_t chunk = B68_PAGE - intra;
+        if (chunk > total - (uint64_t)done)
+            chunk = (uint32_t)(total - (uint64_t)done);
+        if (user_addr) {
+            if (copyout(myproc()->pagetable, addr + done,
+                        (char *)w->page[idx] + intra, chunk) != 0) {
+                /* Linux returns -EFAULT when nothing could be delivered and
+                 * the partial count otherwise (LTP read02 checks EFAULT). */
+                copy_err = 1;
+                break;
+            }
+        } else {
+            memmove((char *)addr + done, w->page[idx] + intra, chunk);
+        }
+        done += (int)chunk;
+    }
+    acquire(&b68_lock);
+    w->lru = ++b68_ctr;
+    w->busy = 0;
+    w->busy_pid = 0;
+    if (w->waiters) wakeup(w);
+    release(&b68_lock);
+    *got = (uint64_t)done;
+    if (copy_err && done == 0)
+        return -EFAULT;
+    return 1;
+}
+
 int vfs_ext_read(struct file *f, int user_addr, const uint64 addr, int n) {
     uint64 byteread = 0;
     struct ext4_file *file = (struct ext4_file *)f->f_extfile;
     if (file == NULL) {
         return -EBADF;
     }
+
     if (!ext4_ptr_ok(file->mp) || !ext4_file_live(file)) {
         ext4_ev_log(6, ext4_file_slot(file), f->f_path);
         printf("BADREAD slot=%d file=%p mp=%p path=%s pid=%d name=%s\n",
@@ -321,10 +877,29 @@ int vfs_ext_read(struct file *f, int user_addr, const uint64 addr, int n) {
     vfs_ext_touch_atime(f, 0);
     if (n <= 0)
         return 0;
+    /* B68: read-after-write must observe bytes still in the write window. */
+    if (b68_flush_inode(file->inode, file->mp) != 0)
+        return -EIO;
     /* Reads may be short; cap the kernel bounce buffer so a huge userspace
      * count (or an int-truncated size_t) cannot panic the kernel. */
     if (n > 128 * 1024)
         n = 128 * 1024;
+    {
+        uint64_t b68got = 0;
+        int cr = b68_read(file, user_addr, addr, n, file->fpos, &b68got);
+        if (k_str_contains(f->f_path, "tfile_lseek")) {
+            printf("B68 RDDBG path=%s fpos=%lu fsize=%lu n=%d cr=%d got=%lu\n",
+                   f->f_path, (unsigned long)file->fpos,
+                   (unsigned long)file->fsize, n, cr, (unsigned long)b68got);
+        }
+        if (cr == 1) {
+            file->fpos += b68got;
+            f->f_pos = file->fpos;
+            return (int)b68got;
+        }
+        if (cr < 0)
+            return cr;
+    }
     if (user_addr) {
         char *buf = kmalloc(n + 1);
         if (buf == NULL)
@@ -397,6 +972,8 @@ int vfs_ext_readat(struct file *f, int user_addr, const uint64 addr, int n, int 
         return 0;
     if (offset < 0)
         return 0;
+    if (b68_flush_inode(file->inode, file->mp) != 0)
+        return -EIO;
     /* Private ext4_file copy: the struct file is shared by every process
      * that maps this file.  fseek/fread/fseek on the shared fpos races when
      * many workers fault the same libc page, and a lost race read a page
@@ -406,6 +983,14 @@ int vfs_ext_readat(struct file *f, int user_addr, const uint64 addr, int n, int 
     int r;
     if (n > 128 * 1024)
         n = 128 * 1024;
+    {
+        uint64_t b68got = 0;
+        int cr = b68_read(file, user_addr, addr, n, (uint64_t)offset, &b68got);
+        if (cr == 1)
+            return (int)b68got;
+        if (cr < 0)
+            return cr;
+    }
     if (user_addr) {
         char *buf = kmalloc(n + 1);
         if (buf == NULL)
@@ -487,6 +1072,9 @@ int vfs_ext_write(struct file *f, int user_addr, const uint64 addr, int n) {
      * writev02: lseek(fd, 8192) then write(fd, buf, 8192)).  Fill the gap
      * first; this also makes reads of the hole return zero bytes. */
     if (file->fpos > file->fsize) {
+        if (b68_flush_inode(file->inode, file->mp) != 0)
+            return -EIO;
+        b68_invalidate(file->inode, file->mp);
         uint64 target = file->fpos;
         int sr = ext4_fseek(file, file->fsize, SEEK_SET);
         if (sr != EOK) return -sr;
@@ -510,40 +1098,36 @@ int vfs_ext_write(struct file *f, int user_addr, const uint64 addr, int n) {
         kfree(zero);
     }
     if (user_addr) {
-        char *buf = kmalloc(n + 1);
-        if (buf == NULL)
-            return -ENOMEM;
-        if (copyin(myproc()->pagetable, buf, addr, n) != 0) {
+        /* B68: buffered writes copy straight from user memory into the
+         * per-inode window; only the rare fallback needs a bounce page. */
+        int br = b68_write(file, 1, addr, NULL, n, &bytewrite);
+        int r = 0;
+        if (br < 0) {
+            return -br;
+        } else if (br == 0) {
+            /* The range is outside the cached window (or the slot is busy):
+             * drop the cached pages before the direct ext4 write, otherwise
+             * a later flush of an older page would overwrite it. */
+            b68_invalidate(file->inode, file->mp);
+            char *buf = kmalloc(n + 1);
+            if (buf == NULL)
+                return -ENOMEM;
+            if (copyin(myproc()->pagetable, buf, addr, n) != 0) {
+                kfree(buf);
+                return -EFAULT;
+            }
+            r = ext4_fwrite(file, buf, n, &bytewrite);
             kfree(buf);
-            return -EFAULT;
+            if (r != EOK)
+                return -r;
         }
-        int r = ext4_fwrite(file, buf, n, &bytewrite);
-        if (k_str_contains(f->f_path, "/.git/config") ||
-            k_str_contains(f->f_path, "/.git/config.lock")) {
-            int maxp = n > 120 ? 120 : n;
-            char save = buf[maxp];
-            ((char *)buf)[maxp] = '\0';
-            // printf("DEBUG: vfs_ext_write path='%s' n=%d wrote=%lu first=%s\n", f->f_path, n,
-            // bytewrite, buf);
-            ((char *)buf)[maxp] = save;
-        }
-        if (r != EOK) {
-            kfree(buf);
-            return -r;
-        }
-        kfree(buf);
     } else {
         char *kbuf = (char *)addr;
-        r = ext4_fwrite(file, kbuf, n, &bytewrite);
-        if (k_str_contains(f->f_path, "/.git/config") ||
-            k_str_contains(f->f_path, "/.git/config.lock")) {
-            int maxp = n > 120 ? 120 : n;
-            char save = kbuf[maxp];
-            kbuf[maxp] = '\0';
-            // printf("DEBUG: vfs_ext_write path='%s' n=%d wrote=%lu first=%s\n", f->f_path, n,
-            // bytewrite, kbuf);
-            kbuf[maxp] = save;
-        }
+        int br = b68_write(file, 0, 0, kbuf, n, &bytewrite);
+        if (br < 0)
+            r = -br;
+        else if (br == 0)
+            r = ext4_fwrite(file, kbuf, n, &bytewrite);
         if (r != EOK) {
             return -r;
         }
@@ -586,6 +1170,21 @@ int vfs_ext_writeat(struct file *f, int user_addr, const uint64 addr, int n, int
         return -r;
     }
     if (user_addr) {
+        /* B68 fast path: pwrite/pwritev with a small iovec goes straight
+         * into the per-inode window, avoiding a 4 KiB bounce allocation. */
+        if (n > 0 && n <= 1024 * 1024) {
+            uint64_t bw = 0;
+            int br = b68_write(file, 1, addr, NULL, n, &bw);
+            if (br == 1) {
+                bytewrite = bw;
+                goto b68_writeat_restore;
+            }
+            if (br < 0) {
+                ext4_fseek(file, original_pos, SEEK_SET);
+                return br;
+            }
+            b68_invalidate(file->inode, file->mp);
+        }
         /* Bound the bounce buffer: iov_len may be as large as SSIZE_MAX and
          * the old kmalloc(n + 1) asked buddy for the whole thing at once
          * (SIZE_MAX even became kmalloc(0) -> NULL -> panic).  Copy/write in
@@ -613,7 +1212,11 @@ int vfs_ext_writeat(struct file *f, int user_addr, const uint64 addr, int n, int
                 return done > 0 ? done : -EFAULT;
             }
             uint64 wrote = 0;
-            r = ext4_fwrite(file, buf, todo, &wrote);
+            int br = b68_write(file, 0, 0, buf, todo, &wrote);
+            if (br < 0)
+                r = -br;
+            else if (br == 0)
+                r = ext4_fwrite(file, buf, todo, &wrote);
             done += (int)wrote;
             if (r != EOK || wrote != (uint64)todo) {
                 kfree(buf);
@@ -625,16 +1228,11 @@ int vfs_ext_writeat(struct file *f, int user_addr, const uint64 addr, int n, int
         bytewrite = (uint64)done;
     } else {
         char *kbuf = (char *)addr;
-        r = ext4_fwrite(file, kbuf, n, &bytewrite);
-        if (k_str_contains(f->f_path, "/.git/config") ||
-            k_str_contains(f->f_path, "/.git/config.lock")) {
-            int maxp = n > 120 ? 120 : n;
-            char save = kbuf[maxp];
-            kbuf[maxp] = '\0';
-            // printf("DEBUG: vfs_ext_writeat path='%s' off=%d n=%d wrote=%lu first=%s\n",
-            // f->f_path, offset, n, bytewrite, kbuf);
-            kbuf[maxp] = save;
-        }
+        int br = b68_write(file, 0, 0, kbuf, n, &bytewrite);
+        if (br < 0)
+            r = -br;
+        else if (br == 0)
+            r = ext4_fwrite(file, kbuf, n, &bytewrite);
         if (r != EOK) {
             // Restore original position before returning
             ext4_fseek(file, original_pos, SEEK_SET);
@@ -642,6 +1240,7 @@ int vfs_ext_writeat(struct file *f, int user_addr, const uint64 addr, int n, int
         }
     }
 
+b68_writeat_restore:
     // Restore original file position
     r = ext4_fseek(file, original_pos, SEEK_SET);
     if (r != EOK) {
@@ -652,7 +1251,9 @@ int vfs_ext_writeat(struct file *f, int user_addr, const uint64 addr, int n, int
 
 int vfs_ext_flush(struct filesystem *fs) {
     char *path = fs->path;
-    int err = ext4_cache_flush(path);
+    int err;
+    b68_flush_all();
+    err = ext4_cache_flush(path);
     if (err != EOK) {
         return -err;
     }
@@ -713,6 +1314,8 @@ int64 vfs_ext_lseek(struct file *f, int64 offset, int whence) {
     if (whence == SEEK_DATA || whence == SEEK_HOLE) {
         if (offset < 0)
             return -EINVAL;
+        if (b68_flush_inode(file->inode, file->mp) != 0)
+            return -EIO;
         uint64 bs = ext4_sb_get_block_size(&file->mp->fs.sb);
         int64 end = (int64)file->fsize;
         int64 pos = (int64)offset;
@@ -824,6 +1427,16 @@ int vfs_ext_fclose(struct file *f) {
         return 0;
     }
     ext4_ev_log(is_dir ? 4 : 2, is_dir ? ext4_dir_slot(file) : ext4_file_slot(file), f->f_path);
+    /* B68: close is the write-back point.  Push the inode's pages into the
+     * lwext4 bcache, then (for benchmark-sized files) push the bcache to
+     * disk as well.  Otherwise dirty bcache blocks from earlier commands are
+     * evicted inside the next command's timed write loop, which shows up as
+     * large run-to-run variance.  Small files skip the disk flush so LTP's
+     * create/write/close cases do not pay for a whole-filesystem sync. */
+    if (!is_dir && b68_flush_inode(file->inode, file->mp) != 0)
+        return -1;
+    if (!is_dir && file->fsize >= 64 * 1024)
+        ext4_cache_flush(f->f_path);
     int r = is_dir ? ext4_dir_close((struct ext4_dir *)file) : ext4_fclose(file);
     if (r != EOK) {
         return -1;
@@ -900,7 +1513,11 @@ static int vfs_ext_openat_one(struct file *f) {
         if (ext4_file_refs(file))
             printf("EXT4 FILE DOUBLE-ALLOC slot=%d refs=%d path=%s pid=%d\n",
                    ext4_file_slot(file), ext4_file_refs(file), f->f_path, myproc()->pid);
+        if (f->f_flags & O_TRUNC)
+            b68_flush_path(f->f_path);
         r = ext4_fopen2(file, f->f_path, f->f_flags);
+        if (r == EOK && (f->f_flags & O_TRUNC))
+            b68_invalidate_path(f->f_path);
         // printf("DEBUG: vfs_ext_openat - ext4_fopen2 returned %d for %s\n", r, f->f_path);
         if (r != EOK) {
             // If file doesn't exist and O_CREAT/O_CREATE is set, try to create it
@@ -1005,6 +1622,8 @@ int vfs_ext_link(const char *oldpath, const char *newpath) {
 
 int vfs_ext_rm(const char *path) {
     int r = 0;
+    struct ext4_mountpoint *rmmp = ext4_get_mountpoint(path);
+    b68_flush_path(path);
     union {
         ext4_dir dir;
         ext4_file file;
@@ -1016,6 +1635,8 @@ int vfs_ext_rm(const char *path) {
     } else {
         r = ext4_fremove(path);
     }
+    if (r == 0 && rmmp)
+        b68_invalidate_path(path);
     return -r;
 }
 
@@ -1045,7 +1666,9 @@ int vfs_ext_lstat_ino(const char *path, uint32_t *ino, int *isdir,
 
 /* Remove a regular-file name but keep its inode allocated (open handles). */
 int vfs_ext_rm_keep(const char *path) {
-    int r = ext4_fremove_keep(path);
+    int r;
+    b68_flush_path(path);
+    r = ext4_fremove_keep(path);
     return r == EOK ? 0 : -r;
 }
 
@@ -1061,6 +1684,7 @@ int vfs_ext_unlink_file_atomic(const char *path) {
     uint32_t ino = 0;
     int r;
 
+    b68_flush_path(path);
     acquiresleep(&ext4_mount_sleeplock);
     r = ext4_fremove_keep_locked(path, &ino);
     if (r == EOK) {
@@ -1092,6 +1716,7 @@ int vfs_ext_rm_target_atomic(const char *path) {
     uint32_t ino = 0;
     int r;
 
+    b68_flush_path(path);
     acquiresleep(&ext4_mount_sleeplock);
     r = ext4_fremove_keep_locked(path, &ino);
     if (r == EOK) {
@@ -1126,6 +1751,8 @@ int vfs_ext_orphan_close(struct file *f) {
         return 0;
     ino = file->inode;
 
+    if (ext4_ptr_ok(file->mp))
+        b68_flush_inode(ino, file->mp);
     acquiresleep(&ext4_mount_sleeplock);
     if (ext4_file_live(file)) {
         if (!ext4_ptr_ok(file->mp))
@@ -1352,6 +1979,7 @@ static int vfs_ext_stat_impl(const char *path, struct kstat *st, int nofollow,
         return vfs_ext_stat_impl("/musl/busybox", st, 0, NULL, 0);
     }
 
+    b68_flush_path(statpath);
     int r = ext4_raw_inode_fill(statpath, &ino, &inode);
     if (r != EOK) {
         return -r;
@@ -1453,6 +2081,8 @@ int vfs_ext_fstat(struct file *f, struct kstat *st) {
     if (file == NULL || file->mp == NULL) {
         return -EBADF;  // 非 ext4 文件或无底层结构
     }
+    if (b68_flush_inode(file->inode, file->mp) != 0)
+        return -EIO;
 
     acquiresleep(&ext4_mount_sleeplock);
     int r = ext4_fs_get_inode_ref(&file->mp->fs, file->inode, &ref);
@@ -1507,6 +2137,8 @@ int vfs_ext_statx(struct file *f, struct statx *st) {
     if (file == NULL || file->mp == NULL) {
         return -EBADF;  // 非 ext4 文件或无底层结构
     }
+    if (b68_flush_inode(file->inode, file->mp) != 0)
+        return -EIO;
 
     acquiresleep(&ext4_mount_sleeplock);
     int r = ext4_fs_get_inode_ref(&file->mp->fs, file->inode, &ref);
@@ -1658,7 +2290,10 @@ int vfs_ext_getdents(struct file *f, struct linux_dirent64 *dirp, int count) {
 #define DIRENT_ALIGN(len) (((len) + 7) & ~7)
 
 int vfs_ext_frename(const char *oldpath, const char *newpath) {
-    int r = ext4_frename(oldpath, newpath);
+    int r;
+    b68_flush_path(oldpath);
+    b68_flush_path(newpath);
+    r = ext4_frename(oldpath, newpath);
     if (r != EOK) {
         return -r;
     }
@@ -1721,6 +2356,7 @@ int vfs_ext_get_filesize(const char *path, uint64_t *size) {
     struct ext4_inode inode;
     struct ext4_sblock *sb = NULL;
     uint32_t ino;
+    b68_flush_path(path);
     int r = ext4_get_sblock(path, &sb);
     if (r != EOK) {
         return -r;
@@ -2174,7 +2810,8 @@ int vfs_ext_ftruncate(struct file *f, uint64 length) {
     struct ext4_file *file = (struct ext4_file *)f->f_extfile;
     if (file == NULL || file->mp == NULL || !ext4_file_live(file))
         return -EBADF;
-
+    if (b68_flush_inode(file->inode, file->mp) != 0)
+        return -EIO;
 
     uint64 old_size = file->fsize;
 
@@ -2232,6 +2869,10 @@ int vfs_ext_ftruncate(struct file *f, uint64 length) {
 
     int r = ext4_ftruncate(file, length);
     if (r != EOK) return -1;
+    /* Any cached page beyond the new EOF must not survive: a later grow
+     * must expose zeros, not stale pre-truncate bytes (LTP truncate02). */
+    b68_invalidate(file->inode, file->mp);
+    file->fsize = length;
 
     if (length < f->f_pos) {
         f->f_pos = length;

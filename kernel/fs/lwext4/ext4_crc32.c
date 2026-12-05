@@ -177,9 +177,61 @@ uint32_t ext4_crc32(uint32_t crc, const void *buf, uint32_t size)
 	return crc32(crc, buf, size, crc32_tab);
 }
 
+/*
+ * B68: slice-by-8 CRC32C.
+ *
+ * The metadata checksum code hashes a full 4 KiB block bitmap on every
+ * block allocation (and verifies it with a second full-block CRC).  The
+ * byte-at-a-time loop above made a 1 KiB iozone write spend most of its
+ * time in crc32c under emulation.  The eight tables are derived from the
+ * same polynomial at first use, so the result is bit-identical to the
+ * byte-at-a-time implementation (validated against it for random buffers).
+ */
+static uint32_t crc32c_slice[8][256];
+static int crc32c_slice_ready;
+
+static void crc32c_slice_init(void)
+{
+	int i, k;
+
+	for (i = 0; i < 256; i++)
+		crc32c_slice[0][i] = crc32c_tab[i];
+	for (k = 1; k < 8; k++)
+		for (i = 0; i < 256; i++)
+			crc32c_slice[k][i] =
+			    (crc32c_slice[k - 1][i] >> 8) ^
+			    crc32c_slice[0][crc32c_slice[k - 1][i] & 0xFF];
+	crc32c_slice_ready = 1;
+}
+
 uint32_t ext4_crc32c(uint32_t crc, const void *buf, uint32_t size)
 {
-	return crc32(crc, buf, size, crc32c_tab);
+	const uint8_t *p = (const uint8_t *)buf;
+	uint32_t a, b;
+
+	if (!crc32c_slice_ready)
+		crc32c_slice_init();
+
+	while (size >= 8) {
+		/* The kernel is little endian on both supported targets. */
+		a = (uint32_t)p[0] | ((uint32_t)p[1] << 8) |
+		    ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+		b = (uint32_t)p[4] | ((uint32_t)p[5] << 8) |
+		    ((uint32_t)p[6] << 16) | ((uint32_t)p[7] << 24);
+		crc ^= a;
+		crc = crc32c_slice[7][crc & 0xFF] ^
+		      crc32c_slice[6][(crc >> 8) & 0xFF] ^
+		      crc32c_slice[5][(crc >> 16) & 0xFF] ^
+		      crc32c_slice[4][(crc >> 24) & 0xFF] ^
+		      crc32c_slice[3][b & 0xFF] ^
+		      crc32c_slice[2][(b >> 8) & 0xFF] ^
+		      crc32c_slice[1][(b >> 16) & 0xFF] ^
+		      crc32c_slice[0][(b >> 24) & 0xFF];
+		p += 8;
+		size -= 8;
+	}
+
+	return crc32(crc, p, size, crc32c_tab);
 }
 
 /**

@@ -161,7 +161,10 @@ enum bcache_state_bits {
 	BC_UPTODATE,
 	BC_DIRTY,
 	BC_FLUSH,
-	BC_TMP
+	BC_TMP,
+	/* B68: this bitmap buffer's metadata checksum was verified once and
+	 * has been kept up to date by every bit update since. */
+	BC_CSUM_OK
 };
 
 #define ext4_bcache_set_flag(buf, b)    \
