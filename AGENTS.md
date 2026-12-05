@@ -88,6 +88,7 @@ Updated 2026-12-06 05:35（**v21.11 官方 Accpted 2552.19**；2570 目标进行
   - 成绩链：v21.8 2535.16 → v21.10 2545.01（LTP +4.24、netperf +4.59）→ **v21.11 2552.19**（+dcache 与干净宿主）。
   - 证据：`/tmp/opencode/final-v21.11-run/`（eval.log、串口、gate-v21.11.txt）、`/tmp/opencode/final-v21.10-run/`、`/tmp/opencode/agents/dcache/DC-SUMMARY.txt`。
   - 剩余空间（v21.11）：iozone 93.72/160、lmbench 174.34/288、libcbench 120.99/216、iperf 24/48、cyclictest 19.64/32、netperf 25.49/40。
+  - **trap 成本实验（未合入）**：每个 trap 往返 4 条 `sfence.vma` 占 syscall 成本 ~32%（Simple syscall 22.1µs；全去掉 15.0µs，Simple read 31.6→24.4µs 可跨基线 33.3）。但出口侧 flush 是换页表正确性必需，且全去掉依赖 QEMU 在 satp 写入时隐式 flush，风险远大于 +1 分。正确做法是 satp ASID（内核 ASID 0 + 每进程唯一 ASID，回收时 `sfence.vma zero, asid`）。证据：`/tmp/opencode/agents/sfence/REPORT.md`、`final-v21.11-run/SFENCE-EXPERIMENT.md`。
 
 - **2026-12-06 最新**：v21.6b + B92 本地官方（i7-8750H 原生）**Accpted 2528.92**（verdict `2528`，wall 6070s，23/23，panic/kerneltrap/KALLOC/segv/execfail 全 0）。tag `final-v21.6b-local-2528` → `1b17abf`，main `3136e45` 已 push GitHub + GitLab。
   - B92 根因：`vmaunmap()` 对文件型 `MAP_SHARED` 只回写、不释放页（`vmatrylazytouch` 每页 kalloc 私有页，PTE 清 0 后永久丢失）。lmbench `lat_mmap`/`bw_mmap_rd open2close` 循环 mmap 512K，B82 把 lat_mmap 从 7778µs 降到 634µs → 泄漏率 60MB/s → 790MB/s，一次 trial 耗尽 840MB。修复：回写后释放，跳过 `v->shm`（shmat 段）。最小复现 200 轮 1MB 共享映射：修复前 −51200 页，修复后 ±1 页。
