@@ -3,6 +3,14 @@ U=user
 
 # Common kernel sources (exclude architecture-specific directories and files with arch-specific versions)
 K_SRC_COMMON := $(filter-out $(wildcard $K/*/rv/*.c) $(wildcard $K/*/la/*.c) $(wildcard $K/*/*/rv/*.c) $(wildcard $K/*/*/la/*.c) $K/trap/trap.c, $(wildcard $K/*/*.c) $(wildcard $K/*/*/*.c) $(wildcard $K/*/*/*/*.c))
+# B88: the B82 ext4 page-cache delta is kept for RISC-V only.  On LA the
+# 100 MHz clock plus that cache made lmbench lat_fs ~35x slower (366 s vs
+# 11 s) and the v21.5 LA run died after an unexpected user trap.  LA
+# therefore compiles the proven pre-B82 (v21.3) files from *_la_legacy.c.
+K_SRC_COMMON := $(filter-out %_la_legacy.c,$(K_SRC_COMMON))
+K_SRC_B82_FS := $K/fs/VFS_ext.c $K/fs/lwext4/ext4_blockdev.c $K/fs/lwext4/ext4_bcache.c $K/fs/lwext4/ext4_balloc.c $K/fs/lwext4/ext4_crc32.c $K/fs/lwext4/ext4_extent.c $K/fs/lwext4/ext4.c
+K_SRC_COMMON_LA := $(filter-out $(K_SRC_B82_FS),$(K_SRC_COMMON))
+K_SRC_LA_LEGACY := $(wildcard $K/fs/*_la_legacy.c) $(wildcard $K/fs/lwext4/*_la_legacy.c)
 K_ASM_COMMON := $(filter-out $(wildcard $K/*/rv/*.S) $(wildcard $K/*/la/*.S) $(wildcard $K/*/*/rv/*.S) $(wildcard $K/*/*/la/*.S), $(wildcard $K/*/*.S) $(wildcard $K/*/*/*.S) $(wildcard $K/*/*/*/*.S))
 
 # RISC-V specific sources
@@ -29,7 +37,8 @@ OBJS_LA = \
   boot/la/entry.o \
   boot/main-la.o \
   boot/la/initcode.o \
-  $(K_SRC_COMMON:.c=-la.o) \
+  $(K_SRC_COMMON_LA:.c=-la.o) \
+  $(K_SRC_LA_LEGACY:.c=-la.o) \
   $(K_ASM_COMMON:.S=-la.o) \
   $(K_SRC_LA:.c=-la.o) \
   $(K_ASM_LA:.S=-la.o)
@@ -50,7 +59,8 @@ OBJS_LA_SH = \
   boot/la/entry.o \
   boot/main-la.o \
   boot/la/initcode-sh.o \
-  $(K_SRC_COMMON:.c=-la.o) \
+  $(K_SRC_COMMON_LA:.c=-la.o) \
+  $(K_SRC_LA_LEGACY:.c=-la.o) \
   $(K_ASM_COMMON:.S=-la.o) \
   $(K_SRC_LA:.c=-la.o) \
   $(K_ASM_LA:.S=-la.o)
