@@ -65,8 +65,7 @@ int vmatrylazytouch(uint64 va) {
         if (owner->heap_start == 0 || va < owner->heap_start || va >= owner->sz) return 0;
         void *pa = kalloc();
         if (pa == NULL) return 0;
-        memset(pa, 0, PGSIZE);
-        int hmr = mappages_try(p->pagetable, PGROUNDDOWN(va), PGSIZE, (uint64)pa,
+            int hmr = mappages_try(p->pagetable, PGROUNDDOWN(va), PGSIZE, (uint64)pa,
                                PTE_U | PTE_R | PTE_W);
         if (hmr != 0) {
             kfree(pa);
@@ -98,7 +97,6 @@ int vmatrylazytouch(uint64 va) {
 
     void *pa = kalloc();
     if (pa == NULL) return 0;
-    memset(pa, 0, PGSIZE);
 
     uint64 va_aligned = PGROUNDDOWN(va);
 

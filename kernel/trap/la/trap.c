@@ -67,8 +67,7 @@ int vmatrylazytouch(uint64 va) {
         if (owner->heap_start == 0 || va < owner->heap_start || va >= owner->sz) return 0;
         void *pa = kalloc();
         if (pa == NULL) return 0;
-        memset(pa, 0, PGSIZE);
-#if defined(LOONGARCH) && defined(LA2K1000)
+    #if defined(LOONGARCH) && defined(LA2K1000)
         int perm = PTE_P | PTE_PLV | PTE_W | PTE_MAT | PTE_D;
 #else
         int perm = PTE_U | PTE_MAT | PTE_P | PTE_D | PTE_W;
@@ -118,7 +117,6 @@ int vmatrylazytouch(uint64 va) {
 
     void *pa = kalloc();
     if (pa == NULL) return 0;
-    memset(pa, 0, PGSIZE);
 
     uint64 va_aligned = PGROUNDDOWN(va);
 
