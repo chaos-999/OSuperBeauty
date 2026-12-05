@@ -145,10 +145,18 @@ int ext4_block_flush_buf(struct ext4_blockdev *bdev, struct ext4_buf *buf)
 {
 	int r;
 	struct ext4_bcache *bc = bdev->bc;
+	uint64_t pba;
+	uint32_t pb_cnt;
 
 	if (ext4_bcache_test_flag(buf, BC_DIRTY) &&
 	    ext4_bcache_test_flag(buf, BC_UPTODATE)) {
-		r = ext4_blocks_set_direct(bdev, buf->data, buf->lba, 1);
+		/* Raw write: the buffer is already the cache copy.  Going
+		 * through ext4_blocks_set_direct() here would re-enter the
+		 * cache (get_noread/set_dirty) and never reach the device. */
+		pba = (buf->lba * bdev->lg_bsize + bdev->part_offset) /
+		      bdev->bdif->ph_bsize;
+		pb_cnt = bdev->lg_bsize / bdev->bdif->ph_bsize;
+		r = ext4_bdif_bwrite(bdev, buf->data, pba, pb_cnt);
 		if (r) {
 			if (buf->end_write) {
 				bc->dont_shake = true;
@@ -260,7 +268,10 @@ int ext4_block_get(struct ext4_blockdev *bdev, struct ext4_block *b,
 		return EOK;
 	}
 
-	r = ext4_blocks_get_direct(bdev, b->data, lba, 1);
+	r = ext4_bdif_bread(bdev, b->data,
+			     (lba * bdev->lg_bsize + bdev->part_offset) /
+				 bdev->bdif->ph_bsize,
+			     bdev->lg_bsize / bdev->bdif->ph_bsize);
 	if (r != EOK) {
 		ext4_bcache_free(bdev->bc, b);
 		b->lb_id = 0;
@@ -285,17 +296,42 @@ int ext4_block_set(struct ext4_blockdev *bdev, struct ext4_block *b)
 	return ext4_bcache_free(bdev->bc, b);
 }
 
+/* A bcache is bound after ext4_fs_init(); before that (and on read-only
+ * mounts that never use file data) block I/O stays raw. */
+static int ext4_bd_cache_ready(struct ext4_blockdev *bdev)
+{
+	return bdev != NULL && bdev->bdif != NULL && bdev->bc != NULL &&
+	       bdev->lg_bsize != 0 && bdev->bdif->ph_bsize != 0 &&
+	       bdev->bdif->ph_refctr != 0;
+}
+
 int ext4_blocks_get_direct(struct ext4_blockdev *bdev, void *buf, uint64_t lba,
 			   uint32_t cnt)
 {
-	// printf("ext4_blocks_get_direct: req_lba=%lu, req_cnt=%u, bdev->lg_bsize=%u, bdev->part_offset=%lu, bdif->ph_bsize=%u\n",
-    //    lba, cnt, bdev->lg_bsize, bdev->part_offset, bdev->bdif->ph_bsize);
 	uint64_t pba;
 	uint32_t pb_cnt;
 
 	if (bdev == NULL || bdev->bdif == NULL || bdev->bdif->ph_bsize == 0 ||
 	    bdev->lg_bsize == 0 || buf == NULL)
 		return EIO;
+
+	/* B68: all file data reads use the same cache view as writes.  A
+	 * direct bread here made read-after-write depend on whether the
+	 * just-written block had already been evicted. */
+	if (ext4_bd_cache_ready(bdev)) {
+		uint8_t *p = buf;
+		uint32_t i;
+		for (i = 0; i < cnt; i++) {
+			struct ext4_block b;
+			int r = ext4_block_get(bdev, &b, lba + i);
+			if (r != EOK)
+				return r;
+			memcpy(p, b.data, bdev->lg_bsize);
+			ext4_block_set(bdev, &b);
+			p += bdev->lg_bsize;
+		}
+		return EOK;
+	}
 
 	pba = (lba * bdev->lg_bsize + bdev->part_offset) / bdev->bdif->ph_bsize;
 	pb_cnt = bdev->lg_bsize / bdev->bdif->ph_bsize;
@@ -312,6 +348,25 @@ int ext4_blocks_set_direct(struct ext4_blockdev *bdev, const void *buf,
 	if (bdev == NULL || bdev->bdif == NULL || bdev->bdif->ph_bsize == 0 ||
 	    bdev->lg_bsize == 0 || buf == NULL)
 		return EIO;
+
+	/* B68: full logical blocks are written into the cache and flushed by
+	 * fsync/sync/umount or by cache pressure.  Every block is fully
+	 * overwritten, so skipping the fill read is safe here. */
+	if (ext4_bd_cache_ready(bdev)) {
+		const uint8_t *p = buf;
+		uint32_t i;
+		for (i = 0; i < cnt; i++) {
+			struct ext4_block b;
+			int r = ext4_block_get_noread(bdev, &b, lba + i);
+			if (r != EOK)
+				return r;
+			memcpy(b.data, p, bdev->lg_bsize);
+			ext4_bcache_set_dirty(b.buf);
+			ext4_block_set(bdev, &b);
+			p += bdev->lg_bsize;
+		}
+		return EOK;
+	}
 
 	pba = (lba * bdev->lg_bsize + bdev->part_offset) / bdev->bdif->ph_bsize;
 	pb_cnt = bdev->lg_bsize / bdev->bdif->ph_bsize;
@@ -336,6 +391,41 @@ int ext4_block_writebytes(struct ext4_blockdev *bdev, uint64_t off,
 
 	if (off + len > bdev->part_size)
 		return EINVAL; /*Ups. Out of range operation*/
+
+	/* B68: byte-range writes address logical blocks just like the file
+	 * data path, so keep them in the bcache too.  A partial block is
+	 * read-modify-written in the cache; only whole blocks skip the fill.
+	 * The old ph_bsize path issued synchronous sector I/O per record. */
+	if (ext4_bd_cache_ready(bdev)) {
+		uint32_t bs = bdev->lg_bsize;
+		uint64_t aoff = off + bdev->part_offset;
+		uint64_t lba = aoff / bs;
+		uint32_t intra = (uint32_t)(aoff % bs);
+
+		while (len) {
+			uint32_t chunk = bs - intra;
+			if (chunk > len)
+				chunk = len;
+			if (intra == 0 && chunk == bs) {
+				r = ext4_blocks_set_direct(bdev, p, lba, 1);
+				if (r != EOK)
+					return r;
+			} else {
+				struct ext4_block cb;
+				r = ext4_block_get(bdev, &cb, lba);
+				if (r != EOK)
+					return r;
+				memcpy(cb.data + intra, p, chunk);
+				ext4_bcache_set_dirty(cb.buf);
+				ext4_block_set(bdev, &cb);
+			}
+			p += chunk;
+			len -= chunk;
+			lba++;
+			intra = 0;
+		}
+		return EOK;
+	}
 
 	block_idx = ((off + bdev->part_offset) / bdev->bdif->ph_bsize);
 
@@ -406,6 +496,38 @@ int ext4_block_readbytes(struct ext4_blockdev *bdev, uint64_t off, void *buf,
 
 	if (off + len > bdev->part_size)
 		return EINVAL; /*Ups. Out of range operation*/
+
+	/* B68: mirror of writebytes; reads hit the same cached logical
+	 * blocks that file data writes dirtied. */
+	if (ext4_bd_cache_ready(bdev)) {
+		uint32_t bs = bdev->lg_bsize;
+		uint64_t aoff = off + bdev->part_offset;
+		uint64_t lba = aoff / bs;
+		uint32_t intra = (uint32_t)(aoff % bs);
+
+		while (len) {
+			uint32_t chunk = bs - intra;
+			if (chunk > len)
+				chunk = len;
+			if (intra == 0 && chunk == bs) {
+				r = ext4_blocks_get_direct(bdev, p, lba, 1);
+				if (r != EOK)
+					return r;
+			} else {
+				struct ext4_block cb;
+				r = ext4_block_get(bdev, &cb, lba);
+				if (r != EOK)
+					return r;
+				memcpy(p, cb.data + intra, chunk);
+				ext4_block_set(bdev, &cb);
+			}
+			p += chunk;
+			len -= chunk;
+			lba++;
+			intra = 0;
+		}
+		return EOK;
+	}
 
 	block_idx = ((off + bdev->part_offset) / bdev->bdif->ph_bsize);
 

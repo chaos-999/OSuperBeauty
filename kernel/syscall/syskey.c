@@ -119,9 +119,9 @@ static struct key *kalloc_key_locked(const char *type, const char *desc, int uid
 
 static int keff_state(struct key *k) {
     /* Timeouts are expressed in the same (user-visible) second scale that
-     * clock_gettime/nanosleep use, not in raw scheduler ticks.  On LA the
-     * visible clock runs at the historical 10 MHz scale while r_time() is
-     * 100 MHz, so sleep(2) is 0.2 s of r_time() cycles. */
+     * clock_gettime/nanosleep use, not in raw scheduler ticks.  On the
+     * legacy LA 10 MHz build that is 10x real time; with LA_CLOCK_REAL it
+     * is real seconds.  Either way the conversion uses FREQUENCY. */
     if (k->state == KEY_ST_INST && k->expiry && r_time() >= k->expiry)
         k->state = KEY_ST_EXPIRED;
     return k->state;

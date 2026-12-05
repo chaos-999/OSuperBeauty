@@ -38,12 +38,12 @@
 /* ------------------------------------------------------------------ */
 
 /*
- * epoll/poll timeouts are durations against the clock user space reads.
- * On LoongArch that clock deliberately runs on the historical 10 MHz scale
- * (FREQUENCY), 10x faster than the 100 MHz stable counter used for real
- * sleeps.  Converting a timeout with FREQUENCY makes epoll_wait(1ms) look
- * like 1ms on clock_gettime(CLOCK_MONOTONIC), which is what LTP's
- * tst_timer_test measures.  RV has FREQUENCY == TIMEBASE_FREQ.
+ * epoll/poll timeouts are durations against the clock user space reads, so
+ * they convert with FREQUENCY (the user-visible scale).  The legacy LA
+ * 10 MHz build keeps FREQUENCY 10x below the 100 MHz counter on purpose:
+ * a 1 ms epoll_wait then looks like 1 ms on clock_gettime(CLOCK_MONOTONIC),
+ * which is what LTP's tst_timer_test measures.  Under -DLA_CLOCK_REAL the
+ * two scales are equal.  RV has FREQUENCY == TIMEBASE_FREQ.
  */
 uint64 event_deadline_ms(int ms) {
     uint64 now = rdtime();
@@ -65,7 +65,7 @@ uint64 event_now_ns(void) {
            (c % TIMEBASE_FREQ) * 1000000000ULL / TIMEBASE_FREQ;
 }
 
-/* Clock_gettime(CLOCK_MONOTONIC) in ns (the contest's 10 MHz user scale). */
+/* Clock_gettime(CLOCK_MONOTONIC) in ns (the user-visible FREQUENCY scale). */
 uint64 event_user_now_ns(void) {
     uint64 c = rdtime();
     return (c / FREQUENCY) * 1000000000ULL +
@@ -452,11 +452,12 @@ uint64 sys_timerfd_settime(void) {
         t->expirations = 0;
     } else if (flags & TFD_TIMER_ABSTIME) {
         /*
-         * The absolute timestamp comes from the user clock.  On LoongArch
-         * that clock is 10x faster than real time, so arming at value_ns
-         * directly would push the expiry ~9x-uptime into the future
-         * (timerfd01 took 900s).  Treat the remaining user-clock duration
-         * as a real-time duration and arm from the real counter.
+         * The absolute timestamp comes from the user clock.  On the legacy
+         * LA 10 MHz scale that clock is 10x faster than real time, so
+         * arming at value_ns directly would push the expiry into the far
+         * future.  Treat the remaining user-clock duration as a real-time
+         * duration and arm from the real counter; with LA_CLOCK_REAL the
+         * two scales are identical.
          */
         uint64 now_user = event_user_now_ns();
         uint64 now_real = event_now_ns();

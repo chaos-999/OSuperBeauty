@@ -40,4 +40,6 @@ typedef short int16_t;
 
 typedef uint64 pde_t;
 
+#ifndef NULL
 #define NULL ((void *)0)
+#endif

@@ -884,6 +884,53 @@ int ext4_fs_get_inode_ref(struct ext4_fs *fs, uint32_t index,
 	return __ext4_fs_get_inode_ref(fs, index, ref, true);
 }
 
+/*
+ * B89: resolve just the (inode-table block, offset) of an inode.  This is the
+ * address arithmetic half of __ext4_fs_get_inode_ref(); fstat() caches the
+ * result in the open file so repeated calls skip the block-group lookup and
+ * the metadata checksum verification entirely.
+ */
+int ext4_fs_inode_loc(struct ext4_fs *fs, uint32_t index, uint64_t *lb_id,
+		      uint32_t *offset)
+{
+	if (fs == NULL || lb_id == NULL || offset == NULL)
+		return EINVAL;
+	if (fs->bdev == NULL || fs->bdev->bdif == NULL)
+		return EIO;
+
+	uint32_t inodes_per_group = ext4_get32(&fs->sb, inodes_per_group);
+	uint32_t inodes_count = ext4_get32(&fs->sb, inodes_count);
+
+	if (index == 0 || inodes_per_group == 0 || index > inodes_count)
+		return EINVAL;
+
+	index -= 1;
+	uint32_t block_group = index / inodes_per_group;
+	uint32_t offset_in_group = index % inodes_per_group;
+
+	struct ext4_block_group_ref bg_ref;
+	int rc = ext4_fs_get_block_group_ref(fs, block_group, &bg_ref);
+	if (rc != EOK)
+		return rc;
+
+	ext4_fsblk_t inode_table_start =
+	    ext4_bg_get_inode_table_first_block(bg_ref.block_group, &fs->sb);
+
+	rc = ext4_fs_put_block_group_ref(&bg_ref);
+	if (rc != EOK)
+		return rc;
+
+	uint16_t inode_size = ext4_get16(&fs->sb, inode_size);
+	uint32_t block_size = ext4_sb_get_block_size(&fs->sb);
+	if (block_size == 0)
+		return EIO;
+	uint32_t byte_offset_in_group = offset_in_group * inode_size;
+
+	*lb_id = inode_table_start + (byte_offset_in_group / block_size);
+	*offset = byte_offset_in_group % block_size;
+	return EOK;
+}
+
 int ext4_fs_put_inode_ref(struct ext4_inode_ref *ref)
 {
 	/* A failed __ext4_fs_get_inode_ref() leaves no block to release. */

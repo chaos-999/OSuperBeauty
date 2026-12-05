@@ -64,6 +64,16 @@ int pipewrite(struct pipe *pi, uint64 addr, int n, int nonblock) {
     int i = 0;
     struct proc *pr = myproc();
 
+    /*
+     * B82/F2: copyin() below runs with pi->lock held.  A not-present user
+     * page (file-backed mmap) would demand-fault through the VFS readat
+     * path, which can take the B68 cache spinlock or sleep in ext4/virtio
+     * and panic with "sched locks".  Fault the buffer in first, without the
+     * lock; a buffer that cannot be faulted is EFAULT (Linux semantics).
+     */
+    if (n > 0 && user_prefault(pr->pagetable, addr, (uint64)n) != 0)
+        return -EFAULT;
+
     acquire(&pi->lock);
     while (i < n) {
         if (pi->readopen == 0) {
@@ -118,6 +128,11 @@ int piperead(struct pipe *pi, uint64 addr, int n, int nonblock) {
     int i;
     struct proc *pr = myproc();
     char ch;
+
+    /* B82/F2: see pipewrite().  copyout() below runs with pi->lock held. */
+    if (n > 0 && user_prefault(pr->pagetable, addr, (uint64)n) != 0)
+        return -1;
+
     acquire(&pi->lock);
     while (pi->nread == pi->nwrite && pi->writeopen) {
         if (killed(pr)) {

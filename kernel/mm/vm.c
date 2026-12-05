@@ -614,6 +614,35 @@ void uvmclear(pagetable_t pagetable, uint64 va) {
     *pte &= ~PTE_U;
 }
 
+/*
+ * B82/F1+F2: fault in every lazily-mapped user page covering [va, va+len)
+ * *before* the caller takes any spinlock.
+ *
+ * copyin()/copyout() call vmatrylazytouch() on a not-present page.  For a
+ * file-backed mapping that runs the VFS readat path, which may take the B68
+ * cache spinlock (re-entrant -> `panic: acquire`) or sleep in ext4/virtio
+ * (while the caller holds e.g. the pipe lock -> `panic: sched locks`).
+ * Pre-touching the pages while no lock is held makes the subsequent copy
+ * fault-free.  Only the current process's own pagetable can be faulted.
+ *
+ * Returns 0 if every page is resident afterwards, -1 otherwise.  Callers
+ * that may legitimately see a bad buffer should treat -1 as "not prefaulted"
+ * and let the normal copy path produce its historical result.
+ */
+int user_prefault(pagetable_t pagetable, uint64 va, uint64 len) {
+    struct proc *p = myproc();
+    if (len == 0) return 0;
+    if (p == 0 || pagetable != p->pagetable) return 0;
+    uint64 end = va + len;
+    if (end < va) return -1; /* wrap */
+    for (uint64 a = PGROUNDDOWN(va); a < end; a += PGSIZE) {
+        if (walkaddr(pagetable, a) == 0) {
+            if (!vmatrylazytouch(a)) return -1;
+        }
+    }
+    return 0;
+}
+
 // Copy from kernel to user.
 // Copy len bytes from src to virtual address dstva in a given page table.
 // Return 0 on success, -1 on error.
@@ -846,7 +875,12 @@ void vmaunmap(pagetable_t pagetable, uint64 va, uint64 nbytes, struct vma *v) {
                     get_fops()->writeat(v->f, pa, PGSIZE, v->offset + aoff);
                 }
             }
-            if (!(v->flags & MAP_SHARED)) {
+            /* B92: vmatrylazytouch() allocates a private page for every
+             * file-backed MAP_SHARED fault, so after the write-back above
+             * the page must be freed as well.  Only shmat() VMAs (v->shm)
+             * map pages owned by the shared-memory segment; those are
+             * released by the segment, never here. */
+            if (!(v->flags & MAP_SHARED) || v->shm == 0) {
                 uint64 phy = PTE2PA(*pte);
                 if (page_ref_dec(phy) == 0)
                     kfree((void *)pa);
