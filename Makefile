@@ -175,11 +175,11 @@ kernel-la-sh: $U/initcode-la-sh $(OBJS_LA_SH) $K/la/kernel.ld
 	$(OBJDUMP_LA) -t kernel-la-sh | sed '1,/SYMBOL TABLE/d; s/ .* / /; /^$$/d' > kernel-la-sh.sym
 
 # RISC-V initcode build
-$U/initcode-rv: $U/initcode.S $U/init-smoke.c $(ULIB_C_SOURCES) $(ULIB_S_SOURCES_RV) include/syscall/syscall.h
+$U/initcode-rv: $U/initcode.S $U/init-rv.c $(ULIB_C_SOURCES) $(ULIB_S_SOURCES_RV) include/syscall/syscall.h
 	@echo "--- Building RISC-V initcode and its dependencies ---"
 	# Step 1: Compile all necessary C source files
 	$(CC_RV) $(CFLAGS_RV) -c -o $U/initcode-rv.o $U/initcode.S
-	$(CC_RV) $(CFLAGS_RV) -c -o $U/init-smoke.o $U/init-smoke.c
+	$(CC_RV) $(CFLAGS_RV) -c -o $U/init-rv.o $U/init-rv.c
 	$(CC_RV) $(CFLAGS_RV) -c -o $U/ulib-rv.o $U/ulib.c
 	$(CC_RV) $(CFLAGS_RV) -c -o $U/printf-rv.o $U/printf.c
 	$(CC_RV) $(CFLAGS_RV) -c -o $U/umalloc-rv.o $U/umalloc.c
@@ -188,7 +188,7 @@ $U/initcode-rv: $U/initcode.S $U/init-smoke.c $(ULIB_C_SOURCES) $(ULIB_S_SOURCES
 	$(CC_RV) $(CFLAGS_RV) -c -o $U/usys-rv.o $U/usys-rv.S
 	# Step 3: Link everything together
 	@echo "--- Linking RISC-V initcode ---"
-	$(LD_RV) $(LDFLAGS_RV) -N -e start -Ttext 0 -o $U/initcode-rv.out $U/initcode-rv.o $U/init-smoke.o $(ULIB_O_FILES_RV)
+	$(LD_RV) $(LDFLAGS_RV) -N -e start -Ttext 0 -o $U/initcode-rv.out $U/initcode-rv.o $U/init-rv.o $(ULIB_O_FILES_RV)
 	$(OBJCOPY_RV) -S -O binary $U/initcode-rv.out $@
 	$(OBJDUMP_RV) -S $U/initcode-rv.out > $U/initcode-rv.asm
 	rm -f $U/initcode-rv.out
