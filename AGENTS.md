@@ -2,6 +2,17 @@
 
 These are working rules for this repository and the OScourse evaluation.
 
+## 运行纪律（2026-12-05 事故教训，硬约束）
+
+- **官方 grader 镜像 `zhouzhouyi/os-contest:20260510` 永久保留，任何情况下不得删除**（即使当前没有容器在跑）。误删后的恢复方式：`docker pull docker.1ms.run/zhouzhouyi/os-contest:20260510`，再 `docker tag` 回官方名；`docker.m.daocloud.io` 白名单会拒绝该镜像，不要用。本机有代理 `127.0.0.1:7890`，但 Docker daemon 需单独配置，优先用上面的 mirror。
+- **每次官方/WSL 跑完必须清理解压镜像**：删除 submit 目录和 `final-*` 目录下的 `sdcard-*.img`、`sdcard-*.img.gz` 副本；保留 `eval-*.log`、`os_serial_out_*.txt`、`REPORT*.md`。跑前和跑后都执行 `df -h`，`/` 可用空间保持 **>20G**。
+- **大件一律放 `/mnt/data`**（第二块 ext4，>100G）：官方 submit、解压镜像、scratch、归档。`/` 只放源码、报告、`share/`；不要把 8G 解压镜像写进 `/tmp` 或 `/`。
+- **跑前检查资源，不得强跑**：`free -h`、`df -h / /mnt/data`、`pgrep -c qemu`、`docker ps`。内存/磁盘紧张时先清理再跑；WSL 使用前必须确认没有其他用户的程序在跑。
+- **官方评测在本地跑**（用户要求，WSL 不作为官方跑环境）。WSL 仅用于同步/证据；确实要用时先查内存/进程，用完清理 img 并退出。
+- **交付 gate**：只有 `Accpted`、23/23 组、`panic=0`、`kerneltrap=0`、`deadline=0`、`rc=0`、`wall<7200s` 全部通过，才允许 tag/main/push；不得把预测写成官方成绩。
+- **tag 必须指向官方源码 commit**；main 合并如遇 init 冲突（B78 与 v21 历史），用干净源码另起提交，不强行 merge 一个带测试 init 的树。
+- **内核红线**：持自旋锁/关中断路径禁止触发用户页缺页或文件 I/O（B80 F1/F2 已复现 `panic: acquire` / `panic: sched locks`）。VFS page cache 只在 RV 启用；LA 用 pre-B82 的 `*_la_legacy.c` ext4 路径。任何带 panic/hang 的版本不交付。
+
 ## Evidence first
 
 - Never change kernel/init to make a metric disappear. First reproduce, then locate the bottom-level cause (log timestamps, kernel call stack, gdb/QEMU gdbstub, Linux reference behavior).
@@ -50,9 +61,14 @@ These are working rules for this repository and the OScourse evaluation.
 
 ## Current official state (durable handoff)
 
-Updated 2026-12-04 17:15（**v20.9 官方 Accpted 2513.68**）。先读 `mydocs/77-final-v19-2148-2175.md`、`/tmp/opencode/round2/b10-rank/RANK-GAP-v20.6.md`。
+Updated 2026-12-05 13:10（**v21 官方 Accpted 2523.78**；2570 目标进行中）。先读 `mydocs/77-final-v19-2148-2175.md`、`/tmp/opencode/round2/b10-rank/RANK-GAP-v20.6.md`。
 
-- **官方成绩链**：v20.6 **Accpted 2499.16** → v20.9 **Accpted 2513.68**（+14.52；LTP +12.33，non-LTP +2.19）。
+- **2026-12-05 最新**：v21（B71+B76）官方 **2523.78**（tag `final-v21-local-2523` → `7693818`，main 已 push）。v21.6a（`be8b9db` = LTP1000 + LA 时钟 1800s + RV-only VFS + lock）待本地官方验证，预测 **2547–2557**。
+  - B85：stat 4342→345µs（12.6×），仅 stat 跨线（RV +0.37）；fstat/open 仍 floor。
+  - B84：C 侧 19.8→7.8µs（−61%），Simple syscall 13.2µs 仍 floor，无净分。
+  - B88：LA 不能用 B82 VFS（lmbench lat_fs 35× 慢 + usertrap）；safe 方案 = VFS 仅 RV，LA 编译 `*_la_legacy.c`。
+  - B80 审计：F1 持锁用户页缺页 `panic: acquire`、F2 pipe 锁内 I/O `panic: sched locks`，已在干净内核复现。
+- **官方成绩链**：v20.6 2499.16 → v20.9 2513.68 → v21 **2523.78**（+10.10；LTP 996.89、wall 5387s）。
 - **v20.9 事实**：`REMOTE_EVAL_END 17:10:45 +0800 rc=0 wall=6204s`；23/23 组；rv/la 均 all_done；panic/kerneltrap/deadline 0；tag `final-v20.9-local-2513` → `92bf640`，main 已 ff-merge。
   - LTP raw：glibc 9639（rv 4824 + la 4815）、musl 9533（rv 4757 + la 4776）；折算 983.50/1000。
   - non-LTP 1530.18。LTP 折算公式：每 lib `min(500, 500*log10(1+9*raw/10000))`。
