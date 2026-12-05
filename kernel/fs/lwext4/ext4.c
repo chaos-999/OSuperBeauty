@@ -394,6 +394,13 @@ int ext4_mount(const char *dev_name, const char *mount_point, bool read_only) {
 
     /*Bind block cache to block device*/
     r = ext4_block_bind_bcache(bd, bc);
+    if (r == EOK) {
+        /* B68: mount-wide write-back.  ext4_fwrite()/fsync paths already
+         * balance their own write_back(1)/(0) pairs; keeping one reference
+         * for the mount means those pairs only nest and dirty data is
+         * flushed at fsync/sync/umount or when the cache is full. */
+        r = ext4_block_cache_write_back(bd, 1);
+    }
     if (r != EOK) {
         ext4_bcache_cleanup(bc);
         ext4_block_fini(bd);
@@ -429,7 +436,11 @@ int ext4_umount(const char *mount_point) {
 
     mp->mounted = 0;
 
+    /* B68: ext4_bcache_cleanup() flushes every dirty buffer (including the
+     * superblock written by ext4_fs_fini).  Drop the mount's write-back
+     * reference afterwards so a remount starts from a zero counter. */
     ext4_bcache_cleanup(mp->fs.bdev->bc);
+    ext4_block_cache_write_back(mp->fs.bdev, 0);
     ext4_bcache_fini_dynamic(mp->fs.bdev->bc);
 
     r = ext4_block_fini(mp->fs.bdev);
@@ -495,6 +506,11 @@ static struct ext4_mountpoint *ext4_get_mount(const char *path) {
     }
 
     return best;
+}
+
+/* Public wrapper used by the VFS write-behind buffer (B68). */
+struct ext4_mountpoint *ext4_get_mountpoint(const char *path) {
+    return ext4_get_mount(path);
 }
 
 /*

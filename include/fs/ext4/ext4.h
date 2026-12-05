@@ -231,6 +231,9 @@ int ext4_mount_setup_locks(const char *mount_point, const struct ext4_lock *lock
  * @return Standard error code. */
 int ext4_get_sblock(const char *mount_point, struct ext4_sblock **sb);
 
+/**@brief   Resolve the mountpoint containing @p path (B68 VFS write cache). */
+struct ext4_mountpoint *ext4_get_mountpoint(const char *path);
+
 /**@brief   Enable/disable write back cache mode.
  * @warning Default model of cache is write trough. It means that when You do:
  *
