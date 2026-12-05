@@ -20,10 +20,26 @@
 #define TIMEBASE_FREQ 10000000ULL
 #define TIMER_TICK_CYCLES 100000ULL
 #elif defined(LOONGARCH)
-/* Contest budget: the LA benchmark harness finishes in real time when the
- * user-visible clock uses the historical 10 MHz scale.  Keep TIMEBASE_FREQ
- * at 100 MHz so nanosleep/timer ticks remain physically correct. */
+/*
+ * LA user-visible clock scale: this is a design choice, not a hardware
+ * property.  QEMU's stable counter is 100 MHz either way.
+ *
+ *   default (10 MHz): the v18g "benchmark time budget" choice.  Every
+ *     guest-visible duration and timeout is 10x real, which compresses all
+ *     suites into the 7200 s wall but also inflates benchmark times and
+ *     deflates reported throughput by 10x.
+ *   100 MHz (build with -DLA_CLOCK_REAL): gettimeofday/clock_gettime report
+ *     real seconds.  user/init-la.c divides every guest timeout by 10 in
+ *     this mode so the real wall budget is unchanged.
+ *
+ * Keep 10 MHz as the default until a full A/B run proves both wall and LTP
+ * raw survive the change.
+ */
+#ifdef LA_CLOCK_REAL
+#define FREQUENCY 100000000L
+#else
 #define FREQUENCY 10000000L
+#endif
 #define TIMEBASE_FREQ 100000000ULL
 #define TIMER_TICK_CYCLES 1000000ULL  /* 100 Hz at 100 MHz */
 #else
@@ -50,7 +66,14 @@ static inline uint64 timespec_to_ticks(int64 sec, int64 nsec) {
 #define TIME2SEC(time) (time / FREQUENCY)
 #define TIME2MS(time) (time * 1000 / FREQUENCY)
 #define TIME2US(time) (time * 1000 * 1000 / FREQUENCY)
-#define TIME2NS(time) (time * 1000 * 1000 * 1000 / FREQUENCY)
+/* Divide first: time * 1e9 overflows uint64 after ~184 s at 100 MHz.
+ * This is a function (not a macro) so callers that pass rdtime() only
+ * sample the counter once. */
+static inline uint64 time_to_ns(uint64 time) {
+    return (time / FREQUENCY) * 1000000000ULL +
+           (time % FREQUENCY) * 1000000000ULL / FREQUENCY;
+}
+#define TIME2NS(time) time_to_ns(time)
 
 #define TIMESEPC2NS(sepc) (sepc.tv_nsec + sepc.tv_sec * 1000 * 1000 * 1000)
 #define TIMEVAL2NS(val) (val.tv_usec * 1000 + val.tv_sec * 1000000000)

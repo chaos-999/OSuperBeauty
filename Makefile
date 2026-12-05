@@ -96,6 +96,10 @@ CFLAGS_RV += -D RISCV
 # LoongArch specific CFLAGS  
 CFLAGS_LA = $(CFLAGS_COMMON)
 CFLAGS_LA += -D LOONGARCH
+# B87: LA user-visible clock is the real 100 MHz QEMU stable counter.
+# Without this the guest reports time on the historical 10 MHz scale and
+# every benchmark elapsed time/throughput is off by 10x.
+CFLAGS_LA += -D LA_CLOCK_REAL
 CFLAGS_LA += -Wno-unused-function
 
 # Add stack protector flags if available
