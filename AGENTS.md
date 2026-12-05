@@ -15,15 +15,18 @@ These are working rules for this repository and the OScourse evaluation.
 
 ## 构建纪律（2026-12-05 起，硬约束）
 
-- **RV/LA 一律用官方镜像里的工具链编译，不用宿主 gcc**：
+- **RV/LA 一律用官方镜像里的工具链编译，不用宿主 gcc**。官方 harness 自己也在容器内编译：`kernel.zip` 的 `prework.py` 对 submit 目录执行 `make all`，失败即 `CompileError`。因此 **submit 只交源码、不交预编内核**，让镜像内默认 PATH 编译：
+  - `riscv64-linux-gnu-gcc 13.3.0`（`/usr/bin`）
+  - `loongarch64-linux-gnu-gcc 13.2.0`（`/opt/gcc-13.2.0-loongarch64-linux-gnu/bin`）
+  - 镜像内 `make all -j12` 从零约 12 s。
+- 本地要单独验证内核时，也必须在镜像里编：
 
 ```bash
-docker run --rm -v "$TREE":/w -w /w --entrypoint sh zhouzhouyi/os-contest:20260510 -c '
-  export PATH=/opt/gcc-13.2.0-loongarch64-linux-gnu/bin:/opt/riscv64-linux-musl-cross/bin:$PATH
-  make kernel-rv kernel-la -j12 TOOLPREFIX_RV=riscv64-linux-musl-'
+docker run --rm -v "$TREE":/w -w /w --entrypoint sh zhouzhouyi/os-contest:20260510 \
+  -c 'cd /w && make all -j12'
 ```
 
-- 镜像内版本：LA = gcc 13.2.0（`/opt/gcc-13.2.0-loongarch64-linux-gnu`），RV = gcc 11.2.1（`/opt/riscv64-linux-musl-cross`）。
+- 镜像内版本：LA = gcc 13.2.0（`/opt/gcc-13.2.0-loongarch64-linux-gnu`），RV = gcc 13.3.0（`/usr/bin/riscv64-linux-gnu-gcc`）。镜像里另有 musl 交叉 11.2.1，但它的 `stddef.h` 已定义 `NULL`，与内核 `include/types.h` 冲突（已加 `#ifndef` 保护，改用默认 gnu 工具链后不再需要）。
 - **宿主 gcc 15.1.0 禁止编 LA**：会自动向量化出 LSX（`vld/vst`），内核不保存向量状态 → `kerneltrap`。已复现：PC `ext4_buf_lru_remove+0x74` 的 `vld`；同一份 `be8b9db` 用宿主 gcc15 编也 panic。v21.6b 的 LA 必须用 gcc13 重编。
 - 每次编完必须验证：`check-lsx.sh kernel-la`；且 `initcode_start..initcode_end` 之外的 `.text` 向量指令数为 0（init 内的是嵌入数据/字符串，不是代码）。
 - 其它能放进镜像的操作（解压镜像、跑 QEMU、harness）也优先用镜像，宿主只做编排。
