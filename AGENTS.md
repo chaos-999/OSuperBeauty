@@ -81,7 +81,12 @@ docker run --rm -v "$TREE":/w -w /w --entrypoint sh zhouzhouyi/os-contest:202605
 
 Updated 2026-12-05 13:10（**v21 官方 Accpted 2523.78**；2570 目标进行中）。先读 `mydocs/77-final-v19-2148-2175.md`、`/tmp/opencode/round2/b10-rank/RANK-GAP-v20.6.md`。
 
-- **2026-12-05 最新**：v21（B71+B76）官方 **2523.78**（tag `final-v21-local-2523` → `7693818`，main 已 push）。v21.6a（`be8b9db` = LTP1000 + LA 时钟 1800s + RV-only VFS + lock）待本地官方验证，预测 **2547–2557**。
+- **2026-12-06 最新**：v21.6b + B92 本地官方（i7-8750H 原生）**Accpted 2528.92**（verdict `2528`，wall 6070s，23/23，panic/kerneltrap/KALLOC/segv/execfail 全 0）。tag `final-v21.6b-local-2528` → `1b17abf`，main `3136e45` 已 push GitHub + GitLab。
+  - B92 根因：`vmaunmap()` 对文件型 `MAP_SHARED` 只回写、不释放页（`vmatrylazytouch` 每页 kalloc 私有页，PTE 清 0 后永久丢失）。lmbench `lat_mmap`/`bw_mmap_rd open2close` 循环 mmap 512K，B82 把 lat_mmap 从 7778µs 降到 634µs → 泄漏率 60MB/s → 790MB/s，一次 trial 耗尽 840MB。修复：回写后释放，跳过 `v->shm`（shmat 段）。最小复现 200 轮 1MB 共享映射：修复前 −51200 页，修复后 ±1 页。
+  - 收益：iozone RV 20.0 → 25.00/23.11（B82 缓存首次真正生效）；LA lmbench-glibc 37.56 → 41.93、libcbench-glibc 29.22 → 32.70（真实时钟）；LTP 折算 1000（glibc/musl raw 均 ≥10000）。
+  - 损失：RV netperf 7.8 → 5.7、lmbench RV 43.4 → 40.9，均为 i7 vs i9 宿主差异；`git diff v21→v21.6b` 对 kernel/net/virtio 为空，且 i9 上 v20.6/v20.9/v21 稳定 7.5–7.8。
+  - 待办：LA 同步（LA 回到 B82 同一路径或选择性移植 B89/B84）；回 i9 复跑取可比分数；再冲 2570。
+- **2026-12-05 记录**：v21（B71+B76）官方 **2523.78**（tag `final-v21-local-2523` → `7693818`，main 已 push）。v21.6a（`be8b9db` = LTP1000 + LA 时钟 1800s + RV-only VFS + lock）待本地官方验证，预测 **2547–2557**。
   - B85：stat 4342→345µs（12.6×），仅 stat 跨线（RV +0.37）；fstat/open 仍 floor。
   - B84：C 侧 19.8→7.8µs（−61%），Simple syscall 13.2µs 仍 floor，无净分。
   - B88：LA 不能用 B82 VFS（lmbench lat_fs 35× 慢 + usertrap）；safe 方案 = VFS 仅 RV，LA 编译 `*_la_legacy.c`。
