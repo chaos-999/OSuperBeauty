@@ -826,7 +826,9 @@ void test_pre() {
      * later in the lmbench setup, after LTP. */
     /* libc-test stat expects /dev/null to exist and be a character device. */
     mkdirat(AT_FDCWD, "/dev", 0777);
-    mknod("/dev/null", 1, 3);
+    /* v21 aligned mknod(2) with Linux: mode must carry S_IFCHR and dev
+     * is the Linux dev_t encoding (major<<8 | minor), not a bare major. */
+    mknod("/dev/null", 0020000 | 0666, (1 << 8) | 3);
     /* libc-test shm_open() maps "/name" to "/dev/shm/name"; the image has no
      * /dev (init creates it), so create the POSIX shm directory too. */
     mkdirat(AT_FDCWD, "/dev/shm", 0777);
