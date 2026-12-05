@@ -27,7 +27,8 @@ OBJS_RV = \
   boot/start-rv.o \
   boot/main-rv.o \
   boot/rv/initcode.o \
-  $(K_SRC_COMMON:.c=-rv.o) \
+  $(K_SRC_COMMON_LA:.c=-rv.o) \
+  $(K_SRC_LA_LEGACY:.c=-rv.o) \
   $(K_ASM_COMMON:.S=-rv.o) \
   $(K_SRC_RV:.c=-rv.o) \
   $(K_ASM_RV:.S=-rv.o)
@@ -49,7 +50,8 @@ OBJS_RV_SH = \
   boot/start-rv.o \
   boot/main-rv.o \
   boot/rv/initcode-sh.o \
-  $(K_SRC_COMMON:.c=-rv.o) \
+  $(K_SRC_COMMON_LA:.c=-rv.o) \
+  $(K_SRC_LA_LEGACY:.c=-rv.o) \
   $(K_ASM_COMMON:.S=-rv.o) \
   $(K_SRC_RV:.c=-rv.o) \
   $(K_ASM_RV:.S=-rv.o)
