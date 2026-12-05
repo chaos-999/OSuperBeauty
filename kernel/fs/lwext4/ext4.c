@@ -395,11 +395,12 @@ int ext4_mount(const char *dev_name, const char *mount_point, bool read_only) {
     /*Bind block cache to block device*/
     r = ext4_block_bind_bcache(bd, bc);
     if (r == EOK) {
-        /* B68: mount-wide write-back.  ext4_fwrite()/fsync paths already
-         * balance their own write_back(1)/(0) pairs; keeping one reference
-         * for the mount means those pairs only nest and dirty data is
-         * flushed at fsync/sync/umount or when the cache is full. */
-        r = ext4_block_cache_write_back(bd, 1);
+        /* v21.10: do NOT hold a mount-wide write-back reference on the
+         * bcache.  Keeping dirty metadata unsynced corrupted the
+         * /musl/ltp/testcases/bin htree (inode 264) and caused 28 LTP
+         * execve=ENOENT/exit(127) failures.  B68's per-inode VFS write
+         * cache still batches 64 KiB page writes; bcache itself is now
+         * write-through. */
     }
     if (r != EOK) {
         ext4_bcache_cleanup(bc);

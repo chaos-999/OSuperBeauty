@@ -82,6 +82,24 @@ struct spinlock extlock;
  * lock (it may be held across disk I/O).
  */
 static struct sleeplock ext4_mount_sleeplock;
+#define DC_SLOTS 32
+#define DC_PATH  128
+struct dcache_ent {
+    uint64 gen;
+    uint32 ino;
+    uint64 lb;   /* inode-table block of ino (immutable for a given ino) */
+    uint32 off;  /* byte offset inside lb */
+    char path[DC_PATH];
+};
+static struct dcache_ent dc_tab[DC_SLOTS];
+static struct spinlock dc_lock;
+static uint64 dc_gen = 1;
+static uint32 dc_next;
+
+/* v21.11 path->inode cache (functions defined next to vfs_ext_stat_impl). */
+static int dc_lookup_meta(const char *path, uint32 *ino,
+                          struct ext4_inode *inode, struct ext4_sblock **sb);
+void fs_dcache_invalidate(void);
 
 /* B68 per-inode write-behind buffer (defined below). */
 static struct spinlock b68_lock;
@@ -100,6 +118,7 @@ int vfs_ext4_init(void) {
     initlock(&extlock, "ext4 fs");
     initsleeplock(&ext4_mount_sleeplock, "ext4 mount");
     initlock(&b68_lock, "b68 cache");
+    initlock(&dc_lock, "fs dcache");
     ext4_device_unregister_all();
     ext4_init_mountpoints();
     return 0;
@@ -1547,7 +1566,7 @@ static int vfs_ext_openat_one(struct file *f) {
         struct ext4_inode inode;
         uint32 ino = 0;
         struct ext4_sblock *sb = NULL;
-        int lr = ext4_lookup_meta(f->f_path, &ino, &inode, &sb);
+        int lr = dc_lookup_meta(f->f_path, &ino, &inode, &sb);
         if (lr == EOK && ext4_inode_type(sb, &inode) == EXT4_INODE_MODE_FILE) {
             struct ext4_mountpoint *mp = ext4_get_mountpoint(f->f_path);
             if (mp) {
@@ -2047,6 +2066,152 @@ static int path_component_too_long(const char *path) {
     return 0;
 }
 
+/*
+ * v21.11: path -> inode-number cache for metadata lookups.
+ *
+ * Resolving even a two-component name such as "/var/tmp" runs one full
+ * lwext4 directory scan per component, so "Simple stat" costs 369 us on RV
+ * (a bare syscall is 25 us) and iozone's read tests pay the same walk on
+ * every open.  The name->inode mapping only changes when the namespace
+ * changes, so a 32-entry table invalidated by a global generation counter
+ * removes that repeated work.
+ *
+ * Only the mapping (and the immutable inode-table location) is cached; the
+ * inode itself is re-read from the block cache on every hit, so size, times
+ * and a dirty b68 write window stay coherent with no extra invalidation.
+ * Relative names are never cached: they depend on the caller's cwd.
+ */
+/* Any namespace mutation (create/unlink/rename/link/mkdir/mount) calls this;
+ * stale entries then simply never match dc_gen again. */
+void fs_dcache_invalidate(void) {
+    acquire(&dc_lock);
+    dc_gen++;
+    release(&dc_lock);
+}
+
+static int dc_get(const char *path, struct dcache_ent *out) {
+    int hit = 0;
+    if (path[0] != '/' || strlen(path) >= DC_PATH)
+        return -1;
+    acquire(&dc_lock);
+    for (int i = 0; i < DC_SLOTS; i++) {
+        if (dc_tab[i].ino != 0 && dc_tab[i].gen == dc_gen &&
+            strcmp(dc_tab[i].path, path) == 0) {
+            *out = dc_tab[i];
+            hit = 1;
+            break;
+        }
+    }
+    release(&dc_lock);
+    return hit ? 0 : -1;
+}
+
+/* Insert a mapping observed while the fs generation was `gen`.  If a
+ * namespace change happened in between, the entry keeps the old generation
+ * and is therefore immediately unusable instead of silently stale. */
+static void dc_put(const char *path, uint32 ino, uint64 lb, uint32 off,
+                   uint64 gen) {
+    if (ino == 0 || path[0] != '/' || strlen(path) >= DC_PATH)
+        return;
+    acquire(&dc_lock);
+    int slot = -1;
+    for (int i = 0; i < DC_SLOTS; i++) {
+        if (dc_tab[i].ino != 0 && dc_tab[i].gen == gen &&
+            strcmp(dc_tab[i].path, path) == 0) {
+            release(&dc_lock); /* already cached: the mapping cannot differ */
+            return;
+        }
+    }
+    for (int i = 0; i < DC_SLOTS; i++) {
+        if (dc_tab[i].ino == 0) {
+            slot = i;
+            break;
+        }
+    }
+    if (slot < 0) {
+        for (int i = 0; i < DC_SLOTS; i++) {
+            if (dc_tab[i].gen != dc_gen) {
+                slot = i;
+                break;
+            }
+        }
+    }
+    if (slot < 0)
+        slot = (int)(dc_next++ % DC_SLOTS);
+    dc_tab[slot].gen = gen;
+    dc_tab[slot].ino = ino;
+    dc_tab[slot].lb = lb;
+    dc_tab[slot].off = off;
+    safestrcpy(dc_tab[slot].path, path, DC_PATH);
+    release(&dc_lock);
+}
+
+/* Read an inode by number through the block cache (always fresh metadata). */
+static int dc_read_inode(struct ext4_mountpoint *mp, struct dcache_ent *e,
+                         struct ext4_inode *out, struct ext4_sblock **sb) {
+    uint64 lb = e->lb;
+    uint32 off = e->off;
+    int r = EOK;
+    if (lb == 0) {
+        acquiresleep(&ext4_mount_sleeplock);
+        r = ext4_fs_inode_loc(&mp->fs, e->ino, &lb, &off);
+        releasesleep(&ext4_mount_sleeplock);
+        if (r != EOK)
+            return r;
+        e->lb = lb;
+        e->off = off;
+    }
+    struct ext4_block b;
+    acquiresleep(&ext4_mount_sleeplock);
+    r = ext4_block_get(mp->fs.bdev, &b, lb);
+    if (r == EOK) {
+        memcpy(out, b.data + off, sizeof(*out));
+        int pr = ext4_block_set(mp->fs.bdev, &b);
+        if (pr != EOK)
+            r = pr;
+    }
+    releasesleep(&ext4_mount_sleeplock);
+    *sb = &mp->fs.sb;
+    return r;
+}
+
+/*
+ * Cached equivalent of ext4_lookup_meta() for stat/lstat and the B89 open
+ * fast path.  A hit still reads the inode from disk, so only the directory
+ * walk is skipped.  A hit whose inode-table location turns out to be stale is
+ * not expected (the location of an inode number is immutable and a
+ * remount bumps the generation), but a read error falls back to the full
+ * lookup so a bad cache entry can never turn into a wrong answer.
+ */
+static int dc_lookup_meta(const char *path, uint32 *ino,
+                          struct ext4_inode *inode, struct ext4_sblock **sb) {
+    struct dcache_ent e;
+    acquire(&dc_lock);
+    uint64 gen = dc_gen;
+    release(&dc_lock);
+    if (dc_get(path, &e) == 0) {
+        struct ext4_mountpoint *mp = ext4_get_mountpoint(path);
+        if (mp && dc_read_inode(mp, &e, inode, sb) == EOK) {
+            *ino = e.ino;
+            return EOK;
+        }
+    }
+    int r = ext4_lookup_meta(path, ino, inode, sb);
+    if (r == EOK) {
+        struct ext4_mountpoint *mp = ext4_get_mountpoint(path);
+        uint64 lb = 0;
+        uint32 off = 0;
+        if (mp) {
+            acquiresleep(&ext4_mount_sleeplock);
+            int lr = ext4_fs_inode_loc(&mp->fs, *ino, &lb, &off);
+            releasesleep(&ext4_mount_sleeplock);
+            if (lr == EOK)
+                dc_put(path, *ino, lb, off, gen);
+        }
+    }
+    return r;
+}
+
 static int vfs_ext_stat_impl(const char *path, struct kstat *st, int nofollow,
                              char *resolved_out, int outsz) {
     struct ext4_inode inode;
@@ -2075,7 +2240,7 @@ static int vfs_ext_stat_impl(const char *path, struct kstat *st, int nofollow,
     if (!nofollow) {
         int depth = 0;
         for (;;) {
-            r = ext4_lookup_meta(resolved_stat, &ino, &inode, &sb);
+            r = dc_lookup_meta(resolved_stat, &ino, &inode, &sb);
             if (r != EOK)
                 return -r;
             if (ext4_inode_type(sb, &inode) != EXT4_INODE_MODE_SOFTLINK)
@@ -2090,7 +2255,7 @@ static int vfs_ext_stat_impl(const char *path, struct kstat *st, int nofollow,
             resolved_stat[MAXPATH - 1] = '\0';
         }
     } else {
-        r = ext4_lookup_meta(resolved_stat, &ino, &inode, &sb);
+        r = dc_lookup_meta(resolved_stat, &ino, &inode, &sb);
         if (r != EOK)
             return -r;
     }

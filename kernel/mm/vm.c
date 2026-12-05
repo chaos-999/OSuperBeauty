@@ -296,6 +296,38 @@ int mappages_try(pagetable_t pagetable, uint64 va, uint64 size, uint64 pa, uint6
     return 0;
 }
 
+
+/*
+ * End (exclusive) of the empty page-table subtree that contains va, or 0 if
+ * the 2MB chunk at va has a level-1 page table.  Only called with va aligned
+ * to 2MB.  Reading a level-1 PTE without the parent levels present would be
+ * a wild access, so the upper levels are checked first and the whole covered
+ * span is skipped when they are missing.
+ */
+static uint64 uvm_hole_end(pagetable_t pagetable, uint64 va) {
+    pte_t pte;
+#ifdef RISCV
+    pte = pagetable[PX(2, va)];
+    if (!(pte & PTE_V)) return (va | ((1UL << 30) - 1)) + 1;
+    if (PTE_FLAGS(pte) != PTE_V) return 0; /* huge/leaf: let walk() decide */
+    pagetable = (pagetable_t)PTE2PA(pte);
+#else
+    pte = pagetable[PX(3, va)];
+    if (!(pte & PTE_V)) return (va | ((1UL << 39) - 1)) + 1;
+    if (PTE_FLAGS(pte) != PTE_V) return 0; /* huge/leaf: let walk() decide */
+    pagetable = (pagetable_t)(PTE2PA(pte) | DMWIN_MASK);
+    pte = pagetable[PX(2, va)];
+    if (!(pte & PTE_V)) return (va | ((1UL << 30) - 1)) + 1;
+    if (PTE_FLAGS(pte) != PTE_V) return 0;
+    pagetable = (pagetable_t)(PTE2PA(pte) | DMWIN_MASK);
+#endif
+    pte = pagetable[PX(1, va)];
+    if (!(pte & PTE_V)) return (va | ((1UL << 21) - 1)) + 1;
+    return 0;
+}
+
+#define UVM_CHUNK_MASK ((1UL << 21) - 1)
+
 // Remove npages of mappings starting from va. va must be
 // page-aligned. The mappings must exist.
 // Optionally free the physical memory.
@@ -307,6 +339,13 @@ void uvmunmap(pagetable_t pagetable, uint64 va, uint64 npages, int do_free) {
         panic("uvmunmap: not aligned");
 
     for (a = va; a < va + npages * PGSIZE; a += PGSIZE) {
+        if ((a & UVM_CHUNK_MASK) == 0) {
+            uint64 he = uvm_hole_end(pagetable, a);
+            if (he > a) {
+                a = he - PGSIZE;
+                continue;
+            }
+        }
         if ((pte = walk(pagetable, a, 0)) == 0)
             continue;
         if ((*pte & PTE_V) == 0)
@@ -503,7 +542,7 @@ static inline void cow_flush_tlb(void) {
 #endif
 }
 
-static int cow_child_map(pagetable_t new, uint64 va, pte_t *pte, int shared) {
+static int cow_child_map(pagetable_t new, uint64 va, pte_t *pte, int shared, int *defer) {
     uint64 pa = PTE2PA(*pte);
     uint64 flags = PTE_FLAGS(*pte);
     pte_t *dst = walk(new, va, 0);
@@ -526,7 +565,7 @@ static int cow_child_map(pagetable_t new, uint64 va, pte_t *pte, int shared) {
     if (flags & (COW_WRITE_BITS | PTE_COW)) {
         if (flags & COW_WRITE_BITS) {
             *pte = (*pte & ~COW_WRITE_BITS) | PTE_COW;
-            cow_flush_tlb();
+            *defer = 1;
         }
         flags = (flags & ~COW_WRITE_BITS) | PTE_COW;
     }
@@ -536,11 +575,11 @@ static int cow_child_map(pagetable_t new, uint64 va, pte_t *pte, int shared) {
     return 0;
 }
 
-static int cow_map_va(pagetable_t old, pagetable_t new, uint64 va, int shared) {
+static int cow_map_va(pagetable_t old, pagetable_t new, uint64 va, int shared, int *defer) {
     pte_t *pte = walk(old, va, 0);
     if (pte == 0 || (*pte & PTE_V) == 0)
         return 0;
-    return cow_child_map(new, va, pte, shared);
+    return cow_child_map(new, va, pte, shared, defer);
 }
 
 /* MAP the child's page as a fresh zero page (MADV_WIPEONFORK). */
@@ -559,12 +598,27 @@ static int wipe_map_va(pagetable_t old, pagetable_t new, uint64 va) {
     return 0;
 }
 
-int uvmcopy(pagetable_t old, pagetable_t new, uint64 sz) {
-    uint64 i;
+static int cow_map_range(pagetable_t old, pagetable_t new, uint64 start, uint64 end,
+                         int shared, int *defer) {
+    for (uint64 i = start; i < end; i += PGSIZE) {
+        if ((i & UVM_CHUNK_MASK) == 0) {
+            uint64 he = uvm_hole_end(old, i);
+            if (he > i) {
+                i = he - PGSIZE;
+                continue;
+            }
+        }
+        if (cow_map_va(old, new, i, shared, defer) != 0)
+            return -1;
+    }
+    return 0;
+}
 
-    for (i = 0; i < sz; i += PGSIZE)
-        if (cow_map_va(old, new, i, 0) != 0)
-            goto err;
+int uvmcopy(pagetable_t old, pagetable_t new, uint64 sz) {
+    int cow_defer = 0;
+
+    if (cow_map_range(old, new, 0, sz, 0, &cow_defer) != 0)
+        goto err;
 
     {
         struct proc *pp = proc_vma_owner(myproc());
@@ -572,35 +626,34 @@ int uvmcopy(pagetable_t old, pagetable_t new, uint64 sz) {
             struct vma *v = &pp->vmas[vi];
             if (!v->valid) continue;
             if (v->wipe_on_fork) {
-                for (i = v->addr; i < v->addr + v->length; i += PGSIZE)
+                for (uint64 i = v->addr; i < v->addr + v->length; i += PGSIZE)
                     if (wipe_map_va(old, new, i) != 0)
                         goto err;
                 continue;
             }
-            for (i = v->addr; i < v->addr + v->length; i += PGSIZE)
-                if (cow_map_va(old, new, i, (v->flags & MAP_SHARED) != 0) != 0)
-                    goto err;
+            if (cow_map_range(old, new, v->addr, v->addr + v->length,
+                              (v->flags & MAP_SHARED) != 0, &cow_defer) != 0)
+                goto err;
         }
     }
 
     {
         struct proc *pp = myproc();
-        if (pp->interp_end > pp->interp_start) {
-            for (i = pp->interp_start; i < pp->interp_end; i += PGSIZE)
-                if (cow_map_va(old, new, i, 0) != 0)
-                    goto err;
-        }
+        if (pp->interp_end > pp->interp_start &&
+            cow_map_range(old, new, pp->interp_start, pp->interp_end, 0, &cow_defer) != 0)
+            goto err;
     }
 
-    if (myproc()->pid != 1) {
-        for (i = USTACK; i < USTACK_TOP; i += PGSIZE)
-            if (cow_map_va(old, new, i, 0) != 0)
-                goto err;
-    }
+    if (myproc()->pid != 1 &&
+        cow_map_range(old, new, USTACK, USTACK_TOP, 0, &cow_defer) != 0)
+        goto err;
+
+    if (cow_defer) cow_flush_tlb();
     return 0;
 
 err:
     uvmunmap(new, 0, PGROUNDUP(sz) / PGSIZE, 1);
+    if (cow_defer) cow_flush_tlb();
     return -1;
 }
 

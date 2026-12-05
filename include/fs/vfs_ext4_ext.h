@@ -42,6 +42,8 @@ int vfs_ext_unlink_file_atomic(const char *path);
 int vfs_ext_rm_target_atomic(const char *path);
 int vfs_ext_orphan_close(struct file *f);
 int vfs_ext_stat(const char *path, struct kstat *st, int nofollow);
+/* v21.11: drop every cached path->inode mapping (call on namespace changes). */
+void fs_dcache_invalidate(void);
 int vfs_ext_stat_resolved(const char *path, struct kstat *st, int nofollow,
                           char *resolved, int outsz);
 /* Linux path-walk permission/type check: EACCES when an intermediate

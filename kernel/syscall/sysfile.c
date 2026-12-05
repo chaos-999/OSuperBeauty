@@ -512,6 +512,7 @@ uint64 sys_statx(void) {
 
 // Create the path new as a link to the same inode as old.
 uint64 sys_linkat(void) {
+    fs_dcache_invalidate();
     char newpath[MAXPATH], oldpath[MAXPATH];
     int olddirfd, newdirfd, flags;
     struct proc *p = myproc();
@@ -664,6 +665,7 @@ uint64 sys_truncate(void) {
 }
 
 uint64 sys_unlinkat(void) {
+    fs_dcache_invalidate();
     char path[MAXPATH];
     int dirfd, flags;
     argint(0, &dirfd);
@@ -723,6 +725,7 @@ uint64 sys_unlinkat(void) {
 }
 
 uint64 sys_mknod(void) {
+    fs_dcache_invalidate();
     char path[MAXPATH];
     int mode, dev;
 
@@ -815,6 +818,7 @@ static uint64 mknod_common(int dirfd, char *path, int mode, int dev) {
 }
 
 uint64 sys_mknodat(void) {
+    fs_dcache_invalidate();
     int dirfd, mode, dev;
     char path[MAXPATH];
 
@@ -910,6 +914,12 @@ uint64 sys_eventfd2(void) {
 }
 
 uint64 sys_openat(void) {
+    {
+        int _fl;
+        argint(2, &_fl);
+        if (_fl & (O_CREAT | O_TRUNC))
+            fs_dcache_invalidate();
+    }
     char path[MAXPATH];
     int dirfd, flags, omode;
     argint(0, &dirfd);
@@ -1352,6 +1362,9 @@ uint64 sys_memfd_create(void) {
 }
 
 uint64 sys_openat2(void) {
+    /* Flags live in the copyin'ed open_how; openat2 is rare, and dropping
+     * the cache unconditionally is always safe. */
+    fs_dcache_invalidate();
     int dfd;
     uint64 upath, uhow, usize;
     struct open_how_user how;
@@ -1626,6 +1639,7 @@ uint64 sys_open_by_handle_at(void) {
 }
 
 uint64 sys_mkdirat(void) {
+    fs_dcache_invalidate();
     char path[MAXPATH];
     int dirfd;
     // struct inode *ip;
@@ -2255,6 +2269,7 @@ static void mount_abspath(const char *path, char *out, int n) {
 }
 
 uint64 sys_mount(void) {
+    fs_dcache_invalidate();
     char dev[64], dir[MAXPATH], type[32];
     char abs_dir[MAXPATH], abs_dev[MAXPATH];
     uint64 dev_addr, dir_addr, type_addr, flags;
@@ -2423,6 +2438,7 @@ uint64 sys_mount(void) {
 }
 
 uint64 sys_umount2(void) {
+    fs_dcache_invalidate();
     char dir[MAXPATH], abs_dir[MAXPATH];
     uint64 dir_addr, flags;
     struct proc *p = myproc();
@@ -2922,6 +2938,7 @@ uint64 sys_lseek(void) {
 }
 
 uint64 sys_renameat2(void) {
+    fs_dcache_invalidate();
     int olddirfd, newdirfd, flags;
     char oldpath[MAXPATH], newpath[MAXPATH];
 
@@ -3001,6 +3018,7 @@ uint64 sys_renameat2(void) {
 // Create a symbolic link named linkpath which contains the string target.
 // Linux symlinkat(target, newdirfd, linkpath)
 uint64 sys_symlinkat(void) {
+    fs_dcache_invalidate();
     char target[MAXPATH];
     char linkpath[MAXPATH];
     int dirfd;
