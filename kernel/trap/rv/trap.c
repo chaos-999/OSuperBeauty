@@ -155,6 +155,59 @@ int vmatrylazytouch(uint64 va) {
 // set up to take exceptions and traps while in the kernel.
 void trapinithart(void) { w_stvec((uint64)kernelvec); }
 
+#if TRAP_PROF2
+/*
+ * B84: fine-grained C-side segmentation.  Each gap is accumulated separately;
+ * an empty rdtime pair is measured each trap so the result can be corrected.
+ */
+struct b84_prof {
+    uint64 n, ovh, roundtrip;
+    uint64 g_entry_stvec, g_stvec_myproc, g_myproc_epc, g_epc_killed1;
+    uint64 g_killed1_syscall, g_syscall_killed2, g_killed2_resched, g_resched_sig;
+    uint64 g_sig_retentry, g_ret_stvec, g_ret_tg, g_ret_tf, g_ret_sr, g_ret_call;
+    uint64 g_ret_enter, g_ret_myproc;
+    uint64 max_ret_stvec, max_syscall, cnt_ret_big, timer_irq, kern_trap, sig_nz;
+};
+static struct b84_prof b84p;
+static int b84p_done;
+static uint64 b84p_prev;
+static uint64 b84_t; /* last stamp, shared with usertrapret() */
+#define B84_STAMP(field)                    \
+    do {                                    \
+        uint64 _nt = r_time();              \
+        b84p.field += _nt - b84_t;          \
+        b84_t = _nt;                        \
+    } while (0)
+
+static void b84_prof_dump(void) {
+    uint64 n = b84p.n;
+    uint64 tot = b84p.g_entry_stvec + b84p.g_stvec_myproc + b84p.g_myproc_epc +
+                 b84p.g_epc_killed1 + b84p.g_killed1_syscall + b84p.g_syscall_killed2 +
+                 b84p.g_killed2_resched + b84p.g_resched_sig + b84p.g_sig_retentry +
+                 b84p.g_ret_stvec + b84p.g_ret_tg + b84p.g_ret_tf + b84p.g_ret_sr +
+                 b84p.g_ret_call;
+    printf("\n===== B84 C-SIDE PROFILE n=%lx (ticks/trap, 10MHz, 1tick=0.1us) =====\n", n);
+    printf("entry->stvec   =%lx  stvec->myproc =%lx  myproc->epc  =%lx\n",
+           b84p.g_entry_stvec / n, b84p.g_stvec_myproc / n, b84p.g_myproc_epc / n);
+    printf("epc->killed    =%lx  killed->syscall=%lx syscall      =%lx\n",
+           b84p.g_epc_killed1 / n, b84p.g_killed1_syscall / n, b84p.g_syscall_killed2 / n);
+    printf("syscallret->k2 =%lx  k2->resched   =%lx  resched->sig =%lx\n",
+           b84p.g_syscall_killed2 / n, b84p.g_killed2_resched / n, b84p.g_resched_sig / n);
+    printf("sig->retentry  =%lx\n", b84p.g_sig_retentry / n);
+    printf("ret: intr+w_stvec=%lx tg_shared=%lx trapframe=%lx sstatus/sepc=%lx call=%lx\n",
+           b84p.g_ret_stvec / n, b84p.g_ret_tg / n, b84p.g_ret_tf / n, b84p.g_ret_sr / n,
+           b84p.g_ret_call / n);
+    printf("ret: enter->myproc=%lx myproc->intr=%lx\n",
+           b84p.g_ret_enter / n, b84p.g_ret_myproc / n);
+    printf("C-side total   =%lx  rdtime_pair_ovh=%lx  roundtrip(entry2entry)=%lx\n",
+           tot / n, b84p.ovh / n, b84p.roundtrip / n);
+    printf("max_ret_stvec=%lx max_syscall=%lx cnt_ret>1000=%lx timer_irq=%lx kern_trap=%lx sig_nz=%lx\n",
+           b84p.max_ret_stvec, b84p.max_syscall, b84p.cnt_ret_big, b84p.timer_irq,
+           b84p.kern_trap, b84p.sig_nz);
+    printf("===== B84 C-SIDE END =====\n");
+}
+#endif
+
 //
 // handle an interrupt, exception, or system call from user space.
 // called from trampoline.S
@@ -162,22 +215,44 @@ void trapinithart(void) { w_stvec((uint64)kernelvec); }
 void usertrap(void) {
     int which_dev = 0;
 
+#if TRAP_PROF2
+    b84_t = r_time();
+    {
+        uint64 o0 = r_time(), o1 = r_time();
+        b84p.ovh += o1 - o0;
+    }
+    if (b84p_prev) b84p.roundtrip += b84_t - b84p_prev;
+    b84p_prev = b84_t;
+#endif
+
     if ((r_sstatus() & SSTATUS_SPP) != 0) panic("usertrap: not from user mode");
 
     // send interrupts and exceptions to kerneltrap(),
     // since we're now in the kernel.
     w_stvec((uint64)kernelvec);
+#if TRAP_PROF2
+    B84_STAMP(g_entry_stvec);
+#endif
 
     struct proc *p = myproc();
+#if TRAP_PROF2
+    B84_STAMP(g_stvec_myproc);
+#endif
 
     // save user program counter.
     p->trapframe->epc = r_sepc();
+#if TRAP_PROF2
+    B84_STAMP(g_myproc_epc);
+#endif
 
     if (r_scause() == 8) {
         // system call
-        if (killed(p)) {
+        if (killed_fast(p)) {
             exit(-1);
         }
+#if TRAP_PROF2
+        B84_STAMP(g_epc_killed1);
+#endif
 
         // sepc points to the ecall instruction,
         // but we want to return to the next instruction.
@@ -186,8 +261,20 @@ void usertrap(void) {
         // an interrupt will change sepc, scause, and sstatus,
         // so enable only now that we're done with those registers.
         intr_on();
+#if TRAP_PROF2
+        B84_STAMP(g_killed1_syscall);
+#endif
 
         syscall();
+#if TRAP_PROF2
+        {
+            uint64 _nt = r_time();
+            uint64 _d = _nt - b84_t;
+            b84p.g_syscall_killed2 += _d;
+            if (_d > b84p.max_syscall) b84p.max_syscall = _d;
+            b84_t = _nt;
+        }
+#endif
     } else if (r_scause() == 2) {
         setkilled(p);
     } else if (r_scause() == 12 || r_scause() == 13 || r_scause() == 15) {
@@ -261,12 +348,21 @@ void usertrap(void) {
     }
 
 page_fault_done:
-    if (killed(p)) {
+#if TRAP_PROF2
+    B84_STAMP(g_syscall_killed2); /* 2nd killed() for the syscall path */
+#endif
+    if (killed_fast(p)) {
         exit(-1);
     }
+#if TRAP_PROF2
+    B84_STAMP(g_killed2_resched);
+#endif
 
     // give up the CPU if this is a timer interrupt.
     if (which_dev == 2) {
+#if TRAP_PROF2
+        b84p.timer_irq++;
+#endif
         need_resched = 0;
         yield();
     }
@@ -275,8 +371,17 @@ page_fault_done:
         if (p->state == RUNNING)
             yield();
     }
+#if TRAP_PROF2
+    B84_STAMP(g_resched_sig);
+#endif
 
-    sig_deliver(p);
+#if TRAP_PROF2
+    if (p->sig_pending) b84p.sig_nz++;
+#endif
+    if (p->sig_pending || p->sig_suspend_restore) sig_deliver(p);
+#if TRAP_PROF2
+    B84_STAMP(g_sig_retentry);
+#endif
 
     usertrapret();
 }
@@ -285,7 +390,21 @@ page_fault_done:
 // return to user space
 //
 void usertrapret(void) {
+#if TRAP_PROF2
+    B84_STAMP(g_ret_enter);
+#endif
     struct proc *p = myproc();
+#if TRAP_PROF2
+    {
+        uint64 _nt = r_time();
+        uint64 _d = _nt - b84_t;
+        b84p.g_ret_stvec += _d;
+        b84p.g_ret_myproc += _d;
+        if (_d > b84p.max_ret_stvec) b84p.max_ret_stvec = _d;
+        if (_d > 1000) b84p.cnt_ret_big++;
+        b84_t = _nt;
+    }
+#endif
 
     // we're about to switch the destination of traps from
     // kerneltrap() to usertrap(), so turn off interrupts until
@@ -295,6 +414,9 @@ void usertrapret(void) {
     // send syscalls, interrupts, and exceptions to uservec in trampoline.S
     uint64 trampoline_uservec = TRAMPOLINE + (uservec - trampoline);
     w_stvec(trampoline_uservec);
+#if TRAP_PROF2
+    B84_STAMP(g_ret_tg);
+#endif
 
     /*
      * Threads created with CLONE_VM share the parent's page table, so the
@@ -311,12 +433,19 @@ void usertrapret(void) {
 
     }
 
+#if TRAP_PROF2
+    B84_STAMP(g_ret_tf);
+#endif
+
     // set up trapframe values that uservec will need when
     // the process next traps into the kernel.
     p->trapframe->kernel_satp = r_satp();          // kernel page table
     p->trapframe->kernel_sp = p->kstack + 4 * PGSIZE;  // 4-page kernel stack (match LA)
     p->trapframe->kernel_trap = (uint64)usertrap;
     p->trapframe->kernel_hartid = r_tp();  // hartid for cpuid()
+#if TRAP_PROF2
+    B84_STAMP(g_ret_sr);
+#endif
 
     // set up the registers that trampoline.S's sret will use
     // to get to user space.
@@ -337,6 +466,14 @@ void usertrapret(void) {
     // switches to the user page table, restores user registers,
     // and switches to user mode with sret.
     uint64 trampoline_userret = TRAMPOLINE + (userret - trampoline);
+#if TRAP_PROF2
+    B84_STAMP(g_ret_call);
+    b84p.n++;
+    if (b84p.n >= 200000 && !b84p_done) {
+        b84p_done = 1;
+        b84_prof_dump();
+    }
+#endif
     ((void (*)(uint64))trampoline_userret)(satp);
 }
 
@@ -344,6 +481,9 @@ void usertrapret(void) {
 // on whatever the current kernel stack is.
 void kerneltrap() {
     int which_dev = 0;
+#if TRAP_PROF2
+    if (!b84p_done) b84p.kern_trap++;
+#endif
     uint64 sepc = r_sepc();
     uint64 sstatus = r_sstatus();
     uint64 scause = r_scause();

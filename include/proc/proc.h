@@ -321,6 +321,18 @@ struct proc {
 };
 
 /*
+ * B84 trap hot path: the two usertrap() killed() checks and sig_deliver()
+ * guard must not take p->lock on every syscall.  p->killed is an int flag
+ * written under p->lock; a relaxed read is enough here: a stale 0 only
+ * delays the exit by one trap (the next timer interrupt re-checks it),
+ * which is the same window Linux allows for signal_pending().  Strictly
+ * stronger callers keep using killed().
+ */
+static inline int killed_fast(struct proc *p) {
+    return __atomic_load_n(&p->killed, __ATOMIC_RELAXED);
+}
+
+/*
  * Linux group-membership test: the process's effective/real GID (selected by
  * the caller) plus the supplementary group list.  File permission checks and
  * the setgid-directory inheritance rules use this.

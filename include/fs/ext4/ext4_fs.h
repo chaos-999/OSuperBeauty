@@ -173,6 +173,15 @@ int ext4_fs_put_block_group_ref(struct ext4_block_group_ref *ref);
 int ext4_fs_get_inode_ref(struct ext4_fs *fs, uint32_t index,
 			  struct ext4_inode_ref *ref);
 
+/**@brief Locate an i-node in the inode table without loading it.
+ *
+ * Cheap metadata lookup for fstat(): returns the block id of the inode-table
+ * block holding @p index and the byte offset inside that block.  The caller
+ * reads the block through the block cache so the data stays coherent.
+ */
+int ext4_fs_inode_loc(struct ext4_fs *fs, uint32_t index, uint64_t *lb_id,
+		      uint32_t *offset);
+
 /**@brief Reset blocks field of i-node.
  * @param fs        Filesystem to reset blocks field of i-inode on
  * @param inode_ref ref Pointer for inode to be operated on
