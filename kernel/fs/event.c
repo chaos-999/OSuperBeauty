@@ -196,7 +196,7 @@ static int pipe_poll(struct file *f, uint32 events) {
         (pi->nread != pi->nwrite || !pi->writeopen))
         rev |= EPOLLIN;
     if ((events & EPOLLOUT) && is_write_end) {
-        int writable = (pi->nwrite < pi->nread + PIPESIZE) && pi->readopen;
+        int writable = (pi->nwrite < pi->nread + pi->cap) && pi->readopen;
         /*
          * Linux accounts pipe writability in buffer slots.  Our pipe is a
          * byte ring, which matches the default 16-slot Linux pipe for

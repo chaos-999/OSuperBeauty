@@ -14,7 +14,10 @@
 struct file;
 struct proc;
 
-#define PIPESIZE PGSIZE
+/* v21.16: 64 KiB ring (Linux's default pipe capacity).  With a 4 KiB ring
+ * a 64 KiB write needed 16 fill/drain round trips, which is what kept
+ * lmbench bw_pipe at ~14-28 MB/s against a 127 MB/s baseline. */
+#define PIPESIZE (64 * 1024)
 
 struct pipe {
     struct spinlock lock;
@@ -31,6 +34,10 @@ struct pipe {
      * one page and switches EPOLLOUT to Linux one-slot accounting; see
      * kernel/fs/event.c pipe_poll(). */
     int slot_bytes;
+    /* v21.16: logical capacity.  The buffer is PIPESIZE (64 KiB, Linux's
+     * default), but F_SETPIPE_SZ can shrink it down to one page; the ring
+     * checks and EPOLLOUT accounting use this value, exactly like Linux. */
+    uint cap;
 };
 
 // Functions exported from pipe.c

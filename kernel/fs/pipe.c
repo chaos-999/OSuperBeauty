@@ -17,7 +17,7 @@ int pipealloc(struct file **f0, struct file **f1) {
     *f0 = *f1 = 0;
     if ((*f0 = filealloc()) == 0 || (*f1 = filealloc()) == 0) goto bad;
     if ((pi = (struct pipe *)kalloc()) == 0) goto bad;
-    if ((pi->data = kalloc()) == 0) {
+    if ((pi->data = kmalloc(PIPESIZE)) == 0) {
         kfree((char *)pi);
         pi = 0;
         goto bad;
@@ -27,6 +27,7 @@ int pipealloc(struct file **f0, struct file **f1) {
     pi->nwrite = 0;
     pi->nread = 0;
     pi->slot_bytes = 0;
+    pi->cap = PIPESIZE;
     initlock(&pi->lock, "pipe");
     (*f0)->f_type = FD_PIPE;
     (*f0)->f_flags = O_RDONLY;
@@ -87,7 +88,7 @@ int pipewrite(struct pipe *pi, uint64 addr, int n, int nonblock) {
             release(&pi->lock);
             return -EINTR;
         }
-        if (pi->nwrite == pi->nread + PIPESIZE) {
+        if (pi->nwrite == pi->nread + pi->cap) {
             if (nonblock) {
                 release(&pi->lock);
                 return -EAGAIN;
@@ -105,7 +106,7 @@ int pipewrite(struct pipe *pi, uint64 addr, int n, int nonblock) {
             int off = pi->nwrite % PIPESIZE;
             int chunk = n - i;
             int space = PIPESIZE - off;
-            int avail = pi->nread + PIPESIZE - pi->nwrite;
+            int avail = pi->nread + pi->cap - pi->nwrite;
             if (chunk > space) chunk = space;
             if (chunk > avail) chunk = avail;
             if (chunk <= 0) break;
@@ -193,7 +194,7 @@ int pipewrite_kernel(struct pipe *pi, uint64 addr, int n) {
         }
 
         // Wait if pipe buffer is full
-        if (pi->nwrite == pi->nread + PIPESIZE) {
+        if (pi->nwrite == pi->nread + pi->cap) {
             if (pi->rwait == 1 && pi->rwaiter)
                 wakeup_one(pi->rwaiter, &pi->nread);
             else if (pi->rwait)
@@ -209,7 +210,7 @@ int pipewrite_kernel(struct pipe *pi, uint64 addr, int n) {
         int off = pi->nwrite % PIPESIZE;
         int chunk = n - bytes_written;
         int space = PIPESIZE - off;
-        int avail = pi->nread + PIPESIZE - pi->nwrite;
+        int avail = pi->nread + pi->cap - pi->nwrite;
         if (chunk > space) chunk = space;
         if (chunk > avail) chunk = avail;
         if (chunk <= 0) break;

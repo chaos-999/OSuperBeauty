@@ -1733,11 +1733,23 @@ uint64 sys_fcntl(void) {
         case F_GETFL:
             ret = f->f_flags;
             break;
-        case 1031: /* F_SETPIPE_SZ */
-            ret = PIPESIZE;
+        case 1031: /* F_SETPIPE_SZ: Linux rounds up to PAGE_SIZE and never
+                     * exceeds the buffer; the default is 64 KiB. */
+            if (f->f_type != FD_PIPE || !f->f_pipe) { ret = -EINVAL; break; }
+            {
+                uint64 want = (uint64)arg;
+                uint64 cap;
+                if (want < PGSIZE) want = PGSIZE;
+                cap = (want + PGSIZE - 1) & ~((uint64)PGSIZE - 1);
+                if (cap > PIPESIZE) cap = PIPESIZE;
+                acquire(&f->f_pipe->lock);
+                f->f_pipe->cap = (uint)cap;
+                release(&f->f_pipe->lock);
+                ret = cap;
+            }
             break;
-        case 1032: /* F_GETPIPE_SZ: real capacity of our one-page pipe */
-            ret = (f->f_type == FD_PIPE) ? PIPESIZE : -EINVAL;
+        case 1032: /* F_GETPIPE_SZ */
+            ret = (f->f_type == FD_PIPE && f->f_pipe) ? (uint64)f->f_pipe->cap : -EINVAL;
             break;
         case 8:  /* F_SETOWN */
         case 9:  /* F_GETOWN */
