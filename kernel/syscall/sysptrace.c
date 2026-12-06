@@ -190,7 +190,7 @@ static int ptrace_resume(struct proc *t, uint64 data, int detach) {
     t->stop_signal = 0;
     t->stop_reported = 0;
     if (detach) t->ptraced = 0;
-    t->state = RUNNABLE;
+    proc_set_runnable(t);
     release(&t->lock);
     return 0;
 }
@@ -268,7 +268,7 @@ uint64 sys_ptrace(void) {
             t->exit_signal = SIGKILL;
             t->ptrace_stopped = 0;
             if (t->state == STOPPED || t->state == SLEEPING)
-                t->state = RUNNABLE;
+                proc_set_runnable(t);
             release(&t->lock);
             return 0;
         case PTRACE_GETSIGINFO: {

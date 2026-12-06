@@ -562,6 +562,7 @@ int execve(char *path, char **argv, char **envp) {
     for (last = s = path; *s; s++)
         if (*s == '/') last = s + 1;
     safestrcpy(p->name, last, sizeof(p->name));
+    p->is_shell = proc_name_is_shell(last);
 
     // 获取进程锁
     acquire(&p->lock);
@@ -994,6 +995,7 @@ int execve(char *path, char **argv, char **envp) {
     for (last = s = path; *s; s++)
         if (*s == '/') last = s + 1;
     safestrcpy(p->name, last, sizeof(p->name));
+    p->is_shell = proc_name_is_shell(last);
 
     // 获取进程锁
     acquire(&p->lock);
