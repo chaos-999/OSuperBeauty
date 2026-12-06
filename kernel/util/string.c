@@ -68,10 +68,18 @@ void *memmove(void *dst, const void *src, uint n) {
             while ((((uint64)d + n) & 7) && n) { n--; d[n] = s[n]; }
             while (n >= 32) {
                 n -= 32;
-                ((uint64 *)(d + n))[0] = ((const uint64 *)(s + n))[0];
-                ((uint64 *)(d + n))[1] = ((const uint64 *)(s + n))[1];
-                ((uint64 *)(d + n))[2] = ((const uint64 *)(s + n))[2];
+                /* v21.13: dst > src, so copy the four words from the
+                 * highest address down.  Ascending order let a word read
+                 * source bytes that this same iteration had just
+                 * overwritten whenever the two ranges overlap by less than
+                 * 32 bytes (ext4_dir_dx_insert_entry() shifts its htree
+                 * index by exactly 8 bytes, which smeared the index tail,
+                 * lost directory entries and made 28 LTP cases fail with
+                 * execve=ENOENT/exit(127)). */
                 ((uint64 *)(d + n))[3] = ((const uint64 *)(s + n))[3];
+                ((uint64 *)(d + n))[2] = ((const uint64 *)(s + n))[2];
+                ((uint64 *)(d + n))[1] = ((const uint64 *)(s + n))[1];
+                ((uint64 *)(d + n))[0] = ((const uint64 *)(s + n))[0];
             }
             while (n >= 8) {
                 n -= 8;

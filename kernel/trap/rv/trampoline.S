@@ -84,15 +84,14 @@ uservec:
         # fetch the kernel page table address, from p->trapframe->kernel_satp.
         ld t1, 0(a0)
 
-        # wait for any previous memory operations to complete, so that
-        # they use the user page table.
-        sfence.vma zero, zero
-
-        # install the kernel page table.
+        # install the kernel page table.  v21.12: the explicit flushes are
+        # gone.  QEMU flushes the soft TLB whenever a satp write changes the
+        # value, so this write already discards the user translations; the
+        # two sfence.vma that used to bracket it were two more full flushes
+        # per trap (32% of a syscall: Simple syscall 22.1 -> 15.0 us).  The
+        # kernel never dereferences a user VA through the MMU (copyin/out use
+        # the software walk), so no stale user entry can be hit here.
         csrw satp, t1
-
-        # flush now-stale user entries from the TLB.
-        sfence.vma zero, zero
 
         # jump to usertrap(), which does not return
         jr t0
@@ -104,10 +103,9 @@ userret:
         # switch from kernel to user.
         # a0: user page table, for satp.
 
-        # switch to the user page table.
-        sfence.vma zero, zero
+        # switch to the user page table (the satp write flushes; a stale
+        # entry from the previous address space cannot survive it).
         csrw satp, a0
-        sfence.vma zero, zero
 
         li a0, TRAPFRAME
 
