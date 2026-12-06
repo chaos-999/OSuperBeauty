@@ -8,7 +8,7 @@
 | v21.10 | 2545.01 | 4562s | 写穿透 + LA uvm 补丁：LTP 1000、netperf 23.76 |
 | **v21.11** | **2552.19** | **4342s** | + path→inode 缓存、干净宿主 |
 
-- tag `final-v21.11-local-2552` → 源码 commit `7be2f39`；main `b6e7b01` 已推 GitHub + GitLab。
+- tag `final-v21.11-local-2552` → 源码 commit `50c210f`；main `74fcc1c` 已推 GitHub + GitLab。
 - Gate：Accpted / 23 组 / panic=kerneltrap=deadline=0 / rc=0 / wall 4342s < 7200s。
 - 证据：`/tmp/opencode/final-v21.11-run/`（eval.log 3.5MB、双串口、gate-v21.11.txt）。
 

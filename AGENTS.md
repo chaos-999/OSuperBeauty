@@ -79,9 +79,10 @@ docker run --rm -v "$TREE":/w -w /w --entrypoint sh zhouzhouyi/os-contest:202605
 
 ## Current official state (durable handoff)
 
-Updated 2026-12-06 05:35（**v21.11 官方 Accpted 2552.19**；2570 目标进行中）。先读 `mydocs/77-final-v19-2148-2175.md`、`/tmp/opencode/round2/b10-rank/RANK-GAP-v20.6.md`。
+Updated 2026-12-06 11:45（**v21.11 官方 Accpted 2552.19**；2570 目标进行中）。先读 `mydocs/77-final-v19-2148-2175.md`、`/tmp/opencode/round2/b10-rank/RANK-GAP-v20.6.md`。
 
-- **2026-12-06 最新**：v21.11 本地官方（i7-8750H 原生，干净环境、governor=performance、cpuset 0-5）**Accpted 2552.19**（verdict `2552`，wall 4342s，23/23 组，panic/kerneltrap/deadline/rc 全 0，LTP 1000.00）。tag `final-v21.11-local-2552` → `7be2f39`，main 已 ff-merge。
+- **2026-12-06 11:45 历史作者重写**：GitHub/GitLab 上 2026-12-06 之前由 AI 会话产生的提交（原作者 `agent <agent@local>`、`chaos <chaos@local>`、`OSuperBeauty <osuperbeauty@local>`、`b78/b19 <*@local>`）已统一改写为 `chaos-999 <3322586092@qq.com>`，文件内容完全不变（HEAD tree `ef00c58` 前后一致）。因此本文档中 2026-12-06 之前引用的短哈希已按新历史更新，其余未列出的历史哈希属于重写前历史。所有 tag 已重新指向新提交并强推两端。
+- **2026-12-06 最新**：v21.11 本地官方（i7-8750H 原生，干净环境、governor=performance、cpuset 0-5）**Accpted 2552.19**（verdict `2552`，wall 4342s，23/23 组，panic/kerneltrap/deadline/rc 全 0，LTP 1000.00）。tag `final-v21.11-local-2552` → `50c210f`，main 已 ff-merge。
   - 三个变更：①**写穿透**：删掉 `ext4_mount()` 里的 mount 级 `ext4_block_cache_write_back(bd,1)`（B82 遗留）。脏元数据长期不落盘会把 `/musl/ltp/testcases/bin` 的 htree 写坏 → 28 个 case `execve=-ENOENT`/exit 127。修复后 e2fsck htree 错误 15→0，LTP-musl RV raw 4787→5064，LTP 回到 1000。
   - ②**LA uvm 空洞跳过**（`kernel/mm/vm.c`）：`uvm_hole_end()` 在 2MB 对齐处检查各级 PTE，整段跳过空子树；COW 写保护改为每次 fork 一次 invtlb。LA fork+exit 226ms→3.35ms、execve 221ms→4.2ms；顺带把 LA 的 `Pagefaults` 从 -0.78µs（判 0 分）变成正值（2.00 分）。
   - ③**path→inode 缓存**（`kernel/fs/VFS_ext.c`）：stat/lstat 与 B89 open 快路径共用 32 项表，只缓存 name→(ino, inode-table 位置)，inode 本体每次从块缓存重读；全局 generation 计数器在 create/unlink/rename/link/mkdir/mknod/symlink/mount/umount 与 O_CREAT|O_TRUNC open 时整体失效，且 lookup 前取的 gen 与插入时不一致则永不命中。RV `Simple stat` 371→93µs、open/close 490→203µs（隔离 A/B），官方 lmbench 四组 172.96→174.34。
@@ -90,18 +91,18 @@ Updated 2026-12-06 05:35（**v21.11 官方 Accpted 2552.19**；2570 目标进行
   - 剩余空间（v21.11）：iozone 93.72/160、lmbench 174.34/288、libcbench 120.99/216、iperf 24/48、cyclictest 19.64/32、netperf 25.49/40。
   - **trap 成本实验（未合入）**：每个 trap 往返 4 条 `sfence.vma` 占 syscall 成本 ~32%（Simple syscall 22.1µs；全去掉 15.0µs，Simple read 31.6→24.4µs 可跨基线 33.3）。但出口侧 flush 是换页表正确性必需，且全去掉依赖 QEMU 在 satp 写入时隐式 flush，风险远大于 +1 分。正确做法是 satp ASID（内核 ASID 0 + 每进程唯一 ASID，回收时 `sfence.vma zero, asid`）。证据：`/tmp/opencode/agents/sfence/REPORT.md`、`final-v21.11-run/SFENCE-EXPERIMENT.md`。
 
-- **2026-12-06 最新**：v21.6b + B92 本地官方（i7-8750H 原生）**Accpted 2528.92**（verdict `2528`，wall 6070s，23/23，panic/kerneltrap/KALLOC/segv/execfail 全 0）。tag `final-v21.6b-local-2528` → `1b17abf`，main `3136e45` 已 push GitHub + GitLab。
+- **2026-12-06 最新**：v21.6b + B92 本地官方（i7-8750H 原生）**Accpted 2528.92**（verdict `2528`，wall 6070s，23/23，panic/kerneltrap/KALLOC/segv/execfail 全 0）。tag `final-v21.6b-local-2528` → `f55aed0`，main `eb9b3b6` 已 push GitHub + GitLab。
   - B92 根因：`vmaunmap()` 对文件型 `MAP_SHARED` 只回写、不释放页（`vmatrylazytouch` 每页 kalloc 私有页，PTE 清 0 后永久丢失）。lmbench `lat_mmap`/`bw_mmap_rd open2close` 循环 mmap 512K，B82 把 lat_mmap 从 7778µs 降到 634µs → 泄漏率 60MB/s → 790MB/s，一次 trial 耗尽 840MB。修复：回写后释放，跳过 `v->shm`（shmat 段）。最小复现 200 轮 1MB 共享映射：修复前 −51200 页，修复后 ±1 页。
   - 收益：iozone RV 20.0 → 25.00/23.11（B82 缓存首次真正生效）；LA lmbench-glibc 37.56 → 41.93、libcbench-glibc 29.22 → 32.70（真实时钟）；LTP 折算 1000（glibc/musl raw 均 ≥10000）。
   - 损失：RV netperf 7.8 → 5.7、lmbench RV 43.4 → 40.9，均为 i7 vs i9 宿主差异；`git diff v21→v21.6b` 对 kernel/net/virtio 为空，且 i9 上 v20.6/v20.9/v21 稳定 7.5–7.8。
   - 待办：LA 同步（LA 回到 B82 同一路径或选择性移植 B89/B84）；回 i9 复跑取可比分数；再冲 2570。
-- **2026-12-05 记录**：v21（B71+B76）官方 **2523.78**（tag `final-v21-local-2523` → `7693818`，main 已 push）。v21.6a（`be8b9db` = LTP1000 + LA 时钟 1800s + RV-only VFS + lock）待本地官方验证，预测 **2547–2557**。
+- **2026-12-05 记录**：v21（B71+B76）官方 **2523.78**（tag `final-v21-local-2523` → `028ca41`，main 已 push）。v21.6a（`be8b9db` = LTP1000 + LA 时钟 1800s + RV-only VFS + lock）待本地官方验证，预测 **2547–2557**。
   - B85：stat 4342→345µs（12.6×），仅 stat 跨线（RV +0.37）；fstat/open 仍 floor。
   - B84：C 侧 19.8→7.8µs（−61%），Simple syscall 13.2µs 仍 floor，无净分。
   - B88：LA 不能用 B82 VFS（lmbench lat_fs 35× 慢 + usertrap）；safe 方案 = VFS 仅 RV，LA 编译 `*_la_legacy.c`。
   - B80 审计：F1 持锁用户页缺页 `panic: acquire`、F2 pipe 锁内 I/O `panic: sched locks`，已在干净内核复现。
 - **官方成绩链**：v20.6 2499.16 → v20.9 2513.68 → v21 **2523.78**（+10.10；LTP 996.89、wall 5387s）。
-- **v20.9 事实**：`REMOTE_EVAL_END 17:10:45 +0800 rc=0 wall=6204s`；23/23 组；rv/la 均 all_done；panic/kerneltrap/deadline 0；tag `final-v20.9-local-2513` → `92bf640`，main 已 ff-merge。
+- **v20.9 事实**：`REMOTE_EVAL_END 17:10:45 +0800 rc=0 wall=6204s`；23/23 组；rv/la 均 all_done；panic/kerneltrap/deadline 0；tag `final-v20.9-local-2513` → `a90c387`，main 已 ff-merge。
   - LTP raw：glibc 9639（rv 4824 + la 4815）、musl 9533（rv 4757 + la 4776）；折算 983.50/1000。
   - non-LTP 1530.18。LTP 折算公式：每 lib `min(500, 500*log10(1+9*raw/10000))`。
 - **v20.9 patch 集**：B50/B51/B53/B56/B57 + B62 mount/mprotect + B60 timer；init 701；gcc13 重建（LSX=0）。v20.7 分支 `final-v20.9-local` 的源码 = `9e55dc9` + B62/B60。
@@ -111,6 +112,6 @@ Updated 2026-12-06 05:35（**v21.11 官方 Accpted 2552.19**；2570 目标进行
 - **分档事实**：iozone 四格全 20.000 = 20 项全 floor（ratio<1 记 1.0，组 floor 20/上限 40）；iperf 四格全 6.000；cyclictest LA 两格 4.000。头部是 ~2× 档，不是噪声。
 - **到 2600（+86.32）**：iozone 全拿 + LTP 满 = 2605.7；lmbench + iperf/netperf + LTP 满 = 2615.6；单靠 LTP 最多 2529.68。
 - **已知残留**：`pwritev02/pwritev02_64` panic（writev kalloc），永久排除；`writev02`/`fallocate03`/`autogroup01` hang；ext4 随机 panic 未复现、根因未证；UDP_STREAM 启动 flake / TCP_CRR fail 仍是网络 floor。
-- **环境**：WSL 在线（i9 14900HX，官方 run 用）；`/` 25G 可用、`/mnt/data` 117G；8088 share、8111/8112/8113 页面/API、8103 实时评分。GitLab `T2026900029912667/OSuperBeauty` 已推送 **main + v20 tags**（2026-12-04 18:40，main `a32b81b`，tag `final-v20.9-local-2513` → `92bf640`）。
+- **环境**：WSL 在线（i9 14900HX，官方 run 用）；`/` 25G 可用、`/mnt/data` 117G；8088 share、8111/8112/8113 页面/API、8103 实时评分。GitLab `T2026900029912667/OSuperBeauty` 已推送 **main + v20 tags**（2026-12-04 18:40，main `a32b81b`，tag `final-v20.9-local-2513` → `a90c387`）。
 - **证据/页面**：`/tmp/opencode/final-v20.9-run/`（串口+eval+gate json）、`/tmp/opencode/final-v20.6-run/`、`share/final-v20.9.html`、`share/final-v20.6.html`、`share/index.html`、`RANK-GAP-v20.6.md`、`b58-v20.9-exec.sh`/gate。
 - **下一步**：B64 lmbench 分解、B65 iperf/netperf 根因、B66 LTP 尾差 828 raw；v21 优先 lmbench+网络（或 iozone+LTP）冲 2600。不要再把 LTP 数量当主线，不要重跑 2148 旧格式，不要加 pwritev02 族。
