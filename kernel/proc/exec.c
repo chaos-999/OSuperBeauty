@@ -150,22 +150,11 @@ static int exec_load_interp(pagetable_t pagetable, struct inode *ip,
             }
         }
 
-        /* 拷贝文件内容。va 可能不是页对齐的。 */
-        uint64 fend = va + ph.filesz;
-        for (uint64 pg = PGROUNDDOWN(va); pg < PGROUNDUP(fend); pg += PGSIZE) {
-            uint64 pa = walkaddr(pagetable, pg);
-            if (pa == 0)
-                return -1;
-
-            uint64 skip = (pg < va) ? (va - pg) : 0;
-            uint64 foff = ph.off + (pg + skip - va);
-            uint64 n = PGSIZE - skip;
-            if (pg + skip + n > fend)
-                n = fend - (pg + skip);
-
-            if (n != 0 && ip->i_op->read(ip, 0, pa + skip, foff, n) != (int)n)
-                return -1;
-        }
+        /* 拷贝文件内容。va 可能不是页对齐的。改为 64 KiB 批量读，避免每页
+         * 一次 i_op->read()（ext4 每次都按路径重新打开文件）。 */
+        if (ph.filesz != 0 &&
+            loadseg(pagetable, va, ip, ph.off, ph.filesz) < 0)
+            return -1;
 
         /* 清零 BSS。 */
         if (ph.memsz > ph.filesz) {
@@ -353,8 +342,12 @@ int execve(char *path, char **argv, char **envp) {
      * i_mode field is not populated, so ask the filesystem by path. */
     {
         struct kstat eks;
-        if (vfs_ext_stat(path, &eks, 0) == 0 && (eks.st_mode & 0111) == 0)
-            return -EACCES;
+        if (vfs_ext_stat(path, &eks, 0) == 0 && (eks.st_mode & 0111) == 0) {
+            /* ip is already allocated+locked-in-namei form here; returning
+             * directly leaked one inode-table entry per EACCES exec. */
+            ret = -EACCES;
+            goto bad;
+        }
     }
     fanotify_exec_event(path);
     ip->i_op->lock(ip);
@@ -776,8 +769,12 @@ int execve(char *path, char **argv, char **envp) {
      * i_mode field is not populated, so ask the filesystem by path. */
     {
         struct kstat eks;
-        if (vfs_ext_stat(path, &eks, 0) == 0 && (eks.st_mode & 0111) == 0)
-            return -EACCES;
+        if (vfs_ext_stat(path, &eks, 0) == 0 && (eks.st_mode & 0111) == 0) {
+            /* ip is already allocated+locked-in-namei form here; returning
+             * directly leaked one inode-table entry per EACCES exec. */
+            ret = -EACCES;
+            goto bad;
+        }
     }
     ip->i_op->lock(ip);
 
@@ -1113,28 +1110,57 @@ bad:
 // va must be page-aligned
 // and the pages from va to va+sz must already be mapped.
 // Returns 0 on success, -1 on failure.
-static int loadseg(pagetable_t pagetable, uint64 va, struct inode *ip, uint offset, uint sz) {
-    uint i, n;
-    uint64 pa;
+static int loadseg_buf(pagetable_t pagetable, uint64 va, struct inode *ip,
+                       uint offset, uint sz, char *kbuf, uint bufsz) {
+    uint i, done;
+    uint n, chunk, intra;
+    uint64 pa, cur;
 
-    for (i = 0; i < sz; i += PGSIZE) {
-        pa = walkaddr(pagetable, va + i);
-        if (pa == 0) panic("loadseg: address should exist");
-        if (sz - i < PGSIZE)
-            n = sz - i;
-        else
-            n = PGSIZE;
-        // LA2K1000: walkaddr() 返回可访问的直映地址；其他平台保持原样
-#if defined(LOONGARCH)
-#ifdef LA2K1000
-        if (ip->i_op->read(ip, 0, pa, offset + i, n) != n) return -1;
-#else
-        if (ip->i_op->read(ip, 0, (uint64)pa, offset + i, n) != n) return -1;
-#endif
-#else
-        if (ip->i_op->read(ip, 0, (uint64)pa, offset + i, n) != n) return -1;
-#endif
+    for (i = 0; i < sz; i += n) {
+        n = sz - i;
+        if (n > bufsz)
+            n = bufsz;
+        if (ip->i_op->read(ip, 0, (uint64)kbuf, offset + i, n) != (int)n)
+            return -1;
+        for (done = 0; done < n; ) {
+            cur = va + i + done;
+            pa = walkaddr(pagetable, PGROUNDDOWN(cur));
+            if (pa == 0) panic("loadseg: address should exist");
+            intra = (uint)(cur & (PGSIZE - 1));
+            chunk = PGSIZE - intra;
+            if (chunk > n - done)
+                chunk = n - done;
+            memmove((void *)(pa + intra), kbuf + done, chunk);
+            done += chunk;
+        }
     }
-
     return 0;
+}
+
+static int loadseg(pagetable_t pagetable, uint64 va, struct inode *ip, uint offset, uint sz) {
+    /*
+     * Read the segment in 64 KiB chunks instead of one read() per 4 KiB
+     * page.  Every i_op->read() of an ext4 inode currently opens the file
+     * by name (path walk + inode ref), so a 1 MiB static binary paid ~250
+     * open/close cycles during execve().  A 64 KiB bounce buffer cuts that
+     * by 16x; the per-page copy into the already-mapped user pages is a
+     * plain memmove.  Fall back to one page when the bigger allocation is
+     * not available, then to failure (the caller reports ENOMEM).
+     */
+    char *kbuf;
+    uint bufsz = 64 * 1024;
+    int r;
+
+    if (sz == 0)
+        return 0;
+    kbuf = kmalloc(bufsz);
+    if (kbuf == 0) {
+        bufsz = PGSIZE;
+        kbuf = kmalloc(bufsz);
+        if (kbuf == 0)
+            return -1;
+    }
+    r = loadseg_buf(pagetable, va, ip, offset, sz, kbuf, bufsz);
+    kfree(kbuf);
+    return r;
 }
