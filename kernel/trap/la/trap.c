@@ -22,7 +22,7 @@ void kernelvec();
 void uservec();
 void handle_tlbr();
 void handle_merr();
-void userret(uint64, uint64);
+void userret(uint64);
 
 extern int devintr();
 
@@ -77,6 +77,8 @@ int vmatrylazytouch(uint64 va) {
             kfree(pa);
             return hmr == -2 ? 1 : 0;
         }
+        /* v21.15: trap return no longer writes PGDL; publish the PTE. */
+        asm volatile("invtlb 0x0,$zero,$zero");
         return 1;
     }
     // printf("after judge vma\n");
@@ -151,6 +153,8 @@ int vmatrylazytouch(uint64 va) {
         /* -2: another thread installed the page first (same address space). */
         return mr == -2 ? 1 : 0;
     }
+    /* v21.15: trap return no longer writes PGDL; publish the PTE. */
+    asm volatile("invtlb 0x0,$zero,$zero");
     return 1;
 }
 
@@ -473,27 +477,24 @@ void usertrapret(void) {
      * Threads created with CLONE_VM share the parent's page table, so the
      * TRAPFRAME slot may still point at another thread's trapframe.  Point it
      * at this proc's own trapframe before user registers are saved/restored.
-     */
-    /*
-     * Threads created with CLONE_VM share the parent's page table, so the
-     * TRAPFRAME slot may still point at another thread's trapframe.  Point it
-     * at this proc's own trapframe before user registers are saved/restored.
+     * v21.15: trap return no longer writes PGDL, so flush this PTE here.
      */
     if (p->tg_shared) {
         pte_t *tfpte = walk(p->pagetable, TRAPFRAME, 0);
-        if (tfpte && PTE2PA(*tfpte) != (uint64)p->trapframe) {
+        if (tfpte && PTE2PA(*tfpte) != VIRT2PHY((uint64)p->trapframe)) {
 #ifdef LA2K1000
             *tfpte = PA2PTE((uint64)p->trapframe) | PTE_P | PTE_W | PTE_MAT | PTE_D | PTE_U | PTE_V;
 #else
             *tfpte = PA2PTE((uint64)p->trapframe) | PTE_NX | PTE_P | PTE_W | PTE_MAT | PTE_D | PTE_V;
 #endif
+            asm volatile("invtlb 0x0,$zero,$zero");
         }
     }
 
     // set up trapframe values that uservec will need when
-    // the process next re-enters the kernel.
-    p->trapframe->kernel_pgdl = r_csr_pgdl();      // kernel page table
-    p->trapframe->kernel_sp = p->kstack + 4* PGSIZE;  // process's kernel stack
+    // the process next re-enters the kernel.  kernel_pgdl is unused since
+    // v21.15 (uservec keeps the user table installed; DMW maps the kernel).
+    p->trapframe->kernel_sp = p->kstack + 4* PGSIZE;  // DMW kernel stack
     p->trapframe->kernel_trap = (uint64)usertrap;
     p->trapframe->kernel_hartid = r_tp();  // hartid for cpuid()
 
@@ -532,14 +533,10 @@ void usertrapret(void) {
 #endif
     w_csr_era(p->trapframe->era);
 
-    // tell uservec.S the user page table to switch to.
-
-    volatile uint64 pgdl = VIRT2PHY((uint64)(p->pagetable));
-
-    // jump to uservec.S at the top of memory, which
-    // switches to the user page table, restores user registers,
-    // and switches to user mode with ertn.
-    userret(TRAPFRAME, pgdl);
+    // jump to uservec.S (a kernel DMW address).  Since v21.15 the user page
+    // table is already installed (non-KPTI), so userret only restores the
+    // user registers and returns with ertn.
+    userret(TRAPFRAME);
 }
 
 // interrupts and exceptions from kernel code go here via kernelvec,

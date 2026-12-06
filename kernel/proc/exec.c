@@ -593,6 +593,11 @@ int execve(char *path, char **argv, char **envp) {
      * released below only after this switch. */
     w_satp(MAKE_SATP(p->pagetable));
     sfence_vma();
+#elif defined(LOONGARCH)
+    /* v21.15 non-KPTI (LA): trap return no longer writes PGDL, so exec must
+     * install the new image's page table here (DMW maps the kernel). */
+    w_csr_pgdl(VIRT2PHY((uint64)p->pagetable));
+    asm volatile("invtlb 0x0,$zero,$zero");
 #endif
     p->sz = sz;
     p->heap_start = sz;                     // Process size only includes program segments, not stack
@@ -1014,6 +1019,11 @@ int execve(char *path, char **argv, char **envp) {
      * freed; traps no longer reload satp. */
     w_satp(MAKE_SATP(p->pagetable));
     sfence_vma();
+#elif defined(LOONGARCH)
+    /* v21.15 non-KPTI (LA): install the new image's table before the old one
+     * is freed; traps no longer reload PGDL. */
+    w_csr_pgdl(VIRT2PHY((uint64)p->pagetable));
+    asm volatile("invtlb 0x0,$zero,$zero");
 #endif
     p->sz = sz;
     p->heap_start = sz;

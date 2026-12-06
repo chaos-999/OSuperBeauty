@@ -73,7 +73,14 @@ type 	region 		offset 	length	bar
 static void *get_cfg_addr(uint64 pci_base, struct virtio_pci_cap *cap) {
     // 对于 64bit来说是 BAR4 & BAR5
     uint64 reg = pci_base + PCI_ADDR_BAR0 + 4 * cap->bar;
-    return (void *)((pci_config_read64(reg) & 0xFFFFFFFFFFFFFFF0) + cap->offset);
+    /*
+     * The BAR register holds the *physical* MMIO address (the value written
+     * by pci_alloc_mmio()).  The CPU must access it through the kernel DMW
+     * alias now that the active PGDL is the user page table; the low BAR VA
+     * is no longer mapped.
+     */
+    uint64 pa = (pci_config_read64(reg) & 0xFFFFFFFFFFFFFFF0ULL) + cap->offset;
+    return (void *)(VIRT2PHY(pa) | DMWIN_MASK);
 }
 
 int virtio_pci_read_caps(virtio_pci_hw_t *hw, uint64 pci_base, trap_handler_fn *msix_isr) {

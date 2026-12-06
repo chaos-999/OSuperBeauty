@@ -67,26 +67,25 @@ uservec:
         # load the address of usertrap(), p->trapframe->kernel_trap
         ld.d   $t0, $a0, 256
 
-        # restore kernel page table from p->trapframe->kernel_pgdl
-        ld.d   $t1, $a0, 280
-
-        csrwr  $t1, LOONGARCH_CSR_PGDL
-        invtlb 0x0,$zero,$zero
+        # v21.15 non-KPTI (LA): uservec runs from the kernel DMW (0x9000...),
+        # the kernel stack is a DMW address and the kernel text/data/MMIO are
+        # DMW-mapped, so trap entry no longer switches PGDL and no longer
+        # invalidates the whole TLB.  PGDL changes only on context switch /
+        # execve.  The remaining non-DMW accesses here (TRAPFRAME) are mapped
+        # by this process's user page table.
 
         # jump to usertrap(), which does not return
         jirl   $zero ,$t0, 0
 
 .globl userret
 userret:
-        # userret(TRAPFRAME, pagetable)
+        # userret(TRAPFRAME)
         # switch from kernel to user.
         # usertrapret() calls here.
         # a0: TRAPFRAME, in user page table.
-        # a1: user page table, for pgdl.
 
-        # switch to the user page table.
-        csrwr  $a1, LOONGARCH_CSR_PGDL
-        invtlb 0x0,$zero,$zero
+        # v21.15: PGDL already points at this process's user page table
+        # (installed by the scheduler on context switch or by execve).
 
         # put the saved user a0 in SAVE0, so we can swap with TRAPFRAME at the end
         ld.d   $t0, $a0, 24

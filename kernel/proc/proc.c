@@ -109,6 +109,14 @@ void proc_mapstacks(pagetable_t kpgtbl) {
         char *pa = kmalloc(4 * PGSIZE);
         if (pa == 0) panic("kalloc");
         uint64 va = KSTACK((int)(p - proc));
+        /*
+         * v21.15 non-KPTI (LA): traps keep the user PGDL installed.  The
+         * kernel stack is a DMW address (kalloc comes from PHYSBASE), so it
+         * stays reachable through the DMW in every address space.  The high
+         * KSTACK mapping is kept for the kernel page table.
+         */
+        p->kstack_pa = (uint64)pa;
+        p->kstack = (uint64)pa;
 #ifdef LA2K1000
         if (mappages(kpgtbl, va, 4 * PGSIZE, (uint64)pa, PTE_P | PTE_W | PTE_MAT | PTE_D) != 0)
 #else
@@ -136,11 +144,7 @@ void procinit(void) {
     for (p = proc; p < &proc[NPROC]; p++) {
         initlock(&p->lock, "proc");
         p->state = UNUSED;
-#ifdef RISCV
-        p->kstack = p->kstack_pa;
-#elif defined(LOONGARCH)
-        p->kstack = KSTACK((int)(p - proc));
-#endif
+        p->kstack = p->kstack_pa;  // DMW stack (both arches since v21.15)
     }
 }
 
@@ -483,6 +487,15 @@ static void freeproc(struct proc *p) {
             w_satp(MAKE_SATP(kernel_pagetable));
             sfence_vma();
         }
+#elif defined(LOONGARCH)
+        /*
+         * v21.15 non-KPTI (LA): never free the page table PGDL currently
+         * points at; fall back to the kernel table first.
+         */
+        if (r_csr_pgdl() == VIRT2PHY((uint64)p->pagetable)) {
+            w_csr_pgdl(VIRT2PHY((uint64)kernel_pagetable));
+            asm volatile("invtlb 0x0,$zero,$zero");
+        }
 #endif
         proc_freepagetable(p->pagetable, p->sz);
     }
@@ -699,6 +712,9 @@ int growproc(int n) {
     /* v21.14: PTEs for the grown/shrunk heap were changed while user satp is
      * installed and trap return no longer writes satp; flush once here. */
     if (n != 0) sfence_vma();
+#elif defined(LOONGARCH)
+    /* v21.15: same for LA, where trap return no longer writes PGDL. */
+    if (n != 0) asm volatile("invtlb 0x0,$zero,$zero");
 #endif
     owner->sz = sz;
     p->sz = sz;
@@ -1831,6 +1847,20 @@ int rt_busy_ticks;
 static void proc_use_pagetable(struct proc *p) {
     uint64 want = MAKE_SATP(p->pagetable);
     if (r_satp() != want) w_satp(want);
+}
+#elif defined(LOONGARCH)
+/*
+ * v21.15 non-KPTI (LA): the kernel runs on the user PGDL and reaches its own
+ * text/data/stack/MMIO through the DMW.  PGDL therefore changes only when the
+ * scheduler switches address spaces; a full invtlb is required because the
+ * user mappings are not shared between processes.
+ */
+static void proc_use_pagetable(struct proc *p) {
+    uint64 want = VIRT2PHY((uint64)p->pagetable);
+    if (r_csr_pgdl() != want) {
+        w_csr_pgdl(want);
+        asm volatile("invtlb 0x0,$zero,$zero");
+    }
 }
 #else
 static void proc_use_pagetable(struct proc *p) { (void)p; }
