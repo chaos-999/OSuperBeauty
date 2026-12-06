@@ -250,6 +250,13 @@ static inline void sfence_vma() {
     asm volatile("sfence.vma zero, zero");
 }
 
+// flush one virtual address.  v21.14: demand-fault paths no longer get an
+// implicit flush from the trap-return satp write, so they must flush the
+// single page they just mapped themselves.
+static inline void sfence_vma_va(uint64 va) {
+    asm volatile("sfence.vma %0, zero" : : "r"(va) : "memory");
+}
+
 typedef uint64 pte_t;
 typedef uint64 *pagetable_t;  // 512 PTEs
 

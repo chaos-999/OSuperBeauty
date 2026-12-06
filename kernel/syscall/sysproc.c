@@ -783,7 +783,9 @@ uint64 sys_shmat(void) {
         }
         if (!moved) break;
     }
-    if (addr < PGSIZE || addr + len < addr || addr + len > MMAPEND) return -ENOMEM;
+    if (addr < PGSIZE || addr + len < addr || addr + len > MMAPEND ||
+        uva_shadowed(addr, len))
+        return -ENOMEM;
 
     v->valid = 1;
     v->addr = addr;
@@ -811,6 +813,10 @@ uint64 sys_shmat(void) {
             return -ENOMEM;
         }
     }
+#ifdef RISCV
+    /* v21.14: trap return no longer switches satp; publish the new PTEs. */
+    sfence_vma();
+#endif
     /* The mapping is installed: account the attachment in this address
      * space (and globally) so IPC_RMID can wait for this detach.  The VMA
      * stores the table slot (not the user-visible shmid, which
@@ -834,6 +840,10 @@ uint64 sys_shmdt(void) {
             int sid = v->shm;
             uint64 len = v->length;
             vmaunmap(p->pagetable, v->addr, v->length, v);
+#ifdef RISCV
+            /* v21.14: publish the detached mapping before returning to user. */
+            sfence_vma();
+#endif
             v->valid = 0;
             if (sid > 0) {
                 int slot = sid - 1;
@@ -1164,10 +1174,16 @@ uint64 sys_mmap(void) {
          * user space or overlapping the fixed user stack.
          */
         if (addr < PGSIZE || addr + sz > MMAPEND || addr + sz < addr ||
-            (addr < USTACK_TOP && addr + sz > USTACK)) {
+            (addr < USTACK_TOP && addr + sz > USTACK) ||
+            uva_shadowed(addr, sz)) {
             return -EINVAL;
         }
         mmap_replace_range(vo, p->pagetable, addr, sz);
+#ifdef RISCV
+        /* v21.14: MAP_FIXED may have unmapped old PTEs; the trap return no
+         * longer writes satp, so publish the unmapping here. */
+        sfence_vma();
+#endif
     }
 
     /* Reuse an invalidated slot when possible. */
@@ -1208,6 +1224,8 @@ uint64 sys_mmap(void) {
             if (!moved) break;
         }
         addr = cursor - sz;
+        /* Never land in the kernel windows shared into every user table. */
+        if (uva_shadowed(addr, sz)) return -ENOMEM;
     }
     v->valid = 1;
 
@@ -1303,6 +1321,11 @@ uint64 sys_munmap(void) {
      * VMA behind.  That would exhaust NVMA in libcbench's 2500-thread test.
      */
     mmap_replace_range(vo, p->pagetable, start, end - start);
+#ifdef RISCV
+    /* v21.14: the unmapped pages were freed; flush before returning to user
+     * or a stale TLB entry could still write the released memory. */
+    sfence_vma();
+#endif
     return 0;
 }
 
@@ -3143,6 +3166,11 @@ uint64 sys_mprotect(void) {
     len = PGROUNDUP(len);
 
     if (addr + len < addr) return -EINVAL;
+    /* v21.14: the loop below sets PTE_U on every valid PTE in the range.
+     * Refuse the kernel direct map / device alias windows shared into every
+     * user page table, otherwise mprotect(0x80000000, ...) would expose
+     * kernel RAM to user mode. */
+    if (uva_shadowed(addr, len)) return -ENOMEM;
 
     {
         struct proc *vo = proc_vma_owner(p);

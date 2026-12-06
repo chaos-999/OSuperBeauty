@@ -246,7 +246,8 @@ struct proc {
     struct proc *parent;  // Parent process
 
     // these are private to the process, so p->lock need not be held.
-    uint64 kstack;                // Virtual address of kernel stack
+    uint64 kstack;                // Kernel stack address used by trap entry
+    uint64 kstack_pa;             // Physical (identity) address of kernel stack
     uint64 sz;                    // Size of process memory (bytes)
     uint64 heap_start;            // First address of the lazily grown brk heap
     uint64 interp_start;           // Dynamic interpreter (ld.so) load range, if any

@@ -76,8 +76,22 @@
 #define UART0 0x10000000L
 #define UART0_IRQ 10
 
+// v21.14 (non-KPTI): every user page table keeps the kernel mapped, so the
+// trap path no longer writes satp.  The kernel direct map is shared at root
+// index 2 (KERNBASE..PHYSTOP).  The MMIO blocks S-mode touches while a user
+// page table is installed (PLIC, UART, virtio-mmio) all live below 512 MiB
+// physical, so a supervisor-only identity alias window at 3 GiB (root index
+// 3) covers them with 2 MiB leaves and costs one shared level-1 page.  It sits
+// immediately above the kernel direct-map hole: the mmap cursor grows down
+// from the user stack at 255.5 GiB, so this window does not reduce the
+// practically available mmap space.
+#define KDEV_BASE 0xC0000000UL
+#define KDEV_SIZE 0x20000000UL
+#define KDEV_TOP (KDEV_BASE + KDEV_SIZE)
+#define UART0_KVA (KDEV_BASE + UART0)
+
 // virtio mmio interface
-#define VIRTIO0 0x10001000
+#define VIRTIO0_PA 0x10001000
 #define VIRTIO0_IRQ 1
 
 #define CLOCK_IRQ 5
@@ -88,7 +102,11 @@
 #define CLINT_MTIME (CLINT + 0xBFF8)  // cycles since boot.
 
 // qemu puts platform-level interrupt controller (PLIC) here.
-#define PLIC 0x0c000000L
+// PLIC and virtio are accessed through the KDEV_BASE alias in S-mode; the
+// physical addresses are still used by kvmmake() for the kernel identity map.
+#define PLIC_PA 0x0c000000L
+#define VIRTIO0 (KDEV_BASE + VIRTIO0_PA)
+#define PLIC (KDEV_BASE + PLIC_PA)
 #define PLIC_PRIORITY (PLIC + 0x0)
 #define PLIC_PENDING (PLIC + 0x1000)
 #define PLIC_MENABLE(hart) (PLIC + 0x2000 + (hart) * 0x100)

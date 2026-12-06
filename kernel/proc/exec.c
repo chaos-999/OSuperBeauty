@@ -128,6 +128,8 @@ static int exec_load_interp(pagetable_t pagetable, struct inode *ip,
         uint64 vend = va + ph.memsz;
         if (va < base || vend < va)
             return -1;
+        if (uva_shadowed(va, ph.memsz))
+            return -1;
         if (vend > maxend)
             maxend = vend;
 
@@ -585,6 +587,13 @@ int execve(char *path, char **argv, char **envp) {
     oldpagetable = p->pagetable;
     uint64 old_interp_start = p->interp_start, old_interp_end = p->interp_end;
     p->pagetable = pagetable;
+#ifdef RISCV
+    /* v21.14 non-KPTI: traps no longer reload satp, so exec must install the
+     * new image's page table here.  It maps the kernel; the old table is
+     * released below only after this switch. */
+    w_satp(MAKE_SATP(p->pagetable));
+    sfence_vma();
+#endif
     p->sz = sz;
     p->heap_start = sz;                     // Process size only includes program segments, not stack
     p->interp_start = has_interp ? interp_base : 0;
@@ -1000,6 +1009,12 @@ int execve(char *path, char **argv, char **envp) {
     oldpagetable = p->pagetable;
     uint64 old_interp_start = p->interp_start, old_interp_end = p->interp_end;
     p->pagetable = pagetable;
+#ifdef RISCV
+    /* v21.14 non-KPTI: install the new image's table before the old one is
+     * freed; traps no longer reload satp. */
+    w_satp(MAKE_SATP(p->pagetable));
+    sfence_vma();
+#endif
     p->sz = sz;
     p->heap_start = sz;
     p->interp_start = has_interp ? interp_base : 0;

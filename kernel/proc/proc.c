@@ -90,6 +90,17 @@ void proc_mapstacks(pagetable_t kpgtbl) {
         char *pa = kmalloc(4 * PGSIZE);
         if (pa == 0) panic("kalloc");
         uint64 va = KSTACK((int)(p - proc));
+        /*
+         * v21.14 non-KPTI: traps run on the user page table, which maps the
+         * kernel direct map but not the KSTACK area (that area overlaps
+         * TRAPFRAME/SIG_TRAMPOLINE for slot 0).  Use the stack's physical
+         * address instead: it is reachable through the shared direct map in
+         * every user page table, and the scheduler can switch to it before
+         * satp changes.  The high KSTACK mapping is kept for the kernel
+         * page table.
+         */
+        p->kstack_pa = (uint64)pa;
+        p->kstack = (uint64)pa;
         kvmmap(kpgtbl, va, (uint64)pa, 4 * PGSIZE, PTE_R | PTE_W);
     }
 #elif defined(LOONGARCH)
@@ -125,7 +136,11 @@ void procinit(void) {
     for (p = proc; p < &proc[NPROC]; p++) {
         initlock(&p->lock, "proc");
         p->state = UNUSED;
+#ifdef RISCV
+        p->kstack = p->kstack_pa;
+#elif defined(LOONGARCH)
         p->kstack = KSTACK((int)(p - proc));
+#endif
     }
 }
 
@@ -458,6 +473,17 @@ static void freeproc(struct proc *p) {
         if (p->interp_end > p->interp_start)
             uvmunmap(p->pagetable, p->interp_start,
                      (p->interp_end - p->interp_start + PGSIZE - 1) / PGSIZE, 1);
+#ifdef RISCV
+        /*
+         * v21.14 non-KPTI: the scheduler may reap a zombie thread's address
+         * space while its table is still installed.  Never free the table
+         * satp points at; fall back to the kernel table first.
+         */
+        if (r_satp() == MAKE_SATP(p->pagetable)) {
+            w_satp(MAKE_SATP(kernel_pagetable));
+            sfence_vma();
+        }
+#endif
         proc_freepagetable(p->pagetable, p->sz);
     }
     p->pagetable = 0;
@@ -518,6 +544,17 @@ pagetable_t proc_pagetable(struct proc *p) {
         uvmfree(pagetable, 0);
         return 0;
     }
+
+    /*
+     * v21.14 non-KPTI: share the kernel direct-map subtree (root index 2,
+     * KERNBASE..PHYSTOP) and the supervisor-only device alias window (root
+     * index 3) with every user page table, so trap entry/exit no longer
+     * switches satp.  Nothing below can fail; proc_freepagetable() clears
+     * these two root entries before freewalk() so it never walks into the
+     * shared kernel tables.
+     */
+    pagetable[PX(2, KERNBASE)] = kernel_pagetable[PX(2, KERNBASE)];
+    pagetable[PX(2, KDEV_BASE)] = kernel_pagetable[PX(2, KDEV_BASE)];
 #elif defined(LOONGARCH)
 #ifdef LA2K1000
     if (mappages(pagetable, TRAPFRAME, PGSIZE, (uint64)(p->trapframe),
@@ -546,6 +583,15 @@ pagetable_t proc_pagetable(struct proc *p) {
 // physical memory it refers to.
 void proc_freepagetable(pagetable_t pagetable, uint64 sz) {
 #ifdef RISCV
+    /*
+     * v21.14 non-KPTI: root entries 2 and 3 point at the kernel's shared
+     * direct-map subtree and device alias table.  Drop them first:
+     * freewalk() would otherwise recurse into them and free kernel page
+     * tables / device megapages, and uvmunmap([0,sz)) must never touch the
+     * shared kernel mapping either.
+     */
+    pagetable[PX(2, KERNBASE)] = 0;
+    pagetable[PX(2, KDEV_BASE)] = 0;
     uvmunmap(pagetable, TRAMPOLINE, 1, 0);
 #endif
     uvmunmap(pagetable, TRAPFRAME, 1, 0);
@@ -649,6 +695,11 @@ int growproc(int n) {
     } else if (n < 0) {
         sz = uvmdealloc(p->pagetable, sz, sz + n);
     }
+#ifdef RISCV
+    /* v21.14: PTEs for the grown/shrunk heap were changed while user satp is
+     * installed and trap return no longer writes satp; flush once here. */
+    if (n != 0) sfence_vma();
+#endif
     owner->sz = sz;
     p->sz = sz;
     return 0;
@@ -1770,6 +1821,21 @@ int rt_throttle_active;
  * periodic rule (the same change there was measured and reverted). */
 int rt_busy_ticks;
 
+#ifdef RISCV
+/*
+ * v21.14 non-KPTI: every user page table also contains the kernel mappings,
+ * so traps keep the user table loaded and satp only changes on a context
+ * switch.  QEMU invalidates the soft TLB whenever the satp value changes;
+ * the v21.12 trampoline change already relies on that (no explicit sfence).
+ */
+static void proc_use_pagetable(struct proc *p) {
+    uint64 want = MAKE_SATP(p->pagetable);
+    if (r_satp() != want) w_satp(want);
+}
+#else
+static void proc_use_pagetable(struct proc *p) { (void)p; }
+#endif
+
 void scheduler(void) {
     struct cpu *c = mycpu();
     c->proc = 0;
@@ -1807,6 +1873,7 @@ void scheduler(void) {
                     fresh_last = idx;
                     p->state = RUNNING;
                     c->proc = p;
+                    proc_use_pagetable(p);
                     swtch(&c->context, &p->context);
                     c->proc = 0;
                     release(&p->lock);
@@ -1835,6 +1902,7 @@ void scheduler(void) {
                     p->state = RUNNING;
                     c->proc = p;
                     rt_last = idx;
+                    proc_use_pagetable(p);
                     swtch(&c->context, &p->context);
                     c->proc = 0;
                     release(&p->lock);
@@ -1864,6 +1932,7 @@ void scheduler(void) {
                 p->state = RUNNING;
                 c->proc = p;
                 cfs_last = idx;
+                proc_use_pagetable(p);
                 swtch(&c->context, &p->context);
                 c->proc = 0;
                 release(&p->lock);

@@ -81,31 +81,21 @@ uservec:
         # load the address of usertrap(), from p->trapframe->kernel_trap
         ld t0, 16(a0)
 
-        # fetch the kernel page table address, from p->trapframe->kernel_satp.
-        ld t1, 0(a0)
-
-        # install the kernel page table.  v21.12: the explicit flushes are
-        # gone.  QEMU flushes the soft TLB whenever a satp write changes the
-        # value, so this write already discards the user translations; the
-        # two sfence.vma that used to bracket it were two more full flushes
-        # per trap (32% of a syscall: Simple syscall 22.1 -> 15.0 us).  The
-        # kernel never dereferences a user VA through the MMU (copyin/out use
-        # the software walk), so no stale user entry can be hit here.
-        csrw satp, t1
+        # v21.14 non-KPTI: this process's user page table already maps the
+        # kernel direct map (root index 2), the device alias window (root
+        # index 254) and the trampoline/trapframe, so trap entry no longer
+        # writes satp.  The two sfence.vma removed in v21.12 and the satp
+        # write itself were the remaining per-trap TLB flush.
 
         # jump to usertrap(), which does not return
         jr t0
 
 .globl userret
 userret:
-        # userret(pagetable)
-        # called by usertrapret() in trap.c to
-        # switch from kernel to user.
-        # a0: user page table, for satp.
-
-        # switch to the user page table (the satp write flushes; a stale
-        # entry from the previous address space cannot survive it).
-        csrw satp, a0
+        # v21.14 non-KPTI: called by usertrapret() in trap.c to return from
+        # kernel to user.  satp already points at this process's user page
+        # table: the scheduler installs it on a context switch and execve()
+        # installs the new image's table before freeing the old one.
 
         li a0, TRAPFRAME
 
