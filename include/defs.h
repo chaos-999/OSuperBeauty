@@ -136,8 +136,15 @@ void userinit(void);
 int wait(uint64);
 void wakeup(void *);
 void wakeup_one(struct proc *, void *);
+void proc_set_runnable(struct proc *);        /* requires p->lock */
+void proc_set_runnable_nolock(struct proc *); /* requires interrupts off */
+void proc_set_running(struct proc *);         /* requires p->lock */
+void proc_not_runnable(struct proc *);        /* RUNNABLE -> ZOMBIE */
+void proc_set_stopped(struct proc *);         /* -> STOPPED */
+void proc_set_unused(struct proc *);          /* freeproc() */
 void proc_rt_update(struct proc *);
 void proc_fresh_set(struct proc *, int);
+int proc_name_is_shell(const char *);
 void yield(void);
 int either_copyout(int user_dst, uint64 dst, void *src, uint64 len);
 int either_copyin(void *dst, int user_src, uint64 src, uint64 len);

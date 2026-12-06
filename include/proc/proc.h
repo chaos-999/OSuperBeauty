@@ -241,6 +241,13 @@ struct proc {
     int sched_priority;    // 0..99
     int fresh;             // scheduling boost for a newly exec'd/cloned task
     int fresh_ticks;       // remaining ticks of the fresh boost
+    /* v21.17 wakeup hash: while SLEEPING the proc sits in the bucket for
+     * sleep_chan, so wakeup() only walks one 64-entry bucket instead of the
+     * whole 512-entry table.  Protected by the wq_lock spinlock. */
+    struct proc *wq_next;  // Next sleeper in the same channel bucket
+    void *wq_chan;         // Channel this proc was hashed under
+    int wq_linked;         // 1 while on a bucket list
+    int is_shell;          // name is sh/ash/busybox/sleep/init (fresh boost)
 
     // wait_lock must be held when using this:
     struct proc *parent;  // Parent process

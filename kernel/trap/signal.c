@@ -631,7 +631,7 @@ static int signal_wake(struct proc *p, int sig) {
     }
     if (p->state == STOPPED) {
         if (sig == SIGKILL) {
-            p->state = RUNNABLE;
+            proc_set_runnable(p);
             resumed = 1;
         } else if (sig == SIGCONT && !p->ptrace_stopped) {
             /* Linux consumes the stop; the parent gets one WCONTINUED.
@@ -640,7 +640,7 @@ static int signal_wake(struct proc *p, int sig) {
             p->stop_signal = 0;
             p->stop_reported = 0;
             p->cont_reported = 1;
-            p->state = RUNNABLE;
+            proc_set_runnable(p);
             resumed = 1;
         }
     }
@@ -649,7 +649,7 @@ static int signal_wake(struct proc *p, int sig) {
      * normal signal and otherwise leaves the target asleep forever. */
     if ((sig == SIGKILL || !sig_ismember(&p->sig_blocked, sig)) &&
         p->state == SLEEPING)
-        p->state = RUNNABLE;
+        proc_set_runnable(p);
     return resumed;
 }
 

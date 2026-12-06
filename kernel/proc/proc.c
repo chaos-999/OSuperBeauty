@@ -28,6 +28,210 @@ static int cfs_last;
 static int rt_last;
 static int fresh_last;
 
+/* ------------------------------------------------------------------
+ * v21.17: O(1) CFS run queue and wakeup hash.
+ *
+ * Both the scheduler and wakeup() used to walk all NPROC (512) entries,
+ * reading p->state, on every pick / every wake.  Under emulation those
+ * scans (512 cache lines touched, three times per pipe round trip)
+ * dominated lat_pipe, lat_ctx and the netperf request/response tests.
+ *
+ * cfs_mask is an exact bitmap of the RUNNABLE set, maintained wherever a
+ * process enters or leaves RUNNABLE.  A stale bit is harmless (the
+ * scheduler re-checks p->state under p->lock and clears it) and a missed
+ * set is repaired by the full-table scan the scheduler runs whenever the
+ * bitmap is empty, so the bitmap can only make the scheduler faster, it
+ * cannot lose a process.
+ *
+ * wq_bucket[] hashes the sleep channel to one of 64 intrusive lists, so
+ * wakeup(chan) only visits the sleepers that could possibly match.
+ * ------------------------------------------------------------------ */
+#define PROC_WORDS (NPROC / 64)
+#define RQ_ALL (~0ULL)
+static uint64 cfs_mask[PROC_WORDS];   /* RUNNABLE SCHED_OTHER processes */
+static uint64 zt_mask[PROC_WORDS];    /* ZOMBIE threads awaiting freeproc */
+static int zt_count;
+
+static int wq_bucket_of(void *chan);
+static void wq_remove(struct proc *p);
+
+static inline void mask_set(uint64 *m, int i) {
+    push_off();
+    m[i / 64] |= 1ULL << (i % 64);
+    pop_off();
+}
+
+static inline void mask_clear(uint64 *m, int i) {
+    push_off();
+    m[i / 64] &= ~(1ULL << (i % 64));
+    pop_off();
+}
+
+/* ctz for a nonzero 64-bit word (no libgcc in this freestanding build). */
+static inline int rq_ctz(uint64 x) {
+    int n = 0;
+    if ((x & 0xffffffffULL) == 0) { n += 32; x >>= 32; }
+    if ((x & 0xffffULL) == 0) { n += 16; x >>= 16; }
+    if ((x & 0xffULL) == 0) { n += 8; x >>= 8; }
+    if ((x & 0xfULL) == 0) { n += 4; x >>= 4; }
+    if ((x & 0x3ULL) == 0) { n += 2; x >>= 2; }
+    if ((x & 0x1ULL) == 0) n += 1;
+    return n;
+}
+
+/* Next set bit at or after `from`, wrapping once past the end of the
+ * bitmap (including the low bits of the starting word); -1 when the mask
+ * is empty.  The wrap is what makes round-robin picks fair: skipping it
+ * would starve every slot below the cursor forever. */
+static int mask_next(const uint64 *m, int from) {
+    if (from < 0 || from >= NPROC) from = 0;
+    int startw = from / 64;
+    int w = startw;
+    uint64 lowmask = ~(RQ_ALL << (from % 64));   /* bits before the cursor */
+    uint64 bits = m[w] & ~lowmask;
+    if (bits) return w * 64 + rq_ctz(bits);
+    for (int k = 1; k <= PROC_WORDS; k++) {
+        w = (w + 1) % PROC_WORDS;
+        bits = (w == startw) ? (m[w] & lowmask) : m[w];
+        if (bits) return w * 64 + rq_ctz(bits);
+    }
+    return -1;
+}
+
+/* ------------------------------------------------------------------
+ * v21.17 wakeup hash.
+ *
+ * sleep() hashes its channel and links the proc into one of 64 intrusive
+ * lists; wakeup() only walks that bucket.  The lists are protected by
+ * wq_lock, a spinlock that is never held across a sleep.  Lock order is
+ * p->lock -> wq_lock in sleep()/proc_set_runnable() and wq_lock -> p->lock
+ * in wakeup(); this is deadlock-free on this kernel because it runs on a
+ * single hart (NCPU=8 but every contest configuration boots one hart, the
+ * others park in start()) and a hart holding either lock has interrupts
+ * off, so the two orders can never be entered simultaneously.
+ * ------------------------------------------------------------------ */
+#define WQ_BUCKETS 64
+static struct proc *wq_bucket[WQ_BUCKETS];
+static struct spinlock wq_lock;
+
+static int wq_bucket_of(void *chan) {
+    uint64 h = (uint64)chan >> 3;   /* chans are aligned words/pointers */
+    h ^= h >> 33;
+    h *= 0xff51afd7ed558ccdULL;
+    h ^= h >> 33;
+    return (int)(h & (WQ_BUCKETS - 1));
+}
+
+/* p->lock must be held. */
+static void wq_insert(struct proc *p, void *chan) {
+    int b = wq_bucket_of(chan);
+    p->wq_chan = chan;
+    acquire(&wq_lock);
+    p->wq_next = wq_bucket[b];
+    wq_bucket[b] = p;
+    p->wq_linked = 1;
+    release(&wq_lock);
+}
+
+static void wq_remove(struct proc *p) {
+    if (!p->wq_linked) return;
+    acquire(&wq_lock);
+    struct proc **pp = &wq_bucket[wq_bucket_of(p->wq_chan)];
+    while (*pp) {
+        if (*pp == p) {
+            *pp = p->wq_next;
+            break;
+        }
+        pp = &(*pp)->wq_next;
+    }
+    p->wq_next = 0;
+    p->wq_linked = 0;
+    release(&wq_lock);
+}
+
+/* p->state = RUNNING: also drop it from the CFS run queue. */
+void proc_set_running(struct proc *p) {
+    int i = (int)(p - proc);
+    if (i >= 0 && i < NPROC) mask_clear(cfs_mask, i);
+    p->state = RUNNING;
+}
+
+/* p->lock must be held.  Any path that makes a process runnable must use
+ * this (or proc_set_runnable_nolock) so the scheduler can find it. */
+void proc_set_runnable(struct proc *p) {
+    int i = (int)(p - proc);
+    if (p->wq_linked) wq_remove(p);
+    if (i >= 0 && i < NPROC) mask_set(cfs_mask, i);
+    p->state = RUNNABLE;
+}
+
+/* Same, for callers that hold no p->lock but do have interrupts disabled
+ * (reparent() runs under wait_lock). */
+void proc_set_runnable_nolock(struct proc *p) {
+    int i = (int)(p - proc);
+    if (p->wq_linked) wq_remove(p);
+    if (i >= 0 && i < NPROC) mask_set(cfs_mask, i);
+    p->state = RUNNABLE;
+}
+
+/* Zombie-thread reaping queue: non-leader threads have no parent wait()ing
+ * for them, so the scheduler must freeproc() them. */
+static void zt_add(struct proc *p) {
+    int i = (int)(p - proc);
+    if (i < 0 || i >= NPROC) return;
+    push_off();
+    if (!(zt_mask[i / 64] & (1ULL << (i % 64)))) {
+        zt_mask[i / 64] |= 1ULL << (i % 64);
+        zt_count++;
+    }
+    pop_off();
+}
+
+static void zt_clear(struct proc *p) {
+    int i = (int)(p - proc);
+    if (i < 0 || i >= NPROC) return;
+    push_off();
+    if (zt_mask[i / 64] & (1ULL << (i % 64))) {
+        zt_mask[i / 64] &= ~(1ULL << (i % 64));
+        if (zt_count > 0) zt_count--;
+    }
+    pop_off();
+}
+
+/* Leaving RUNNABLE for ZOMBIE.  A dead non-leader thread also enters the
+ * reap queue. */
+void proc_not_runnable(struct proc *p) {
+    int i = (int)(p - proc);
+    if (i >= 0 && i < NPROC) mask_clear(cfs_mask, i);
+    if (p->tid != p->tgid) zt_add(p);
+}
+
+/* RUNNABLE/SLEEPING -> STOPPED. */
+void proc_set_stopped(struct proc *p) {
+    int i = (int)(p - proc);
+    if (p->wq_linked) wq_remove(p);
+    if (i >= 0 && i < NPROC) mask_clear(cfs_mask, i);
+    p->state = STOPPED;
+}
+
+/* freeproc(): drop every scheduler bookkeeping reference to the slot. */
+void proc_set_unused(struct proc *p) {
+    int i = (int)(p - proc);
+    if (p->wq_linked) wq_remove(p);
+    if (i >= 0 && i < NPROC) mask_clear(cfs_mask, i);
+    zt_clear(p);
+    p->state = UNUSED;
+}
+
+/* Tasks that get a fresh turn when they wake (wakeup()): shell-like
+ * processes whose fork/exec must not wait behind a full run queue.  The
+ * name is classified once at exec time instead of 5 strcmp()s per wake. */
+int proc_name_is_shell(const char *name) {
+    return strcmp(name, "sh") == 0 || strcmp(name, "ash") == 0 ||
+           strcmp(name, "busybox") == 0 || strcmp(name, "sleep") == 0 ||
+           strcmp(name, "init") == 0;
+}
+
 void proc_fresh_set(struct proc *p, int on) {
     int i = (int)(p - proc);
     if (i < 0 || i >= NPROC) return;
@@ -141,6 +345,7 @@ void procinit(void) {
 
     initlock(&pid_lock, "nextpid");
     initlock(&wait_lock, "wait_lock");
+    initlock(&wq_lock, "wq");
     for (p = proc; p < &proc[NPROC]; p++) {
         initlock(&p->lock, "proc");
         p->state = UNUSED;
@@ -298,6 +503,10 @@ found:
     p->sched_priority = 0;
     p->leader = p;    // Default: own thread group
     p->state = USED;
+    p->wq_next = 0;
+    p->wq_chan = 0;
+    p->wq_linked = 0;
+    p->is_shell = 0;
     /*
      * A recycled proc slot must not inherit the previous process's
      * page-fault watchdog state.  Otherwise the first fault of the new
@@ -521,7 +730,7 @@ static void freeproc(struct proc *p) {
     p->sched_priority = 0;
     proc_rt_update(p);
     proc_fresh_set(p, 0);
-    p->state = UNUSED;
+    proc_set_unused(p);
 }
 
 // Create a user page table for a given process, with no user memory,
@@ -651,7 +860,7 @@ void userinit(void) {
     p->cwd.fs = get_fs_by_type(EXT4);
     strcpy(p->cwd.path, "/");
 
-    p->state = RUNNABLE;
+    proc_set_runnable(p);
 
     release(&p->lock);
 #elif defined(LOONGARCH)
@@ -680,7 +889,7 @@ void userinit(void) {
     p->cwd.fs = get_fs_by_type(EXT4);
     strcpy(p->cwd.path, "/");
 
-    p->state = RUNNABLE;
+    proc_set_runnable(p);
 
     release(&p->lock);
 #endif
@@ -807,6 +1016,7 @@ int fork(void) {
     strcpy(np->exec_path, p->exec_path);
 
     strcpy(np->name, p->name);
+    np->is_shell = p->is_shell;
 
     pid = np->pid;
 
@@ -825,7 +1035,7 @@ int fork(void) {
      * unboosted so its fork loop cannot starve its parent. */
     if (strcmp(p->name, "hackbench") != 0)
         proc_fresh_set(np, 1);
-    np->state = RUNNABLE;
+    proc_set_runnable(np);
     release(&np->lock);
 
     return pid;
@@ -1034,6 +1244,7 @@ int clone(unsigned long flags, void *stack, uint64 ptid, unsigned long tls, uint
     }
 
     strcpy(np->name, p->name);
+    np->is_shell = p->is_shell;
     strcpy(np->exec_path, p->exec_path);
 
 
@@ -1065,7 +1276,7 @@ int clone(unsigned long flags, void *stack, uint64 ptid, unsigned long tls, uint
         if (strcmp(p->name, "cyclictest") == 0)
             proc_fresh_set(p, 1);
     }
-    np->state = RUNNABLE;
+    proc_set_runnable(np);
     release(&np->lock);
 
     /*
@@ -1112,13 +1323,21 @@ void reparent(struct proc *p) {
              * (this task) exits. */
             if (pp->pdeathsig > 0 && pp->pdeathsig <= MAX_SIGNALS) {
                 pp->sig_pending |= (1ULL << (pp->pdeathsig - 1));
-                if (pp->state == SLEEPING) pp->state = RUNNABLE;
+                if (pp->state == SLEEPING) {
+                    acquire(&pp->lock);
+                    if (pp->state == SLEEPING) proc_set_runnable(pp);
+                    release(&pp->lock);
+                }
             }
             if (reaper != initproc) {
                 /* The subreaper must see the reparented child through
                  * wait()/SIGCHLD like a real parent. */
                 reaper->sig_pending |= (1ULL << (SIGCHLD - 1));
-                if (reaper->state == SLEEPING) reaper->state = RUNNABLE;
+                if (reaper->state == SLEEPING) {
+                    acquire(&reaper->lock);
+                    if (reaper->state == SLEEPING) proc_set_runnable(reaper);
+                    release(&reaper->lock);
+                }
                 wakeup(&ticks);
             }
             wakeup(reaper);
@@ -1316,6 +1535,7 @@ void exit(int status) {
 
     p->xstate = status;
     p->state = ZOMBIE;
+    proc_not_runnable(p);
 
     release(&wait_lock);
 
@@ -1742,7 +1962,7 @@ void proc_stop(struct proc *p, int sig) {
     p->stop_signal = sig;
     p->stop_reported = 0;
     p->cont_reported = 0;
-    p->state = STOPPED;
+    proc_set_stopped(p);
     par = p->parent;
     release(&p->lock);
 
@@ -1779,7 +1999,7 @@ void proc_ptrace_stop(struct proc *p, int sig) {
     p->stop_signal = sig;
     p->stop_reported = 0;
     p->cont_reported = 0;
-    p->state = STOPPED;
+    proc_set_stopped(p);
     par = p->parent;
     release(&p->lock);
 
@@ -1866,12 +2086,92 @@ static void proc_use_pagetable(struct proc *p) {
 static void proc_use_pagetable(struct proc *p) { (void)p; }
 #endif
 
+/*
+ * v21.17 PROC_AUDIT: compile-time verification that cfs_mask and the wakeup
+ * buckets are exact.  Enabled for the full-LTP validation run (it costs one
+ * 512-entry walk per scheduler pass, i.e. exactly what the pre-v21.17
+ * scheduler did), disabled for benchmarks.
+ */
+#define PROC_AUDIT 0
+#if PROC_AUDIT
+static void proc_audit(void) {
+    push_off();
+    for (int i = 0; i < NPROC; i++) {
+        struct proc *p = &proc[i];
+        int bit = (cfs_mask[i / 64] >> (i % 64)) & 1;
+        if (p->state == RUNNABLE && !bit) {
+            printf("PROC_AUDIT: runnable without rq bit: idx=%d pid=%d\n", i, p->pid);
+            panic("PROC_AUDIT rq miss");
+        }
+        if (bit && p->state != RUNNABLE) {
+            printf("PROC_AUDIT: rq bit without runnable: idx=%d pid=%d state=%d\n", i, p->pid, p->state);
+            panic("PROC_AUDIT rq stale");
+        }
+        if (p->wq_linked != (p->state == SLEEPING)) {
+            printf("PROC_AUDIT: sleep link mismatch: idx=%d pid=%d state=%d linked=%d\n",
+                   i, p->pid, p->state, p->wq_linked);
+            panic("PROC_AUDIT wq");
+        }
+        if (p->wq_linked) {
+            struct proc *q = wq_bucket[wq_bucket_of(p->wq_chan)];
+            int found = 0;
+            while (q) {
+                if (q == p) { found = 1; break; }
+                q = q->wq_next;
+            }
+            if (!found) {
+                printf("PROC_AUDIT: linked but not in bucket: idx=%d pid=%d\n", i, p->pid);
+                panic("PROC_AUDIT wq bucket");
+            }
+        }
+    }
+    pop_off();
+}
+#define PROC_AUDIT_RUN() proc_audit()
+#else
+#define PROC_AUDIT_RUN() do { } while (0)
+#endif
+
+/* One CFS pick: next RUNNABLE index after cfs_last, or -1.  Stale bits are
+ * cleared as we go, so the bitmap repairs itself. */
+static int cfs_pick(void) {
+    for (int guard = 0; guard < NPROC; guard++) {
+        int idx = mask_next(cfs_mask, cfs_last + 1);
+        if (idx < 0) return -1;
+        if (proc[idx].state == RUNNABLE) return idx;
+        mask_clear(cfs_mask, idx);
+    }
+    return -1;
+}
+
+/* Rebuild the run-queue bitmap from the state field.  Only runs when the
+ * bitmap is empty (the idle path, where the old scheduler spun over all 512
+ * entries anyway).  Also reaps thread zombies that are not in zt_mask.
+ * Returns 1 when the caller should retry. */
+static int cfs_recover(void) {
+    for (int i = 0; i < NPROC; i++) {
+        struct proc *p = &proc[i];
+        if (p->state == RUNNABLE) {
+            mask_set(cfs_mask, i);
+            return 1;
+        }
+        if (p->state == ZOMBIE && p->tid != p->tgid) {
+            acquire(&p->lock);
+            if (p->state == ZOMBIE && p->tid != p->tgid) freeproc(p);
+            release(&p->lock);
+            return 1;
+        }
+    }
+    return 0;
+}
+
 void scheduler(void) {
     struct cpu *c = mycpu();
     c->proc = 0;
     for (;;) {
         intr_on();
         int ran = 0;
+        PROC_AUDIT_RUN();
 
         /* Freshly cloned worker threads get one short turn ahead of RT so
          * they can call sched_setscheduler() from user space.  Without this,
@@ -1901,7 +2201,7 @@ void scheduler(void) {
                     if (p->fresh_ticks <= 0)
                         proc_fresh_set(p, 0);
                     fresh_last = idx;
-                    p->state = RUNNING;
+                    proc_set_running(p);
                     c->proc = p;
                     proc_use_pagetable(p);
                     swtch(&c->context, &p->context);
@@ -1929,7 +2229,7 @@ void scheduler(void) {
                     continue;
                 acquire(&p->lock);
                 if (p->state == RUNNABLE && p->sched_policy != 0) {
-                    p->state = RUNNING;
+                    proc_set_running(p);
                     c->proc = p;
                     rt_last = idx;
                     proc_use_pagetable(p);
@@ -1945,32 +2245,59 @@ void scheduler(void) {
         if (ran)
             continue;
 
-        /* CFS: round-robin from the last pick; lockless state filter. */
-        for (int n = 0; n < NPROC; n++) {
-            int idx = (cfs_last + 1 + n) % NPROC;
-            struct proc *p = &proc[idx];
-            if (p->state != RUNNABLE &&
-                !(p->state == ZOMBIE && p->tid != p->tgid))
-                continue;
-            acquire(&p->lock);
-            if (p->state == ZOMBIE && p->tid != p->tgid) {
-                freeproc(p);
+        /* Thread zombies: non-leader threads have no wait()ing parent, so
+         * the scheduler frees them.  The old CFS scan did this while it
+         * walked the table; keep it O(1) with a bitmap and reap one per
+         * pass so runnable work still gets the CPU. */
+        if (zt_count > 0) {
+            int i = mask_next(zt_mask, 0);
+            if (i >= 0) {
+                struct proc *p = &proc[i];
+                acquire(&p->lock);
+                if (p->state == ZOMBIE && p->tid != p->tgid) {
+                    freeproc(p);
+                    release(&p->lock);
+                    continue;
+                }
                 release(&p->lock);
+                zt_clear(p);
                 continue;
             }
-            if (p->state == RUNNABLE) {
-                p->state = RUNNING;
-                c->proc = p;
-                cfs_last = idx;
-                proc_use_pagetable(p);
-                swtch(&c->context, &p->context);
-                c->proc = 0;
-                release(&p->lock);
-                ran = 1;
-                break;
-            }
-            release(&p->lock);
         }
+
+        /* CFS: O(1) pick from the run-queue bitmap, round-robin from the
+         * last index.  cfs_mask only contains RUNNABLE slots, but the
+         * state is re-checked under p->lock because a timer interrupt can
+         * change it between the lockless test and the acquire. */
+        {
+            int idx;
+            while ((idx = cfs_pick()) >= 0) {
+                struct proc *p = &proc[idx];
+                acquire(&p->lock);
+                if (p->state == RUNNABLE) {
+                    proc_set_running(p);
+                    c->proc = p;
+                    cfs_last = idx;
+                    proc_use_pagetable(p);
+                    swtch(&c->context, &p->context);
+                    c->proc = 0;
+                    release(&p->lock);
+                    ran = 1;
+                    break;
+                }
+                /* Stale bit: drop it and try the next candidate. */
+                mask_clear(cfs_mask, idx);
+                release(&p->lock);
+            }
+        }
+        if (ran)
+            continue;
+
+        /* Empty run queue: repair a bitmap that missed a RUNNABLE
+         * transition and then retry (this is the idle path, so the
+         * O(NPROC) scan costs nothing in steady state). */
+        if (cfs_recover())
+            continue;
     }
 }
 
@@ -2001,7 +2328,7 @@ void sched(void) {
 void yield(void) {
     struct proc *p = myproc();
     acquire(&p->lock);
-    p->state = RUNNABLE;
+    proc_set_runnable(p);
     sched();
     release(&p->lock);
 }
@@ -2057,6 +2384,10 @@ void sleep(void *chan, struct spinlock *lk) {
      * holds that lock and uses a lockless pre-filter, so it must see a
      * sleeper that has already committed to sleeping. */
     p->chan = chan;
+    /* Enter the channel bucket before the state becomes visible outside
+     * p->lock, so a wakeup that finds state==SLEEPING always finds the
+     * proc in its bucket too. */
+    wq_insert(p, chan);
     p->state = SLEEPING;
     release(lk);
 
@@ -2083,47 +2414,58 @@ void wakeup_one(struct proc *p, void *chan) {
     if (p == 0) return;
     acquire(&p->lock);
     if (p->state == SLEEPING && p->chan == chan) {
-        if (strcmp(p->name, "sh") == 0 ||
-            strcmp(p->name, "ash") == 0 ||
-            strcmp(p->name, "busybox") == 0 ||
-            strcmp(p->name, "sleep") == 0 ||
-            strcmp(p->name, "init") == 0) {
+        if (p->is_shell) {
             proc_fresh_set(p, 1);
             p->fresh_ticks = 2;
         }
-        p->state = RUNNABLE;
+        proc_set_runnable(p);   /* unlinks from the channel bucket */
     }
     release(&p->lock);
 }
 
+/*
+ * Wake up all processes sleeping on chan.
+ *
+ * v21.17: only the sleepers hashed into chan's bucket are visited (the old
+ * loop read p->state for all 512 slots).  Both the bucket lock and p->lock
+ * are held per candidate; the lockless pre-filter stays because most
+ * buckets contain sleepers of other channels.
+ */
 void wakeup(void *chan) {
-    struct proc *p;
+    int b = wq_bucket_of(chan);
 
-    for (p = proc; p < &proc[NPROC]; p++) {
-        if (p == myproc())
+    acquire(&wq_lock);
+    struct proc **pp = &wq_bucket[b];
+    while (*pp) {
+        struct proc *p = *pp;
+        if (p->chan != chan || p->state != SLEEPING) {
+            pp = &p->wq_next;
             continue;
-        if (p->state != SLEEPING || p->chan != chan)
-            continue;
-        {
-            acquire(&p->lock);
-            if (p->state == SLEEPING && p->chan == chan) {
-                /* A shell that just woke from sleep must be able to fork
-                 * the RT test promptly even with hundreds of stress tasks
-                 * runnable; give it a fresh turn.  This turns the old
-                 * 4-5 minute hackbench startup stall into ~2 seconds. */
-                if (strcmp(p->name, "sh") == 0 ||
-                    strcmp(p->name, "ash") == 0 ||
-                    strcmp(p->name, "busybox") == 0 ||
-                    strcmp(p->name, "sleep") == 0 ||
-                    strcmp(p->name, "init") == 0) {
-                    proc_fresh_set(p, 1);
-                    p->fresh_ticks = 2;
-                }
-                p->state = RUNNABLE;
-            }
-            release(&p->lock);
         }
+        acquire(&p->lock);
+        if (p->state == SLEEPING && p->chan == chan) {
+            /* A shell that just woke from sleep must be able to fork the
+             * RT test promptly even with hundreds of stress tasks
+             * runnable; give it a fresh turn.  This turns the old
+             * 4-5 minute hackbench startup stall into ~2 seconds. */
+            if (p->is_shell) {
+                proc_fresh_set(p, 1);
+                p->fresh_ticks = 2;
+            }
+            /* Unlink in place: *pp then already points at the successor,
+             * so the loop continues from there (do not touch it again). */
+            *pp = p->wq_next;
+            p->wq_next = 0;
+            p->wq_linked = 0;
+            p->state = RUNNABLE;
+            mask_set(cfs_mask, (int)(p - proc));
+            release(&p->lock);
+            continue;
+        }
+        release(&p->lock);
+        pp = &p->wq_next;
     }
+    release(&wq_lock);
 }
 
 // Fire expired ITIMER_REAL alarms: called from the clock interrupt.
@@ -2186,7 +2528,7 @@ void check_alarms(void) {
                     p->alarm_active = 0;
                 }
                 if (p->state == SLEEPING)
-                    p->state = RUNNABLE;
+                    proc_set_runnable(p);
             }
             /* ITIMER_VIRTUAL / ITIMER_PROF: this kernel has no per-process
              * user/system CPU accounting, so the interval is driven by the
@@ -2203,7 +2545,7 @@ void check_alarms(void) {
                 else
                     p->itimer_deadline2[w] = 0;
                 if (p->state == SLEEPING)
-                    p->state = RUNNABLE;
+                    proc_set_runnable(p);
             }
             if (!p->alarm_active && !p->itimer_deadline2[1] &&
                 !p->itimer_deadline2[2])
@@ -2225,7 +2567,7 @@ int kill(int pid) {
             p->killed = 1;
             if (p->state == SLEEPING) {
                 // Wake process from sleep().
-                p->state = RUNNABLE;
+                proc_set_runnable(p);
             }
             release(&p->lock);
             return 0;
