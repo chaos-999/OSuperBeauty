@@ -58,6 +58,7 @@ void main() {
         kinit();         // physical page allocator
         kvminit();       // create kernel page table
         kvminithart();   // turn on paging
+        uart_use_kernel_alias();  // UART MMIO now via the KDEV_BASE alias
         procinit();      // process table
         sysvmsg_init();  // SysV message queues
         futex_init();    // futex synchronization

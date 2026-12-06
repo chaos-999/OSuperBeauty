@@ -120,6 +120,7 @@ void proc_freepagetable(pagetable_t, uint64);
 int kill(int);
 void check_alarms(void);
 void proc_alarm_set(struct proc *, int);
+void uart_use_kernel_alias(void);
 void sleepq_add(struct proc *);
 void sleepq_del(struct proc *);
 int killed(struct proc *);
@@ -210,6 +211,7 @@ void uartputc_sync(int);
 int uartgetc(void);
 
 // vm.c
+extern pagetable_t kernel_pagetable;
 void kvminit(void);
 void kvminithart(void);
 void kvmmap(pagetable_t, uint64, uint64, uint64, uint64);
@@ -225,6 +227,7 @@ void uvmunmap(pagetable_t, uint64, uint64, int);
 void uvmclear(pagetable_t, uint64);
 pte_t *walk(pagetable_t, uint64, int);
 uint64 walkaddr(pagetable_t, uint64);
+int uva_shadowed(uint64, uint64);
 int copyout(pagetable_t, uint64, char *, uint64);
 int copyin(pagetable_t, char *, uint64, uint64);
 int copyinstr(pagetable_t, char *, uint64, uint64);

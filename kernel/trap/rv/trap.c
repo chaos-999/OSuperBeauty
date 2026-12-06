@@ -71,6 +71,8 @@ int vmatrylazytouch(uint64 va) {
             kfree(pa);
             return hmr == -2 ? 1 : 0;
         }
+        /* v21.14: no satp write on trap return any more; publish the PTE. */
+        sfence_vma_va(PGROUNDDOWN(va));
         return 1;
     }
     // printf("here2\n");
@@ -141,6 +143,8 @@ int vmatrylazytouch(uint64 va) {
          * were filling it; the mapping is now valid, so treat as success. */
         return mr == -2 ? 1 : 0;
     }
+    /* v21.14: trap return no longer switches satp, so flush this VA. */
+    sfence_vma_va(va_aligned);
 
     if (strcmp(p->name, "git") == 0) {
         // printf("DEBUG: vmatrylazytouch MAP pid=%d va=%lx -> pa=%lx perm=0x%x\n", p->pid,
@@ -436,8 +440,8 @@ void usertrapret(void) {
 #endif
 
     // set up trapframe values that uservec will need when
-    // the process next traps into the kernel.
-    p->trapframe->kernel_satp = r_satp();          // kernel page table
+    // the process next traps into the kernel.  kernel_satp is unused since
+    // v21.14 (uservec keeps the user table installed; it maps the kernel).
     p->trapframe->kernel_sp = p->kstack + 4 * PGSIZE;  // 4-page kernel stack (match LA)
     p->trapframe->kernel_trap = (uint64)usertrap;
     p->trapframe->kernel_hartid = r_tp();  // hartid for cpuid()
@@ -457,12 +461,9 @@ void usertrapret(void) {
     // set S Exception Program Counter to the saved user pc.
     w_sepc(p->trapframe->epc);
 
-    // tell trampoline.S the user page table to switch to.
-    uint64 satp = MAKE_SATP(p->pagetable);
-
-    // jump to userret in trampoline.S at the top of memory, which
-    // switches to the user page table, restores user registers,
-    // and switches to user mode with sret.
+    // jump to userret in trampoline.S at the top of memory.  Since v21.14
+    // the user page table is already installed (non-KPTI), so userret only
+    // restores the user registers and returns with sret.
     uint64 trampoline_userret = TRAMPOLINE + (userret - trampoline);
 #if TRAP_PROF2
     B84_STAMP(g_ret_call);
@@ -472,7 +473,7 @@ void usertrapret(void) {
         b84_prof_dump();
     }
 #endif
-    ((void (*)(uint64))trampoline_userret)(satp);
+    ((void (*)(void))trampoline_userret)();
 }
 
 // interrupts and exceptions from kernel code go here via kernelvec,

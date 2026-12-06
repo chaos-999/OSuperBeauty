@@ -21,7 +21,15 @@
 #define UART_REG_STRIDE 1
 #endif
 
-#define Reg(reg) ((volatile unsigned char *)(UART0 + UART_REG_STRIDE * (reg)))
+/*
+ * v21.14 non-KPTI: uartinit() runs before paging is enabled, so it must use
+ * the physical identity address.  Once kvminithart() has loaded a page table
+ * (and from then on, while traps keep the user page table), MMIO goes through
+ * the supervisor-only alias at UART0_KVA, which every user page table maps.
+ */
+uint64 uart_mmio_base = UART0;
+
+#define Reg(reg) ((volatile unsigned char *)(uart_mmio_base + UART_REG_STRIDE * (reg)))
 
 // the UART control registers.
 // some have different meanings for
@@ -72,6 +80,12 @@ uint64 uart_tx_r;  // read next from uart_tx_buf[uart_tx_r % UART_TX_BUF_SIZE]
 extern volatile int panicked;  // from printf.c
 
 void uartstart();
+
+void uart_use_kernel_alias(void) {
+#ifdef RISCV
+    uart_mmio_base = UART0_KVA;
+#endif
+}
 
 void uartinit(void) {
     // 对 VF2 / LA2K1000：不修改波特率相关设置，沿用 U-Boot 配置；清 FIFO，打开 RX 中断

@@ -40,14 +40,15 @@ pagetable_t kvmmake(void) {
     kvmmap(kpgtbl, UART0, UART0, PGSIZE, PTE_R | PTE_W);
 
 #ifndef VF2
-    // virtio mmio disk interface
-    kvmmap(kpgtbl, VIRTIO0, VIRTIO0, PGSIZE, PTE_R | PTE_W);
+    // virtio mmio disk interface (physical identity map; drivers use the
+    // KDEV_BASE alias below)
+    kvmmap(kpgtbl, VIRTIO0_PA, VIRTIO0_PA, PGSIZE, PTE_R | PTE_W);
 #endif
 
     kvmmap(kpgtbl, CLINT, CLINT, 0x10000, PTE_R | PTE_W);
 
-    // PLIC
-    kvmmap(kpgtbl, PLIC, PLIC, 0x400000, PTE_R | PTE_W);
+    // PLIC (physical identity map; plic.c uses the KDEV_BASE alias)
+    kvmmap(kpgtbl, PLIC_PA, PLIC_PA, 0x400000, PTE_R | PTE_W);
 
     // map kernel text executable and read-only.
     kvmmap(kpgtbl, KERNBASE, KERNBASE, (uint64)etext - KERNBASE, PTE_R | PTE_X);
@@ -58,6 +59,20 @@ pagetable_t kvmmake(void) {
     // map the trampoline for trap entry/exit to
     // the highest virtual address in the kernel.
     kvmmap(kpgtbl, TRAMPOLINE, (uint64)trampoline, PGSIZE, PTE_R | PTE_X);
+
+    // v21.14 non-KPTI: shared supervisor-only device alias window at
+    // KDEV_BASE (root index 3).  The first 512 MiB of physical space are
+    // mapped with 2 MiB leaves; proc_pagetable() installs this same level-1
+    // page in every user page table.  Only PLIC/UART/virtio-mmio are touched
+    // through it, and no user mapping may enter this window (uva_shadowed).
+    {
+        pagetable_t devl1 = (pagetable_t)kalloc();
+        if (devl1 == 0) panic("kvmmake: devl1");
+        memset(devl1, 0, PGSIZE);
+        for (int i = 0; i < (int)(KDEV_SIZE >> 21); i++)
+            devl1[i] = PA2PTE((uint64)i << 21) | PTE_R | PTE_W | PTE_V;
+        kpgtbl[PX(2, KDEV_BASE)] = PA2PTE((uint64)devl1) | PTE_V;
+    }
 
 #elif defined(LOONGARCH)
     kvmmap(kpgtbl, ((uint64)etext) & (~(DMWIN_MASK)), (uint64)etext, PHYSTOP - (uint64)etext,
@@ -131,6 +146,15 @@ pte_t *walk(pagetable_t pagetable, uint64 va, int alloc) {
     for (int level = 2; level > 0; level--) {
         pte_t *pte = &pagetable[PX(level, va)];
         if (*pte & PTE_V) {
+            /*
+             * v21.14: the device alias window (root index 3) is mapped
+             * with 2 MiB leaves at level 1.  This kernel has no superpage
+             * walker, so a non-table PTE here means "not a user mapping":
+             * returning 0 prevents walk() from descending into device MMIO
+             * (a wild user pointer in the alias window would otherwise make
+             * walkaddr read PLIC registers as PTEs).
+             */
+            if (PTE_FLAGS(*pte) != PTE_V) return 0;
             pagetable = (pagetable_t)PTE2PA(*pte);
         } else {
             if (!alloc || (pagetable = (pde_t *)kalloc()) == 0) return 0;
@@ -212,6 +236,25 @@ void pci_map(int bus, int dev, int func, void *pages) {
 #endif
 }
 
+/*
+ * v21.14 non-KPTI: address ranges reserved for the kernel in every user page
+ * table.  The user half shares the kernel direct map at root index 2 and the
+ * device alias window at root index 3, so a user VMA there would make
+ * walk(..., 1) allocate into (or uvmunmap clear) the shared kernel subtrees.
+ * All user mapping paths reject these ranges.
+ */
+int uva_shadowed(uint64 addr, uint64 len) {
+#ifdef RISCV
+    uint64 end;
+    if (len == 0) return 0;
+    end = addr + len;
+    if (end < addr) return 1;
+    if (addr < PHYSTOP && end > KERNBASE) return 1;
+    if (addr < KDEV_TOP && end > KDEV_BASE) return 1;
+#endif
+    return 0;
+}
+
 // Look up a virtual address, return the physical address,
 // or 0 if not mapped.
 // Can only be used to look up user pages.
@@ -220,6 +263,8 @@ uint64 walkaddr(pagetable_t pagetable, uint64 va) {
     uint64 pa;
 
     if (va >= MAXVA) return 0;
+    /* v21.14: never resolve user pointers through the shared kernel windows. */
+    if (uva_shadowed(va, 1)) return 0;
 
     pte = walk(pagetable, va, 0);
     if (pte == 0) return 0;
@@ -412,6 +457,8 @@ uint64 uvmalloc(pagetable_t pagetable, uint64 oldsz, uint64 newsz, int xperm) {
     uint64 a;
 
     if (newsz < oldsz) return oldsz;
+    /* Never grow into the kernel windows shared into every user table. */
+    if (uva_shadowed(oldsz, newsz - oldsz)) return 0;
 
     oldsz = PGROUNDUP(oldsz);
     for (a = oldsz; a < newsz; a += PGSIZE) {
