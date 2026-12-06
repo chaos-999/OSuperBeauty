@@ -394,11 +394,15 @@ void sig_handler_entry(struct proc *p, int signum, struct sigaction *sa) {
         return;
     }
 
-    uint8 *buf = (uint8 *)kalloc();
-    if (!buf) {
-        p->killed = 1;
-        return;
-    }
+    /*
+     * 1 KiB on the kernel stack instead of a kalloc()ed page: kalloc zeroes
+     * 4 KiB (and kfree fills 4 KiB with junk), so every signal used to pay
+     * ~8 KiB of extra stores plus the buddy allocator walk.  Only
+     * SIGFRAME_SIZE bytes are ever copied to user space, and this function
+     * is never re-entered while one frame is live.
+     */
+    uint8 frame[SIGFRAME_SIZE];
+    uint8 *buf = frame;
     memset(buf, 0, SIGFRAME_SIZE);
     /*
      * siginfo_t: si_signo, si_errno, si_code, then the _rt union at offset
@@ -429,7 +433,6 @@ void sig_handler_entry(struct proc *p, int signum, struct sigaction *sa) {
     fill_mcontext(uc + UC_MCONTEXT_OFF, &ctx->saved_tf);
 
     int copyerr = copyout(p->pagetable, fsp, (char *)buf, SIGFRAME_SIZE);
-    kfree(buf);
     if (copyerr < 0) {
         p->killed = 1;
         p->exit_signal = SIGSEGV;

@@ -5,10 +5,39 @@
 #include <stdarg.h>
 
 void *memset(void *dst, int c, uint n) {
-    char *cdst = (char *)dst;
-    int i;
-    for (i = 0; i < n; i++) {
-        cdst[i] = c;
+    uchar *cdst = (uchar *)dst;
+    /*
+     * Word-at-a-time fill.  The old byte loop is the kernel's hottest
+     * primitive: every kalloc() zeroes a page and every kfree() fills one,
+     * so fork/exec/signal paid ~8 KiB of byte stores per page.  Align the
+     * destination first so no misaligned store is ever issued (OpenSBI
+     * emulation of misaligned accesses is extremely slow).
+     */
+    uint64 v = (uchar)c;
+    v |= v << 8;
+    v |= v << 16;
+    v |= v << 32;
+
+    while (n && ((uint64)cdst & 7)) {
+        *cdst++ = (uchar)c;
+        n--;
+    }
+    while (n >= 32) {
+        ((uint64 *)cdst)[0] = v;
+        ((uint64 *)cdst)[1] = v;
+        ((uint64 *)cdst)[2] = v;
+        ((uint64 *)cdst)[3] = v;
+        cdst += 32;
+        n -= 32;
+    }
+    while (n >= 8) {
+        *(uint64 *)cdst = v;
+        cdst += 8;
+        n -= 8;
+    }
+    while (n) {
+        *cdst++ = (uchar)c;
+        n--;
     }
     return dst;
 }
@@ -44,6 +73,17 @@ void *memmove(void *dst, const void *src, uint n) {
     if (d < s) {
         if (((uint64)d & 7) == ((uint64)s & 7)) {
             while (((uint64)d & 7) && n) { *d++ = *s++; n--; }
+            while (n >= 64) {
+                ((uint64 *)d)[0] = ((const uint64 *)s)[0];
+                ((uint64 *)d)[1] = ((const uint64 *)s)[1];
+                ((uint64 *)d)[2] = ((const uint64 *)s)[2];
+                ((uint64 *)d)[3] = ((const uint64 *)s)[3];
+                ((uint64 *)d)[4] = ((const uint64 *)s)[4];
+                ((uint64 *)d)[5] = ((const uint64 *)s)[5];
+                ((uint64 *)d)[6] = ((const uint64 *)s)[6];
+                ((uint64 *)d)[7] = ((const uint64 *)s)[7];
+                d += 64; s += 64; n -= 64;
+            }
             while (n >= 32) {
                 ((uint64 *)d)[0] = ((const uint64 *)s)[0];
                 ((uint64 *)d)[1] = ((const uint64 *)s)[1];
@@ -66,16 +106,27 @@ void *memmove(void *dst, const void *src, uint n) {
     } else {
         if ((((uint64)d + n) & 7) == (((uint64)s + n) & 7)) {
             while ((((uint64)d + n) & 7) && n) { n--; d[n] = s[n]; }
-            while (n >= 32) {
-                n -= 32;
-                /* v21.13: dst > src, so copy the four words from the
+            while (n >= 64) {
+                n -= 64;
+                /* v21.13: dst > src, so copy the eight words from the
                  * highest address down.  Ascending order let a word read
                  * source bytes that this same iteration had just
                  * overwritten whenever the two ranges overlap by less than
-                 * 32 bytes (ext4_dir_dx_insert_entry() shifts its htree
+                 * 64 bytes (ext4_dir_dx_insert_entry() shifts its htree
                  * index by exactly 8 bytes, which smeared the index tail,
                  * lost directory entries and made 28 LTP cases fail with
                  * execve=ENOENT/exit(127)). */
+                ((uint64 *)(d + n))[7] = ((const uint64 *)(s + n))[7];
+                ((uint64 *)(d + n))[6] = ((const uint64 *)(s + n))[6];
+                ((uint64 *)(d + n))[5] = ((const uint64 *)(s + n))[5];
+                ((uint64 *)(d + n))[4] = ((const uint64 *)(s + n))[4];
+                ((uint64 *)(d + n))[3] = ((const uint64 *)(s + n))[3];
+                ((uint64 *)(d + n))[2] = ((const uint64 *)(s + n))[2];
+                ((uint64 *)(d + n))[1] = ((const uint64 *)(s + n))[1];
+                ((uint64 *)(d + n))[0] = ((const uint64 *)(s + n))[0];
+            }
+            while (n >= 32) {
+                n -= 32;
                 ((uint64 *)(d + n))[3] = ((const uint64 *)(s + n))[3];
                 ((uint64 *)(d + n))[2] = ((const uint64 *)(s + n))[2];
                 ((uint64 *)(d + n))[1] = ((const uint64 *)(s + n))[1];

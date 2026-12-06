@@ -1487,7 +1487,15 @@ int vfs_ext_fclose(struct file *f) {
      * create/write/close cases do not pay for a whole-filesystem sync. */
     if (!is_dir && b68_flush_inode(file->inode, file->mp) != 0)
         return -1;
-    if (!is_dir && file->fsize >= 64 * 1024)
+    /*
+     * Only a writable close has anything that could still be in the block
+     * cache.  A read-only close used to force a whole-filesystem cache
+     * flush (>= 64 KiB files) on every open/close cycle, which made
+     * lmbench bw_file_rd open2close ~40% slower than io_only.  b68 pages
+     * were already pushed above and the v21.10 block cache is
+     * write-through, so skipping the disk flush loses nothing.
+     */
+    if (!is_dir && file->fsize >= 64 * 1024 && (file->flags & 3) != 0)
         ext4_cache_flush(f->f_path);
 #if B89_PROF
     uint64 _cf2 = rdtime();
@@ -1578,6 +1586,12 @@ static int vfs_ext_openat_one(struct file *f) {
                 file->inode = ino;
                 file->flags = f->f_flags;
                 file->fsize = ext4_inode_get_size(sb, &inode);
+                /* relatime: a non-zero atime already satisfies the policy,
+                 * so the first read can skip ext4_atime_get()'s full path
+                 * walk.  vfs_ext_touch_atime() would return for the same
+                 * value right after doing that walk. */
+                if (ext4_inode_get_access_time(&inode) != 0)
+                    f->f_atime_checked = 1;
                 file->fpos = (f->f_flags & O_APPEND) ? file->fsize : 0;
                 f->f_extfile = file;
                 f->f_count = 1;
@@ -2887,7 +2901,10 @@ ssize_t vfs_ext_readi(struct inode *self, int user_addr, uint64 addr, uint off, 
             kfree(file);
             return 0;
         }
-        memmove((char *)addr, kbuf, byteread);
+        /* ext4_fread() wrote straight into the caller's kernel buffer
+         * (kbuf == addr); the old memmove(addr, kbuf, byteread) was a
+         * self-copy that wasted a full page copy per exec page, chunked
+         * reads, etc. */
     }
     r = ext4_fseek(file, oldoff, SEEK_SET);
     if (r != EOK) {
