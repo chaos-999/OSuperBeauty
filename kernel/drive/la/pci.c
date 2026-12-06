@@ -243,7 +243,14 @@ void pci_init() {
 //----------------------------
 
 #define PCI_ADDR(addr) (PCIE0_ECAM + (uint64)(addr))
-#define PCI_ADDR_V(addr) (PCIE0_ECAM_V + (uint64)(addr))
+/*
+ * v21.15 non-KPTI (LA): the kernel now runs on the user PGDL, so the low
+ * ECAM VA (PCIE0_ECAM_V) is no longer mapped in the active page table.
+ * Access PCI config space through the DMW alias (PLV0, uncached); the
+ * physical address is unchanged (DMW strips its window bits).
+ * PCI BAR / MMIO accesses are converted in virtio_pci.c get_cfg_addr().
+ */
+#define PCI_ADDR_V(addr) (PCIE0_ECAM + (uint64)(addr))
 #define PCI_REG8(reg) (*(volatile uint8 *)PCI_ADDR_V(reg))
 #define PCI_REG16(reg) (*(volatile uint16 *)PCI_ADDR_V(reg))
 #define PCI_REG32(reg) (*(volatile uint32 *)PCI_ADDR_V(reg))

@@ -816,6 +816,9 @@ uint64 sys_shmat(void) {
 #ifdef RISCV
     /* v21.14: trap return no longer switches satp; publish the new PTEs. */
     sfence_vma();
+#elif defined(LOONGARCH)
+    /* v21.15: trap return no longer switches PGDL; publish the new PTEs. */
+    asm volatile("invtlb 0x0,$zero,$zero");
 #endif
     /* The mapping is installed: account the attachment in this address
      * space (and globally) so IPC_RMID can wait for this detach.  The VMA
@@ -843,6 +846,9 @@ uint64 sys_shmdt(void) {
 #ifdef RISCV
             /* v21.14: publish the detached mapping before returning to user. */
             sfence_vma();
+#elif defined(LOONGARCH)
+            /* v21.15: publish the detached mapping before returning to user. */
+            asm volatile("invtlb 0x0,$zero,$zero");
 #endif
             v->valid = 0;
             if (sid > 0) {
@@ -1183,6 +1189,10 @@ uint64 sys_mmap(void) {
         /* v21.14: MAP_FIXED may have unmapped old PTEs; the trap return no
          * longer writes satp, so publish the unmapping here. */
         sfence_vma();
+#elif defined(LOONGARCH)
+        /* v21.15: MAP_FIXED may have unmapped old PTEs; trap return no
+         * longer writes PGDL, so publish the unmapping here. */
+        asm volatile("invtlb 0x0,$zero,$zero");
 #endif
     }
 
@@ -1325,6 +1335,9 @@ uint64 sys_munmap(void) {
     /* v21.14: the unmapped pages were freed; flush before returning to user
      * or a stale TLB entry could still write the released memory. */
     sfence_vma();
+#elif defined(LOONGARCH)
+    /* v21.15: same on LA; trap return no longer writes PGDL. */
+    asm volatile("invtlb 0x0,$zero,$zero");
 #endif
     return 0;
 }

@@ -907,6 +907,15 @@ uint64 kwalkaddr(uint64 va) {
     pte_t *pte;
     uint64 pa;
 
+#ifdef LOONGARCH
+    /*
+     * v21.15 non-KPTI (LA): the kernel stack is a DMW address (0x9000...),
+     * which is above MAXVA and therefore not walkable.  DMW addresses are a
+     * direct map, so the physical address is just the low part.  Needed by
+     * virtio_disk_rw()'s descriptor for the on-stack virtio_blk_outhdr.
+     */
+    if (va & VIRT_DMWIN_MASK) return VIRT2PHY(va);
+#endif
     pte = walk(kpt, va, 0);
     if (pte == 0) panic("kvmpa");
     if ((*pte & PTE_V) == 0) panic("kvmpa");
