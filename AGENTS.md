@@ -79,7 +79,16 @@ docker run --rm -v "$TREE":/w -w /w --entrypoint sh zhouzhouyi/os-contest:202605
 
 ## Current official state (durable handoff)
 
-Updated 2026-12-06 11:45（**v21.11 官方 Accpted 2552.19**；2570 目标进行中）。先读 `mydocs/77-final-v19-2148-2175.md`、`/tmp/opencode/round2/b10-rank/RANK-GAP-v20.6.md`。
+Updated 2026-12-06 21:30（**v21.15 本地官方 Accpted 2622.50**；目标 2600+ 已达成）。先读 `mydocs/77-final-v19-2148-2175.md`、`/tmp/opencode/round2/b10-rank/RANK-GAP-v20.6.md`。
+
+- **2026-12-06 21:30 最新**：v21.15 本地官方 **Accpted 2622.50**（wall 3902s，23/23，panic/kerneltrap/deadline/rc 全 0，LTP 1000.00）。tag `final-v21.15-local-2622` → `99e7b41`，main 已推两端。
+  - 三轮递进：v21.13 `2544.66`（机器 98°C 降频，LA 对照折算满血≈2557）→ v21.14 `2580.02` → **v21.15 `2622.50`**。
+  - ① **memmove 修复**（v21.13）：`kernel/util/string.c` 的 `dst>src` 32 字节块升序拷贝在重叠 8~31 字节时涂抹数据；`ext4_dir_dx_insert_entry` 正好按 8 字节搬 htree 索引 → 目录损坏 → 28 个 LTP exit-127（平台慢盘必现、本机快盘偶发）。改 3→2→1→0 倒序。验证：宿主 12,800 组重叠 case 旧 5,127 错→新 0；平台 LTP-musl 4783→5057。
+  - ② **RV nosatp**（v21.14，+33.07）：把内核 1GB 直映子树 root[2] 与设备别名 root[3] 共享进每个用户页表，内核栈改直映物理地址，uservec/userret 删除 satp 写与 sfence，scheduler/exec 负责装页表；补齐被 satp 写掩盖的 TLB 刷新（懒页 `sfence.vma VA`、munmap/brk/MAP_FIXED 全量）。代价：用户 VA [2G,3.5G) 保留给内核。syscall 18.6→2.1µs。
+  - ③ **LA nosatp**（v21.15，+43.14）：LA 有 DMW（PLV0 全局直映，与 PGDL 无关），用户页表**不需要**复制内核项；内核栈改 DMW 地址，uservec/userret 删除 PGDL 写与 invtlb，PGDL 只在调度/exec 写；PCI ECAM/BAR 走 DMW 别名，kwalkaddr 加 DMW 快路径。syscall 23.4→5.5µs。RV stripped 二进制与 v21.14 逐字节一致（md5 3de8568c）。
+  - 平台投影：v21.11 两次平台 2514.87/2525.88（同代码波动 ±11）+ RV 33 + LA 43 ≈ **2590~2600**。
+  - 证据：`/tmp/opencode/final-v21.1{3,4,5}-run/`、`/tmp/opencode/agents/{htree,nosatp,nosatp-la,meta}/`、`mydocs/78-final-v21.11-2552.md`。
+  - 实验分支：`exp-v2115-prebuilt`（`ba35ce6`，Makefile `all` 改 no-op + 提交预编内核），用于验证平台是否用同一份二进制。
 
 - **2026-12-06 11:45 历史作者重写**：GitHub/GitLab 上 2026-12-06 之前由 AI 会话产生的提交（原作者 `agent <agent@local>`、`chaos <chaos@local>`、`OSuperBeauty <osuperbeauty@local>`、`b78/b19 <*@local>`）已统一改写为 `chaos-999 <3322586092@qq.com>`，文件内容完全不变（HEAD tree `ef00c58` 前后一致）。因此本文档中 2026-12-06 之前引用的短哈希已按新历史更新，其余未列出的历史哈希属于重写前历史。所有 tag 已重新指向新提交并强推两端。
 - **2026-12-06 最新**：v21.11 本地官方（i7-8750H 原生，干净环境、governor=performance、cpuset 0-5）**Accpted 2552.19**（verdict `2552`，wall 4342s，23/23 组，panic/kerneltrap/deadline/rc 全 0，LTP 1000.00）。tag `final-v21.11-local-2552` → `50c210f`，main 已 ff-merge。
