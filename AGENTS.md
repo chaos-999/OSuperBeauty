@@ -79,8 +79,9 @@ docker run --rm -v "$TREE":/w -w /w --entrypoint sh zhouzhouyi/os-contest:202605
 
 ## Current official state (durable handoff)
 
-Updated 2026-12-07 00:40（**v21.16 本地官方 Accpted 2623.38**；目标 2600+ 已达成）。先读 `mydocs/77-final-v19-2148-2175.md`、`/tmp/opencode/round2/b10-rank/RANK-GAP-v20.6.md`。
+Updated 2026-12-07 08:05（**v21.18 本地官方 Accpted 2649.54**；目标 2600+ 已达成）。先读 `mydocs/77-final-v19-2148-2175.md`、`/tmp/opencode/round2/b10-rank/RANK-GAP-v20.6.md`。
 
+- **2026-12-07 08:05**：v21.18 本地官方 **Accpted 2649.54**（wall 2562s，23/23，全 0，LTP 1000）。tag `final-v21.18-local-2649` → `f655353`。P1 全套：①`memset` 32 字节字填充（原逐字节，全局原语，kalloc/kfree 每页省 8KB 字节写）②sigframe 改内核栈（信号 68.9→17.9µs）③VFS 只读 close 不再整 FS flush / atime / 自拷贝（bw_file_rd o2c +42%）④exec 64KB 批读 + 修 EACCES inode 泄漏 ⑤**调度器 run 队列位图 + 容量 64 桶的 chan 哈希 wakeup + is_shell 标志**（同机 A/B：pipe latency 257→95µs、bw_pipe 189→430 MB/s、ctx2 142→44µs）。LTP RV 688/LA 669 逐 case 与 v21.16 完全一致；0 panic/kerneltrap/deadline/KALLOC/127；wall 从 3802s 降到 2562s。注意：**所有 QEMU 必须用容器内 10.0.2**，宿主 qemu 6.2 会让 pristine 内核也 panic。
 - **2026-12-07 00:40**：v21.16 本地官方 **Accpted 2623.38**（wall 3802s，23/23，全 0，LTP 1000）。tag `final-v21.16-local-2623` → `be831f5`。改动：`PIPESIZE` 4 KiB→64 KiB（kmalloc），`struct pipe` 加 `cap`，环满/EPOLLOUT/F_GETPIPE_SZ 都用 cap，`F_SETPIPE_SZ` 真实现（0→PAGE_SIZE、向上取整、上限 64 KiB）。bw_pipe RV 15.8→185.3 / LA 26.3→282.0 MB/s（基线 127.2），select RV 65.4→45.9µs，lat_mmap RV 2188→1599µs；LTP-musl 逐 case 与 v21.15 一致（pipe2_04/epoll_wait06 修好）。注意：LA lmbench-musl 的 Pagefaults 又抽到负值（−2.12µs→0 分），否则约 2625。
 - **2026-12-06 21:30**：v21.15 本地官方 **Accpted 2622.50**（wall 3902s，23/23，panic/kerneltrap/deadline/rc 全 0，LTP 1000.00）。tag `final-v21.15-local-2622` → `99e7b41`，main 已推两端。
   - 三轮递进：v21.13 `2544.66`（机器 98°C 降频，LA 对照折算满血≈2557）→ v21.14 `2580.02` → **v21.15 `2622.50`**。
