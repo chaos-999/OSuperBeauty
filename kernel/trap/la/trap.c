@@ -152,6 +152,32 @@ int vmatrylazytouch(uint64 va) {
         /* -2: another thread installed the page first (same address space). */
         return mr == -2 ? 1 : 0;
     }
+
+    /* fault-around: a sequential reader will touch the rest of this
+     * 16-page (64 KiB) window immediately.  Mapping it here saves 15
+     * traps; each trap costs far more than the kalloc+readat it wraps.
+     * Best effort: the faulting page above is already mapped. */
+    if (v->f != NULL) {
+        uint64 w0 = va_aligned & ~((uint64)16 * PGSIZE - 1);
+        uint64 w1 = w0 + (uint64)16 * PGSIZE;
+        uint64 vs = v->addr, ve = v->addr + v->length;
+        if (w0 < vs) w0 = vs;
+        if (w1 > ve) w1 = ve;
+        for (uint64 a = w0; a < w1; a += PGSIZE) {
+            if (a == va_aligned) continue;
+            pte_t *tp = walk(p->pagetable, a, 0);
+            if (tp && (*tp & PTE_V)) continue;
+            void *np = kalloc();
+            if (np == NULL) break;
+            int off = v->offset + (a - v->addr);
+            if (get_fops()->readat(v->f, (uint64)np, PGSIZE, off) < 0) {
+                kfree(np);
+                continue;
+            }
+            if (mappages_try(p->pagetable, a, PGSIZE, (uint64)np, perm) != 0)
+                kfree(np);
+        }
+    }
     /* New PTE: no stale translation can exist; no invtlb needed. */
     return 1;
 }
