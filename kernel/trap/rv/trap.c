@@ -147,8 +147,11 @@ int vmatrylazytouch(uint64 va) {
     }
 
     /* fault-around: a sequential reader will touch the rest of this
-     * 16-page (64 KiB) window immediately.  Mapping it here saves 15
-     * traps; each trap costs far more than the kalloc+readat it wraps.
+     * 16-page (64 KiB) window immediately.  Map it in one go, and read the
+     * whole window with a single readat(): the VFS/ext4 path costs ~6us
+     * per call while the page-cache copy is only ~0.3us per 4 KiB, so 16
+     * separate calls dominated the mmap fault and every exec (the dynamic
+     * loader faults in ~2 MiB of libc through this path).
      * Best effort: the faulting page above is already mapped. */
     if (v->f != NULL) {
         uint64 w0 = va_aligned & ~((uint64)16 * PGSIZE - 1);
@@ -156,19 +159,28 @@ int vmatrylazytouch(uint64 va) {
         uint64 vs = v->addr, ve = v->addr + v->length;
         if (w0 < vs) w0 = vs;
         if (w1 > ve) w1 = ve;
-        for (uint64 a = w0; a < w1; a += PGSIZE) {
-            if (a == va_aligned) continue;
-            pte_t *tp = walk(p->pagetable, a, 0);
-            if (tp && (*tp & PTE_V)) continue;
-            void *np = kalloc();
-            if (np == NULL) break;
-            int off = v->offset + (a - v->addr);
-            if (get_fops()->readat(v->f, (uint64)np, PGSIZE, off) < 0) {
-                kfree(np);
-                continue;
+        int wlen = (int)(w1 - w0);
+        char *scratch = kmalloc(wlen);
+        if (scratch != NULL) {
+            int got = get_fops()->readat(v->f, (uint64)scratch, wlen,
+                                         v->offset + (w0 - v->addr));
+            if (got > wlen) got = wlen;
+            if (got < 0) got = 0;
+            for (uint64 a = w0; a < w1; a += PGSIZE) {
+                if (a == va_aligned) continue;
+                pte_t *tp = walk(p->pagetable, a, 0);
+                if (tp && (*tp & PTE_V)) continue;
+                void *np = kalloc();
+                if (np == NULL) break;
+                int rel = (int)(a - w0);
+                int n = got - rel;
+                if (n < 0) n = 0;
+                if (n > (int)PGSIZE) n = (int)PGSIZE;
+                if (n > 0) memmove(np, scratch + rel, n);
+                if (mappages_try(p->pagetable, a, PGSIZE, (uint64)np, perm) != 0)
+                    kfree(np);
             }
-            if (mappages_try(p->pagetable, a, PGSIZE, (uint64)np, perm) != 0)
-                kfree(np);
+            kfree(scratch);
         }
     }
     /* New PTE: no stale translation can exist; no flush needed. */
