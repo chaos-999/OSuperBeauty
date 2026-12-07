@@ -88,8 +88,9 @@ docker run --rm -v "$TREE":/w -w /w --entrypoint sh zhouzhouyi/os-contest:202605
 
 ## Current official state (durable handoff)
 
-Updated 2026-12-07 12:10（**v21.19 本地官方 Accpted 2658.94**；iperf 环回重构 +10.24）。先读 `mydocs/77-final-v19-2148-2175.md`、`/tmp/opencode/round2/b10-rank/RANK-GAP-v20.6.md`。
+Updated 2026-12-07 17:40（**v21.20 本地官方 Accpted 2662.70**；TLB 懒页刷新删除 +3.76）。先读 `mydocs/77-final-v19-2148-2175.md`、`/tmp/opencode/round2/b10-rank/RANK-GAP-v20.6.md`。
 
+- **2026-12-07 17:40 v21.20 本地官方 Accpted 2662.70（+3.76）**：wall 3154s（起跑 83°C，整轮被热降频，RV 侧 lmbench/iozone 都被拖慢），23/23 组，panic/kerneltrap/deadline/KALLOC/127 全 0，LTP 逐 case 与 v21.19 完全相同（RV 688/LA 669）。tag `final-v21.20-local-2662` → `c5c3a66`。**核心发现：QEMU 把 `sfence.vma` 实现成全量 TLB 刷新**（`invtlb` 同理），而懒页缺页安装的是全新 PTE，不可能有旧翻译，原代码每缺一页就刷掉整个用户 TLB。删除懒页路径的 sfence/invtlb（保留 mprotect/COW/munmap/trapframe 的刷新）后：隔离 A/B `bw_mmap_rd open2close` **89.3 → 183.0 MB/s（2.01×）**，缺页路径 TLB 计时 78,563µs → 205µs；官方 v21.20 实测 RV 89→156（被降频） 。lmbench 194.15→197.62（LA glibc +1.65 / musl +1.76），iperf 34.24→34.64，netperf +0.28，libcbench +0.21，cyclictest −0.89。**下一步**：fault-around（一次缺页映射 16 页，Linux filemap_map_pages 同款）把 RV mmap 推过 187 基线；LA 的 mmap 瓶颈是 readat 12.7µs/页 + munmap 9.6µs/页。
 - **2026-12-07 12:10 v21.19 本地官方 Accpted 2658.94（+9.40）**：wall **2132s**（v21.18 2562s，−17%），23/23 组，panic/kerneltrap/deadline/KALLOC/127 全 0，LTP raw 与 v21.18 完全相同（5148/5106/5064/4998 → 1000.00），RV 688 / LA 669 case **逐 case 0 差异**。tag `final-v21.19-local-2658` → `34fbe69`。iperf 根因是三个叠在一起的问题，不是"假回环"：
   ① `TCP_MAXSEG` 返回 4000，iperf3 3.13 用控制连接 MSS 决定 UDP 报文大小 → 实际只发 4KB 报文（基线是 32768−28=32740，ls 93.8MB/3003）；改成 32768、`UDPQ_DATA` 32KB 后 UDP 三项 24~36 → 790~1180 Mbits/s（ratio 0.1→1.5~1.6）。
   ② `ppoll/pselect6` 无 fd 就绪时 `sleep(&ticks)`，数据到达后要等下一个 10ms tick；socket 写/读/UDP enqueue/accept/close 增加 `poll_notify()` 边沿唤醒（tick 仍作超时兜底），TCP 单流 24→1116（RV）/785（LA）Mbits/s，REVERSE_TCP 38→3389（RV）/4076（LA）。
