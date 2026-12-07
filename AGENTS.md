@@ -77,6 +77,14 @@ docker run --rm -v "$TREE":/w -w /w --entrypoint sh zhouzhouyi/os-contest:202605
 - Prefer lowest-risk performance work with measurements: bulk pipe copy (currently byte-at-a-time), targeted pipe wakeups, cheaper `killed()` checks. Do not chase context metrics by making the scheduler artificially worse.
 - `pselect6`/`ppoll` semantics still need Linux alignment: `nfds==0` timeout, exceptfds, invalid-fd `-EBADF`, and avoid a 2 KB `pollfd` array on the small RV kernel stack.
 
+## 2026-12-08 00:40 桌面重启事故与恢复
+
+- **事故**：00:25 桌面重启，`/tmp/opencode` 被清空。丢失：v21.20~v21.23 的 eval.log/双串口、live_server.py/monitor_v216b.py、12-07 12:48 之前的本机 rank_history、agents 实验树（7.5G，非交付物）。
+- **未受影响**：Git 仓库（源码/tag/mydocs/AGENTS）、服务器 `/srv/oscomp` 的 archive/runs（v21.14~v21.19）、agent-reports、tools（judge-pkg/gate/补丁/live_score.py）、share、rank_history（12-07 12:48 起）、cg/testdata/lab。
+- **恢复**：页面和脚本已从服务器拉回；重写 `live_server.py`（静态页 + /api/snapshot + /events，兼容原页面字段）与 `run-official.sh`（跑完自动 rsync run 目录到 `/srv/oscomp/archive/runs/`）；v21.20~23 在服务器补了 README 说明（原始日志丢失，分数见本文件）。
+- **服务**：本机 8088（live_server）、8106（logweb_rank）、8117（status_api）已拉起；服务器 oscomp-web/rank/status 三个 systemd 单元 active。
+- **平台**：v21.22 评测 **2612.66（rank 19）**，慢机（iperf 27.998 / netperf 28.96 / lmbench 180.87，LTP raw 20301）；同代码平台波动 ±17，平台最好仍是 v21.18 的 2630.98。
+
 ## 2026-12-07 21:10 决策：停止死路，提交 v21.22（main）
 
 - 已确认的死路（不要再投入）：fs latency（基线自相矛盾，0 分）、`bw_file_rd io_only`（原生 memcpy 基线）、file read 路径（服务器插桩：b68 copy 只占端到端 4%，126.8MB 拷贝 10.3ms，瓶颈在 VFS/syscall/基准循环）。
@@ -95,7 +103,7 @@ docker run --rm -v "$TREE":/w -w /w --entrypoint sh zhouzhouyi/os-contest:202605
 
 ## Current official state (durable handoff)
 
-Updated 2026-12-07 22:20（**v21.20 2662.70 最好；v21.23 2659.08 批读验证**；合法天花板≈本地 2670 / 平台 2650）。先读 `mydocs/77-final-v19-2148-2175.md`、`/tmp/opencode/round2/b10-rank/RANK-GAP-v20.6.md`。
+Updated 2026-12-08 00:45（**v21.20 2662.70 最好；v21.23 2659.08；平台 v21.22 2612.66**；重启后服务已恢复）。先读 `mydocs/77-final-v19-2148-2175.md`、`/tmp/opencode/round2/b10-rank/RANK-GAP-v20.6.md`。
 
 - **2026-12-07 22:13 v21.23 本地官方 Accpted 2659.08（wall 2235s，凉机）**：tag `final-v21.23-local-2659` → `caba07c`，23/23、全 0、LTP 逐 case 与 v21.22 完全一致。改动：fault-around 的 16 页改成**一次 64KB readat + 16 次 4KB memmove**（原来 16 次 readat，每次 VFS 开销 ~6µs）。官方实测 `bw_mmap_rd open2close` **RV 209.7→287.2 MB/s（+37%）、LA 325.6→332.2**；lmbench 194.41→195.93（+1.52）；fork+execve 不变（2986/2251，确认 exec 不是 readat 瓶颈）；iozone −2.72（同代码机器噪声）。总 −0.05，被噪声吃掉。**当前最好本地仍是 v21.20 2662.70**。**2700 结论**：榜一 lmbench 232 的优势几乎全部来自 fs latency 8 项（我们全 1.0，榜一疑似 2.0，±32 分）；fs latency 基线 24573/s，我们 400/s，靠删冗余最多 1.8×，只有把 /var/tmp 换成内存文件系统才可能，属于改被测环境（AGENTS 明确否过）。合法天花板 ≈ 本地 2669~2674 / 平台 2650~2656。
 - **2026-12-07 20:33 v21.22 本地官方 Accpted 2659.13（wall 2652s）**：tag `final-v21.22-local-2659` → `5b18459`，23/23、全 0、LTP 逐 case 与 v21.20 完全一致。**fault-around 在官方 run 里生效**：`bw_mmap_rd open2close` LA 103.7→231.1 MB/s（score 1.00→1.19）、RV 156.6→209.7（1.00→1.11）。家族下降 −3.56 的来源已定位：①**LA musl 的 Pagefaults 又抽到负值**（−0.30µs，judge 对 res<=0 记 0 分，直接 −2.0，非代码退步；v21.16 也出现过 −2.12）；②热噪声（LA lmbench −1.4/−2.0 中的其余部分）。**结论：FA 保留**；Pagefaults 负值是与 FA 无关的抽奖（v21.16 无 FA 也出现），根因是 LA 上 lat_pagefault 的测量值低于时钟开销、lmbench 减出负数。**当前最好本地仍是 v21.20 2662.70**。
