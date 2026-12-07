@@ -19,7 +19,7 @@
 
 #define SOCK_MAX 512
 #define SOCKBUF_N 40
-#define SOCKBUF_SIZE 65536
+#define SOCKBUF_SIZE 262144
 /* AF_UNIX socketpair rings.  hackbench opens 10 groups x 20 pairs (plus the
  * ready/wake pairs) before it forks, i.e. >400 endpoints alive at once, so
  * the 40-entry network ring pool is far too small (v20.2 lost all four
@@ -27,9 +27,9 @@
  * so this separate pool costs 2 MB instead of 26 MB at 64 KB per ring. */
 #define UNIXBUF_N 512
 #define UNIXBUF_SIZE 4096
-#define UDPQ_N 512
-#define UDPQ_MAX 256
-#define UDPQ_DATA 4096
+#define UDPQ_N 128
+#define UDPQ_MAX 64
+#define UDPQ_DATA 32768
 #define BIND_MAX 256
 #define EPHEMERAL_BASE 40000
 

@@ -602,6 +602,8 @@ void clockintr() {
     timer_armed = next;
     if (ticked)
         wakeup(&ticks);
+    if (ticked)
+        poll_notify();
     release(&tickslock);
 
     if (ticked)

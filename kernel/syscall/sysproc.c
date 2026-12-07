@@ -2006,7 +2006,9 @@ static int poll_wait_no_fds(uint64 deadline) {
             release(&tickslock);
             return -EINTR;
         }
-        sleep(&ticks, &tickslock);
+        pollwait_n++;
+        sleep(&pollwait_chan, &tickslock);
+        pollwait_n--;
         release(&tickslock);
     }
 }
@@ -2052,7 +2054,9 @@ static int poll_wait_ready(struct proc *p, struct pollfd *fds, nfds_t nfds,
             release(&tickslock);
             return -EINTR;
         }
-        sleep(&ticks, &tickslock);
+        pollwait_n++;
+        sleep(&pollwait_chan, &tickslock);
+        pollwait_n--;
         release(&tickslock);
     }
 }

@@ -598,6 +598,7 @@ void clockintr() {
         }
     }
     wakeup(&ticks);
+    poll_notify();
     release(&tickslock);
 
     check_alarms();
