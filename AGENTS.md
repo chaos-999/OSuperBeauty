@@ -77,6 +77,15 @@ docker run --rm -v "$TREE":/w -w /w --entrypoint sh zhouzhouyi/os-contest:202605
 - Prefer lowest-risk performance work with measurements: bulk pipe copy (currently byte-at-a-time), targeted pipe wakeups, cheaper `killed()` checks. Do not chase context metrics by making the scheduler artificially worse.
 - `pselect6`/`ppoll` semantics still need Linux alignment: `nfds==0` timeout, exceptfds, invalid-fd `-EBADF`, and avoid a 2 KB `pollfd` array on the small RV kernel stack.
 
+## Servers / hosting (2026-12-07)
+
+- **10.124.39.217（nudt@）**：Ubuntu 26.04、Xeon E5-2420 v2（6C12T/2.2GHz）、30G 内存、1.7T SSD、物理机。**只做 24/7 托管 + 归档 + 构建，不做官方跑分**（单核比 i7-8750H 慢 1.5~2.9×：SHA256 258 vs 491 MB/s、AES 529 vs 1515 MB/s）。
+  - `:8088` 静态面板（systemd `oscomp-web`，目录 `/srv/oscomp/share`；笔记本 cron 每分钟 rsync）；`:8106` 排行榜 API（systemd `oscomp-rank`，自己每 60s 抓 course.educg.net，CORS `*`）。
+  - 归档：`/srv/oscomp/archive/{runs,docs,tools,agent-reports}`（已有 final-v21.*-run、mydocs、补丁、子 agent 报告）+ `/srv/oscomp/oci`（grader 镜像 OCI）。
+  - 已装 docker 29.1.3（registry mirror `dockerproxy.net`）、qemu 10.2.1（riscv64/loongarch64）、skopeo、python3-requests/lxml。
+  - SSH 免密：`~/.ssh/oscomp_ed25519`（笔记本）→ 服务器 `authorized_keys`；口令见用户记录，不写仓库。
+  - 注意：docker 直连 Docker Hub 被墙；镜像拉取先试 `dockerproxy.net`（会 429），失败则用 `oci_pull_server.py`（付费源 `7d1irb9kej1zj9f6ll.xuanyuan.run` 并行拉 blob + skopeo import）。
+
 ## Current official state (durable handoff)
 
 Updated 2026-12-07 12:10（**v21.19 本地官方 Accpted 2658.94**；iperf 环回重构 +10.24）。先读 `mydocs/77-final-v19-2148-2175.md`、`/tmp/opencode/round2/b10-rank/RANK-GAP-v20.6.md`。
