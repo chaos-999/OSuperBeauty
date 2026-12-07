@@ -2431,6 +2431,17 @@ void wakeup_one(struct proc *p, void *chan) {
  * are held per candidate; the lockless pre-filter stays because most
  * buckets contain sleepers of other channels.
  */
+/* select()/ppoll() 的 socket 就绪通道：数据到达时立即唤醒等待者，
+ * 而不是等下一个 10ms tick。pollwait_n==0 时不做任何扫描。 */
+int pollwait_chan;
+int pollwait_n;
+
+void poll_notify(void)
+{
+    if (pollwait_n > 0)
+        wakeup(&pollwait_chan);
+}
+
 void wakeup(void *chan) {
     int b = wq_bucket_of(chan);
 

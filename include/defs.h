@@ -135,6 +135,9 @@ void sleep(void *, struct spinlock *);
 void userinit(void);
 int wait(uint64);
 void wakeup(void *);
+void poll_notify(void);
+extern int pollwait_chan;
+extern int pollwait_n;
 void wakeup_one(struct proc *, void *);
 void proc_set_runnable(struct proc *);        /* requires p->lock */
 void proc_set_runnable_nolock(struct proc *); /* requires interrupts off */

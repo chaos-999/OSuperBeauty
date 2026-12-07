@@ -499,6 +499,7 @@ static int sb_write(struct sockbuf *sb, const char *p, int n, int nonblock) {
                 return total > 0 ? total : -EINTR;
             }
         }
+        int was_empty = (sb->w == sb->r);
         uint32 space = sb->cap - (sb->w - sb->r);
         uint32 chunk = (uint32)n < space ? (uint32)n : space;
         uint32 pos = sb->w & (sb->cap - 1);
@@ -507,6 +508,7 @@ static int sb_write(struct sockbuf *sb, const char *p, int n, int nonblock) {
         memmove(sb->data + pos, p, first);
         if (chunk > first) memmove(sb->data, p + first, chunk - first);
         sb->w += chunk;
+        if (was_empty) poll_notify();
         release(&sb->lock);
         total += (int)chunk;
         p += chunk;
@@ -558,6 +560,7 @@ static int sb_read_flags(struct sockbuf *sb, char *p, int n, int nonblock,
                 return total > 0 ? total : -EINTR;
             }
         }
+        int was_full = (sb->w - sb->r == sb->cap);
         uint32 avail = sb->w - sb->r;
         uint32 chunk = (uint32)n < avail ? (uint32)n : avail;
         uint32 pos = sb->r & (sb->cap - 1);
@@ -566,6 +569,7 @@ static int sb_read_flags(struct sockbuf *sb, char *p, int n, int nonblock,
         memmove(p, sb->data + pos, first);
         if (chunk > first) memmove(p + first, sb->data, chunk - first);
         if (!peek) sb->r += chunk;
+        if (was_full && !peek) poll_notify();
         int drained = (sb->r == sb->w);
         release(&sb->lock);
         total += (int)chunk;
@@ -592,39 +596,152 @@ static int sb_read(struct sockbuf *sb, char *p, int n, int nonblock) {
 }
 
 static int sb_write_user(struct sockbuf *sb, uint64 uaddr, int n, int nonblock) {
-    char tmp[1024];
-    int total = 0;
     struct proc *p = myproc();
+    int total = 0;
+    if (n <= 0) return 0;
+    /* B80/F2: copyin() below runs with sb->lock held.  Fault every user
+     * page in first, exactly like pipewrite(), so the locked copy cannot
+     * demand-fault through the VFS and panic with "sched locks". */
     while (n > 0) {
-        int chunk = n > (int)sizeof(tmp) ? (int)sizeof(tmp) : n;
-        if (copyin(p->pagetable, tmp, uaddr + total, chunk) < 0) {
+        /* Prefault a bounded window: faulting a huge user buffer up front
+         * would read a whole file-backed mapping into memory before any
+         * byte is sent.  256 KiB keeps the locked copy fault-free. */
+        int win = n > (256 * 1024) ? (256 * 1024) : n;
+        if (user_prefault(p->pagetable, uaddr + total, (uint64)win) != 0)
+            return total > 0 ? total : -EFAULT;
+        acquire(&sb->lock);
+        if (sb->closed) {
+            release(&sb->lock);
+            return total > 0 ? total : -EPIPE;
+        }
+        while (sb->w - sb->r == sb->cap) {
+            if (sb->closed || nonblock) {
+                release(&sb->lock);
+                return total > 0 ? total : (sb->closed ? -EPIPE : -EAGAIN);
+            }
+            if (killed(myproc()) || signal_pending_interruptible(myproc())) {
+                release(&sb->lock);
+                ns.tcp_write_eintr++;
+                return total > 0 ? total : -EINTR;
+            }
+            sb->wwait++;
+            sb->wwaitp = myproc();
+            ns.tcp_write_wait++;
+            sleep(&sb->r, &sb->lock);
+            sb->wwait--;
+            sb->wwaitp = 0;
+            if (killed(myproc()) || signal_pending_interruptible(myproc())) {
+                release(&sb->lock);
+                ns.tcp_write_eintr++;
+                return total > 0 ? total : -EINTR;
+            }
+        }
+        int was_empty = (sb->w == sb->r);
+        uint32 space = sb->cap - (sb->w - sb->r);
+        uint32 chunk = (uint32)n < space ? (uint32)n : space;
+        if (chunk > (uint32)win) chunk = (uint32)win;
+        uint32 pos = sb->w & (sb->cap - 1);
+        uint32 first = sb->cap - pos;
+        if (first > chunk) first = chunk;
+        if (copyin(p->pagetable, sb->data + pos, uaddr + total, first) < 0) {
+            release(&sb->lock);
             return total > 0 ? total : -EFAULT;
         }
-        int r = sb_write(sb, tmp, chunk, nonblock);
-        if (r < 0) return total > 0 ? total : r;
-        total += r;
-        n -= r;
-        if (r < chunk) break;
+        if (chunk > first &&
+            copyin(p->pagetable, sb->data, uaddr + total + first,
+                   chunk - first) < 0) {
+            release(&sb->lock);
+            return total > 0 ? total : -EFAULT;
+        }
+        sb->w += chunk;
+        if (was_empty) poll_notify();
+        release(&sb->lock);
+        total += (int)chunk;
+        n -= (int)chunk;
     }
+    /* One wakeup per call; a 512-entry proc scan is far more expensive
+     * than the copy it used to accompany. */
+    acquire(&sb->lock);
+    if (sb->rwait == 1 && sb->rwaitp && !sb->closed) {
+        wakeup_one(sb->rwaitp, &sb->w);
+    } else if (sb->rwait > 0 || sb->closed) {
+        wakeup(&sb->w);
+    }
+    release(&sb->lock);
     return total;
 }
 
 static int sb_read_user_flags(struct sockbuf *sb, uint64 uaddr, int n,
                               int nonblock, int peek, int waitall) {
-    char tmp[1024];
-    int total = 0;
     struct proc *p = myproc();
+    int total = 0;
+    if (n <= 0) return 0;
     while (n > 0) {
-        int chunk = n > (int)sizeof(tmp) ? (int)sizeof(tmp) : n;
-        int r = sb_read_flags(sb, tmp, chunk, nonblock, peek, waitall);
-        if (r < 0) return total > 0 ? total : r;
-        if (r == 0) return total;
-        if (copyout(p->pagetable, uaddr + total, tmp, r) < 0) {
+        int win = n > (256 * 1024) ? (256 * 1024) : n;
+        if (user_prefault(p->pagetable, uaddr + total, (uint64)win) != 0)
+            return total > 0 ? total : -EFAULT;
+        acquire(&sb->lock);
+        while (sb->r == sb->w) {
+            if (sb->closed) {
+                release(&sb->lock);
+                return total > 0 ? total : 0;
+            }
+            if (nonblock) {
+                release(&sb->lock);
+                return total > 0 ? total : -EAGAIN;
+            }
+            if (killed(myproc()) || signal_pending_interruptible(myproc())) {
+                release(&sb->lock);
+                ns.tcp_read_eintr++;
+                return total > 0 ? total : -EINTR;
+            }
+            sb->rwait++;
+            sb->rwaitp = myproc();
+            ns.tcp_read_wait++;
+            sleep(&sb->w, &sb->lock);
+            sb->rwait--;
+            sb->rwaitp = 0;
+            if (killed(myproc()) || signal_pending_interruptible(myproc())) {
+                release(&sb->lock);
+                ns.tcp_read_eintr++;
+                return total > 0 ? total : -EINTR;
+            }
+        }
+        int was_full = (sb->w - sb->r == sb->cap);
+        uint32 avail = sb->w - sb->r;
+        uint32 chunk = (uint32)n < avail ? (uint32)n : avail;
+        if (chunk > (uint32)win) chunk = (uint32)win;
+        uint32 pos = sb->r & (sb->cap - 1);
+        uint32 first = sb->cap - pos;
+        if (first > chunk) first = chunk;
+        if (copyout(p->pagetable, uaddr + total, sb->data + pos, first) < 0) {
+            release(&sb->lock);
             return total > 0 ? total : -EFAULT;
         }
-        total += r;
-        n -= r;
-        if (r < chunk || peek) break;
+        if (chunk > first &&
+            copyout(p->pagetable, uaddr + total + first, sb->data,
+                    chunk - first) < 0) {
+            release(&sb->lock);
+            return total > 0 ? total : -EFAULT;
+        }
+        if (!peek) sb->r += chunk;
+        if (was_full && !peek) poll_notify();
+        int drained = (sb->r == sb->w);
+        release(&sb->lock);
+        total += (int)chunk;
+        n -= (int)chunk;
+        /* A stream read returns as soon as some data is available unless
+         * the caller asked for MSG_WAITALL. */
+        if (!waitall || drained || peek) break;
+    }
+    if (!peek) {
+        acquire(&sb->lock);
+        if (sb->wwait == 1 && sb->wwaitp && !sb->closed) {
+            wakeup_one(sb->wwaitp, &sb->r);
+        } else if (sb->wwait > 0 || sb->closed) {
+            wakeup(&sb->r);
+        }
+        release(&sb->lock);
     }
     return total;
 }
@@ -642,13 +759,19 @@ static int udp_enqueue(struct socket *dst, struct udp_pkt *pkt, int n) {
     if (full) {
         ns.udp_drop_qfull++;
         udp_free(pkt);
+        /* 目标队列已满：发送方通常是死循环 sendto（iperf -b 1000G），
+         * 不阻塞就永远占着 CPU，接收方只能等 tick 才能排空。这里主动让出
+         * 一次，让接收方把队列排空；语义仍是"丢包"，只是更公平。 */
+        yield();
         return n;
     }
     acquire(&dst->lock);
     if (dst->qtail) dst->qtail->next = pkt;
     else dst->qhead = pkt;
+    int was_empty = (dst->qlen == 0);
     dst->qtail = pkt;
     dst->qlen++;
+    if (was_empty) poll_notify();
     /* wakeup() scans the whole proc table; with no recvfrom sleeper there
      * is nothing to wake, and UDP_STREAM calls this for every datagram. */
     if (dst->qwait > 0) {
@@ -670,7 +793,7 @@ static int udp_send_kbuf(struct socket *s, uint32 daddr, uint16 dport,
     /* UDP is connectionless: a missing peer is not an error. */
     if (!dst) return n;
     struct udp_pkt *pkt = udp_alloc();
-    if (!pkt) { ns.udp_drop_pool++; return n; }
+    if (!pkt) { ns.udp_drop_pool++; yield(); return n; }
     memmove(pkt->data, buf, n);
     pkt->len = n;
     pkt->src_addr = s->bound ? s->laddr : INADDR_LOOPBACK;
@@ -690,7 +813,7 @@ static int udp_send(struct socket *s, uint32 daddr, uint16 dport, uint64 uaddr,
     /* Linux copies the user buffer before the routing/destination lookup;
      * sendto01's EFAULT case has no UDP listener at the target port. */
     struct udp_pkt *pkt = udp_alloc();
-    if (!pkt) { ns.udp_drop_pool++; return n; }
+    if (!pkt) { ns.udp_drop_pool++; yield(); return n; }
     if (copyin(myproc()->pagetable, pkt->data, uaddr, n) < 0) {
         udp_free(pkt);
         return -EFAULT;
@@ -1118,6 +1241,7 @@ static int stream_pair(struct socket *s, struct socket *ls) {
         ls->accept_q = srv;
     }
     wakeup(&ls->accept_q);
+    poll_notify();
     release(&ls->lock);
     ns.connect_ok++;
     return 0;
@@ -1201,6 +1325,7 @@ void socket_close(struct socket *s) {
             s->tx->closed = 1;
             wakeup(&s->tx->w);
             wakeup(&s->tx->r);
+            poll_notify();
             release(&s->tx->lock);
         }
         if (s->rx) {
@@ -1208,6 +1333,7 @@ void socket_close(struct socket *s) {
             s->rx->closed = 1;
             wakeup(&s->rx->w);
             wakeup(&s->rx->r);
+            poll_notify();
             release(&s->rx->lock);
         }
         acquire(&socklock);
@@ -2123,6 +2249,135 @@ static int recvmsg_common(struct socket *s, struct user_msghdr *mh, int flags) {
     return r;
 }
 
+
+/* UDP/AF_UNIX datagram send from sendmsg(2).  The payload is gathered
+ * straight into a pool packet: UDPQ_DATA is 32 KiB (iperf3 sizes its
+ * datagrams from TCP_MAXSEG), so a stack bounce buffer is not an option.
+ * udp_enqueue() consumes the packet on success. */
+static int sendmsg_datagram(struct socket *s, struct user_msghdr *mh, int flags) {
+    struct udp_pkt *pkt = udp_alloc();
+    if (!pkt) return -ENOBUFS;
+    uint64 total = 0;
+    int ret = iov_gather(mh->msg_iov, mh->msg_iovlen, pkt->data,
+                         UDPQ_DATA, &total);
+    if (ret < 0) { udp_free(pkt); return ret; }
+
+    if (s->family == AF_UNIX) {
+        struct socket *dst = s->peer;
+        if (mh->msg_name && mh->msg_namelen) {
+            struct sockaddr_un sun;
+            int alen = mh->msg_namelen;
+            if (alen > (int)sizeof(sun)) { ret = -EINVAL; goto out; }
+            if (user_ptr_bad(mh->msg_name)) { ret = -EFAULT; goto out; }
+            if (copyin(myproc()->pagetable, (char *)&sun, mh->msg_name,
+                       alen) < 0) { ret = -EFAULT; goto out; }
+            if (sun.sun_family != AF_UNIX) { ret = -EAFNOSUPPORT; goto out; }
+            int plen = alen - 2;
+            int abstract = (sun.sun_path[0] == 0);
+            char key[UNIX_PATH_MAX];
+            int keylen;
+            if (plen <= 0) { ret = -EINVAL; goto out; }
+            if (abstract) {
+                keylen = plen - 1;
+                memmove(key, sun.sun_path + 1, keylen);
+            } else {
+                keylen = plen - 1;
+                if (keylen <= 0) { ret = -EINVAL; goto out; }
+                char abs[MAXPATH];
+                get_absolute_path(sun.sun_path, myproc()->cwd.path, abs);
+                struct kstat st;
+                int pr = vfs_ext_stat(abs, &st, 0);
+                if (pr < 0) { ret = pr; goto out; }
+                memmove(key, sun.sun_path, keylen);
+            }
+            dst = unix_lookup(key, keylen, abstract);
+            if (!dst) { ret = -ENOENT; goto out; }
+        }
+        if (!dst) { ret = -EDESTADDRREQ; goto out; }
+        pkt->len = (int)total;
+        pkt->src_addr = 0;
+        pkt->src_port = 0;
+        pkt->next = 0;
+        pkt->src_sock = s;
+        return udp_enqueue(dst, pkt, (int)total);
+    }
+
+    struct sockaddr_in sin;
+    if (mh->msg_name && mh->msg_namelen > 0) {
+        ret = copyin_sockaddr(mh->msg_name, (int)mh->msg_namelen, s->family,
+                              &sin);
+        if (ret < 0) goto out;
+    } else if (s->peer_connected) {
+        sin.sin_family = AF_INET;
+        sin.sin_addr = s->raddr;
+        sin.sin_port = htons16(s->rport);
+    } else {
+        ret = -EDESTADDRREQ;
+        goto out;
+    }
+    if (!s->bound) {
+        ret = ensure_bound(s);
+        if (ret < 0) goto out;
+    }
+    /* MSG_MORE goes through the datagram staging path. */
+    if (flags & MSG_MORE) {
+        if (!s->dpending) {
+            s->dpending = udp_alloc();
+            if (!s->dpending) { ret = -ENOBUFS; goto out; }
+            s->dpending->len = 0;
+            s->dpending->src_sock = s;
+            s->pend_addr = INADDR_LOOPBACK;
+            s->pend_port = ntohs16(sin.sin_port);
+        }
+        if (s->dpending->len + (int)total > UDPQ_DATA) {
+            ret = -EMSGSIZE;
+            goto out;
+        }
+        memmove(s->dpending->data + s->dpending->len, pkt->data, (int)total);
+        s->dpending->len += (int)total;
+        udp_free(pkt);
+        return (int)total;
+    }
+    if (s->dpending) {
+        if (s->dpending->len + (int)total > UDPQ_DATA) {
+            ret = -EMSGSIZE;
+            goto out;
+        }
+        memmove(s->dpending->data + s->dpending->len, pkt->data, (int)total);
+        s->dpending->len += (int)total;
+        struct udp_pkt *dp = s->dpending;
+        s->dpending = 0;
+        struct socket *dst = find_udp_dst(s->pend_port,
+                                          s->bound ? s->laddr : INADDR_LOOPBACK,
+                                          s->bound ? s->lport : 0);
+        int nret = (int)total;
+        if (dst) {
+            dp->src_addr = s->bound ? s->laddr : INADDR_LOOPBACK;
+            dp->src_port = s->bound ? s->lport : 0;
+            udp_enqueue(dst, dp, dp->len);
+        } else {
+            udp_free(dp);
+        }
+        udp_free(pkt);
+        return nret;
+    }
+    ns.udp_send++;
+    struct socket *dst = find_udp_dst(ntohs16(sin.sin_port),
+                                      s->bound ? s->laddr : INADDR_LOOPBACK,
+                                      s->bound ? s->lport : 0);
+    /* UDP is connectionless: a missing peer is not an error. */
+    if (!dst) { udp_free(pkt); return (int)total; }
+    pkt->len = (int)total;
+    pkt->src_addr = s->bound ? s->laddr : INADDR_LOOPBACK;
+    pkt->src_port = s->bound ? s->lport : 0;
+    pkt->next = 0;
+    pkt->src_sock = s;
+    return udp_enqueue(dst, pkt, (int)total);
+out:
+    udp_free(pkt);
+    return ret;
+}
+
 uint64 sys_sendmsg(void) {
     struct socket *s;
     int r = get_sock(0, &s, 0);
@@ -2162,107 +2417,7 @@ uint64 sys_sendmsg(void) {
         return total;
     }
 
-    char kbuf[UDPQ_DATA];
-    uint64 total = 0;
-    r = iov_gather(mh.msg_iov, mh.msg_iovlen, kbuf, UDPQ_DATA, &total);
-    if (r < 0) return r;
-
-    if (s->family == AF_UNIX) {
-        struct socket *dst = s->peer;
-        if (mh.msg_name && mh.msg_namelen) {
-            struct sockaddr_un sun;
-            int alen = mh.msg_namelen;
-            if (alen > (int)sizeof(sun)) return -EINVAL;
-            if (user_ptr_bad(mh.msg_name)) return -EFAULT;
-            if (copyin(myproc()->pagetable, (char *)&sun, mh.msg_name,
-                       alen) < 0)
-                return -EFAULT;
-            if (sun.sun_family != AF_UNIX) return -EAFNOSUPPORT;
-            int plen = alen - 2;
-            int abstract = (sun.sun_path[0] == 0);
-            char key[UNIX_PATH_MAX];
-            int keylen;
-            if (plen <= 0) return -EINVAL;
-            if (abstract) {
-                keylen = plen - 1;
-                memmove(key, sun.sun_path + 1, keylen);
-            } else {
-                keylen = plen - 1;
-                if (keylen <= 0) return -EINVAL;
-                char abs[MAXPATH];
-                get_absolute_path(sun.sun_path, myproc()->cwd.path, abs);
-                struct kstat st;
-                int pr = vfs_ext_stat(abs, &st, 0);
-                if (pr < 0) return pr;
-                memmove(key, sun.sun_path, keylen);
-            }
-            dst = unix_lookup(key, keylen, abstract);
-            if (!dst) return -ENOENT;
-        }
-        if (!dst) return -EDESTADDRREQ;
-        struct udp_pkt *pkt = udp_alloc();
-        if (!pkt) return -ENOBUFS;
-        memmove(pkt->data, kbuf, (int)total);
-        pkt->len = (int)total;
-        pkt->src_addr = 0;
-        pkt->src_port = 0;
-        pkt->next = 0;
-        pkt->src_sock = s;
-        return udp_enqueue(dst, pkt, (int)total);
-    }
-
-    struct sockaddr_in sin;
-    if (mh.msg_name && mh.msg_namelen > 0) {
-        r = copyin_sockaddr(mh.msg_name, (int)mh.msg_namelen, s->family,
-                            &sin);
-        if (r < 0) return r;
-    } else if (s->peer_connected) {
-        sin.sin_family = AF_INET;
-        sin.sin_addr = s->raddr;
-        sin.sin_port = htons16(s->rport);
-    } else {
-        return -EDESTADDRREQ;
-    }
-    if (!s->bound) {
-        r = ensure_bound(s);
-        if (r < 0) return r;
-    }
-    /* MSG_MORE goes through the datagram staging path. */
-    if (flags & MSG_MORE) {
-        if (!s->dpending) {
-            s->dpending = udp_alloc();
-            if (!s->dpending) return -ENOBUFS;
-            s->dpending->len = 0;
-            s->dpending->src_sock = s;
-            s->pend_addr = INADDR_LOOPBACK;
-            s->pend_port = ntohs16(sin.sin_port);
-        }
-        if (s->dpending->len + (int)total > UDPQ_DATA) return -EMSGSIZE;
-        memmove(s->dpending->data + s->dpending->len, kbuf, (int)total);
-        s->dpending->len += (int)total;
-        return (int)total;
-    }
-    if (s->dpending) {
-        if (s->dpending->len + (int)total > UDPQ_DATA) return -EMSGSIZE;
-        memmove(s->dpending->data + s->dpending->len, kbuf, (int)total);
-        s->dpending->len += (int)total;
-        struct udp_pkt *pkt = s->dpending;
-        s->dpending = 0;
-        struct socket *dst = find_udp_dst(s->pend_port,
-                                          s->bound ? s->laddr : INADDR_LOOPBACK,
-                                          s->bound ? s->lport : 0);
-        int ret = (int)total;
-        if (dst) {
-            pkt->src_addr = s->bound ? s->laddr : INADDR_LOOPBACK;
-            pkt->src_port = s->bound ? s->lport : 0;
-            udp_enqueue(dst, pkt, pkt->len);
-        } else {
-            udp_free(pkt);
-        }
-        return ret;
-    }
-    return udp_send_kbuf(s, INADDR_LOOPBACK, ntohs16(sin.sin_port),
-                         kbuf, (int)total);
+    return sendmsg_datagram(s, &mh, flags);
 }
 
 uint64 sys_recvmsg(void) {
@@ -2307,9 +2462,12 @@ uint64 sys_sendmmsg(void) {
             return sent > 0 ? sent : -EDESTADDRREQ;
         if (mh.msg_iov == 0 || user_ptr_bad(mh.msg_iov))
             return sent > 0 ? sent : -EFAULT;
-        char kbuf[UDPQ_DATA];
+        /* Keep the stack use at 4 KiB: the kernel stack is 16 KiB and a
+         * UDPQ_DATA-sized (32 KiB) bounce buffer would hit the guard page.
+         * sendmmsg datagrams stay 4 KiB, exactly as before UDPQ_DATA grew. */
+        char kbuf[4096];
         uint64 total = 0;
-        r = iov_gather(mh.msg_iov, mh.msg_iovlen, kbuf, UDPQ_DATA, &total);
+        r = iov_gather(mh.msg_iov, mh.msg_iovlen, kbuf, sizeof(kbuf), &total);
         if (r < 0) return sent > 0 ? sent : r;
         int n;
         if (sock_is_stream(s->type)) {
@@ -2594,7 +2752,11 @@ uint64 sys_getsockopt(void) {
         *(int *)buf = 0;
     } else if (level == 6 /* IPPROTO_TCP */) {
         if (optname == -1) return -ENOPROTOOPT;
-        if (optname == 2) *(int *)buf = 4000;  /* TCP_MAXSEG: iperf3 UDP sizing */
+        /* TCP_MAXSEG: iperf3 用控制连接的 MSS 决定 UDP 报文大小。
+         * 参考实现返回 32768（iperf3 取 32768-28=32740），基线里的
+         * 93.8MB/3003 报文正是 32740 B；此前返回 4000 导致 4KB 小报文，
+         * 每包一次 send/recv 的用户态开销把 UDP 卡在 24~36 Mbit/s。 */
+        if (optname == 2) *(int *)buf = 32768;
         else if (optname >= 0 && optname <= 13) *(int *)buf = 0;
         else return -ENOPROTOOPT;
     } else if (level == 17 /* IPPROTO_UDP */) {
@@ -2629,6 +2791,7 @@ uint64 sys_sock_shutdown(void) {
             s->tx->closed = 1;
             wakeup(&s->tx->w);
             wakeup(&s->tx->r);
+            poll_notify();
             release(&s->tx->lock);
         }
         if (s->rx && (how == 0 || how == 2)) {
