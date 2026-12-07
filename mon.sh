@@ -1,5 +1,5 @@
 #!/bin/bash
-D=/tmp/opencode/final-v8-full
+D=/tmp/final-v8-full
 for side in rv la; do
 (
   f=$D/os_serial_out_$side.txt

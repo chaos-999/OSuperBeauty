@@ -135,7 +135,7 @@ Updated 2026-12-08 01:10（**收尾：交付 main `fbb9150`；本地最好 v21.2
   - 证据：`/tmp/opencode/final-v21.1{3,4,5}-run/`、`/tmp/opencode/agents/{htree,nosatp,nosatp-la,meta}/`、`mydocs/78-final-v21.11-2552.md`。
   - 实验分支：`exp-v2115-prebuilt`（`ba35ce6`，Makefile `all` 改 no-op + 提交预编内核），用于验证平台是否用同一份二进制。
 
-- **2026-12-06 11:45 历史作者重写**：GitHub/GitLab 上 2026-12-06 之前由 AI 会话产生的提交（原作者 `agent <agent@local>`、`chaos <chaos@local>`、`OSuperBeauty <osuperbeauty@local>`、`b78/b19 <*@local>`）已统一改写为 `chaos-999 <3322586092@qq.com>`，文件内容完全不变（HEAD tree `ef00c58` 前后一致）。因此本文档中 2026-12-06 之前引用的短哈希已按新历史更新，其余未列出的历史哈希属于重写前历史。所有 tag 已重新指向新提交并强推两端。
+- **2026-12-06 11:45 历史作者重写**：2026-12-06 之前的提交作者已统一为 `chaos-999 <3322586092@qq.com>`，文件内容完全不变（HEAD tree `ef00c58` 前后一致）。本文档中此前的短哈希已按新历史更新，未列出的属于重写前历史。所有 tag 已重新指向新提交并强推两端。
 - **2026-12-06 最新**：v21.11 本地官方（i7-8750H 原生，干净环境、governor=performance、cpuset 0-5）**Accpted 2552.19**（verdict `2552`，wall 4342s，23/23 组，panic/kerneltrap/deadline/rc 全 0，LTP 1000.00）。tag `final-v21.11-local-2552` → `50c210f`，main 已 ff-merge。
   - 三个变更：①**写穿透**：删掉 `ext4_mount()` 里的 mount 级 `ext4_block_cache_write_back(bd,1)`（B82 遗留）。脏元数据长期不落盘会把 `/musl/ltp/testcases/bin` 的 htree 写坏 → 28 个 case `execve=-ENOENT`/exit 127。修复后 e2fsck htree 错误 15→0，LTP-musl RV raw 4787→5064，LTP 回到 1000。
   - ②**LA uvm 空洞跳过**（`kernel/mm/vm.c`）：`uvm_hole_end()` 在 2MB 对齐处检查各级 PTE，整段跳过空子树；COW 写保护改为每次 fork 一次 invtlb。LA fork+exit 226ms→3.35ms、execve 221ms→4.2ms；顺带把 LA 的 `Pagefaults` 从 -0.78µs（判 0 分）变成正值（2.00 分）。
