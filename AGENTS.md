@@ -84,7 +84,7 @@ docker run --rm -v "$TREE":/w -w /w --entrypoint sh zhouzhouyi/os-contest:202605
   - 归档：`/srv/oscomp/archive/{runs,docs,tools,agent-reports}`（已有 final-v21.*-run、mydocs、补丁、子 agent 报告）+ `/srv/oscomp/oci`（grader 镜像 OCI）。
   - 已装 docker 29.1.3（registry mirror `dockerproxy.net`）、qemu 10.2.1（riscv64/loongarch64）、skopeo、python3-requests/lxml。
   - SSH 免密：`~/.ssh/oscomp_ed25519`（笔记本）→ 服务器 `authorized_keys`；口令见用户记录，不写仓库。
-  - 注意：docker 直连 Docker Hub 被墙；镜像拉取先试 `dockerproxy.net`（会 429），失败则用 `oci_pull_server.py`（付费源 `7d1irb9kej1zj9f6ll.xuanyuan.run` 并行拉 blob + skopeo import）。
+  - **grader 镜像已导入**：`zhouzhouyi/os-contest:20260510` 26.8GB（image id c1e0bfad10bf）；容器内验证 QEMU **10.0.2**、riscv64-gcc 13.3.0、loongarch64-gcc 13.2.0。docker 直连 Docker Hub 被墙且 `dockerproxy.net` 会 429，最终用 `oci_pull_server.py`（付费源 `7d1irb9kej1zj9f6ll.xuanyuan.run` 并行拉 6.02GB/74 层 + skopeo import，约 25 分钟）。OCI 压缩副本保留在 `/srv/oscomp/oci`。
 
 ## Current official state (durable handoff)
 
