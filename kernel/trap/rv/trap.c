@@ -71,8 +71,10 @@ int vmatrylazytouch(uint64 va) {
             kfree(pa);
             return hmr == -2 ? 1 : 0;
         }
-        /* v21.14: no satp write on trap return any more; publish the PTE. */
-        sfence_vma_va(PGROUNDDOWN(va));
+        /* v21.14: no satp write on trap return any more.  A PTE that was
+         * not present cannot have a cached translation, so no flush is
+         * needed; QEMU implements sfence.vma as a full TLB flush, which
+         * made every lazy page fault evict the whole user TLB. */
         return 1;
     }
     // printf("here2\n");
@@ -143,8 +145,7 @@ int vmatrylazytouch(uint64 va) {
          * were filling it; the mapping is now valid, so treat as success. */
         return mr == -2 ? 1 : 0;
     }
-    /* v21.14: trap return no longer switches satp, so flush this VA. */
-    sfence_vma_va(va_aligned);
+    /* New PTE: no stale translation can exist; no flush needed. */
 
     if (strcmp(p->name, "git") == 0) {
         // printf("DEBUG: vmatrylazytouch MAP pid=%d va=%lx -> pa=%lx perm=0x%x\n", p->pid,

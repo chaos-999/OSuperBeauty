@@ -77,8 +77,7 @@ int vmatrylazytouch(uint64 va) {
             kfree(pa);
             return hmr == -2 ? 1 : 0;
         }
-        /* v21.15: trap return no longer writes PGDL; publish the PTE. */
-        asm volatile("invtlb 0x0,$zero,$zero");
+        /* New PTE: no stale translation can exist; no invtlb needed. */
         return 1;
     }
     // printf("after judge vma\n");
@@ -153,8 +152,7 @@ int vmatrylazytouch(uint64 va) {
         /* -2: another thread installed the page first (same address space). */
         return mr == -2 ? 1 : 0;
     }
-    /* v21.15: trap return no longer writes PGDL; publish the PTE. */
-    asm volatile("invtlb 0x0,$zero,$zero");
+    /* New PTE: no stale translation can exist; no invtlb needed. */
     return 1;
 }
 
