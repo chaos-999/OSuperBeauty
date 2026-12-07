@@ -26,3 +26,10 @@ initcode-rv
 usys-rv.S
 initcode-la
 usys-la.S
+
+# local scratch (2026-12-08 tidy-up)
+.aider.chat.history.md
+.aider.input.history
+.aider.tags.cache.v4/
+*.log
+/share/
