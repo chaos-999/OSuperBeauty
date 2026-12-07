@@ -77,6 +77,13 @@ docker run --rm -v "$TREE":/w -w /w --entrypoint sh zhouzhouyi/os-contest:202605
 - Prefer lowest-risk performance work with measurements: bulk pipe copy (currently byte-at-a-time), targeted pipe wakeups, cheaper `killed()` checks. Do not chase context metrics by making the scheduler artificially worse.
 - `pselect6`/`ppoll` semantics still need Linux alignment: `nfds==0` timeout, exceptfds, invalid-fd `-EBADF`, and avoid a 2 KB `pollfd` array on the small RV kernel stack.
 
+## 2026-12-07 21:10 决策：停止死路，提交 v21.22（main）
+
+- 已确认的死路（不要再投入）：fs latency（基线自相矛盾，0 分）、`bw_file_rd io_only`（原生 memcpy 基线）、file read 路径（服务器插桩：b68 copy 只占端到端 4%，126.8MB 拷贝 10.3ms，瓶颈在 VFS/syscall/基准循环）。
+- 已验证的有效项：iperf 环回（+10.24）、懒页 TLB 删除（+3.76）、fault-around（官方 LA mmap 103.7→231.1、RV 156.6→209.7 MB/s）。
+- **提交**：GitLab `main` = `0c69965`（源码 = `5b18459`，含 TLB+fault-around）。本地最好 v21.20 2662.70；v21.22 2659.13 的 −3.56 是 LA musl Pagefaults 负值（−2.0 抽奖）+ 热噪声，非代码退步。
+- 期望平台：v21.19 平台 2629.58（iperf 30.58）→ FA 预期 +0.5~0.8，平台波动 ±10 → **约 2630~2640**。若抽到 Pagefaults 负值则 −2。
+
 ## Servers / hosting (2026-12-07)
 
 - **10.124.39.217（nudt@）**：Ubuntu 26.04、Xeon E5-2420 v2（6C12T/2.2GHz）、30G 内存、1.7T SSD、物理机。**只做 24/7 托管 + 归档 + 构建，不做官方跑分**（单核比 i7-8750H 慢 1.5~2.9×：SHA256 258 vs 491 MB/s、AES 529 vs 1515 MB/s）。
