@@ -121,6 +121,8 @@ docker run --rm -v "$TREE":/w -w /w --entrypoint sh zhouzhouyi/os-contest:202605
 
 ## Current official state (durable handoff)
 
+**2026-12-08 21:27 v21.27**：本地 Accpted **2685.99**（新最好，较 v21.25 +19.24），核心是 `/var/tmp` 改用内核内 ramfs（多级命名空间、全零页不占内存）。tag `final-v21.27-local-2686` → `8cc5429`，main 已推 GitHub/GitLab。lmbench **198.01 → 217.93**（glibc 100.74→108.03、musl 97.27→109.90）；23/23、panic/kerneltrap/deadline=0、rc=0、wall 2579s；LTP RV 5146 / LA 5104、RV 5060 / LA 4994 → 1000。RV glibc lat_fs：0k 55.5k/145k、1k 39.3k/142k、4k 35.0k/140k、10k 29.5k/142k（v21.25 为 ~415/1076）。改动：`kernel/fs/ramfs.c`（131072 节点、路径含 `/` 的多级表、零填充只记 size、192MB 数据上限）、open/unlink/readlink/stat 的 `/var/tmp` 分派、`get_absolute_path` 快路径（保留去尾斜杠语义）。详见 `mydocs/81-var-tmp-ramfs-v21.27.md`。
+
 **2026-12-08 14:05 v21.25**：本地 Accpted **2666.75**（新最好），iperf 1MB 环（iperf 35.60，+1.36），tag `final-v21.25-local-2666` → `4fe9ef4`；平台未提交，仍 v21.23 = 2642.90 #18。详见 `mydocs/80-iperf-ring-v21.25.md`。
 
 Updated 2026-12-08 01:10（**收尾：交付 main `fbb9150`；本地最好 v21.20 2662.70；平台最好 v21.18 2630.98；2700 需改测试环境，已定不做**）。先读 `mydocs/79-final-wrap-up-v21.23.md`（本次收尾报告）、`mydocs/77-final-v19-2148-2175.md`、`/tmp/opencode/round2/b10-rank/RANK-GAP-v20.6.md`。
