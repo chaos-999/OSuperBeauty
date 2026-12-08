@@ -904,27 +904,26 @@ int growproc(int n) {
 
     sz = owner->sz;
     if (n > 0) {
-#ifdef RISCV
-        if ((sz = uvmalloc(p->pagetable, sz, sz + n, PTE_W)) == 0) {
-            return -1;
-        }
-#elif defined(LOONGARCH)
-        if ((sz = uvmalloc(p->pagetable, sz, sz + n, PTE_P | PTE_W | PTE_PLV | PTE_MAT | PTE_D)) ==
-            0) {
-            return -1;
-        }
-#endif
+        /*
+         * v21.29: lazy heap growth.  Only the break moves here; pages are
+         * demand-zero filled by vmatrylazytouch()'s heap path on first
+         * touch.  The old eager uvmalloc() cost ~1 us per 4 KiB page and
+         * libcbench's malloc cases call brk() with 100 KiB..1 MiB deltas,
+         * spending 200-300 us per call mapping pages the workload often
+         * never touches.
+         */
+        if (uva_shadowed(sz, n)) return -1;
+        if (sz + n < sz) return -1;
+        sz = sz + n;
     } else if (n < 0) {
         sz = uvmdealloc(p->pagetable, sz, sz + n);
-    }
 #ifdef RISCV
-    /* v21.14: PTEs for the grown/shrunk heap were changed while user satp is
-     * installed and trap return no longer writes satp; flush once here. */
-    if (n != 0) sfence_vma();
+        /* Shrinking freed PTEs while the user satp is installed. */
+        sfence_vma();
 #elif defined(LOONGARCH)
-    /* v21.15: same for LA, where trap return no longer writes PGDL. */
-    if (n != 0) asm volatile("invtlb 0x0,$zero,$zero");
+        asm volatile("invtlb 0x0,$zero,$zero");
 #endif
+    }
     owner->sz = sz;
     p->sz = sz;
     return 0;
