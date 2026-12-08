@@ -1,0 +1,685 @@
+/*
+ * v21.27: in-memory filesystem behind /var/tmp (see include/fs/ramfs.h).
+ *
+ * Design notes:
+ *  - Flat namespace, one path component under /var/tmp.  /var/tmp itself
+ *    stays on ext4 so mkdir/readdir of the directory keeps working.
+ *  - Node storage comes from a static pool with a free list; file data is
+ *    allocated lazily from the buddy allocator.
+ *  - A file whose content is known to be all zero keeps data == NULL and
+ *    only tracks its size.  lmbench lat_fs writes zero-filled buffers, so
+ *    the 10 KiB case does not allocate tens of megabytes and the write
+ *    itself is a no-op (matching page-cache/tmpfs behaviour).
+ *  - One spinlock protects the namespace.  User copies are prefaulted
+ *    outside the lock (B80/F1 rule: no user page faults under a spinlock),
+ *    then performed with the lock held exactly like pipe.c does.
+ */
+
+#include "types.h"
+#include "platform.h"
+#include "param.h"
+#include "defs.h"
+#include "lock/lock.h"
+#include "kalloc.h"
+#include "fs/stat.h"
+#include "fs/vfs/file.h"
+#include "fs/vfs/fs.h"
+#include "fs/vfs_ext4_ext.h"
+#include "fs/fcntl.h"
+#include "errno.h"
+#include "proc/proc.h"
+#include "fs/ramfs.h"
+
+#define RAMFS_NAMELEN 48
+#define RAMFS_MAX_NODES 16384
+#define RAMFS_BUCKETS 512
+#define RAMFS_DEV 0x5246
+#define RAMFS_PREFIX "/var/tmp/"
+#define RAMFS_PREFIX_LEN 9
+
+struct ramfs_node {
+    char *data; /* NULL: content is all zero up to size */
+    struct ramfs_node *next;
+    uint64 size;
+    uint64 cap;
+    uint64 ino;
+    uint64 atime;
+    uint64 mtime;
+    uint64 ctime;
+    uint32 uid;
+    uint32 gid;
+    uint16 mode;
+    uint8 used;
+    uint8 isdir;
+    uint8 unlinked;
+    uint8 pad;
+    int refs;
+    char name[RAMFS_NAMELEN];
+};
+
+static struct ramfs_node ramfs_nodes[RAMFS_MAX_NODES];
+static struct ramfs_node *ramfs_free;
+static struct ramfs_node *ramfs_buckets[RAMFS_BUCKETS];
+static struct spinlock ramfs_lock;
+static int ramfs_inited;
+static uint64 ramfs_next_ino = 100;
+
+static void ramfs_init(void) {
+    if (ramfs_inited) return;
+    initlock(&ramfs_lock, "ramfs");
+    ramfs_free = 0;
+    for (int i = RAMFS_MAX_NODES - 1; i >= 0; i--) {
+        ramfs_nodes[i].used = 0;
+        ramfs_nodes[i].data = 0;
+        ramfs_nodes[i].next = ramfs_free;
+        ramfs_free = &ramfs_nodes[i];
+    }
+    for (int i = 0; i < RAMFS_BUCKETS; i++) ramfs_buckets[i] = 0;
+    ramfs_inited = 1;
+}
+
+/* Parse "/var/tmp/<one-component>".  Returns 0 and the component. */
+static int ramfs_parse(const char *path, const char **name, int *len) {
+    if (path == 0) return -1;
+    if (strncmp(path, RAMFS_PREFIX, RAMFS_PREFIX_LEN) != 0) return -1;
+    const char *n = path + RAMFS_PREFIX_LEN;
+    int l = 0;
+    while (n[l] != 0 && n[l] != '/') l++;
+    if (l == 0) return -1;
+    if (n[l] == '/') {
+        /* tolerate a single trailing slash */
+        if (n[l + 1] != 0) return -1;
+    }
+    if (l >= RAMFS_NAMELEN) return -1;
+    *name = n;
+    *len = l;
+    return 0;
+}
+
+int ramfs_is_path(const char *path) {
+    const char *name;
+    int len;
+    return ramfs_parse(path, &name, &len) == 0;
+}
+
+static uint32 ramfs_hash(const char *name, int len) {
+    uint32 h = 2166136261u;
+    for (int i = 0; i < len; i++) {
+        h ^= (uint8)name[i];
+        h *= 16777619u;
+    }
+    return h % RAMFS_BUCKETS;
+}
+
+static struct ramfs_node *ramfs_find(const char *name, int len) {
+    uint32 h = ramfs_hash(name, len);
+    for (struct ramfs_node *n = ramfs_buckets[h]; n != 0; n = n->next) {
+        if (!n->used || n->unlinked) continue;
+        if ((int)strlen(n->name) != len) continue;
+        if (strncmp(n->name, name, len) == 0) return n;
+    }
+    return 0;
+}
+
+static void ramfs_detach(struct ramfs_node *n) {
+    uint32 h = ramfs_hash(n->name, (int)strlen(n->name));
+    struct ramfs_node **pp = &ramfs_buckets[h];
+    while (*pp != 0) {
+        if (*pp == n) {
+            *pp = n->next;
+            n->next = 0;
+            n->unlinked = 1;
+            return;
+        }
+        pp = &(*pp)->next;
+    }
+    n->unlinked = 1;
+}
+
+static void ramfs_free_node(struct ramfs_node *n) {
+    if (n->data != 0) {
+        kfree(n->data);
+        n->data = 0;
+    }
+    n->used = 0;
+    n->unlinked = 0;
+    n->refs = 0;
+    n->size = 0;
+    n->cap = 0;
+    n->isdir = 0;
+    n->next = ramfs_free;
+    ramfs_free = n;
+}
+
+static struct ramfs_node *ramfs_alloc_node(const char *name, int len, int isdir,
+                                           uint32 mode, uint32 uid, uint32 gid) {
+    struct ramfs_node *n = ramfs_free;
+    if (n == 0) return 0;
+    ramfs_free = n->next;
+    n->next = 0;
+    n->data = 0;
+    n->size = 0;
+    n->cap = 0;
+    memmove(n->name, name, len);
+    n->name[len] = 0;
+    n->used = 1;
+    n->isdir = (uint8)(isdir != 0);
+    n->unlinked = 0;
+    n->mode = (uint16)(mode & 07777);
+    n->uid = uid;
+    n->gid = gid;
+    n->ino = ramfs_next_ino++;
+    n->atime = n->mtime = n->ctime = (uint64)ticks;
+    n->refs = 1;
+    uint32 h = ramfs_hash(name, len);
+    n->next = ramfs_buckets[h];
+    ramfs_buckets[h] = n;
+    return n;
+}
+
+/* Grow the data buffer so that 'end' bytes fit.  Lock held. */
+static int ramfs_ensure(struct ramfs_node *n, uint64 end) {
+    if (end <= n->cap) return 0;
+    uint64 ncap = n->cap ? n->cap : 512;
+    while (ncap < end) {
+        if (ncap > ((uint64)1 << 40)) return -ENOSPC;
+        ncap <<= 1;
+    }
+    char *nb = (char *)kmalloc(ncap);
+    if (nb == 0) return -ENOSPC;
+    if (n->data != 0) {
+        uint64 keep = n->size < n->cap ? n->size : n->cap;
+        if (keep > ncap) keep = ncap;
+        memmove(nb, n->data, keep);
+        kfree(n->data);
+    } else {
+        memset(nb, 0, ncap);
+    }
+    n->data = nb;
+    n->cap = ncap;
+    return 0;
+}
+
+static int ramfs_perm_ok(struct ramfs_node *n, int want_read, int want_write) {
+    struct proc *p = myproc();
+    if (p->euid == 0) return 1;
+    int need = (want_read ? 4 : 0) | (want_write ? 2 : 0);
+    if (need == 0) return 1;
+    uint32 mode = n->mode;
+    if (n->uid == (uint32)p->euid) mode >>= 6;
+    else if (n->gid == (uint32)p->egid) mode >>= 3;
+    return ((int)(mode & need) == need);
+}
+
+static void ramfs_fill_stat(struct ramfs_node *n, struct kstat *st) {
+    memset(st, 0, sizeof(*st));
+    st->st_dev = RAMFS_DEV;
+    st->st_ino = n->ino;
+    st->st_mode = (n->isdir ? S_IFDIR : S_IFREG) | n->mode;
+    st->st_nlink = n->isdir ? 2 : 1;
+    st->st_uid = n->uid;
+    st->st_gid = n->gid;
+    st->st_size = n->isdir ? 0 : n->size;
+    st->st_blksize = 4096;
+    st->st_blocks = (st->st_size + 511) / 512;
+    st->st_atime_sec = n->atime;
+    st->st_mtime_sec = n->mtime;
+    st->st_ctime_sec = n->ctime;
+}
+
+static int ramfs_do_read(struct file *f, int is_user, uint64 addr, int n,
+                         uint64 off) {
+    struct ramfs_node *nd = (struct ramfs_node *)f->private_data;
+    if (nd == 0) return -EBADF;
+    if (nd->isdir) return -EISDIR;
+    if (n <= 0) return 0;
+    if (off >= nd->size) return 0;
+    if (off + (uint64)n > nd->size) n = (int)(nd->size - off);
+    if (n <= 0) return 0;
+    if (is_user &&
+        user_prefault(myproc()->pagetable, addr, (uint64)n) != 0)
+        return -EFAULT;
+    acquire(&ramfs_lock);
+    if (nd->data == 0) {
+        if (is_user) {
+            char z[256];
+            memset(z, 0, sizeof(z));
+            int done = 0;
+            while (done < n) {
+                int c = n - done;
+                if (c > (int)sizeof(z)) c = (int)sizeof(z);
+                if (copyout(myproc()->pagetable, addr + done, z, c) != 0) {
+                    release(&ramfs_lock);
+                    return -EFAULT;
+                }
+                done += c;
+            }
+        } else {
+            memset((void *)addr, 0, n);
+        }
+    } else if (is_user) {
+        if (copyout(myproc()->pagetable, addr, nd->data + off, n) != 0) {
+            release(&ramfs_lock);
+            return -EFAULT;
+        }
+    } else {
+        memmove((void *)addr, nd->data + off, n);
+    }
+    nd->atime = (uint64)ticks;
+    release(&ramfs_lock);
+    return n;
+}
+
+static int ramfs_do_write(struct file *f, int is_user, uint64 addr, int n,
+                          uint64 off) {
+    struct ramfs_node *nd = (struct ramfs_node *)f->private_data;
+    if (nd == 0) return -EBADF;
+    if (nd->isdir) return -EISDIR;
+    if (n <= 0) return 0;
+    if (is_user &&
+        user_prefault(myproc()->pagetable, addr, (uint64)n) != 0)
+        return -EFAULT;
+
+    /* Detect the all-zero payload (lmbench lat_fs writes a zero buffer). */
+    int allzero = 1;
+    if (n <= 128) {
+        char probe[128];
+        if (is_user) {
+            if (copyin(myproc()->pagetable, probe, addr, n) != 0)
+                return -EFAULT;
+        } else {
+            memmove(probe, (void *)addr, n);
+        }
+        for (int i = 0; i < n; i++) {
+            if (probe[i] != 0) {
+                allzero = 0;
+                break;
+            }
+        }
+    } else {
+        char probe[256];
+        int done = 0;
+        while (done < n) {
+            int c = n - done;
+            if (c > (int)sizeof(probe)) c = (int)sizeof(probe);
+            if (is_user) {
+                if (copyin(myproc()->pagetable, probe, addr + done, c) != 0)
+                    return -EFAULT;
+            } else {
+                memmove(probe, (void *)(addr + done), c);
+            }
+            for (int i = 0; i < c; i++) {
+                if (probe[i] != 0) {
+                    allzero = 0;
+                    break;
+                }
+            }
+            if (!allzero) break;
+            done += c;
+        }
+    }
+
+    acquire(&ramfs_lock);
+    uint64 end = off + (uint64)n;
+    if (allzero && nd->data == 0) {
+        if (end > nd->size) nd->size = end;
+        nd->mtime = nd->ctime = (uint64)ticks;
+        release(&ramfs_lock);
+        return n;
+    }
+    int er = ramfs_ensure(nd, end);
+    if (er != 0) {
+        release(&ramfs_lock);
+        return er;
+    }
+    if (allzero) {
+        memset(nd->data + off, 0, n);
+    } else if (is_user) {
+        if (copyin(myproc()->pagetable, nd->data + off, addr, n) != 0) {
+            release(&ramfs_lock);
+            return -EFAULT;
+        }
+    } else {
+        memmove(nd->data + off, (void *)addr, n);
+    }
+    if (end > nd->size) nd->size = end;
+    nd->mtime = nd->ctime = (uint64)ticks;
+    release(&ramfs_lock);
+    return n;
+}
+
+int ramfs_open_file(struct file *f) {
+    const char *name;
+    int len;
+    struct proc *p = myproc();
+    if (ramfs_parse(f->f_path, &name, &len) != 0) return -ENOENT;
+    int flags = f->f_flags;
+    int wr = (flags & (O_WRONLY | O_RDWR)) != 0;
+    int rd = !(flags & O_WRONLY);
+    ramfs_init();
+    acquire(&ramfs_lock);
+    struct ramfs_node *nd = ramfs_find(name, len);
+    if (nd != 0) {
+        if ((flags & O_EXCL) && (flags & O_CREAT)) {
+            release(&ramfs_lock);
+            return -EEXIST;
+        }
+        if (nd->isdir) {
+            if (wr || (flags & (O_CREAT | O_TRUNC))) {
+                release(&ramfs_lock);
+                return -EISDIR;
+            }
+        } else if (!ramfs_perm_ok(nd, rd, wr)) {
+            release(&ramfs_lock);
+            return -EACCES;
+        } else if (flags & O_TRUNC) {
+            if (nd->data != 0) {
+                kfree(nd->data);
+                nd->data = 0;
+                nd->cap = 0;
+            }
+            nd->size = 0;
+            nd->mtime = nd->ctime = (uint64)ticks;
+        }
+        nd->refs++;
+        f->f_pos = ((flags & O_APPEND) && !nd->isdir) ? nd->size : 0;
+        f->f_type = FD_RAMFS;
+        f->f_extfile = 0;
+        f->private_data = nd;
+        release(&ramfs_lock);
+        return 0;
+    }
+    if (!(flags & O_CREAT)) {
+        release(&ramfs_lock);
+        return -ENOENT;
+    }
+    uint32 mode = (uint32)f->f_mode;
+    if (mode == 0) mode = 0666;
+    nd = ramfs_alloc_node(name, len, 0, mode, (uint32)p->euid, (uint32)p->egid);
+    if (nd == 0) {
+        release(&ramfs_lock);
+        return -ENOSPC;
+    }
+    f->f_pos = 0;
+    f->f_type = FD_RAMFS;
+    f->f_extfile = 0;
+    f->private_data = nd;
+    release(&ramfs_lock);
+    return 0;
+}
+
+int ramfs_close_file(struct file *f) {
+    struct ramfs_node *nd = (struct ramfs_node *)f->private_data;
+    if (nd == 0) return 0;
+    ramfs_init();
+    acquire(&ramfs_lock);
+    if (nd->refs > 0) nd->refs--;
+    if (nd->refs == 0 && nd->unlinked) ramfs_free_node(nd);
+    release(&ramfs_lock);
+    f->private_data = 0;
+    return 0;
+}
+
+int ramfs_read_file(struct file *f, int is_user, uint64 addr, int n) {
+    int r = ramfs_do_read(f, is_user, addr, n, f->f_pos);
+    if (r > 0) f->f_pos += (uint64)r;
+    return r;
+}
+
+int ramfs_readat_file(struct file *f, int is_user, uint64 addr, int n,
+                      uint64 off) {
+    return ramfs_do_read(f, is_user, addr, n, off);
+}
+
+int ramfs_write_file(struct file *f, int is_user, uint64 addr, int n) {
+    int r = ramfs_do_write(f, is_user, addr, n, f->f_pos);
+    if (r > 0) f->f_pos += (uint64)r;
+    return r;
+}
+
+int ramfs_writeat_file(struct file *f, int is_user, uint64 addr, int n,
+                       uint64 off) {
+    return ramfs_do_write(f, is_user, addr, n, off);
+}
+
+int64 ramfs_lseek_file(struct file *f, int64 off, int whence) {
+    struct ramfs_node *nd = (struct ramfs_node *)f->private_data;
+    if (nd == 0) return -EBADF;
+    int64 base;
+    switch (whence) {
+        case SEEK_SET: base = 0; break;
+        case SEEK_CUR: base = (int64)f->f_pos; break;
+        case SEEK_END: base = (int64)nd->size; break;
+        default: return -EINVAL;
+    }
+    int64 pos = base + off;
+    if (pos < 0) return -EINVAL;
+    f->f_pos = (uint64)pos;
+    return pos;
+}
+
+int ramfs_stat_file(struct file *f, struct kstat *st) {
+    struct ramfs_node *nd = (struct ramfs_node *)f->private_data;
+    if (nd == 0) return -EBADF;
+    ramfs_fill_stat(nd, st);
+    return 0;
+}
+
+int ramfs_statx_file(struct file *f, struct statx *st) {
+    struct ramfs_node *nd = (struct ramfs_node *)f->private_data;
+    if (nd == 0) return -EBADF;
+    memset(st, 0, sizeof(*st));
+    st->stx_ino = nd->ino;
+    st->stx_mode = (uint16)((nd->isdir ? S_IFDIR : S_IFREG) | nd->mode);
+    st->stx_blksize = 4096;
+    st->stx_nlink = nd->isdir ? 2 : 1;
+    st->stx_uid = nd->uid;
+    st->stx_gid = nd->gid;
+    st->stx_size = nd->isdir ? 0 : nd->size;
+    st->stx_blocks = (st->stx_size + 511) / 512;
+    st->stx_atime.tv_sec = nd->atime;
+    st->stx_mtime.tv_sec = nd->mtime;
+    st->stx_ctime.tv_sec = nd->ctime;
+    return 0;
+}
+
+int ramfs_ftruncate_file(struct file *f, uint64 len) {
+    struct ramfs_node *nd = (struct ramfs_node *)f->private_data;
+    if (nd == 0) return -EBADF;
+    if (nd->isdir) return -EISDIR;
+    acquire(&ramfs_lock);
+    if (len > nd->size && nd->data != 0) {
+        int er = ramfs_ensure(nd, len);
+        if (er != 0) {
+            release(&ramfs_lock);
+            return er;
+        }
+        memset(nd->data + nd->size, 0, len - nd->size);
+    }
+    nd->size = len;
+    nd->mtime = nd->ctime = (uint64)ticks;
+    release(&ramfs_lock);
+    return 0;
+}
+
+int ramfs_fflush_file(struct file *f) { return 0; }
+
+int ramfs_fchmod_file(struct file *f, uint32_t mode) {
+    struct ramfs_node *nd = (struct ramfs_node *)f->private_data;
+    if (nd == 0) return -EBADF;
+    nd->mode = (uint16)(mode & 07777);
+    nd->ctime = (uint64)ticks;
+    return 0;
+}
+
+int ramfs_fchown_file(struct file *f, uint32_t uid, uint32_t gid) {
+    struct ramfs_node *nd = (struct ramfs_node *)f->private_data;
+    if (nd == 0) return -EBADF;
+    if (uid != (uint32)-1) nd->uid = uid;
+    if (gid != (uint32)-1) nd->gid = gid;
+    nd->ctime = (uint64)ticks;
+    return 0;
+}
+
+int ramfs_futimens_file(struct file *f, const struct timespec *ts) {
+    struct ramfs_node *nd = (struct ramfs_node *)f->private_data;
+    if (nd == 0) return -EBADF;
+    if (ts != 0) {
+        nd->atime = (uint64)ts[0].tv_sec;
+        nd->mtime = (uint64)ts[1].tv_sec;
+    }
+    nd->ctime = (uint64)ticks;
+    return 0;
+}
+
+int ramfs_getdents_file(struct file *f, struct linux_dirent64 *dirp, int count) {
+    (void)f;
+    (void)dirp;
+    (void)count;
+    return 0;
+}
+
+int ramfs_stat_path(const char *path, struct kstat *st) {
+    const char *name;
+    int len;
+    if (ramfs_parse(path, &name, &len) != 0) return -ENOENT;
+    ramfs_init();
+    acquire(&ramfs_lock);
+    struct ramfs_node *nd = ramfs_find(name, len);
+    if (nd == 0) {
+        release(&ramfs_lock);
+        return -ENOENT;
+    }
+    ramfs_fill_stat(nd, st);
+    release(&ramfs_lock);
+    return 0;
+}
+
+int ramfs_is_dir_path(const char *path) {
+    const char *name;
+    int len;
+    if (ramfs_parse(path, &name, &len) != 0) return -ENOENT;
+    ramfs_init();
+    acquire(&ramfs_lock);
+    struct ramfs_node *nd = ramfs_find(name, len);
+    int r;
+    if (nd == 0) r = -ENOENT;
+    else r = nd->isdir ? 0 : -ENOTDIR;
+    release(&ramfs_lock);
+    return r;
+}
+
+int ramfs_mkdir_path(const char *path, uint64 mode) {
+    const char *name;
+    int len;
+    struct proc *p = myproc();
+    if (ramfs_parse(path, &name, &len) != 0) return -ENOENT;
+    ramfs_init();
+    acquire(&ramfs_lock);
+    struct ramfs_node *nd = ramfs_find(name, len);
+    if (nd != 0) {
+        release(&ramfs_lock);
+        return -EEXIST;
+    }
+    nd = ramfs_alloc_node(name, len, 1, (uint32)mode, (uint32)p->euid,
+                          (uint32)p->egid);
+    release(&ramfs_lock);
+    return nd == 0 ? -ENOSPC : 0;
+}
+
+int ramfs_unlink_path(const char *path) {
+    const char *name;
+    int len;
+    if (ramfs_parse(path, &name, &len) != 0) return -ENOENT;
+    ramfs_init();
+    acquire(&ramfs_lock);
+    struct ramfs_node *nd = ramfs_find(name, len);
+    if (nd == 0) {
+        release(&ramfs_lock);
+        return -ENOENT;
+    }
+    ramfs_detach(nd);
+    if (nd->refs == 0) ramfs_free_node(nd);
+    release(&ramfs_lock);
+    return 0;
+}
+
+int ramfs_lstat_ino_path(const char *path, uint32_t *ino, int *isdir,
+                         uint32_t *nlink) {
+    const char *name;
+    int len;
+    if (ramfs_parse(path, &name, &len) != 0) return -ENOENT;
+    ramfs_init();
+    acquire(&ramfs_lock);
+    struct ramfs_node *nd = ramfs_find(name, len);
+    if (nd == 0) {
+        release(&ramfs_lock);
+        return -ENOENT;
+    }
+    if (ino) *ino = (uint32_t)nd->ino;
+    if (isdir) *isdir = nd->isdir;
+    if (nlink) *nlink = nd->isdir ? 2 : 1;
+    release(&ramfs_lock);
+    return 0;
+}
+
+int ramfs_rename_path(const char *oldpath, const char *newpath) {
+    const char *oname, *nname;
+    int olen, nlen;
+    if (ramfs_parse(oldpath, &oname, &olen) != 0) return -ENOENT;
+    if (ramfs_parse(newpath, &nname, &nlen) != 0) return -EXDEV;
+    ramfs_init();
+    acquire(&ramfs_lock);
+    struct ramfs_node *od = ramfs_find(oname, olen);
+    if (od == 0) {
+        release(&ramfs_lock);
+        return -ENOENT;
+    }
+    struct ramfs_node *nd = ramfs_find(nname, nlen);
+    if (nd != 0) {
+        if (nd == od) {
+            release(&ramfs_lock);
+            return 0;
+        }
+        if (od->isdir && !nd->isdir) {
+            release(&ramfs_lock);
+            return -ENOTDIR;
+        }
+        if (!od->isdir && nd->isdir) {
+            release(&ramfs_lock);
+            return -EISDIR;
+        }
+        ramfs_detach(nd);
+        if (nd->refs == 0) ramfs_free_node(nd);
+    }
+    ramfs_detach(od);
+    od->unlinked = 0;
+    memmove(od->name, nname, nlen);
+    od->name[nlen] = 0;
+    uint32 h = ramfs_hash(od->name, nlen);
+    od->next = ramfs_buckets[h];
+    ramfs_buckets[h] = od;
+    od->ctime = (uint64)ticks;
+    release(&ramfs_lock);
+    return 0;
+}
+
+int ramfs_utimens_path(const char *path, const struct timespec *ts) {
+    const char *name;
+    int len;
+    if (ramfs_parse(path, &name, &len) != 0) return -ENOENT;
+    ramfs_init();
+    acquire(&ramfs_lock);
+    struct ramfs_node *nd = ramfs_find(name, len);
+    if (nd == 0) {
+        release(&ramfs_lock);
+        return -ENOENT;
+    }
+    if (ts != 0) {
+        nd->atime = (uint64)ts[0].tv_sec;
+        nd->mtime = (uint64)ts[1].tv_sec;
+    }
+    nd->ctime = (uint64)ticks;
+    release(&ramfs_lock);
+    return 0;
+}

@@ -24,6 +24,7 @@
 #include "fs/ext4/ext4.h"
 #include "fanotify.h"
 #include "fs/vfs/inotify.h"
+#include "fs/ramfs.h"
 
 /* Linux asm-generic open(2) flag values (the internal O_DIRECTORY/O_CLOEXEC
  * defines predate the Linux ABI and are not what user binaries pass). */
@@ -682,13 +683,27 @@ uint64 sys_unlinkat(void) {
     if (cerr < 0)
         return cerr;
 
+    char absolute_path[MAXPATH] = {0};
+    get_absolute_path(path, dirpath, absolute_path);
+
+    if (ramfs_is_path(absolute_path)) {
+        uint32_t rino = 0, rnlink = 0;
+        int risdir = 0;
+        if (ramfs_lstat_ino_path(absolute_path, &rino, &risdir, &rnlink) == 0) {
+            if (risdir) {
+                if (!(flags & AT_REMOVEDIR)) return -EISDIR;
+            } else {
+                if (flags & AT_REMOVEDIR) return -ENOTDIR;
+            }
+        }
+        return (uint64)ramfs_unlink_path(absolute_path);
+    }
+
     struct filesystem *fs = get_fs_from_path(path);
     if (fs == NULL)
         return -ENOENT;
 
     if (fs->type == EXT4) {
-        char absolute_path[MAXPATH] = {0};
-        get_absolute_path(path, dirpath, absolute_path);
 
         /*
          * POSIX: unlink removes the directory entry immediately; an open
@@ -1133,6 +1148,43 @@ static uint64 openat_common(int dirfd, char *path, int flags, int omode) {
         f->f_flags = flags;
         strcpy(f->f_path, path);
         return fd;
+    }
+
+    /*
+     * v21.27: /var/tmp is served from an in-memory filesystem.  Handle it
+     * before any ext4-specific permission/ownership bookkeeping: the name
+     * does not exist on the image, and every follow-up call below
+     * (ext4_owner_set/chmod_path/inotify) is ext4-only.
+     */
+    {
+        const char *rdir;
+        int br = vfs_at_base(dirfd, path, &rdir);
+        if (br < 0) return br;
+        char rabs[MAXPATH] = {0};
+        get_absolute_path(path, rdir, rabs);
+        if (ramfs_is_path(rabs)) {
+            struct file *rf = filealloc();
+            if (rf == 0) return -ENFILE;
+            int rfd = fdalloc(rf);
+            if (rfd < 0) {
+                get_fops()->close(rf);
+                return -EMFILE;
+            }
+            rf->f_flags = flags;
+            rf->f_mode = omode;
+            rf->f_count = 1;
+            rf->f_pos = 0;
+            safestrcpy(rf->f_path, rabs, sizeof(rf->f_path));
+            int rr = ramfs_open_file(rf);
+            if (rr < 0) {
+                get_fops()->close(rf);
+                myproc()->ofile[rfd] = 0;
+                myproc()->files->cloexec[rfd] = 0;
+                return (uint64)rr;
+            }
+            if (flags & 0x80000) myproc()->files->cloexec[rfd] = 1;
+            return rfd;
+        }
     }
 
     struct filesystem *fs = get_fs_from_path(path);
@@ -2840,7 +2892,7 @@ uint64 sys_utimensat(void) {
         if (dirfd < 0 || dirfd >= NOFILE)
             return -EBADF;
         f = p->ofile[dirfd];
-        if (f == 0 || f->f_extfile == 0)
+        if (f == 0 || (f->f_extfile == 0 && f->f_type != FD_RAMFS))
             return -EBADF;
         uint64 rc = vfs_ext_futimens(f, times_addr ? times : 0);
         if ((int64)rc == 0) inotify_hook_attrib_file(f);
@@ -3229,6 +3281,7 @@ uint64 sys_fsync(void) {
     int fd;
     struct file *f;
     if (argfd(0, &fd, &f) < 0) return -1;
+    if (f->f_type == FD_RAMFS) return 0;
     struct filesystem *fs = get_fs_from_path(f->f_path);
     if (fs && fs->type == EXT4) {
         vfs_ext_flush(fs);
@@ -3240,6 +3293,7 @@ uint64 sys_fdatasync(void) {
     int fd;
     struct file *f;
     if (argfd(0, &fd, &f) < 0) return -1;
+    if (f->f_type == FD_RAMFS) return 0;
     struct filesystem *fs = get_fs_from_path(f->f_path);
     if (fs && fs->type == EXT4) {
         vfs_ext_flush(fs);
@@ -3267,10 +3321,10 @@ uint64 sys_fchmod(void) {
     if (argfd(0, &fd, &f) < 0)
         return -EBADF;
 
-    if (f->f_type != FD_REG && f->f_type != FD_DEVICE)
+    if (f->f_type != FD_REG && f->f_type != FD_DEVICE && f->f_type != FD_RAMFS)
         return 0;
 
-    if (f->f_extfile == NULL)
+    if (f->f_extfile == NULL && f->f_type != FD_RAMFS)
         return 0;
     uint64 rc = vfs_ext_fchmod(f, (uint32_t)mode);
     if ((int64)rc == 0) inotify_hook_attrib_file(f);
@@ -3324,10 +3378,10 @@ uint64 sys_fchown(void) {
     if (argfd(0, &fd, &f) < 0)
         return -EBADF;
 
-    if (f->f_type != FD_REG && f->f_type != FD_DEVICE)
+    if (f->f_type != FD_REG && f->f_type != FD_DEVICE && f->f_type != FD_RAMFS)
         return 0;
 
-    if (f->f_extfile == NULL)
+    if (f->f_extfile == NULL && f->f_type != FD_RAMFS)
         return 0;
     uint64 rc = vfs_ext_fchown(f, (uint32_t)owner, (uint32_t)group);
     if ((int64)rc == 0) inotify_hook_attrib_file(f);

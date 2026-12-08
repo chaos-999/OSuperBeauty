@@ -25,6 +25,7 @@
 #include "keyring.h"
 #include "fanotify.h"
 #include "fs/vfs/inotify.h"
+#include "fs/ramfs.h"
 
 extern struct proc proc[NPROC];
 
@@ -298,6 +299,8 @@ void fileclose(struct file *f) {
         fanotify_release(ff.private_data);
     } else if (ff.f_type == FD_INOTIFY) {
         inotify_release(ff.private_data);
+    } else if (ff.f_type == FD_RAMFS) {
+        ramfs_close_file(&ff);
     } else if (ff.f_type == FD_REG || ff.f_type == FD_DEVICE) {
         /*
          *file中需要得到filesystem的类型
@@ -322,6 +325,11 @@ int filestat(struct file *f, uint64 addr) {
     struct kstat st;
     if (f->f_type == FD_MEMFD)
         return memfd_fstat((struct memfd *)f->private_data, addr);
+    if (f->f_type == FD_RAMFS) {
+        if (ramfs_stat_file(f, &st) < 0) return -EBADF;
+        if (copyout(p->pagetable, addr, (char *)(&st), sizeof(st)) < 0) return -EFAULT;
+        return 0;
+    }
     if (f->f_type == FD_PROC_TASKDIR) {
         /* glibc's opendir() rejects a descriptor whose fstat is not a
          * directory, so the synthetic task dir must report S_IFDIR. */
@@ -391,6 +399,11 @@ int filestatx(struct file *f, uint64 addr) {
     struct kstat ks;
     if (f->f_type == FD_MEMFD)
         return memfd_statx((struct memfd *)f->private_data, addr);
+    if (f->f_type == FD_RAMFS) {
+        if (ramfs_statx_file(f, &sx) < 0) return -EBADF;
+        if (copyout(p->pagetable, addr, (char *)(&sx), sizeof(sx)) < 0) return -EFAULT;
+        return 0;
+    }
     if (f->f_type == FD_PROC_TASKDIR) {
         memset(&sx, 0, sizeof(sx));
         sx.stx_blksize = 4096;
@@ -1145,6 +1158,8 @@ int fileread(struct file *f, uint64 addr, int n) {
 
     if (f->f_type == FD_PROC_TASKDIR) return -EISDIR;
 
+    if (f->f_type == FD_RAMFS) return ramfs_read_file(f, 1, addr, n);
+
     if (f->f_type == FD_PIPE) {
         r = piperead(f->f_pipe, addr, n, (f->f_flags & O_NONBLOCK) != 0);
     } else if (f->f_type == FD_SOCKET) {
@@ -1311,6 +1326,8 @@ int filewrite(struct file *f, uint64 addr, int n) {
             fanotify_modify_event(f);
             inotify_hook_modify(f);
         }
+    } else if (f->f_type == FD_RAMFS) {
+        ret = ramfs_write_file(f, 1, addr, n);
     } else if (f->f_type == FD_FANOTIFY) {
         ret = fanotify_write(f, addr, n);
     } else if (f->f_type == 9) {
@@ -1342,6 +1359,9 @@ int filewriteat(struct file *f, uint64 addr, int n, uint64 offset) {
     if (f->f_type == FD_MEMFD)
         return memfd_write((struct memfd *)f->private_data, addr, n, offset, 0);
 
+    if (f->f_type == FD_RAMFS)
+        return ramfs_writeat_file(f, 0, addr, n, offset);
+
     if (f->f_type == FD_REG) {
         uint64 lim = myproc()->rlim_fsize_cur;
         if (lim != (uint64)-1) {
@@ -1364,6 +1384,8 @@ int filereadat(struct file *f, uint64 addr, int n, uint64 offset) {
     if (f->f_extfile && ext4_is_dir_handle(f->f_extfile)) return -EISDIR;
     if (f->f_type == FD_MEMFD)
         return memfd_read((struct memfd *)f->private_data, addr, n, offset, 0);
+    if (f->f_type == FD_RAMFS)
+        return ramfs_readat_file(f, 0, addr, n, offset);
     if (f->f_type == FD_REG) {
         r = vfs_ext_readat(f, 0, addr, n, offset);
         if (r > 0) inotify_hook_access(f);

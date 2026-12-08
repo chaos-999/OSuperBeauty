@@ -10,6 +10,7 @@
 #include "fs/stat.h"
 #include "fs/vfs_ext4_blockdev_ext.h"
 #include "fs/vfs_ext4_ext.h"
+#include "fs/ramfs.h"
 #include "fs/vfs/inode.h"
 #include "fs/vfs/loopdev.h"
 #include "proc/proc.h"
@@ -899,6 +900,7 @@ static int b68_read(struct ext4_file *file, int user_addr, uint64_t addr,
 }
 
 int vfs_ext_read(struct file *f, int user_addr, const uint64 addr, int n) {
+    if (f->f_type == FD_RAMFS) return ramfs_read_file(f, user_addr, addr, n);
     uint64 byteread = 0;
     struct ext4_file *file = (struct ext4_file *)f->f_extfile;
     if (file == NULL) {
@@ -999,6 +1001,7 @@ int vfs_ext_read(struct file *f, int user_addr, const uint64 addr, int n) {
 }
 
 int vfs_ext_readat(struct file *f, int user_addr, const uint64 addr, int n, int offset) {
+    if (f->f_type == FD_RAMFS) return ramfs_readat_file(f, user_addr, addr, n, (uint64)offset);
     uint64 byteread = 0;
     struct ext4_file *file = (struct ext4_file *)f->f_extfile;
     if (file == NULL) {
@@ -1092,6 +1095,7 @@ int vfs_ext_readat(struct file *f, int user_addr, const uint64 addr, int n, int 
 }
 
 int vfs_ext_write(struct file *f, int user_addr, const uint64 addr, int n) {
+    if (f->f_type == FD_RAMFS) return ramfs_write_file(f, user_addr, addr, n);
     uint64 bytewrite = 0;
     struct ext4_file *file = (struct ext4_file *)f->f_extfile;
     if (file == NULL) {
@@ -1182,6 +1186,7 @@ int vfs_ext_write(struct file *f, int user_addr, const uint64 addr, int n) {
 }
 
 int vfs_ext_writeat(struct file *f, int user_addr, const uint64 addr, int n, int offset) {
+    if (f->f_type == FD_RAMFS) return ramfs_writeat_file(f, user_addr, addr, n, (uint64)offset);
     uint64 bytewrite = 0;
     struct ext4_file *file = (struct ext4_file *)f->f_extfile;
     if (file == NULL) {
@@ -1306,6 +1311,7 @@ int vfs_ext_flush(struct filesystem *fs) {
 }
 
 int64 vfs_ext_lseek(struct file *f, int64 offset, int whence) {
+    if (f->f_type == FD_RAMFS) return ramfs_lseek_file(f, offset, whence);
     int r = 0;
 
     // 对不支持 seek 的文件类型返回错误，而不是 panic
@@ -1414,6 +1420,7 @@ int64 vfs_ext_lseek(struct file *f, int64 offset, int whence) {
 }
 
 int vfs_ext_dirclose(struct file *f) {
+    if (f->f_type == FD_RAMFS) return ramfs_close_file(f);
     struct ext4_dir *dir = (struct ext4_dir *)f->f_extfile;
     if (dir == NULL) {
         // Handle special system files without ext4 backing
@@ -1452,6 +1459,7 @@ int vfs_ext_dirclose(struct file *f) {
 }
 
 int vfs_ext_fclose(struct file *f) {
+    if (f->f_type == FD_RAMFS) return ramfs_close_file(f);
     struct ext4_file *file = (struct ext4_file *)f->f_extfile;
 #if B89_PROF
     uint64 _c0 = rdtime(), _cf;
@@ -1707,6 +1715,7 @@ static int vfs_ext_openat_one(struct file *f) {
 }
 
 int vfs_ext_openat(struct file *f) {
+    if (ramfs_is_path(f->f_path)) return ramfs_open_file(f);
     for (int depth = 0; depth < 6; depth++) {
         int r = vfs_ext_openat_one(f);
         if (r < 0)
@@ -1761,6 +1770,7 @@ int vfs_ext_link(const char *oldpath, const char *newpath) {
 }
 
 int vfs_ext_rm(const char *path) {
+    if (ramfs_is_path(path)) return ramfs_unlink_path(path);
     int r = 0;
     struct ext4_mountpoint *rmmp = ext4_get_mountpoint(path);
     b68_flush_path(path);
@@ -1785,6 +1795,7 @@ int vfs_ext_rm(const char *path) {
  * not path based (the path can be reused by a new file at any time). */
 int vfs_ext_lstat_ino(const char *path, uint32_t *ino, int *isdir,
                       uint32_t *nlink) {
+    if (ramfs_is_path(path)) return ramfs_lstat_ino_path(path, ino, isdir, nlink);
     struct ext4_inode inode;
     uint32 ino2 = 0;
     struct ext4_sblock *sb = NULL;
@@ -1806,6 +1817,7 @@ int vfs_ext_lstat_ino(const char *path, uint32_t *ino, int *isdir,
 
 /* Remove a regular-file name but keep its inode allocated (open handles). */
 int vfs_ext_rm_keep(const char *path) {
+    if (ramfs_is_path(path)) return ramfs_unlink_path(path);
     int r;
     b68_flush_path(path);
     r = ext4_fremove_keep(path);
@@ -1821,6 +1833,7 @@ int vfs_ext_rm_keep(const char *path) {
  * allocation can interleave between the name removal and the inode free.
  */
 int vfs_ext_unlink_file_atomic(const char *path) {
+    if (ramfs_is_path(path)) return ramfs_unlink_path(path);
     uint32_t ino = 0;
     int r;
 
@@ -1853,6 +1866,7 @@ int vfs_ext_unlink_file_atomic(const char *path) {
  * the old path (no open-dir orphan support yet).
  */
 int vfs_ext_rm_target_atomic(const char *path) {
+    if (ramfs_is_path(path)) return ramfs_unlink_path(path);
     uint32_t ino = 0;
     int r;
 
@@ -2228,6 +2242,7 @@ static int dc_lookup_meta(const char *path, uint32 *ino,
 
 static int vfs_ext_stat_impl(const char *path, struct kstat *st, int nofollow,
                              char *resolved_out, int outsz) {
+    if (ramfs_is_path(path)) return ramfs_stat_path(path, st);
     struct ext4_inode inode;
     uint32 ino = 0;
 
@@ -2437,6 +2452,7 @@ static int b89_read_inode(struct ext4_file *file, struct ext4_inode *out) {
 }
 
 int vfs_ext_fstat(struct file *f, struct kstat *st) {
+    if (f->f_type == FD_RAMFS) return ramfs_stat_file(f, st);
     struct ext4_file *file = (struct ext4_file *)f->f_extfile;
     struct ext4_inode inode;
 #if B89_PROF
@@ -2496,6 +2512,7 @@ int vfs_ext_fstat(struct file *f, struct kstat *st) {
 }
 
 int vfs_ext_statx(struct file *f, struct statx *st) {
+    if (f->f_type == FD_RAMFS) return ramfs_statx_file(f, st);
     struct ext4_file *file = (struct ext4_file *)f->f_extfile;
     struct ext4_inode inode;
     if (file == NULL || file->mp == NULL) {
@@ -2532,6 +2549,7 @@ int vfs_ext_statx(struct file *f, struct statx *st) {
 }
 
 int vfs_ext_getdents(struct file *f, struct linux_dirent64 *dirp, int count) {
+    if (f->f_type == FD_RAMFS) return ramfs_getdents_file(f, dirp, count);
     int index = 0;
     struct linux_dirent64 *d;
     const ext4_direntry *rentry;
@@ -2636,6 +2654,10 @@ int vfs_ext_getdents(struct file *f, struct linux_dirent64 *dirp, int count) {
 #define DIRENT_ALIGN(len) (((len) + 7) & ~7)
 
 int vfs_ext_frename(const char *oldpath, const char *newpath) {
+    if (ramfs_is_path(oldpath) || ramfs_is_path(newpath)) {
+        if (!(ramfs_is_path(oldpath) && ramfs_is_path(newpath))) return -EXDEV;
+        return ramfs_rename_path(oldpath, newpath);
+    }
     int r;
     b68_flush_path(oldpath);
     b68_flush_path(newpath);
@@ -2647,6 +2669,7 @@ int vfs_ext_frename(const char *oldpath, const char *newpath) {
 }
 
 int vfs_ext_mkdir(const char *path, uint64_t mode) {
+    if (ramfs_is_path(path)) return ramfs_mkdir_path(path, mode);
     // printf("DEBUG: vfs_ext_mkdir called with path='%s', mode=%ld\n", path, mode);
     int r = ext4_dir_mk(path);
     // printf("DEBUG: ext4_dir_mk returned %d for path='%s'\n", r, path);
@@ -2662,6 +2685,7 @@ int vfs_ext_mkdir(const char *path, uint64_t mode) {
 }
 
 int vfs_ext_is_dir(const char *path) {
+    if (ramfs_is_path(path)) return ramfs_is_dir_path(path);
     struct ext4_inode inode;
     struct ext4_sblock *sb = NULL;
     uint32_t ino;
@@ -2725,6 +2749,7 @@ static void vfs_ext_time_now(uint64_t *sec, uint32_t *nsec) {
 }
 
 int vfs_ext_utimens(const char *path, const struct timespec *ts) {
+    if (ramfs_is_path(path)) return ramfs_utimens_path(path, ts);
     uint64_t now_sec;
     uint32_t now_nsec;
     int resp = EOK;
@@ -2764,6 +2789,7 @@ int vfs_ext_utimens(const char *path, const struct timespec *ts) {
  * the descriptor (and the inode) are perfectly valid.
  */
 int vfs_ext_futimens(struct file *f, const struct timespec *ts) {
+    if (f->f_type == FD_RAMFS) return ramfs_futimens_file(f, ts);
     struct ext4_file *file;
     struct ext4_mountpoint *mp;
     struct ext4_inode_ref ref;
@@ -2960,6 +2986,7 @@ static int readlink_prefix_is_dir(const char *path) {
 }
 
 int vfs_ext_readlink(const char *path, uint64 ubuf, size_t bufsize) {
+    if (ramfs_is_path(path)) return -EINVAL;
     uint64 readbytes = 0;
     char linkpath[MAXPATH];
 
@@ -3000,6 +3027,7 @@ int vfs_ext_readlink(const char *path, uint64 ubuf, size_t bufsize) {
  * loop reports ELOOP (LTP statfs02).
  */
 int vfs_ext_statfs_check(const char *path) {
+    if (ramfs_is_path(path)) return 0;
     char cur[MAXPATH];
     int len = 0, i = 0;
     struct ext4_inode inode;
@@ -3087,6 +3115,7 @@ int vfs_ext_statfs_check(const char *path) {
  * makes chmod/chown on an unlinked-open file work like Linux.
  */
 int vfs_ext_fchmod(struct file *f, uint32_t mode) {
+    if (f->f_type == FD_RAMFS) return ramfs_fchmod_file(f, mode);
     struct ext4_file *file;
     struct ext4_inode_ref ref;
     struct ext4_sblock *sb;
@@ -3118,6 +3147,7 @@ int vfs_ext_fchmod(struct file *f, uint32_t mode) {
 }
 
 int vfs_ext_fchown(struct file *f, uint32_t uid, uint32_t gid) {
+    if (f->f_type == FD_RAMFS) return ramfs_fchown_file(f, uid, gid);
     struct ext4_file *file;
     struct ext4_inode_ref ref;
     struct ext4_sblock *sb;
@@ -3156,6 +3186,7 @@ int vfs_ext_fchown(struct file *f, uint32_t uid, uint32_t gid) {
 }
 
 int vfs_ext_ftruncate(struct file *f, uint64 length) {
+    if (f->f_type == FD_RAMFS) return ramfs_ftruncate_file(f, length);
     struct ext4_file *file = (struct ext4_file *)f->f_extfile;
     if (file == NULL || file->mp == NULL || !ext4_file_live(file))
         return -EBADF;

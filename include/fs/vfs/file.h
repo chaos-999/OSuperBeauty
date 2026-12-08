@@ -65,7 +65,8 @@ struct file {
         FD_SIGNALFD = 15,
         FD_EVENTFD = 16,
         FD_INOTIFY = 17,
-        FD_FANOTIFY = 19
+        FD_FANOTIFY = 19,
+        FD_RAMFS = 20
     } f_type;
     uint8 f_mode; /* 访问模式 */
     int f_flags;  /* 进程打开的时候的标志 (扩展为int以支持更多标志位) */
