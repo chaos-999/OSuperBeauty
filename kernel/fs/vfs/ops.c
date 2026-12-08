@@ -129,6 +129,9 @@ void get_absolute_path(const char *path, const char *cwd, char *absolute_path) {
         }
         if (simple) {
             int n = (int)(p - path);
+            /* The generic code below strips a trailing slash.  chdir("/x/")
+             * must behave identically on both paths, so do it here too. */
+            if (n > 1 && path[n - 1] == '/') n--;
             if (n >= MAXPATH) n = MAXPATH - 1;
             memmove(absolute_path, path, n);
             absolute_path[n] = 0;
