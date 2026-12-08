@@ -2989,7 +2989,15 @@ static int readlink_prefix_is_dir(const char *path) {
 }
 
 int vfs_ext_readlink(const char *path, uint64 ubuf, size_t bufsize) {
-    if (ramfs_is_path(path)) return -EINVAL;
+    if (ramfs_is_path(path)) {
+        /* readlinkat(2) on a name that does not exist is ENOENT; musl's
+         * tempnam() probes candidate names exactly this way and treats
+         * -ENOENT as "free name".  Existing ramfs entries are never
+         * symlinks, so anything present is EINVAL. */
+        struct kstat rst;
+        if (ramfs_stat_path(path, &rst) < 0) return -ENOENT;
+        return -EINVAL;
+    }
     uint64 readbytes = 0;
     char linkpath[MAXPATH];
 
