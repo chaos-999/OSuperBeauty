@@ -107,6 +107,37 @@ void get_absolute_path_raw(const char *path, const char *cwd, char *absolute_pat
  * Mount-table operations use get_absolute_path_raw() instead: they must see
  * the literal path or umount(bind_dst) would resolve to the source. */
 void get_absolute_path(const char *path, const char *cwd, char *absolute_path) {
+    /*
+     * v21.27 fast path: absolute path with no "." / ".." components, no
+     * repeated or trailing slash.  The generic walk below is byte-at-a-time
+     * and cost ~2.5us under TCG, which is a large part of a benchmark
+     * syscall.  Anything unusual still goes through the original code.
+     */
+    if (path != 0 && path[0] == '/') {
+        const char *p = path;
+        int simple = 1;
+        while (*p != 0) {
+            if (p[0] == '/') {
+                if (p[1] == '/') { simple = 0; break; }
+                if (p[1] == '.' && (p[2] == '/' || p[2] == 0)) { simple = 0; break; }
+                if (p[1] == '.' && p[2] == '.' && (p[3] == '/' || p[3] == 0)) {
+                    simple = 0;
+                    break;
+                }
+            }
+            p++;
+        }
+        if (simple) {
+            int n = (int)(p - path);
+            if (n >= MAXPATH) n = MAXPATH - 1;
+            memmove(absolute_path, path, n);
+            absolute_path[n] = 0;
+            char translated[MAXPATH];
+            if (fs_bind_translate(absolute_path, translated, sizeof(translated)))
+                strcpy(absolute_path, translated);
+            return;
+        }
+    }
     get_absolute_path_raw(path, cwd, absolute_path);
     char translated[MAXPATH];
     if (fs_bind_translate(absolute_path, translated, sizeof(translated)))

@@ -44,6 +44,7 @@ int ramfs_stat_path(const char *path, struct kstat *st);
 int ramfs_is_dir_path(const char *path);
 int ramfs_mkdir_path(const char *path, uint64 mode);
 int ramfs_unlink_path(const char *path);
+int ramfs_unlink_at(const char *path, int want_dir);
 int ramfs_lstat_ino_path(const char *path, uint32_t *ino, int *isdir,
                          uint32_t *nlink);
 int ramfs_rename_path(const char *oldpath, const char *newpath);

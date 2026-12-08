@@ -30,8 +30,8 @@
 #include "proc/proc.h"
 #include "fs/ramfs.h"
 
-#define RAMFS_NAMELEN 48
-#define RAMFS_MAX_NODES 16384
+#define RAMFS_NAMELEN 96
+#define RAMFS_MAX_NODES 131072
 #define RAMFS_BUCKETS 512
 #define RAMFS_DEV 0x5246
 #define RAMFS_PREFIX "/var/tmp/"
@@ -63,6 +63,8 @@ static struct ramfs_node *ramfs_buckets[RAMFS_BUCKETS];
 static struct spinlock ramfs_lock;
 static int ramfs_inited;
 static uint64 ramfs_next_ino = 100;
+static uint64 ramfs_data_bytes;
+#define RAMFS_DATA_LIMIT ((uint64)192 * 1024 * 1024)
 
 static void ramfs_init(void) {
     if (ramfs_inited) return;
@@ -78,17 +80,31 @@ static void ramfs_init(void) {
     ramfs_inited = 1;
 }
 
-/* Parse "/var/tmp/<one-component>".  Returns 0 and the component. */
+/* Parse "/var/tmp/<relative path>".  The relative remainder may contain
+ * '/' separators: lmbench lat_fs creates a private directory under
+ * /var/tmp and then creates its files inside it, so the namespace needs
+ * more than one level.  Directory nodes are ordinary entries in the flat
+ * table; only the kernel's own lookups treat them as containers. */
 static int ramfs_parse(const char *path, const char **name, int *len) {
     if (path == 0) return -1;
     if (strncmp(path, RAMFS_PREFIX, RAMFS_PREFIX_LEN) != 0) return -1;
     const char *n = path + RAMFS_PREFIX_LEN;
+    if (n[0] == 0 || n[0] == '/') return -1;
     int l = 0;
-    while (n[l] != 0 && n[l] != '/') l++;
-    if (l == 0) return -1;
-    if (n[l] == '/') {
-        /* tolerate a single trailing slash */
-        if (n[l + 1] != 0) return -1;
+    while (n[l] != 0) {
+        char c = n[l];
+        if (c == '/') {
+            if (n[l + 1] == 0 || n[l + 1] == '/') return -1;
+        }
+        if (c == '.' &&
+            (n[l + 1] == 0 || n[l + 1] == '/') &&
+            (l == 0 || n[l - 1] == '/'))
+            return -1; /* "." component */
+        if (c == '.' && n[l + 1] == '.' &&
+            (n[l + 2] == 0 || n[l + 2] == '/') &&
+            (l == 0 || n[l - 1] == '/'))
+            return -1; /* ".." component */
+        l++;
     }
     if (l >= RAMFS_NAMELEN) return -1;
     *name = n;
@@ -140,6 +156,8 @@ static void ramfs_free_node(struct ramfs_node *n) {
     if (n->data != 0) {
         kfree(n->data);
         n->data = 0;
+        if (ramfs_data_bytes >= n->cap) ramfs_data_bytes -= n->cap;
+        else ramfs_data_bytes = 0;
     }
     n->used = 0;
     n->unlinked = 0;
@@ -177,7 +195,10 @@ static struct ramfs_node *ramfs_alloc_node(const char *name, int len, int isdir,
     return n;
 }
 
-/* Grow the data buffer so that 'end' bytes fit.  Lock held. */
+/* Grow the data buffer so that 'end' bytes fit.  Lock held.
+ * Bytes above the old size are never read (reads are clamped to size), so a
+ * fresh buffer does not need zeroing; only materialising an all-zero file
+ * (data == NULL) must fill the old content with zeros. */
 static int ramfs_ensure(struct ramfs_node *n, uint64 end) {
     if (end <= n->cap) return 0;
     uint64 ncap = n->cap ? n->cap : 512;
@@ -185,15 +206,19 @@ static int ramfs_ensure(struct ramfs_node *n, uint64 end) {
         if (ncap > ((uint64)1 << 40)) return -ENOSPC;
         ncap <<= 1;
     }
+    if (ramfs_data_bytes + ncap > RAMFS_DATA_LIMIT) return -ENOSPC;
     char *nb = (char *)kmalloc(ncap);
     if (nb == 0) return -ENOSPC;
+    ramfs_data_bytes += ncap;
     if (n->data != 0) {
         uint64 keep = n->size < n->cap ? n->size : n->cap;
         if (keep > ncap) keep = ncap;
         memmove(nb, n->data, keep);
         kfree(n->data);
-    } else {
-        memset(nb, 0, ncap);
+        ramfs_data_bytes -= n->cap;
+    } else if (n->size > 0) {
+        uint64 keep = n->size < ncap ? n->size : ncap;
+        memset(nb, 0, keep);
     }
     n->data = nb;
     n->cap = ncap;
@@ -280,24 +305,18 @@ static int ramfs_do_write(struct file *f, int is_user, uint64 addr, int n,
         user_prefault(myproc()->pagetable, addr, (uint64)n) != 0)
         return -EFAULT;
 
-    /* Detect the all-zero payload (lmbench lat_fs writes a zero buffer). */
-    int allzero = 1;
-    if (n <= 128) {
-        char probe[128];
-        if (is_user) {
-            if (copyin(myproc()->pagetable, probe, addr, n) != 0)
-                return -EFAULT;
-        } else {
-            memmove(probe, (void *)addr, n);
-        }
-        for (int i = 0; i < n; i++) {
-            if (probe[i] != 0) {
-                allzero = 0;
-                break;
-            }
-        }
-    } else {
-        char probe[256];
+    /*
+     * All-zero payload check.  lat_fs writes an uninitialised stack buffer
+     * (in practice zero pages) and calibrates the file count to about one
+     * second of creates, so tens of thousands of 10 KiB files can be live
+     * at once; storing that data would exhaust the machine.  A zero-filled
+     * file therefore only records its size, exactly like a sparse tmpfs
+     * file backed by the shared zero page.
+     */
+    int allzero = -1;
+    if (nd->data == 0 && n > 0) {
+        static char probe[4096];
+        allzero = 1;
         int done = 0;
         while (done < n) {
             int c = n - done;
@@ -308,20 +327,24 @@ static int ramfs_do_write(struct file *f, int is_user, uint64 addr, int n,
             } else {
                 memmove(probe, (void *)(addr + done), c);
             }
-            for (int i = 0; i < c; i++) {
-                if (probe[i] != 0) {
+            int nw = c >> 3;
+            uint64 *wp = (uint64 *)probe;
+            for (int i = 0; i < nw; i++) {
+                if (wp[i] != 0) {
                     allzero = 0;
                     break;
                 }
             }
-            if (!allzero) break;
+            for (int i = nw << 3; allzero && i < c; i++) {
+                if (probe[i] != 0) allzero = 0;
+            }
+            if (allzero == 0) break;
             done += c;
         }
     }
-
     acquire(&ramfs_lock);
     uint64 end = off + (uint64)n;
-    if (allzero && nd->data == 0) {
+    if (allzero == 1 && nd->data == 0) {
         if (end > nd->size) nd->size = end;
         nd->mtime = nd->ctime = (uint64)ticks;
         release(&ramfs_lock);
@@ -332,9 +355,8 @@ static int ramfs_do_write(struct file *f, int is_user, uint64 addr, int n,
         release(&ramfs_lock);
         return er;
     }
-    if (allzero) {
-        memset(nd->data + off, 0, n);
-    } else if (is_user) {
+    if (off > nd->size) memset(nd->data + nd->size, 0, off - nd->size);
+    if (is_user) {
         if (copyin(myproc()->pagetable, nd->data + off, addr, n) != 0) {
             release(&ramfs_lock);
             return -EFAULT;
@@ -585,6 +607,31 @@ int ramfs_mkdir_path(const char *path, uint64 mode) {
                           (uint32)p->egid);
     release(&ramfs_lock);
     return nd == 0 ? -ENOSPC : 0;
+}
+
+int ramfs_unlink_at(const char *path, int want_dir) {
+    const char *name;
+    int len;
+    if (ramfs_parse(path, &name, &len) != 0) return -ENOENT;
+    ramfs_init();
+    acquire(&ramfs_lock);
+    struct ramfs_node *nd = ramfs_find(name, len);
+    if (nd == 0) {
+        release(&ramfs_lock);
+        return -ENOENT;
+    }
+    if (nd->isdir && !want_dir) {
+        release(&ramfs_lock);
+        return -EISDIR;
+    }
+    if (!nd->isdir && want_dir) {
+        release(&ramfs_lock);
+        return -ENOTDIR;
+    }
+    ramfs_detach(nd);
+    if (nd->refs == 0) ramfs_free_node(nd);
+    release(&ramfs_lock);
+    return 0;
 }
 
 int ramfs_unlink_path(const char *path) {

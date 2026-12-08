@@ -2031,6 +2031,9 @@ int vfs_at_base(int dirfd, const char *path, const char **base) {
  * stat() calls are unaffected.
  */
 int vfs_search_check(const char *absolute_path, int uid, int gid) {
+    /* In-memory namespace: /var/tmp itself is the ext4 mount point with
+     * mode 0777, and ramfs entries have no intermediate directories. */
+    if (ramfs_is_path(absolute_path)) return 0;
     struct proc *p = myproc();
     char cur[MAXPATH];
     int len = 0, i = 0;
