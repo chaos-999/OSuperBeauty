@@ -267,13 +267,14 @@ static int ramfs_do_read(struct file *f, int is_user, uint64 addr, int n,
     acquire(&ramfs_lock);
     if (nd->data == 0) {
         if (is_user) {
-            char z[256];
-            memset(z, 0, sizeof(z));
+            /* 4 KiB per copyout: a 512 KiB read of a zero-filled file used
+             * to issue 2048 256-byte copyouts (~370 MB/s under TCG). */
+            static char zpage[4096];
             int done = 0;
             while (done < n) {
                 int c = n - done;
-                if (c > (int)sizeof(z)) c = (int)sizeof(z);
-                if (copyout(myproc()->pagetable, addr + done, z, c) != 0) {
+                if (c > (int)sizeof(zpage)) c = (int)sizeof(zpage);
+                if (copyout(myproc()->pagetable, addr + done, zpage, c) != 0) {
                     release(&ramfs_lock);
                     return -EFAULT;
                 }
@@ -314,7 +315,7 @@ static int ramfs_do_write(struct file *f, int is_user, uint64 addr, int n,
      * file backed by the shared zero page.
      */
     int allzero = -1;
-    if (nd->data == 0 && n > 0) {
+    if (nd->data == 0 && n > 0 && n <= 65536) {
         static char probe[4096];
         allzero = 1;
         int done = 0;
