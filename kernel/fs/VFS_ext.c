@@ -689,6 +689,23 @@ static int b68_prepare(struct b68_cache *w, uint64_t off, int len,
     for (int i = first; i <= last; i++) {
         if (w->valid[i])
             continue;
+        /*
+         * v21.31: a page entirely beyond the cached EOF has no data to
+         * preserve.  Zero it instead of reading 4 KiB from the image: a
+         * sequential append (iozone -w 1k writers, lmdd) used to pay one
+         * disk read per 4 KiB page before overwriting the whole page.
+         */
+        if ((uint64_t)i * B68_PAGE >= w->fsize) {
+            if (w->page[i] == NULL) {
+                w->page[i] = kmalloc(B68_PAGE);
+                if (w->page[i] == NULL)
+                    return -ENOMEM;
+            }
+            memset(w->page[i], 0, B68_PAGE);
+            w->valid[i] = 1;
+            w->dirty_map[i] = 0;
+            continue;
+        }
         release(&b68_lock);
         int r = b68_fill_page(w, i, live);
         acquire(&b68_lock);

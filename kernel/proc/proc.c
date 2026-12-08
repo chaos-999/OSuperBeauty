@@ -483,11 +483,23 @@ static struct proc *allocproc(void) {
         if (free <= 32) return 0;
     }
 
-    for (p = proc; p < &proc[NPROC]; p++) {
-        acquire(&p->lock);
-        if (p->state == UNUSED) {
-            goto found;
-        } else {
+    /*
+     * v21.31: scan from a rotating hint instead of slot 0.  libcbench's
+     * pthread_create case keeps hundreds of slots busy, and the old scan
+     * walked every one of them under its own lock on each clone.
+     */
+    {
+        static int proc_alloc_hint;
+        for (int n = 0; n < NPROC; n++) {
+            int idx = proc_alloc_hint + n;
+            if (idx >= NPROC) idx -= NPROC;
+            p = &proc[idx];
+            acquire(&p->lock);
+            if (p->state == UNUSED) {
+                proc_alloc_hint = idx + 1;
+                if (proc_alloc_hint >= NPROC) proc_alloc_hint = 0;
+                goto found;
+            }
             release(&p->lock);
         }
     }
