@@ -77,6 +77,16 @@ docker run --rm -v "$TREE":/w -w /w --entrypoint sh zhouzhouyi/os-contest:202605
 - Prefer lowest-risk performance work with measurements: bulk pipe copy (currently byte-at-a-time), targeted pipe wakeups, cheaper `killed()` checks. Do not chase context metrics by making the scheduler artificially worse.
 - `pselect6`/`ppoll` semantics still need Linux alignment: `nfds==0` timeout, exceptfds, invalid-fd `-EBADF`, and avoid a 2 KB `pollfd` array on the small RV kernel stack.
 
+## 2026-12-08 14:05 v21.25：iperf 1MB 环（新的本地最好 2666.75）
+
+- **改动**：`include/net/socket.h` `SOCKBUF_SIZE` 262144 → 1048576（40MB BSS），仅此一处；syscall/sysfile 不动。
+- **A/B（同机/同镜像，只改这个宏）**：RV PARALLEL_TCP 1147→1372（跨 1310.72 基线）、BASIC_TCP 1034→1290、REVERSE_TCP 3195→4731；LA 1075→1147、1085→1178、4372→7475；每 lib +0.18~0.39，四组合计 +1.13。
+- **全量官方**：2026-12-08 13:22–14:01，wall 2373s，rc=0，23 组，panic/kerneltrap/deadline=0，双串口 all_done。
+- **成绩**：本地 Accpted **2666.75**（gate GO；harness score 2666，rank total 2666.7549）；iperf 组 **35.60**（v21.23/v21.19 34.24，+1.36）；lmbench 198.01、iozone 153.22、netperf 36.00、cyclictest 23.24（其余为宿主/温度噪声）。
+- **tag/main**：`final-v21.25-local-2666` → `4fe9ef4`；平台仍为 v21.23 = 2642.90（第 18，20 线 2628.33，缓冲 +14.57）。
+- **证据**：`/tmp/opencode/final-v2125ipers-run/`（eval.log/双串口/gate JSON）、`/tmp/opencode/iperf-{A,B}-{rv,la}.log`、`mydocs/80-iperf-ring-v21.25.md`。
+- **-O2m 不合并**：2659.28 与 v21.23 打平；statx03 根因已定位（sysfile.c -O2 miscompile → sysfile.c 回 -O1 + trapframe guard），收益仅 +0.2。
+
 ## 2026-12-08 01:10 临时收尾
 
 - 交付：main `fbb9150`（v21.23 源码：TLB + fault-around + 64KB 批读），tag v21.13~v21.23 两端齐。
@@ -110,6 +120,8 @@ docker run --rm -v "$TREE":/w -w /w --entrypoint sh zhouzhouyi/os-contest:202605
   - **grader 镜像已导入**：`zhouzhouyi/os-contest:20260510` 26.8GB（image id c1e0bfad10bf）；容器内验证 QEMU **10.0.2**、riscv64-gcc 13.3.0、loongarch64-gcc 13.2.0。docker 直连 Docker Hub 被墙且 `dockerproxy.net` 会 429，最终用 `oci_pull_server.py`（付费源 `7d1irb9kej1zj9f6ll.xuanyuan.run` 并行拉 6.02GB/74 层 + skopeo import，约 25 分钟）。OCI 压缩副本保留在 `/srv/oscomp/oci`。
 
 ## Current official state (durable handoff)
+
+**2026-12-08 14:05 v21.25**：本地 Accpted **2666.75**（新最好），iperf 1MB 环（iperf 35.60，+1.36），tag `final-v21.25-local-2666` → `4fe9ef4`；平台未提交，仍 v21.23 = 2642.90 #18。详见 `mydocs/80-iperf-ring-v21.25.md`。
 
 Updated 2026-12-08 01:10（**收尾：交付 main `fbb9150`；本地最好 v21.20 2662.70；平台最好 v21.18 2630.98；2700 需改测试环境，已定不做**）。先读 `mydocs/79-final-wrap-up-v21.23.md`（本次收尾报告）、`mydocs/77-final-v19-2148-2175.md`、`/tmp/opencode/round2/b10-rank/RANK-GAP-v20.6.md`。
 
