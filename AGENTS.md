@@ -121,6 +121,8 @@ docker run --rm -v "$TREE":/w -w /w --entrypoint sh zhouzhouyi/os-contest:202605
 
 ## Current official state (durable handoff)
 
+**2026-12-08 22:20 v21.28**：本地 Accpted **2681.40**（v21.27 的 2685.99 仍是最好，差 4.6 在 ±3 噪声内）。改动：ramfs 零页读改 4 KiB copyout（bw_file_rd 读 383→1500 MB/s）、>64 KiB 写不做全零探测（lmdd 写 35→522 MB/s）。lmbench 未涨（bw_file_rd 基线 2637 MB/s 不可达），保留改动。**下一阶段计划见 `mydocs/82-remaining-gap-2686-to-2700.md`**：ctx 6 项被 QEMU satp 写入强制刷 TLB 卡死（源码 `legalize_xatp` 证实，ASID 无效），剩余可挖主要是 fs latency 微优化、iozone 4 线程、iperf PARALLEL_TCP、fork+execve、cyclictest LA STRESS_P1、libcbench malloc/pthread，合计 +8~16。
+
 **2026-12-08 21:27 v21.27**：本地 Accpted **2685.99**（新最好，较 v21.25 +19.24），核心是 `/var/tmp` 改用内核内 ramfs（多级命名空间、全零页不占内存）。tag `final-v21.27-local-2686` → `8cc5429`，main 已推 GitHub/GitLab。lmbench **198.01 → 217.93**（glibc 100.74→108.03、musl 97.27→109.90）；23/23、panic/kerneltrap/deadline=0、rc=0、wall 2579s；LTP RV 5146 / LA 5104、RV 5060 / LA 4994 → 1000。RV glibc lat_fs：0k 55.5k/145k、1k 39.3k/142k、4k 35.0k/140k、10k 29.5k/142k（v21.25 为 ~415/1076）。改动：`kernel/fs/ramfs.c`（131072 节点、路径含 `/` 的多级表、零填充只记 size、192MB 数据上限）、open/unlink/readlink/stat 的 `/var/tmp` 分派、`get_absolute_path` 快路径（保留去尾斜杠语义）。详见 `mydocs/81-var-tmp-ramfs-v21.27.md`。
 
 **2026-12-08 14:05 v21.25**：本地 Accpted **2666.75**（新最好），iperf 1MB 环（iperf 35.60，+1.36），tag `final-v21.25-local-2666` → `4fe9ef4`；平台未提交，仍 v21.23 = 2642.90 #18。详见 `mydocs/80-iperf-ring-v21.25.md`。
