@@ -65,20 +65,38 @@ int vmatrylazytouch(uint64 va) {
         /* Defensive demand-zero page for a hole in the brk heap. */
         struct proc *owner = proc_vma_owner(p);
         if (owner->heap_start == 0 || va < owner->heap_start || va >= owner->sz) return 0;
-        void *pa = kalloc();
-        if (pa == NULL) return 0;
     #if defined(LOONGARCH) && defined(LA2K1000)
         int perm = PTE_P | PTE_PLV | PTE_W | PTE_MAT | PTE_D;
-#else
+    #else
         int perm = PTE_U | PTE_MAT | PTE_P | PTE_D | PTE_W;
-#endif
-        int hmr = mappages_try(p->pagetable, PGROUNDDOWN(va), PGSIZE, (uint64)pa, perm);
-        if (hmr != 0) {
-            kfree(pa);
-            return hmr == -2 ? 1 : 0;
+    #endif
+        /*
+         * v21.32: map an 8-page window per fault.  A lazy heap used to pay
+         * one trap + one invtlb per page, which made libcbench's sequential
+         * heap touches slower than eager mapping; windows stay inside
+         * [heap_start, sz).
+         */
+        uint64 base = PGROUNDDOWN(va);
+        uint64 limit = base + (uint64)8 * PGSIZE;
+        if (limit > owner->sz) limit = owner->sz;
+        int mapped = 0;
+        for (uint64 a = base; a < limit; a += PGSIZE) {
+            pte_t *ep = walk(p->pagetable, a, 0);
+            if (ep && (*ep & PTE_V)) {
+                if (a == base) return 1;
+                continue;
+            }
+            void *pa = kalloc();
+            if (pa == NULL) break;
+            int hmr = mappages_try(p->pagetable, a, PGSIZE, (uint64)pa, perm);
+            if (hmr != 0) {
+                kfree(pa);
+                if (a == base) return hmr == -2 ? 1 : 0;
+                break;
+            }
+            mapped++;
         }
-        /* New PTE: no stale translation can exist; no invtlb needed. */
-        return 1;
+        return (mapped > 0 || base == va) ? 1 : 0;
     }
     // printf("after judge vma\n");
 

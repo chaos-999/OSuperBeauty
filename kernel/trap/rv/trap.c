@@ -60,22 +60,35 @@ int vmatrylazytouch(uint64 va) {
          * Defensive demand-zero path for a hole in the brk heap: any
          * unmapped page between heap_start and sz may be faulted in as a
          * zero page instead of killing the process.
+         *
+         * v21.32: map an 8-page window per fault.  libcbench's malloc
+         * cases touch long sequential runs of freshly brk'd heap; one trap
+         * per page cost more than the eager mapping it replaced.
          */
         struct proc *owner = proc_vma_owner(p);
         if (owner->heap_start == 0 || va < owner->heap_start || va >= owner->sz) return 0;
-        void *pa = kalloc();
-        if (pa == NULL) return 0;
-            int hmr = mappages_try(p->pagetable, PGROUNDDOWN(va), PGSIZE, (uint64)pa,
-                               PTE_U | PTE_R | PTE_W);
-        if (hmr != 0) {
-            kfree(pa);
-            return hmr == -2 ? 1 : 0;
+        uint64 base = PGROUNDDOWN(va);
+        uint64 limit = base + (uint64)8 * PGSIZE;
+        if (limit > owner->sz) limit = owner->sz;
+        int mapped = 0;
+        for (uint64 a = base; a < limit; a += PGSIZE) {
+            pte_t *ep = walk(p->pagetable, a, 0);
+            if (ep && (*ep & PTE_V)) {
+                if (a == base) return 1;
+                continue;
+            }
+            void *pa = kalloc();
+            if (pa == NULL) break;
+            int hmr = mappages_try(p->pagetable, a, PGSIZE, (uint64)pa,
+                                   PTE_U | PTE_R | PTE_W);
+            if (hmr != 0) {
+                kfree(pa);
+                if (a == base) return hmr == -2 ? 1 : 0;
+                break;
+            }
+            mapped++;
         }
-        /* v21.14: no satp write on trap return any more.  A PTE that was
-         * not present cannot have a cached translation, so no flush is
-         * needed; QEMU implements sfence.vma as a full TLB flush, which
-         * made every lazy page fault evict the whole user TLB. */
-        return 1;
+        return (mapped > 0 || base == va) ? 1 : 0;
     }
     // printf("here2\n");
 
