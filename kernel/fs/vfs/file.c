@@ -206,10 +206,25 @@ int ext4_ptr_ok(void *p) {
 /* Allocate a file structure. */
 struct file *filealloc(void) {
     struct file *f;
+    static int file_alloc_hint;
 
     acquire(&ftable.lock);
-    for (f = ftable.file; f < ftable.file + NFILE; f++) {
-        if (f->f_count == 0) {
+    {
+        int n;
+        f = 0;
+        for (n = 0; n < NFILE; n++) {
+            int idx = file_alloc_hint + n;
+            if (idx >= NFILE) idx -= NFILE;
+            if (ftable.file[idx].f_count == 0) {
+                f = &ftable.file[idx];
+                file_alloc_hint = idx + 1;
+                if (file_alloc_hint >= NFILE) file_alloc_hint = 0;
+                break;
+            }
+        }
+    }
+    if (f != 0) {
+        {
             /*
              * Reset every per-open field.  A closed slot used to keep the
              * previous owner's f_type/f_extfile/f_pipe; if the next open

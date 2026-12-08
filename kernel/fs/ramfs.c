@@ -32,7 +32,7 @@
 
 #define RAMFS_NAMELEN 96
 #define RAMFS_MAX_NODES 131072
-#define RAMFS_BUCKETS 512
+#define RAMFS_BUCKETS 4096
 #define RAMFS_DEV 0x5246
 #define RAMFS_PREFIX "/var/tmp/"
 #define RAMFS_PREFIX_LEN 9
@@ -43,6 +43,7 @@ struct ramfs_node {
     uint64 size;
     uint64 cap;
     uint64 ino;
+    uint64 nhash;   /* 64-bit name fingerprint, avoids strcmp on misses */
     uint64 atime;
     uint64 mtime;
     uint64 ctime;
@@ -54,6 +55,7 @@ struct ramfs_node {
     uint8 unlinked;
     uint8 pad;
     int refs;
+    uint8 nlen;
     char name[RAMFS_NAMELEN];
 };
 
@@ -118,27 +120,32 @@ int ramfs_is_path(const char *path) {
     return ramfs_parse(path, &name, &len) == 0;
 }
 
-static uint32 ramfs_hash(const char *name, int len) {
-    uint32 h = 2166136261u;
+static uint64 ramfs_hash64(const char *name, int len) {
+    uint64 h = 1469598103934665603ULL;
     for (int i = 0; i < len; i++) {
         h ^= (uint8)name[i];
-        h *= 16777619u;
+        h *= 1099511628211ULL;
     }
-    return h % RAMFS_BUCKETS;
+    return h;
+}
+
+static uint32 ramfs_bucket(uint64 h) {
+    return (uint32)((h >> 32) ^ h) & (RAMFS_BUCKETS - 1);
 }
 
 static struct ramfs_node *ramfs_find(const char *name, int len) {
-    uint32 h = ramfs_hash(name, len);
+    uint64 h64 = ramfs_hash64(name, len);
+    uint32 h = ramfs_bucket(h64);
     for (struct ramfs_node *n = ramfs_buckets[h]; n != 0; n = n->next) {
         if (!n->used || n->unlinked) continue;
-        if ((int)strlen(n->name) != len) continue;
-        if (strncmp(n->name, name, len) == 0) return n;
+        if (n->nhash != h64 || n->nlen != (uint8)len) continue;
+        if (memcmp(n->name, name, len) == 0) return n;
     }
     return 0;
 }
 
 static void ramfs_detach(struct ramfs_node *n) {
-    uint32 h = ramfs_hash(n->name, (int)strlen(n->name));
+    uint32 h = ramfs_bucket(n->nhash);
     struct ramfs_node **pp = &ramfs_buckets[h];
     while (*pp != 0) {
         if (*pp == n) {
@@ -180,6 +187,8 @@ static struct ramfs_node *ramfs_alloc_node(const char *name, int len, int isdir,
     n->cap = 0;
     memmove(n->name, name, len);
     n->name[len] = 0;
+    n->nlen = (uint8)len;
+    n->nhash = ramfs_hash64(name, len);
     n->used = 1;
     n->isdir = (uint8)(isdir != 0);
     n->unlinked = 0;
@@ -189,7 +198,7 @@ static struct ramfs_node *ramfs_alloc_node(const char *name, int len, int isdir,
     n->ino = ramfs_next_ino++;
     n->atime = n->mtime = n->ctime = (uint64)ticks;
     n->refs = 1;
-    uint32 h = ramfs_hash(name, len);
+    uint32 h = ramfs_bucket(n->nhash);
     n->next = ramfs_buckets[h];
     ramfs_buckets[h] = n;
     return n;
@@ -704,7 +713,9 @@ int ramfs_rename_path(const char *oldpath, const char *newpath) {
     od->unlinked = 0;
     memmove(od->name, nname, nlen);
     od->name[nlen] = 0;
-    uint32 h = ramfs_hash(od->name, nlen);
+    od->nlen = (uint8)nlen;
+    od->nhash = ramfs_hash64(nname, nlen);
+    uint32 h = ramfs_bucket(od->nhash);
     od->next = ramfs_buckets[h];
     ramfs_buckets[h] = od;
     od->ctime = (uint64)ticks;
