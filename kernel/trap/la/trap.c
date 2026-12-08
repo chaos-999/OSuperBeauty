@@ -427,6 +427,14 @@ void usertrap(void) {
             p->sig_pending |= (1ULL << (SIGSEGV - 1));
             goto page_fault_done;
         }
+        /*
+         * v21.29c: the TLB refill handler caches an *invalid* entry when an
+         * intermediate level is missing (tlbr_invalid).  Without dropping
+         * that entry the retried access keeps raising PIS/PIL and the page
+         * we just mapped is never seen -- lazy brk pages looped forever in
+         * busybox-musl.  A full invalidate is the cheap, safe form here.
+         */
+        asm volatile("invtlb 0x0,$zero,$zero");
     }
 #endif
     else if ((which_dev = devintr()) != 0) {

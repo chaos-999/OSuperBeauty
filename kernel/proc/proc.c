@@ -904,15 +904,14 @@ int growproc(int n) {
 
     sz = owner->sz;
     if (n > 0) {
-#ifdef RISCV
+#if 1
         /*
-         * v21.29: lazy heap growth (RISC-V).  Only the break moves here;
-         * pages are demand-zero filled by vmatrylazytouch()'s heap path on
-         * first touch.  The eager uvmalloc() cost ~1 us per 4 KiB page and
+         * v21.29: lazy heap growth.  Only the break moves here; pages are
+         * demand-zero filled by vmatrylazytouch()'s heap path on first
+         * touch.  The eager uvmalloc() cost ~1 us per 4 KiB page and
          * libcbench's malloc cases call brk() with 100 KiB..1 MiB deltas,
          * spending 200-300 us per call mapping pages never touched.
-         * LoongArch keeps the eager path: its fault handler is not yet
-         * validated for lazy heap pages (busybox-musl hangs).
+         * LA needs the invtlb in the page-fault path (v21.29c).
          */
         if (uva_shadowed(sz, n)) return -1;
         if (sz + n < sz) return -1;
@@ -920,12 +919,6 @@ int growproc(int n) {
         owner->sz = sz;
         p->sz = sz;
         return 0;
-#else
-        if ((sz = uvmalloc(p->pagetable, sz, sz + n,
-                           PTE_P | PTE_W | PTE_PLV | PTE_MAT | PTE_D)) == 0) {
-            return -1;
-        }
-        asm volatile("invtlb 0x0,$zero,$zero");
 #endif
     } else if (n < 0) {
         sz = uvmdealloc(p->pagetable, sz, sz + n);
