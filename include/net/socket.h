@@ -19,7 +19,7 @@
 
 #define SOCK_MAX 512
 #define SOCKBUF_N 40
-#define SOCKBUF_SIZE 262144
+#define SOCKBUF_SIZE 1048576
 /* AF_UNIX socketpair rings.  hackbench opens 10 groups x 20 pairs (plus the
  * ready/wake pairs) before it forks, i.e. >400 endpoints alive at once, so
  * the 40-entry network ring pool is far too small (v20.2 lost all four
