@@ -27,8 +27,8 @@
  * so this separate pool costs 2 MB instead of 26 MB at 64 KB per ring. */
 #define UNIXBUF_N 512
 #define UNIXBUF_SIZE 4096
-#define UDPQ_N 128
-#define UDPQ_MAX 64
+#define UDPQ_N 384
+#define UDPQ_MAX 192
 #define UDPQ_DATA 32768
 #define BIND_MAX 256
 #define EPHEMERAL_BASE 40000
