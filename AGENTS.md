@@ -121,6 +121,8 @@ docker run --rm -v "$TREE":/w -w /w --entrypoint sh zhouzhouyi/os-contest:202605
 
 ## Current official state (durable handoff)
 
+**2026-12-10 01:15 组合补丁实测：保持 v21.40 提交**。把 fsleak（dir 泄漏修复+精简 ramfs 锁+openat 跳过 dcache）、nprr（socket RR 快路径）、tlb（LA 只读页不标 D，去掉 munmap 回写）三合一跑了两轮官方全量：**2689.61 / 2689.46**（wall 1930/1788s，23/23、全 0、0 ENOSPC、LTP 1000），比 v21.40 的 2696.63/2687.54（中位 2692.1）低约 2.6，且 libcbench 四个子组一致下降 0.2~0.9。逐格看：create +30~40%、netperf RR +2~6%、LA 回写 5120→0，但 remove 从 v21.40 的 335~419k（labrk 关掉 kfree junk 填充后已提速）降到 ~305k，抵消了收益。结论：三项都是真实 CPU 成本优化，但净分不升，**不合并**；补丁留在 `/mnt/data/opencode/agents/{fsleak,nprr,tlb}`。fsleak 的目录 refs=0 修复是真实 bug（lmbench lat_fs 的目录永不回收），可作为将来单测项。
+
 **2026-12-09 22:00 平台登录方式（重要，替代希冀账密）**：course.educg.net 的会话会几小时过期，**不需要希冀的学号/密码**——用 `automation/refresh_session.py`：打开 `https://os.educg.net/#/`（CGSSO 登录态到 2026-12-14，页面显示“欢迎回来！陈浩男”）→ 点“中西部与华南区域赛-内核实现赛道”卡片 → 点“进入初赛”，会自动带着 SSO 跳到 course.educg.net 并显示“超级美少女队”。另外 `/assignment/contestindex.jsp` 这个 AJAX 端点已被站点 WAF 拦（返回 cgwafencrypt2.js 挑战页），`probe_once.py status` 已改为**解析 contest_submit.jsp 页面文本**（能读到最后提交时间/Accpted/总分）。提交脚本 `submit_v2137.sh` 现在会先 refresh_session.py 再 probe→real。本地监控 8088/8106/8117/9222 已恢复。
 
 **2026-12-09 19:35 v21.40：本地 2696.63（历史最好；同代码复跑 2687.54，中位 2692.1，两轮都高于旧最好 2686.68）**，tag `final-v21.40-local-2697` → `5262b50`，23/23、panic/ktrap/deadline=0、LTP 1000、wall 1666s/1918s。三个补丁叠加：
