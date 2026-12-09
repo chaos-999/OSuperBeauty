@@ -121,6 +121,15 @@ docker run --rm -v "$TREE":/w -w /w --entrypoint sh zhouzhouyi/os-contest:202605
 
 ## Current official state (durable handoff)
 
+**2026-12-10 02:00 今晚自动提交策略（用户授权）**：用户要求"测评机空闲 30~60 分钟后再启动；分数不理想且机器仍空闲可多次测试"，然后去休息。已部署 `automation/overnight_submit.py`（cron 02:55，日志 `/mnt/data/opencode/logs/overnight.log`）：
+- `platform_idle_local.py` 每 10 分钟检查：**idle ≥30 分钟且近 1 小时 ≤3 次提交**才动手；
+- 每个 attempt：`refresh_session.py`（os.educg.net SSO）→ `status` → `probe --yes`（队列空+取消已验证）→ `real --yes` → 轮询平台 verdict（≤75 分钟）；
+- **分数 ≥2665 即停**；<2665 且机器仍空闲、probe 额度（3/24h）与 90 分钟间隔允许时再试；**最多 3 次**，07:30 截止；
+- 为此把 `probe_once.py` 的 `REAL_COOLDOWN` 从 24h 临时改为 **90 分钟**（用户明确授权多次测试），改回 24h 的时机：今晚结束后。
+- 提交内容 = main `0357a38`（代码 v21.40 `5262b50`）；预期平台 2664~2676。
+- 同时：217 上用官方 harness 跑 v21.40 做"慢机校准"（`/srv/oscomp/srv-run-v2140.sh`，修好了缺 `config.json` 导致 qemu.timeout=60s 早退的问题），结果到 `/srv/oscomp/archive/runs/v2140-srv/`，本地会算出分数用于对比平台。
+- 网页新增 QEMU 实时输出（勾选才加载，各 2000 行）：本机自动定位 `/dev/shm/os-*/os_serial_out_*.txt`，217 通过 SSH 读 `/srv/oscomp/submit/*/os_serial_out_*.txt`。
+
 **2026-12-10 01:15 组合补丁实测：保持 v21.40 提交**。把 fsleak（dir 泄漏修复+精简 ramfs 锁+openat 跳过 dcache）、nprr（socket RR 快路径）、tlb（LA 只读页不标 D，去掉 munmap 回写）三合一跑了两轮官方全量：**2689.61 / 2689.46**（wall 1930/1788s，23/23、全 0、0 ENOSPC、LTP 1000），比 v21.40 的 2696.63/2687.54（中位 2692.1）低约 2.6，且 libcbench 四个子组一致下降 0.2~0.9。逐格看：create +30~40%、netperf RR +2~6%、LA 回写 5120→0，但 remove 从 v21.40 的 335~419k（labrk 关掉 kfree junk 填充后已提速）降到 ~305k，抵消了收益。结论：三项都是真实 CPU 成本优化，但净分不升，**不合并**；补丁留在 `/mnt/data/opencode/agents/{fsleak,nprr,tlb}`。fsleak 的目录 refs=0 修复是真实 bug（lmbench lat_fs 的目录永不回收），可作为将来单测项。
 
 **2026-12-09 22:00 平台登录方式（重要，替代希冀账密）**：course.educg.net 的会话会几小时过期，**不需要希冀的学号/密码**——用 `automation/refresh_session.py`：打开 `https://os.educg.net/#/`（CGSSO 登录态到 2026-12-14，页面显示“欢迎回来！陈浩男”）→ 点“中西部与华南区域赛-内核实现赛道”卡片 → 点“进入初赛”，会自动带着 SSO 跳到 course.educg.net 并显示“超级美少女队”。另外 `/assignment/contestindex.jsp` 这个 AJAX 端点已被站点 WAF 拦（返回 cgwafencrypt2.js 挑战页），`probe_once.py status` 已改为**解析 contest_submit.jsp 页面文本**（能读到最后提交时间/Accpted/总分）。提交脚本 `submit_v2137.sh` 现在会先 refresh_session.py 再 probe→real。本地监控 8088/8106/8117/9222 已恢复。
