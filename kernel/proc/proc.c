@@ -659,7 +659,12 @@ found:
 // free a proc structure and the data hanging from it,
 // including user pages.
 // p->lock must be held.
-static void freeproc(struct proc *p) {
+/* Address-space half of freeproc().  Safe to run without the proc lock
+ * once the zombie is detached (parent==0): wait4 cannot match it, the
+ * scheduler only looks at RUNNABLE slots, and allocproc only reuses
+ * UNUSED ones.  Kept separate so the teardown (thousands of kfree rounds
+ * plus file closes) does not disable interrupts for ~18 ms under TCG. */
+static void freeproc_addrspace(struct proc *p) {
     if (p->trapframe) kfree((void *)p->trapframe);
     p->trapframe = 0;
 
@@ -722,6 +727,10 @@ static void freeproc(struct proc *p) {
     }
     p->pagetable = 0;
     p->sz = 0;
+}
+
+/* Slot half of freeproc(): clear the fields and hand the slot back. */
+static void freeproc_tail(struct proc *p) {
     p->pid = 0;
     p->parent = 0;
     p->name[0] = 0;
@@ -743,6 +752,37 @@ static void freeproc(struct proc *p) {
     proc_rt_update(p);
     proc_fresh_set(p, 0);
     proc_set_unused(p);
+}
+
+static void freeproc(struct proc *p) {
+    freeproc_addrspace(p);
+    freeproc_tail(p);
+}
+
+/*
+ * Reap a zombie whose parent link was already cleared under wait_lock.
+ *
+ * freeproc() tears down the whole address space: thousands of kfree()
+ * rounds plus file closes.  Doing that while holding wait_lock keeps
+ * interrupts disabled for tens of milliseconds under TCG (measured ~18 ms
+ * on LA), which freezes the 100 Hz timer; every other wakeup is delayed
+ * until the timer finally fires.  iPerf hits it directly: the shell reaps
+ * the finished client exactly when the server's next-test select is
+ * waiting, and the delayed select makes the server answer "busy".
+ * Detach the child under wait_lock (so no other waiter can find it) and
+ * run the teardown with interrupts enabled.
+ */
+static void reap_detached(struct proc *pp) {
+    if (pp->tid == pp->tgid) {
+        freeproc_addrspace(pp);       /* interrupts stay enabled */
+        acquire(&pp->lock);
+        freeproc_tail(pp);
+        release(&pp->lock);
+    } else {
+        acquire(&pp->lock);
+        freeproc(pp);
+        release(&pp->lock);
+    }
 }
 
 // Create a user page table for a given process, with no user memory,
@@ -1667,10 +1707,12 @@ int waitpid(int target_pid, uint64 wstatus_addr, int options) {
                             }
                         }
 
-                        // Clean up the child process
-                        freeproc(pp);
+                        /* Hide it from other waiters, then reap with
+                         * interrupts enabled (see reap_detached). */
+                        pp->parent = 0;
                         release(&pp->lock);
                         release(&wait_lock);
+                        reap_detached(pp);
                         return found_pid;
                     }
 
@@ -1794,9 +1836,10 @@ int wait4(int pid, uint64 wstatus_addr, int options) {
                 /* Linux charges the reaped child's CPU time to the parent. */
                 p->cutime += pp->utime + pp->cutime;
                 p->cstime += pp->stime + pp->cstime;
-                freeproc(pp);
+                pp->parent = 0;      /* hide from other waiters */
                 release(&pp->lock);
                 release(&wait_lock);
+                reap_detached(pp);
                 return rpid;
             }
 
@@ -1905,6 +1948,7 @@ int waitid(int idtype, int id, uint64 infop, int options) {
 
             char si[128];
             int code = 0, status = 0, rpid = pp->pid;
+            int did_reap = 0;
             uint64 ut = pp->utime, st = pp->stime;
 
             if (pp->state == ZOMBIE && (options & WEXITED)) {
@@ -1920,7 +1964,8 @@ int waitid(int idtype, int id, uint64 infop, int options) {
                 if (!(options & WNOWAIT)) {
                     p->cutime += pp->utime + pp->cutime;
                     p->cstime += pp->stime + pp->cstime;
-                    freeproc(pp);
+                    pp->parent = 0;  /* hide from other waiters */
+                    did_reap = 1;
                 }
             } else if (pp->state == STOPPED && (options & WSTOPPED) &&
                        !pp->stop_reported) {
@@ -1940,6 +1985,7 @@ int waitid(int idtype, int id, uint64 infop, int options) {
                 rc = -EFAULT;
             release(&pp->lock);
             release(&wait_lock);
+            if (did_reap) reap_detached(pp);
             return rc;
         }
 
