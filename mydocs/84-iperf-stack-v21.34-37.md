@@ -11,7 +11,13 @@
 | v21.33 | 基线（flock/ramfs 微调） | 2684.57 | 17.41 | 15.12（LA 并行 TCP 被 busy 打 0） |
 | v21.34 | RV `copyin/copyout` SUM 快路径 | 2683.24 | 17.48 | 16.58 |
 | v21.36 | pselect6 字扫描 + UDP 队列加深 | **2685.53** | **17.60** | 16.00（LA 反向 UDP 被 busy 打 0） |
-| v21.37 | 进程回收不再关中断 18 ms | 评测中 | — | — |
+| v21.37 | 进程回收不再关中断 18 ms | **2684.22** | 17.55 | **17.67** |
+
+v21.37 官方全量：12:13:25–12:50:21，wall 2216s，rc=0，23/23 组，
+panic/kerneltrap/deadline/KALLOC/127 全 0，LTP 两组 500/500
+（raw TPASS 10203 / 10098），两路串口 `All tests completed`，
+**`server is busy` 出现 0 次**。iperf 家族 24 格全部有值、无 0：
+35.22/48（v21.33 32.53、v21.34 34.06、v21.36 33.60）。
 
 真正改变分数结构的不是网络栈微优化，而是 **iperf3 server 的
 “the server is busy running a test”**：它每隔一轮就随机打掉一个
