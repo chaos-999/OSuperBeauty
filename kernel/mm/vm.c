@@ -778,6 +778,36 @@ int copyout(pagetable_t pagetable, uint64 dstva, char *src, uint64 len) {
     uint64 n, va0, pa0;
     uint64 original_len = len;
 
+#ifdef RISCV
+    /*
+     * v21.34: SUM fast path (see copyin).  COW pages must be broken before
+     * the S-mode store; everything else is already faulted and mapped.
+     */
+    {
+        struct proc *pp = myproc();
+        if (pp != 0 && pagetable == pp->pagetable && len >= 512 &&
+            (dstva + len) > dstva) {
+            if (user_prefault(pagetable, dstva, len) != 0) return -1;
+            int ok = 1;
+            for (uint64 a = PGROUNDDOWN(dstva); a < dstva + len; a += PGSIZE) {
+                pte_t *cpte = walk(pagetable, a, 0);
+                if (cpte == 0 || (*cpte & PTE_V) == 0) { ok = 0; break; }
+                if ((*cpte & PTE_COW) && cow_break(pagetable, a) < 0) { ok = 0; break; }
+                /* A read-only PTE would take an S-mode store fault under
+                 * SUM; keep the historical behaviour of the slow path. */
+                if ((*cpte & PTE_W) == 0) { ok = 0; break; }
+            }
+            if (ok) {
+                uint64 sv = r_sstatus();
+                w_sstatus(sv | SSTATUS_SUM);
+                memmove((void *)dstva, src, len);
+                w_sstatus(sv);
+                return 0;
+            }
+        }
+    }
+#endif
+
     while (len > 0) {
         va0 = PGROUNDDOWN(dstva);
         {
@@ -827,6 +857,27 @@ int copyout(pagetable_t pagetable, uint64 dstva, char *src, uint64 len) {
 // Return 0 on success, -1 on error.
 int copyin(pagetable_t pagetable, char *dst, uint64 srcva, uint64 len) {
     uint64 n, va0, pa0;
+
+#ifdef RISCV
+    /*
+     * v21.34: SUM fast path.  The kernel runs on the process's own page
+     * table (non-KPTI design), so with sstatus.SUM a single memmove can
+     * read the whole user range instead of one walk + 4 KiB memmove per
+     * page (the socket loopback hit ~316 MB/s on the per-page path).
+     */
+    {
+        struct proc *pp = myproc();
+        if (pp != 0 && pagetable == pp->pagetable && len >= 512 &&
+            (srcva + len) > srcva) {
+            if (user_prefault(pagetable, srcva, len) != 0) return -1;
+            uint64 sv = r_sstatus();
+            w_sstatus(sv | SSTATUS_SUM);
+            memmove(dst, (void *)srcva, len);
+            w_sstatus(sv);
+            return 0;
+        }
+    }
+#endif
 
     while (len > 0) {
         va0 = PGROUNDDOWN(srcva);
