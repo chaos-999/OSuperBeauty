@@ -121,6 +121,8 @@ docker run --rm -v "$TREE":/w -w /w --entrypoint sh zhouzhouyi/os-contest:202605
 
 ## Current official state (durable handoff)
 
+**2026-12-09 09:30 v21.33**：本地 **2684.57**（+7.00 vs v21.31），23/23、panic/ktrap/deadline=0、rc=0、wall 2954s。tag `final-v21.33-local-2685` → `28e36de`。改动：`kernel_flock_close` 在锁表为空时直接返回（原来每次 close 都拿锁扫 64 项）→ LA lat_fs remove **156k→204k/s（+30%）**；ramfs 节点名 96→48 字节（节点 200→152 B）。lmbench 106.37/106.36→**108.22/108.21**。**v21.32 的 8 页 fault-around 已 revert**（实测负优化：RV `b_malloc_big1` 0.033→0.128s）。平台仍是 v21.31 的 **2649.29（rank 17）**，v21.33 待空闲窗口再提交。
+
 **2026-12-09 03:39 平台评测 v21.31**：**Accpted 2649.2917，rank 18**（上一版 v21.23 = 2642.9024，rank 19/20，**+6.39**）。提交 02:54:06（平台空闲约 45 分钟时手动提交，未排队），评测 45 分钟完成，LTP raw 20291→1000。平台 vs 本地折扣 −28.3（lmbench −6.2、libcbench −6.6、iozone −5.3、iperf −1.8、netperf −2.6、cyclictest −5.9）。榜首 2735.80，榜二 2721.41（03:03 提交）。**2700 平台分需要本地约 2728+，本轮本地 2677.57 未达到**。提交代码 `13a580a`（tag `final-v21.31-local-2677`），报告 `mydocs/83-v21.29-31-libcbench-ramfs-ext4.md`。
 
 **2026-12-09 02:30 v21.31**：本地 **2677.57**（同一份代码的本地全量波动 ±10，主要来自 iperf/netperf/iozone 与 LA VM 速度；v21.29b 的 2686.68 仍是最佳名义分）。这一批的真实收益在分组明细里：RV libcbench +4.07（v21.29b，惰性 brk：`b_malloc_big1` 0.200→0.030s、`big2` 0.118→0.021s）；RV glibc fs latency 12.14→**12.34/16**（ramfs 4096 桶哈希 + 名字指纹，open 内核段 10.5→2.7µs，lat_fs remove 135k→175k/s）；iozone 4 线程初始写 3.5→197 MB/s（b68 顺序追加跳过整页回填）。LA 保持 eager brk（惰性会让 malloc_sparse/bubble 慢 2.3×）；LA 惰性 heap 暴露的 TLB refill invalid-entry 死循环已修（`invtlb`，保留）。提交：`e867f2e`（v21.31），详见 `mydocs/83-v21.29-31-libcbench-ramfs-ext4.md`。
