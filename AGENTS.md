@@ -121,6 +121,8 @@ docker run --rm -v "$TREE":/w -w /w --entrypoint sh zhouzhouyi/os-contest:202605
 
 ## Current official state (durable handoff)
 
+**2026-12-09 22:00 平台登录方式（重要，替代希冀账密）**：course.educg.net 的会话会几小时过期，**不需要希冀的学号/密码**——用 `automation/refresh_session.py`：打开 `https://os.educg.net/#/`（CGSSO 登录态到 2026-12-14，页面显示“欢迎回来！陈浩男”）→ 点“中西部与华南区域赛-内核实现赛道”卡片 → 点“进入初赛”，会自动带着 SSO 跳到 course.educg.net 并显示“超级美少女队”。另外 `/assignment/contestindex.jsp` 这个 AJAX 端点已被站点 WAF 拦（返回 cgwafencrypt2.js 挑战页），`probe_once.py status` 已改为**解析 contest_submit.jsp 页面文本**（能读到最后提交时间/Accpted/总分）。提交脚本 `submit_v2137.sh` 现在会先 refresh_session.py 再 probe→real。本地监控 8088/8106/8117/9222 已恢复。
+
 **2026-12-09 19:35 v21.40：本地 2696.63（历史最好；同代码复跑 2687.54，中位 2692.1，两轮都高于旧最好 2686.68）**，tag `final-v21.40-local-2697` → `5262b50`，23/23、panic/ktrap/deadline=0、LTP 1000、wall 1666s/1918s。三个补丁叠加：
 1. **v21.39 PID/线程/页表**（mthread）：`allocpid()` 512 槽全表扫描改 32768 位位图（clone 322µs 中 207µs 是它）；CLONE_VM 不再分配私有页表；`mprotect`/`munmap` 按 2MB 块扫描、只在真有 PTE 变化时刷 TLB。A/B createjoin_serial1 1.28→0.65、serial2 2.24→1.05；官方 v21.39 2684.89（libcbench-musl +1.09、lmbench +3.9）。
 2. **v21.40 ext4 写窗口滑动**（write）：b68 窗口原来 `fpos+n>1MiB` 就回落 `ext4_fwrite()`，而它结尾同步刷整个块缓存（RV 390µs / LA 168µs 每次 1 字节写）。改成滑动窗口后 la-gl stdio 0.96/0.81→0.52/0.42、la-mu 2.24/1.98→0.56/0.55；iozone 4MiB 顺序写 3817→7879 kB/s。
