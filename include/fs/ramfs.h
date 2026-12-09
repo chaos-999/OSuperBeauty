@@ -22,6 +22,10 @@ struct linux_dirent64;
  * ext4, which keeps LTP and the image's own files unaffected.
  */
 
+/* Returned by ramfs_unlink_fast() when the name is not a /var/tmp path at
+ * all; the caller must fall back to ext4.  Chosen outside the errno range. */
+#define RAMFS_NOTMINE (-4096)
+
 int ramfs_is_path(const char *path);
 
 int ramfs_open_file(struct file *f);
@@ -45,6 +49,7 @@ int ramfs_is_dir_path(const char *path);
 int ramfs_mkdir_path(const char *path, uint64 mode);
 int ramfs_unlink_path(const char *path);
 int ramfs_unlink_at(const char *path, int want_dir);
+int ramfs_unlink_fast(const char *path, int want_dir);
 int ramfs_lstat_ino_path(const char *path, uint32_t *ino, int *isdir,
                          uint32_t *nlink);
 int ramfs_rename_path(const char *oldpath, const char *newpath);

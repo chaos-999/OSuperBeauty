@@ -120,6 +120,139 @@ int ramfs_is_path(const char *path) {
     return ramfs_parse(path, &name, &len) == 0;
 }
 
+static void ramfs_free_node(struct ramfs_node *n);
+
+/*
+ * v21.38: one-pass splitter for the unlink fast path.
+ *
+ * The old sequence was ramfs_is_path() -> ramfs_parse() -> ramfs_hash64():
+ * three separate walks over the same ~20 byte name, plus the extra call.
+ * Here a single pass checks the prefix, validates the component rules and
+ * accumulates the FNV hash that the bucket lookup needs.
+ *
+ * Returns 0 on success and -1 when the name is not ours to handle: either
+ * the prefix does not match, or it matches but the name is not a valid
+ * ramfs name (".", "..", empty component, too long).  Both cases must fall
+ * through to ext4 exactly like the old ramfs_is_path() gate did, because
+ * /var/tmp itself and everything outside it live on the real filesystem.
+ */
+static int ramfs_split(const char *path, const char **name, int *len,
+                       uint64 *hash) {
+    if (path == 0) return -1;
+    for (int i = 0; i < RAMFS_PREFIX_LEN; i++)
+        if (path[i] != RAMFS_PREFIX[i]) return -1;
+    const char *n = path + RAMFS_PREFIX_LEN;
+    char c0 = n[0];
+    if (c0 == 0 || c0 == '/') return -1;
+    uint64 h = 1469598103934665603ULL;
+    int l = 0;
+    for (;;) {
+        char c = n[l];
+        if (c == 0) break;
+        if (c == '/') {
+            if (n[l + 1] == 0 || n[l + 1] == '/') return -1;
+        } else if (c == '.') {
+            if ((n[l + 1] == 0 || n[l + 1] == '/') &&
+                (l == 0 || n[l - 1] == '/'))
+                return -1; /* "." component */
+            if (n[l + 1] == '.' && (n[l + 2] == 0 || n[l + 2] == '/') &&
+                (l == 0 || n[l - 1] == '/'))
+                return -1; /* ".." component */
+        }
+        h = (h ^ (uint64)(uint8)c) * 1099511628211ULL;
+        l++;
+    }
+    if (l >= RAMFS_NAMELEN) return -1;
+    *name = n;
+    *len = l;
+    *hash = h;
+    return 0;
+}
+
+/*
+ * The ramfs critical section only ever covers a handful of memory writes, so
+ * it does not need xv6's full push_off()/pop_off() bookkeeping (two mycpu()
+ * calls each, ~0.4us per pair under TCG) nor the holding() debug checks.
+ * Interrupts off + the same test-and-set word as the spinlock keeps the
+ * namespace safe on SMP as well: another CPU still has to wait for the word.
+ * Interrupts are restored exactly to their previous state.
+ */
+static inline int ramfs_lock_enter(void) {
+    int was_on;
+#ifdef RISCV
+    uint64 old;
+    __asm__ volatile("csrrc %0, sstatus, %1"
+                     : "=r"(old)
+                     : "r"((uint64)SSTATUS_SIE)
+                     : "memory");
+    was_on = (old & SSTATUS_SIE) != 0;
+#else
+    uint32 old = r_csr_crmd();
+    w_csr_crmd(old & ~CSR_CRMD_IE);
+    was_on = (old & CSR_CRMD_IE) != 0;
+#endif
+    while (__sync_lock_test_and_set(&ramfs_lock.locked, 1) != 0) { }
+    __sync_synchronize();
+    return was_on;
+}
+
+static inline void ramfs_lock_exit(int was_on) {
+    __sync_synchronize();
+    __sync_lock_release(&ramfs_lock.locked);
+#ifdef RISCV
+    if (was_on)
+        __asm__ volatile("csrs sstatus, %0" : : "r"((uint64)SSTATUS_SIE) : "memory");
+#else
+    if (was_on) w_csr_crmd(r_csr_crmd() | CSR_CRMD_IE);
+#endif
+}
+
+/*
+ * v21.38: unlink a /var/tmp name in one pass.
+ *
+ * This is lat_fs's remove path and the hottest path in the ramfs.  Compared
+ * with ramfs_unlink_at() it removes: the duplicate name validation, the
+ * second hash computation, the second bucket walk (find then detach), one
+ * function call in and out of the VFS dispatcher, and the heavyweight lock
+ * bookkeeping.  Everything is still done under the namespace lock.
+ */
+int ramfs_unlink_fast(const char *path, int want_dir) {
+    const char *name;
+    int len;
+    uint64 h;
+    if (ramfs_split(path, &name, &len, &h) != 0) return RAMFS_NOTMINE;
+    ramfs_init();
+    int was_on = ramfs_lock_enter();
+    uint32 b = (uint32)((h >> 32) ^ h) & (RAMFS_BUCKETS - 1);
+    struct ramfs_node **pp = &ramfs_buckets[b];
+    struct ramfs_node *nd = *pp;
+    while (nd != 0) {
+        if (nd->used && !nd->unlinked && nd->nhash == h &&
+            nd->nlen == (uint8)len && memcmp(nd->name, name, len) == 0)
+            break;
+        pp = &nd->next;
+        nd = *pp;
+    }
+    if (nd == 0) {
+        ramfs_lock_exit(was_on);
+        return -ENOENT;
+    }
+    if (nd->isdir && !want_dir) {
+        ramfs_lock_exit(was_on);
+        return -EISDIR;
+    }
+    if (!nd->isdir && want_dir) {
+        ramfs_lock_exit(was_on);
+        return -ENOTDIR;
+    }
+    *pp = nd->next; /* detach from the bucket in the same walk */
+    nd->next = 0;
+    nd->unlinked = 1;
+    if (nd->refs == 0) ramfs_free_node(nd);
+    ramfs_lock_exit(was_on);
+    return 0;
+}
+
 static uint64 ramfs_hash64(const char *name, int len) {
     uint64 h = 1469598103934665603ULL;
     for (int i = 0; i < len; i++) {
