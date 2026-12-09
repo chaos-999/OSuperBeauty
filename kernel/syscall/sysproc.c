@@ -3919,6 +3919,7 @@ struct kernel_flock {
 };
 static struct kernel_flock kflocks[NFLOCK];
 static struct spinlock kflock_lock;
+static int kflock_used; /* entries in use; 0 makes close a no-op */
 
 void kernel_flock_init(void) {
     memset(kflocks, 0, sizeof(kflocks));
@@ -3935,15 +3936,17 @@ static uint64 flock_ino(struct file *f) {
 
 static void flock_drop_owner_locked(struct file *f) {
     for (int i = 0; i < NFLOCK; i++)
-        if (kflocks[i].used && kflocks[i].owner == f)
+        if (kflocks[i].used && kflocks[i].owner == f) {
             kflocks[i].used = 0;
+            if (kflock_used > 0) kflock_used--;
+        }
 }
 
 void kernel_flock_close(struct file *f) {
-    /* Only ext4-backed files can carry a flock; ramfs/memfd/pipe closes are
-     * the hot path in the file-system benchmarks and must not pay for the
-     * 64-entry scan below. */
-    if (f->f_type != FD_REG && f->f_type != FD_DEVICE)
+    /* The common close carries no flock: skip the table scan entirely when
+     * no lock is held system-wide (file-system benchmarks close millions of
+     * files).  This also covers ramfs/memfd closes, which cannot hold one. */
+    if (kflock_used == 0)
         return;
     acquire(&kflock_lock);
     flock_drop_owner_locked(f);
@@ -4007,6 +4010,7 @@ uint64 sys_flock(void) {
             kflocks[slot].ino = ino;
             kflocks[slot].owner = f;
             kflocks[slot].type = type;
+            kflock_used++;
             release(&kflock_lock);
             return 0;
         }
