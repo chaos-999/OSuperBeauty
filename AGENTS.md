@@ -121,6 +121,8 @@ docker run --rm -v "$TREE":/w -w /w --entrypoint sh zhouzhouyi/os-contest:202605
 
 ## Current official state (durable handoff)
 
+**2026-12-10 02:15 217 慢机校准结果：2618.23（wall 2800s）**。同一份 v21.40 代码在 217（Xeon E5-2420 v2）跑官方 harness 得 2618.23，比本地中位 2692.1 低 **−74**；而平台 v21.31 的折扣只有 −28（wall 2335s）。分组差：iozone −26、lmbench −17.5、libcbench −12.8、iperf −5.2、netperf −4。结论：**217 比评测机还慢一档，只能当"慢机下限"，不能当评测机代理**；评测机大概在本地 i7 与 217 之间。另外修好了 217 harness 的 178s/210s 早退：`/srv/oscomp/testdata` 缺 `config.json`（`qemu.timeout:7200`），已补。
+
 **2026-12-10 02:00 今晚自动提交策略（用户授权）**：用户要求"测评机空闲 30~60 分钟后再启动；分数不理想且机器仍空闲可多次测试"，然后去休息。已部署 `automation/overnight_submit.py`（cron 02:55，日志 `/mnt/data/opencode/logs/overnight.log`）：
 - `platform_idle_local.py` 每 10 分钟检查：**idle ≥30 分钟且近 1 小时 ≤3 次提交**才动手；
 - 每个 attempt：`refresh_session.py`（os.educg.net SSO）→ `status` → `probe --yes`（队列空+取消已验证）→ `real --yes` → 轮询平台 verdict（≤75 分钟）；
