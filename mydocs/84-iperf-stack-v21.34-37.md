@@ -159,3 +159,18 @@ v21.33 打在 LA/musl 并行 TCP，v21.36 打在同一组的反向 UDP，
 - `/tmp/opencode/ramfsbench/la-irq4.log`：`IRQOFF ... lk=wait_lock`
 - `/tmp/opencode/ramfsbench/la-fix2.log`：修复后 0 busy、0 长关中断
 - iperf 3.13 源码：`/tmp/opencode/iperf_server_api.c`、`iperf_error.c`
+
+## 7. 平台提交计划（2026-12-09 14:08 记录）
+
+- 平台当前：**2649.2917，rank 19/79**，最近一次正式提交 2026-12-09 02:54:06。
+- `automation/probe_once.py` 的硬护栏是 **24h 内最多 1 次正式提交**，因此今天不能再提交；
+  用户确认等到 **2026-12-10 02:54 之后** 的低负载窗口提交 v21.37。
+- 已安装一次性 cron（用户 chaos）：
+  - `55 2 10 12 *`、`30 4 10 12 *` → `/mnt/data/opencode/automation/submit_v2137.sh`
+  - 脚本流程：CDP 保活检查 → `status` → `probe --yes`（提交探针并**验证取消**）
+    → 仅当 `class=empty 且 cancel_ok` 才 `real --yes` → 结束后自删 cron。
+  - 任何异常（登录过期、平台排队、取消未验证、对话框未就绪）都**不提交**，
+    日志写 `/mnt/data/opencode/logs/submit-v2137.log`。
+- 取消方式：`crontab -l | grep -v submit_v2137.sh | crontab -`。
+- 提交的代码 = GitLab main `6c7b13e`（ipref 修复代码在 `74a47c1`），tag
+  `final-v21.37-local-2684`。
