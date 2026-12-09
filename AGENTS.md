@@ -121,6 +121,16 @@ docker run --rm -v "$TREE":/w -w /w --entrypoint sh zhouzhouyi/os-contest:202605
 
 ## Current official state (durable handoff)
 
+**2026-12-09 19:05 v21.40：本地 2696.63（历史最好）**，tag `final-v21.40-local-2697` → `5262b50`，23/23、panic/ktrap/deadline=0、LTP 1000、wall 1666s。三个补丁叠加：
+1. **v21.39 PID/线程/页表**（mthread）：`allocpid()` 512 槽全表扫描改 32768 位位图（clone 322µs 中 207µs 是它）；CLONE_VM 不再分配私有页表；`mprotect`/`munmap` 按 2MB 块扫描、只在真有 PTE 变化时刷 TLB。A/B createjoin_serial1 1.28→0.65、serial2 2.24→1.05；官方 v21.39 2684.89（libcbench-musl +1.09、lmbench +3.9）。
+2. **v21.40 ext4 写窗口滑动**（write）：b68 窗口原来 `fpos+n>1MiB` 就回落 `ext4_fwrite()`，而它结尾同步刷整个块缓存（RV 390µs / LA 168µs 每次 1 字节写）。改成滑动窗口后 la-gl stdio 0.96/0.81→0.52/0.42、la-mu 2.24/1.98→0.56/0.55；iozone 4MiB 顺序写 3817→7879 kB/s。
+3. **零化去重**（labrk）：`uvmalloc` 重复 memset + `kfree` junk 填充（改 `KALLOC_DEBUG_JUNK=0`）；LA brk 134→110µs。
+- 官方 v21.40 分组：libcbench-glibc 70.44→**74.25**、musl 61.24→**62.85**、iozone-glibc 74.81→**77.34**。
+- **fslat unlink 快路径（2.2~2.4×）已回退**：官方长序列 RV 出现 ramfs 节点耗尽（`mkdir failed: ENOSPC`），单跑 lat_fs/lmbench 组无法复现，属潜在泄漏；补丁在 `agents/fslat/`。
+- **LA 惰性 brk 实测是负优化**（首触缺页 20~40µs vs eager 2.68µs/页），不要重做；v21.29b 挂死根因已定位（LA `handle_tlbr` 的无效 TLB 项 + `invtlb` VA 应在 rk，正确形式 `invtlb 0x3,$zero,va`）。
+- **syscall 占比**：libcbench 全部墙钟 45.3% 是内核 syscall，但 65/108 格 <5%，12 格（8 stdio + 4 pthread）占 88%；`b_malloc_thread_*` RV 仅 0~3%，无法靠内核赢。
+- 完整报告 `mydocs/85-v21.38-40-syscall-share-write-window.md`。平台提交 cron 在 02:55（24h 冷却后），会自动 probe→real，日志 `/mnt/data/opencode/logs/submit-v2137.log`。
+
 **2026-12-09 12:20 v21.37（iperf 专项 + 回收中断修复）**：v21.36 本地 **2685.53**（23/23、全 0、wall 1980s，iperf-glibc 17.60 / musl 16.00）。核心是本轮定位并修掉 iperf 的 `the server is busy running a test`：`wait4/waitid` 原来在持 `wait_lock`+`pp->lock` 时 `freeproc()` 拆整个地址空间（iperf3 客户端 ~20MB，几千次 kfree），在 LA 上**关中断 ~18ms** → 100Hz tick 停摆 → server 的 select 唤醒排不上调度 → 下一个测试的 client 已连上来，被 `ACCESS_DENIED` 打 0 分（每两轮一次，−1.0~1.5）。修复：zombie 在 `wait_lock` 下把 parent 清 0 隐藏，释放锁后再拆地址空间（中断开启），最后只拿 `pp->lock` 清槽位；`freeproc` 拆成 `freeproc_addrspace/freeproc_tail`，线程仍走原加锁路径。LA 探针 4 轮×6 测试：busy 9→**0**，>3ms 关中断事件 37→**0**。v21.37 官方全量 **2684.22**（wall 2216s、23/23、panic/ktrap/deadline=0、LTP 500/500、busy 0 次），iperf 家族 **35.22/48**（历史最好；v21.33 32.53、v21.34 34.06、v21.36 33.60），tag `final-v21.37-local-2684` → `52d8118`。完整报告 `mydocs/84-iperf-stack-v21.34-37.md`。iperf 判分只取 receiver 行、`2-1/ratio` 渐近 2.0；PARALLEL_TCP（基线 1310）我们 ~1300 已在 Linux 同款天花板，UDP 1.5→1.7 需再快 3.3×；TCP 单流 1259 受 TCG memmove ~700MB/s × 2 次拷贝限制。v21.34 SUM 快路径、v21.35 pselect6 字扫描保留；v21.36 UDP 队列加深无收益但无害。
 
 **2026-12-09 09:30 v21.33**：本地 **2684.57**（+7.00 vs v21.31），23/23、panic/ktrap/deadline=0、rc=0、wall 2954s。tag `final-v21.33-local-2685` → `28e36de`。改动：`kernel_flock_close` 在锁表为空时直接返回（原来每次 close 都拿锁扫 64 项）→ LA lat_fs remove **156k→204k/s（+30%）**；ramfs 节点名 96→48 字节（节点 200→152 B）。lmbench 106.37/106.36→**108.22/108.21**。**v21.32 的 8 页 fault-around 已 revert**（实测负优化：RV `b_malloc_big1` 0.033→0.128s）。平台仍是 v21.31 的 **2649.29（rank 17）**，v21.33 待空闲窗口再提交。
