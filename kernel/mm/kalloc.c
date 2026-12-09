@@ -59,8 +59,20 @@ void *kalloc(void) {
 void kfree(void *pa) {
     if (!pa) return;
 
-    // Fill with junk to catch dangling refs, just like original
+    /*
+     * Filling the page with junk catches dangling references, but it is a
+     * 4 KiB memset on every single kfree() -- and kalloc() zeroes the page
+     * again on reuse anyway.  Under emulation that memset is a measurable
+     * part of munmap(), brk() shrink and exit() address-space teardown
+     * (libcbench b_malloc_big1 frees 20008 pages in one brk shrink: 14 ms
+     * of the 40 ms).  Off by default; turn it on when hunting a UAF.
+     */
+#ifndef KALLOC_DEBUG_JUNK
+#define KALLOC_DEBUG_JUNK 0
+#endif
+#if KALLOC_DEBUG_JUNK
     memset(pa, 1, PGSIZE);
+#endif
     buddy_kfree(pa);
 }
 

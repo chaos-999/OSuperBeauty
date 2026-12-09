@@ -378,6 +378,10 @@ struct b68_cache {
     uint32_t ino;
     struct ext4_mountpoint *mp;
     uint64_t fsize;
+    /* File offset held in page[0]; always B68_PAGE aligned.  A sequential
+     * stream slides the window forward instead of falling back to ext4
+     * once it passes the first MiB (see b68_slide()). */
+    uint64_t base;
     uint32_t lru;
     uint8_t *page[B68_NPAGES];
     uint8_t valid[B68_NPAGES];
@@ -396,7 +400,9 @@ static struct b68_cache *b68_find(uint32_t ino, struct ext4_mountpoint *mp) {
     return NULL;
 }
 
-static void b68_drop_pages(struct b68_cache *w) {
+/* Forget every cached page, keeping the slot identity and file size.
+ * b68_lock held. */
+static void b68_clear_pages(struct b68_cache *w) {
     for (int i = 0; i < B68_NPAGES; i++) {
         if (w->page[i])
             kfree(w->page[i]);
@@ -404,6 +410,11 @@ static void b68_drop_pages(struct b68_cache *w) {
         w->valid[i] = 0;
         w->dirty_map[i] = 0;
     }
+    w->base = 0;
+}
+
+static void b68_drop_pages(struct b68_cache *w) {
+    b68_clear_pages(w);
     w->fsize = 0;
 }
 
@@ -511,7 +522,7 @@ static int b68_fill_page(struct b68_cache *w, int idx, struct ext4_file *live) {
     if (live && live->mp == w->mp && live->inode == w->ino)
         tmp = *live;
     b68_rw_handle(&tmp);
-    tmp.fpos = (uint64_t)idx * B68_PAGE;
+    tmp.fpos = w->base + (uint64_t)idx * B68_PAGE;
     tmp.fsize = w->fsize;
     uint64_t got = 0;
     int r = ext4_fread(&tmp, w->page[idx], B68_PAGE, &got);
@@ -541,7 +552,7 @@ static int b68_do_flush(struct b68_cache *w, struct ext4_file *live) {
         release(&b68_lock);
         if (!map)
             continue;
-        uint64_t page_off = (uint64_t)i * B68_PAGE;
+        uint64_t page_off = w->base + (uint64_t)i * B68_PAGE;
         int sec = 0;
         while (sec < 64) {
             if (!(map & (1ULL << sec))) {
@@ -684,8 +695,8 @@ static void b68_invalidate_path(const char *path) {
  * around ext4 fills (which may sleep). */
 static int b68_prepare(struct b68_cache *w, uint64_t off, int len,
                        struct ext4_file *live) {
-    int first = (int)(off / B68_PAGE);
-    int last = (int)((off + (uint64_t)len - 1) / B68_PAGE);
+    int first = (int)((off - w->base) / B68_PAGE);
+    int last = (int)((off + (uint64_t)len - 1 - w->base) / B68_PAGE);
     for (int i = first; i <= last; i++) {
         if (w->valid[i])
             continue;
@@ -695,7 +706,7 @@ static int b68_prepare(struct b68_cache *w, uint64_t off, int len,
          * sequential append (iozone -w 1k writers, lmdd) used to pay one
          * disk read per 4 KiB page before overwriting the whole page.
          */
-        if ((uint64_t)i * B68_PAGE >= w->fsize) {
+        if (w->base + (uint64_t)i * B68_PAGE >= w->fsize) {
             if (w->page[i] == NULL) {
                 w->page[i] = kmalloc(B68_PAGE);
                 if (w->page[i] == NULL)
@@ -717,6 +728,36 @@ static int b68_prepare(struct b68_cache *w, uint64_t off, int len,
     return 0;
 }
 
+/*
+ * Re-anchor the window at `off` (rounded down to a page).  Called with
+ * b68_lock held and w->busy owned by this process; the dirty pages are
+ * flushed first (the lock is dropped for the block I/O).
+ *
+ * Without this, every sequential write past the first MiB fell back to
+ * ext4_fwrite(), and each of those calls ends in
+ * ext4_block_cache_write_back(bdev, 0) -> ext4_block_cache_flush(), i.e. a
+ * synchronous flush of the whole block cache.  That is ~170 us (LA) to
+ * ~400 us (RV) per 1 KiB write, while the same bytes cost ~12 us through
+ * this window.  libc-bench's stdio cells and iozone's 1 KiB/4 MiB runs
+ * stream straight through the window, so keep them cached.
+ *
+ * Returns 0 on success.  On a flush error the pages are kept and the caller
+ * falls back to the direct ext4 path.
+ */
+static int b68_slide(struct b68_cache *w, uint64_t off) {
+    int r = 0;
+    if (b68_any_dirty(w)) {
+        release(&b68_lock);
+        r = b68_do_flush(w, NULL);
+        acquire(&b68_lock);
+        if (r != EOK)
+            return r;
+    }
+    b68_clear_pages(w);
+    w->base = off & ~(uint64_t)(B68_PAGE - 1);
+    return 0;
+}
+
 /* Returns 1 when handled, 0 to fall back to ext4, or a negative errno. */
 static int b68_write(struct ext4_file *file, int user_addr, uint64_t addr,
                      const char *kbuf, int n, uint64_t *written) {
@@ -725,8 +766,8 @@ static int b68_write(struct ext4_file *file, int user_addr, uint64_t addr,
         return 0;
     if (file->fpos > file->fsize)
         return 0; /* sparse/forward seek: leave it to ext4 */
-    if (file->fpos + (uint64_t)n > (uint64_t)B68_NPAGES * B68_PAGE)
-        return 0; /* larger than the 1 MiB cache */
+    if ((uint64_t)n > (uint64_t)B68_NPAGES * B68_PAGE)
+        return 0; /* request larger than the whole 1 MiB window */
 
     /*
      * B82/F1: fault the user buffer in *before* taking b68_lock.  copyin()
@@ -757,6 +798,26 @@ static int b68_write(struct ext4_file *file, int user_addr, uint64_t addr,
     w->busy = 1;
     w->busy_pid = myproc()->pid;
 
+    /*
+     * Keep the request inside the window.  A stream that walks past the end
+     * of the cached range slides the window forward (flush + re-anchor);
+     * a backwards seek or a request larger than the whole window still
+     * falls back to ext4.
+     */
+    if (file->fpos < w->base ||
+        file->fpos + (uint64_t)n > w->base + (uint64_t)B68_NPAGES * B68_PAGE) {
+        uint64_t inner = file->fpos & (uint64_t)(B68_PAGE - 1);
+        if (file->fpos < w->base ||
+            inner + (uint64_t)n > (uint64_t)B68_NPAGES * B68_PAGE ||
+            b68_slide(w, file->fpos) != 0) {
+            w->busy = 0;
+            w->busy_pid = 0;
+            if (w->waiters) wakeup(w);
+            release(&b68_lock);
+            return 0;
+        }
+    }
+
     int pr = b68_prepare(w, file->fpos, n, file);
     if (pr != 0) {
         w->busy = 0;
@@ -778,7 +839,7 @@ static int b68_write(struct ext4_file *file, int user_addr, uint64_t addr,
     int copy_err = 0;
     release(&b68_lock);
     while (done < n) {
-        uint64_t off = fpos + (uint64_t)done;
+        uint64_t off = fpos + (uint64_t)done - w->base;
         int idx = (int)(off / B68_PAGE);
         uint32_t intra = (uint32_t)(off % B68_PAGE);
         uint32_t chunk = B68_PAGE - intra;
@@ -800,7 +861,7 @@ static int b68_write(struct ext4_file *file, int user_addr, uint64_t addr,
     /* Register exactly the bytes that were copied (F3 done under the lock). */
     int reg = 0;
     while (reg < done) {
-        uint64_t off = fpos + (uint64_t)reg;
+        uint64_t off = fpos + (uint64_t)reg - w->base;
         int idx = (int)(off / B68_PAGE);
         uint32_t intra = (uint32_t)(off % B68_PAGE);
         uint32_t chunk = B68_PAGE - intra;
@@ -836,8 +897,6 @@ static int b68_read(struct ext4_file *file, int user_addr, uint64_t addr,
     *got = 0;
     if (n <= 0)
         return 0;
-    if (off + (uint64_t)n > (uint64_t)B68_NPAGES * B68_PAGE)
-        return 0;
     if (off >= file->fsize)
         return 0; /* let ext4_fread refresh i_size and decide EOF */
 
@@ -865,9 +924,31 @@ static int b68_read(struct ext4_file *file, int user_addr, uint64_t addr,
         release(&b68_lock);
         return 0;
     }
-
     w->busy = 1;
     w->busy_pid = myproc()->pid;
+
+    if (off < w->base ||
+        off + (uint64_t)n > w->base + (uint64_t)B68_NPAGES * B68_PAGE) {
+        /*
+         * Outside the cached window.  A stream that walks off the end of the
+         * window, or restarts at a window-aligned offset (fseeko(f, 0) before
+         * reading a file back), pulls the window along.  Every other access
+         * falls through to ext4_fread(), so a random reader cannot thrash the
+         * window: each slide drops the cached pages and the next random
+         * offset would have to refill them.
+         */
+        uint64_t wnd = (uint64_t)B68_NPAGES * B68_PAGE;
+        uint64_t inner = off & (uint64_t)(B68_PAGE - 1);
+        int want = (off == w->base + wnd) || ((off & (wnd - 1)) == 0);
+        if (!want || inner + (uint64_t)n > wnd || b68_slide(w, off) != 0) {
+            w->busy = 0;
+            w->busy_pid = 0;
+            if (w->waiters) wakeup(w);
+            release(&b68_lock);
+            return 0;
+        }
+    }
+
     int pr = b68_prepare(w, off, n, file);
     if (pr != 0) {
         w->busy = 0;
@@ -885,7 +966,7 @@ static int b68_read(struct ext4_file *file, int user_addr, uint64_t addr,
     /* B82/F5: copy with the lock released (busy keeps the pages stable). */
     release(&b68_lock);
     while ((uint64_t)done < total) {
-        uint64_t pos = off + (uint64_t)done;
+        uint64_t pos = off + (uint64_t)done - w->base;
         int idx = (int)(pos / B68_PAGE);
         uint32_t intra = (uint32_t)(pos % B68_PAGE);
         uint32_t chunk = B68_PAGE - intra;

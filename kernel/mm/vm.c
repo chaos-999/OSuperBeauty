@@ -504,7 +504,11 @@ uint64 uvmalloc(pagetable_t pagetable, uint64 oldsz, uint64 newsz, int xperm) {
             uvmdealloc(pagetable, a, oldsz);
             return 0;
         }
-        memset(mem, 0, PGSIZE);
+        /* kalloc()/buddy_kalloc() already returns a zeroed page (see
+         * kernel/mm/kalloc.c), so the extra memset here was 4 KiB of dead
+         * work per page.  brk() maps 128 KiB..1 MiB per call in libcbench's
+         * malloc cases, i.e. 30-250 pages, and this memset alone cost ~0.7 us
+         * per page under emulation. */
         if (mappages(pagetable, a, PGSIZE, (uint64)mem, PTE_R | PTE_U | xperm) != 0) {
             kfree(mem);
             uvmdealloc(pagetable, a, oldsz);
@@ -524,7 +528,7 @@ uint64 uvmalloc(pagetable_t pagetable, uint64 oldsz, uint64 newsz, int xperm) {
             uvmdealloc(pagetable, a, oldsz);
             return 0;
         }
-        memset(mem, 0, PGSIZE);
+        /* kalloc() already zeroes the page; see the RISC-V branch above. */
 
 #ifdef LA2K1000
         if (mappages(pagetable, a, PGSIZE, (uint64)mem,
