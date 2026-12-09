@@ -30,7 +30,7 @@
 #include "proc/proc.h"
 #include "fs/ramfs.h"
 
-#define RAMFS_NAMELEN 96
+#define RAMFS_NAMELEN 48
 #define RAMFS_MAX_NODES 131072
 #define RAMFS_BUCKETS 4096
 #define RAMFS_DEV 0x5246

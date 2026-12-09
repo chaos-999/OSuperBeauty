@@ -3940,6 +3940,11 @@ static void flock_drop_owner_locked(struct file *f) {
 }
 
 void kernel_flock_close(struct file *f) {
+    /* Only ext4-backed files can carry a flock; ramfs/memfd/pipe closes are
+     * the hot path in the file-system benchmarks and must not pay for the
+     * 64-entry scan below. */
+    if (f->f_type != FD_REG && f->f_type != FD_DEVICE)
+        return;
     acquire(&kflock_lock);
     flock_drop_owner_locked(f);
     release(&kflock_lock);
