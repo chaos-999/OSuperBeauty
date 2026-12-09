@@ -519,8 +519,10 @@ static void vma_mprotect_range(struct proc *vo, uint64 addr, uint64 len, int pro
     }
 }
 
-static void mmap_replace_range(struct proc *vo, pagetable_t pt, uint64 addr, uint64 sz) {
+/* Returns the number of present PTEs that were removed. */
+static int mmap_replace_range(struct proc *vo, pagetable_t pt, uint64 addr, uint64 sz) {
     uint64 end = addr + sz;
+    int removed = 0;
     for (int i = 0; i < vo->vma_n; i++) {
         struct vma *v = &vo->vmas[i];
         if (!v->valid) continue;
@@ -532,14 +534,14 @@ static void mmap_replace_range(struct proc *vo, pagetable_t pt, uint64 addr, uin
          * to exit()/freeproc() so no page is freed under a live PTE.
          */
         if (v->shm != 0) {
-            vmaunmap(pt, v->addr, v->length, v);
+            removed += vmaunmap(pt, v->addr, v->length, v);
             v->valid = 0;
             v->shm = 0;
             continue;
         }
         uint64 s = vs > addr ? vs : addr;
         uint64 e = ve < end ? ve : end;
-        vmaunmap(pt, s, e - s, v);
+        removed += vmaunmap(pt, s, e - s, v);
         if (s == vs && e == ve) {
             if (v->f) get_fops()->close(v->f);
             v->valid = 0;
@@ -563,6 +565,7 @@ static void mmap_replace_range(struct proc *vo, pagetable_t pt, uint64 addr, uin
         }
     }
     while (vo->vma_n > 0 && !vo->vmas[vo->vma_n - 1].valid) vo->vma_n--;
+    return removed;
 }
 
 
@@ -1330,15 +1333,20 @@ uint64 sys_munmap(void) {
      * PROT_NONE guard and a usable part, every thread exit left the usable
      * VMA behind.  That would exhaust NVMA in libcbench's 2500-thread test.
      */
-    mmap_replace_range(vo, p->pagetable, start, end - start);
+    int removed = mmap_replace_range(vo, p->pagetable, start, end - start);
+    if (removed) {
 #ifdef RISCV
-    /* v21.14: the unmapped pages were freed; flush before returning to user
-     * or a stale TLB entry could still write the released memory. */
-    sfence_vma();
+        /* v21.14: the unmapped pages were freed; flush before returning to
+         * user or a stale TLB entry could still write the released memory.
+         * A lazily mapped range with no present PTE needs no flush: an
+         * sfence.vma costs ~28us under QEMU TCG, and the pthread tests call
+         * munmap thousands of times on untouched stacks. */
+        sfence_vma();
 #elif defined(LOONGARCH)
-    /* v21.15: same on LA; trap return no longer writes PGDL. */
-    asm volatile("invtlb 0x0,$zero,$zero");
+        /* v21.15: same on LA; trap return no longer writes PGDL. */
+        asm volatile("invtlb 0x0,$zero,$zero");
 #endif
+    }
     return 0;
 }
 
@@ -3265,29 +3273,63 @@ uint64 sys_mprotect(void) {
      * pages are not present yet.  Do not fail on missing PTEs: only update
      * pages that already exist, and update VMA protection for future faults.
      */
-    for (uint64 va = addr; va < addr + len; va += PGSIZE) {
+    int changed = 0;
+    uint64 va = addr;
+    while (va < addr + len) {
+        /*
+         * Walk whole 2MB chunks: skip subtrees that do not exist and scan a
+         * present PTE page directly.  glibc's pthread_create mprotects the
+         * whole 8MB thread stack while every page is still lazily unmapped;
+         * per-page walk() cost ~200us per thread under QEMU TCG.
+         */
+        if ((va & UVM_CHUNK_MASK) == 0 && addr + len - va >= (1UL << 21)) {
+            uint64 he = uvm_hole_end(p->pagetable, va);
+            if (he > va) {
+                va = he;
+                continue;
+            }
+            pte_t *pt = uvm_2m_pt(p->pagetable, va);
+            if (pt) {
+                for (uint64 i = 0; i < (1UL << 21) / PGSIZE; i++) {
+                    pte_t *pte = &pt[i];
+                    if ((*pte & PTE_V) == 0) continue;
+                    *pte &= ~(PTE_R | PTE_W | PTE_X);
+                    if (prot & PROT_READ) *pte |= PTE_R;
+                    if (prot & PROT_WRITE) *pte |= PTE_W;
+                    if (prot & PROT_EXEC) *pte |= PTE_X | PTE_R;
+                    *pte |= PTE_U;
+                    changed = 1;
+                }
+                va += (1UL << 21);
+                continue;
+            }
+        }
         pte_t *pte = walk(p->pagetable, va, 0);
-        if (pte == 0 || (*pte & PTE_V) == 0) continue;
+        if (pte && (*pte & PTE_V)) {
+            *pte &= ~(PTE_R | PTE_W | PTE_X);
 
-        *pte &= ~(PTE_R | PTE_W | PTE_X);
+            if (prot & PROT_READ) *pte |= PTE_R;
+            if (prot & PROT_WRITE) *pte |= PTE_W;
+            /* Keep PROT_EXEC mappings readable, as LTP mmap03 expects. */
+            if (prot & PROT_EXEC) *pte |= PTE_X | PTE_R;
 
-        if (prot & PROT_READ) *pte |= PTE_R;
-        if (prot & PROT_WRITE) *pte |= PTE_W;
-        /* Keep PROT_EXEC mappings readable, as LTP mmap03 expects. */
-        if (prot & PROT_EXEC) *pte |= PTE_X | PTE_R;
-
-        *pte |= PTE_U;
+            *pte |= PTE_U;
+            changed = 1;
+        }
+        va += PGSIZE;
     }
 
     vma_mprotect_range(proc_vma_owner(p), addr, len, prot);
 
-    // Flush TLB to ensure changes take effect
+    /* Flush the TLB only when a present PTE actually changed: a protection
+     * update on an untouched lazy range needs no flush (same TCG cost as
+     * munmap: ~28us per sfence.vma). */
 #ifdef RISCV
-    sfence_vma();
+    if (changed) sfence_vma();
 #else
     /* LoongArch keeps the old writable TLB entry otherwise: mprotect03's
      * child kept writing through a protection that was already removed. */
-    asm volatile("invtlb 0x0,$zero,$zero");
+    if (changed) asm volatile("invtlb 0x0,$zero,$zero");
 #endif
     // #ifdef LOONGARCH
     //     asm volatile("invtlb 0x0,$zero,$zero");

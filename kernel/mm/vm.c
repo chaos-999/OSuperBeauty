@@ -348,8 +348,12 @@ int mappages_try(pagetable_t pagetable, uint64 va, uint64 size, uint64 pa, uint6
  * to 2MB.  Reading a level-1 PTE without the parent levels present would be
  * a wild access, so the upper levels are checked first and the whole covered
  * span is skipped when they are missing.
+ *
+ * Exported so mprotect()/munmap() can skip lazily-mapped ranges without
+ * walking every 4KB page: glibc's pthread_create mprotects the whole 8MB
+ * thread stack, which has no present PTE at all until the thread runs.
  */
-static uint64 uvm_hole_end(pagetable_t pagetable, uint64 va) {
+uint64 uvm_hole_end(pagetable_t pagetable, uint64 va) {
     pte_t pte;
 #ifdef RISCV
     pte = pagetable[PX(2, va)];
@@ -372,6 +376,39 @@ static uint64 uvm_hole_end(pagetable_t pagetable, uint64 va) {
 }
 
 #define UVM_CHUNK_MASK ((1UL << 21) - 1)
+
+/*
+ * Return the page of 4KB PTEs covering the 2MB chunk that starts at va
+ * (va must be 2MB aligned), or 0 when the chunk has no PTE page.
+ *
+ * mprotect()/munmap() on a lazily mapped pthread stack must not call walk()
+ * 2048 times.  RV leaves the whole 2MB subtree absent, so uvm_hole_end()
+ * skips it; LA's mmap pre-creates the intermediate levels (its TLB refill
+ * handler cannot resolve a missing level), so the chunk exists but has no
+ * valid leaf.  Scanning the 512 entries directly is ~20x cheaper than 512
+ * dependent four-level walks under TCG.
+ */
+pte_t *uvm_2m_pt(pagetable_t pagetable, uint64 va) {
+    pte_t pte;
+#ifdef RISCV
+    pte = pagetable[PX(2, va)];
+    if (!(pte & PTE_V) || PTE_FLAGS(pte) != PTE_V) return 0;
+    pagetable = (pagetable_t)PTE2PA(pte);
+    pte = pagetable[PX(1, va)];
+    if (!(pte & PTE_V) || PTE_FLAGS(pte) != PTE_V) return 0;
+    return (pte_t *)PTE2PA(pte);
+#else
+    pte = pagetable[PX(3, va)];
+    if (!(pte & PTE_V) || PTE_FLAGS(pte) != PTE_V) return 0;
+    pagetable = (pagetable_t)(PTE2PA(pte) | DMWIN_MASK);
+    pte = pagetable[PX(2, va)];
+    if (!(pte & PTE_V) || PTE_FLAGS(pte) != PTE_V) return 0;
+    pagetable = (pagetable_t)(PTE2PA(pte) | DMWIN_MASK);
+    pte = pagetable[PX(1, va)];
+    if (!(pte & PTE_V) || PTE_FLAGS(pte) != PTE_V) return 0;
+    return (pte_t *)(PTE2PA(pte) | DMWIN_MASK);
+#endif
+}
 
 // Remove npages of mappings starting from va. va must be
 // page-aligned. The mappings must exist.
@@ -1010,42 +1047,72 @@ uint64 kwalkaddr(uint64 va) {
 //   }
 // }
 
-void vmaunmap(pagetable_t pagetable, uint64 va, uint64 nbytes, struct vma *v) {
-    uint64 a;
-    pte_t *pte;
-
-    for (a = va; a < va + nbytes; a += PGSIZE) {
-        if ((pte = walk(pagetable, a, 0)) == 0) continue;
-        if (PTE_FLAGS(*pte) == PTE_V) panic("sys_munmap: not a leaf");
-        if (*pte & PTE_V) {
+/* Unmap one leaf PTE; returns 1 when a present mapping was removed. */
+static int vmaunmap_pte(uint64 a, pte_t *pte, struct vma *v) {
+    if (PTE_FLAGS(*pte) == PTE_V) panic("sys_munmap: not a leaf");
+    if (!(*pte & PTE_V)) return 0;
 #ifdef RISCV
-            uint64 pa = PTE2PA(*pte);
+    uint64 pa = PTE2PA(*pte);
 #elif defined(LOONGARCH)
-            uint64 pa = PTE2PA(*pte) | DMWIN_MASK;
+    uint64 pa = PTE2PA(*pte) | DMWIN_MASK;
 #endif
 
-            if ((*pte & PTE_D) && (v->flags & MAP_SHARED) &&
-                v->f != NULL) {             // dirty, need to write back to disk
-                uint64 aoff = a - v->addr;  // offset relative to the start of memory range
-                if (aoff < 0) {             // if the first page is not a full 4k page
-                    get_fops()->writeat(v->f, pa + (-aoff), PGSIZE + aoff, v->offset);
-                } else if (aoff + PGSIZE > v->length) {  // if the last page is not a full 4k page
-                    get_fops()->writeat(v->f, pa, v->length - aoff, v->offset + aoff);
-                } else {  // full 4k pages
-                    get_fops()->writeat(v->f, pa, PGSIZE, v->offset + aoff);
-                }
-            }
-            /* B92: vmatrylazytouch() allocates a private page for every
-             * file-backed MAP_SHARED fault, so after the write-back above
-             * the page must be freed as well.  Only shmat() VMAs (v->shm)
-             * map pages owned by the shared-memory segment; those are
-             * released by the segment, never here. */
-            if (!(v->flags & MAP_SHARED) || v->shm == 0) {
-                uint64 phy = PTE2PA(*pte);
-                if (page_ref_dec(phy) == 0)
-                    kfree((void *)pa);
-            }
-            *pte = 0;
+    if ((*pte & PTE_D) && (v->flags & MAP_SHARED) && v->f != NULL) {
+        uint64 aoff = a - v->addr;  // offset relative to the start of memory range
+        if (aoff < 0) {             // if the first page is not a full 4k page
+            get_fops()->writeat(v->f, pa + (-aoff), PGSIZE + aoff, v->offset);
+        } else if (aoff + PGSIZE > v->length) {  // if the last page is not a full 4k page
+            get_fops()->writeat(v->f, pa, v->length - aoff, v->offset + aoff);
+        } else {  // full 4k pages
+            get_fops()->writeat(v->f, pa, PGSIZE, v->offset + aoff);
         }
     }
+    /* B92: vmatrylazytouch() allocates a private page for every
+     * file-backed MAP_SHARED fault, so after the write-back above
+     * the page must be freed as well.  Only shmat() VMAs (v->shm)
+     * map pages owned by the shared-memory segment; those are
+     * released by the segment, never here. */
+    if (!(v->flags & MAP_SHARED) || v->shm == 0) {
+        uint64 phy = PTE2PA(*pte);
+        if (page_ref_dec(phy) == 0)
+            kfree((void *)pa);
+    }
+    *pte = 0;
+    return 1;
+}
+
+/* Returns the number of present PTEs that were removed.  Callers that share
+ * the page table with a live process (munmap) must flush the TLB only when
+ * this is non-zero; unmapping a lazily mapped pthread stack usually removes
+ * nothing. */
+int vmaunmap(pagetable_t pagetable, uint64 va, uint64 nbytes, struct vma *v) {
+    uint64 end = va + nbytes;
+    uint64 a = va;
+    int removed = 0;
+
+    while (a < end) {
+        /* Whole 2MB chunk: skip empty subtrees and scan a present PTE page
+         * directly instead of calling walk() once per 4KB page.  munmap of
+         * an untouched 8MB pthread stack used to do 2048 walks (~200us). */
+        if ((a & UVM_CHUNK_MASK) == 0 && end - a >= (1UL << 21)) {
+            uint64 he = uvm_hole_end(pagetable, a);
+            if (he > a) {
+                a = he;
+                continue;
+            }
+            pte_t *pt = uvm_2m_pt(pagetable, a);
+            if (pt) {
+                for (uint64 i = 0; i < (1UL << 21) / PGSIZE; i++)
+                    removed += vmaunmap_pte(a + i * PGSIZE, &pt[i], v);
+                a += (1UL << 21);
+                continue;
+            }
+            /* 2MB leaf (never produced for user space) or a level that the
+             * walk below must resolve: fall through one page at a time. */
+        }
+        pte_t *pte = walk(pagetable, a, 0);
+        if (pte) removed += vmaunmap_pte(a, pte, v);
+        a += PGSIZE;
+    }
+    return removed;
 }

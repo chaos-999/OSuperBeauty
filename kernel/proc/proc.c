@@ -388,9 +388,36 @@ struct proc *myproc(void) {
 #endif
 }
 
+/*
+ * PID/TID allocation bitmap.  The old allocpid() scanned all NPROC=512
+ * struct proc slots on every clone; each slot is several hundred KB apart
+ * (struct proc embeds the 6144-entry VMA array), so every probe was a cache
+ * miss and one pthread_create() cost ~170us of pure scanning.  libcbench's
+ * pthread tests call clone() 2500 times, i.e. ~0.4 s per test spent here.
+ *
+ * PIDs and thread IDs come from the same 32768-entry namespace, as before;
+ * freeproc_tail() releases both.  Protected by pid_lock (always the leaf
+ * lock: allocproc() acquires it while holding the new slot's p->lock).
+ */
+#define PID_MAX 32768
+static uint64 pid_used[PID_MAX / 64];
+
+static void pid_mark(int pid, int on) {
+    if (pid <= 0 || pid >= PID_MAX) return;
+    uint64 b = 1ULL << (pid & 63);
+    if (on) pid_used[pid >> 6] |= b;
+    else pid_used[pid >> 6] &= ~b;
+}
+
+static void pid_release(int pid, int tid) {
+    acquire(&pid_lock);
+    pid_mark(pid, 0);
+    pid_mark(tid, 0);
+    release(&pid_lock);
+}
+
 int allocpid() {
     int pid;
-    int used;
 
     acquire(&pid_lock);
     /*
@@ -400,16 +427,16 @@ int allocpid() {
      * (which forks 100 children late in the glibc LTP group) then failed
      * with "getpid() returns out of range".  Keep PID 1 reserved for init.
      */
-    for (int tries = 0; tries < 32768; tries++) {
+    for (int tries = 0; tries < PID_MAX; tries++) {
         pid = nextpid;
         nextpid++;
-        if (nextpid >= 32768) nextpid = 2;
+        if (nextpid >= PID_MAX) nextpid = 2;
         if (pid < 1) continue;   /* keep 1 for the initial init process */
-        used = 0;
-        for (struct proc *pp = proc; pp < &proc[NPROC]; pp++) {
-            if (pp->state != UNUSED && pp->pid == pid) { used = 1; break; }
-        }
-        if (!used) { release(&pid_lock); return pid; }
+        uint64 b = 1ULL << (pid & 63);
+        if (pid_used[pid >> 6] & b) continue;
+        pid_used[pid >> 6] |= b;
+        release(&pid_lock);
+        return pid;
     }
     release(&pid_lock);
     return -1;
@@ -469,7 +496,9 @@ static int fdtable_alloc(struct proc *p) {
 // If found, initialize state required to run in the kernel,
 // and return with p->lock held.
 // If there are no free procs, or a memory allocation fails, return 0.
-static struct proc *allocproc(void) {
+/* need_pgtbl == 0 for CLONE_VM: the child shares the parent's page table, so
+ * allocating (and immediately freeing) a private one is pure waste. */
+static struct proc *allocproc(int need_pgtbl) {
     struct proc *p;
 
     /* Reserve emergency slots so the stress tool cannot fill the whole
@@ -639,12 +668,14 @@ found:
     memset(p->trapframe, 0, PGSIZE);
 #endif
 
-    // An empty user page table.
-    p->pagetable = proc_pagetable(p);
-    if (p->pagetable == 0) {
-        freeproc(p);
-        release(&p->lock);
-        return 0;
+    if (need_pgtbl) {
+        // An empty user page table.
+        p->pagetable = proc_pagetable(p);
+        if (p->pagetable == 0) {
+            freeproc(p);
+            release(&p->lock);
+            return 0;
+        }
     }
 
     // Set up new context to start executing at forkret,
@@ -731,7 +762,10 @@ static void freeproc_addrspace(struct proc *p) {
 
 /* Slot half of freeproc(): clear the fields and hand the slot back. */
 static void freeproc_tail(struct proc *p) {
+    /* Return the pid/tid to the allocator bitmap (see allocpid()). */
+    pid_release(p->pid, p->tid);
     p->pid = 0;
+    p->tid = 0;
     p->parent = 0;
     p->name[0] = 0;
     p->chan = 0;
@@ -895,7 +929,7 @@ void userinit(void) {
 #ifdef RISCV
     struct proc *p;
 
-    p = allocproc();
+    p = allocproc(1);
     initproc = p;
 
     // allocate one user page and copy initcode's instructions
@@ -918,7 +952,7 @@ void userinit(void) {
 #elif defined(LOONGARCH)
     struct proc *p;
 
-    p = allocproc();
+    p = allocproc(1);
     initproc = p;
 
     // allocate one user page and copy initcode's instructions
@@ -1002,7 +1036,7 @@ int fork(void) {
     struct proc *p = myproc();
 
     // Allocate process.
-    if ((np = allocproc()) == 0) {
+    if ((np = allocproc(1)) == 0) {
         return -1;
     }
 
@@ -1110,14 +1144,14 @@ int clone(unsigned long flags, void *stack, uint64 ptid, unsigned long tls, uint
     struct proc *np;
     struct proc *p = myproc();
 
-    // Allocate process.
-    if ((np = allocproc()) == 0) {
+    // Allocate process.  CLONE_VM children share our page table, so do not
+    // build one just to free it again (see allocproc()).
+    if ((np = allocproc(!(flags & CLONE_VM))) == 0) {
         return -1;
     }
 
     // Copy user memory from parent to child.
     if (flags & CLONE_VM) {
-        proc_freepagetable(np->pagetable, np->sz);
         np->pagetable = p->pagetable;
         np->sz = p->sz;
         np->heap_start = p->heap_start;

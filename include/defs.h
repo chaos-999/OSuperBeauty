@@ -243,7 +243,10 @@ int copyin(pagetable_t, char *, uint64, uint64);
 int copyinstr(pagetable_t, char *, uint64, uint64);
 uint64 kwalkaddr(uint64 va);
 void pci_map(int bus, int dev, int func, void *pages);
-void vmaunmap(pagetable_t, uint64, uint64, struct vma *);
+int vmaunmap(pagetable_t, uint64, uint64, struct vma *);
+uint64 uvm_hole_end(pagetable_t, uint64);
+pte_t *uvm_2m_pt(pagetable_t, uint64);
+#define UVM_CHUNK_MASK ((1UL << 21) - 1)
 
 // plic.c
 void plicinit(void);
