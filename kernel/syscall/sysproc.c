@@ -2207,32 +2207,63 @@ uint64 sys_pselect6(void) {
         return -EFAULT;
     }
     int nf = 0;
-    for (int i = 0; i < nfds; i++) {
-        short events = 0;
-        if (rbuf[i / 8] & (1 << (i % 8))) events |= POLLIN;
-        if (wbuf[i / 8] & (1 << (i % 8))) events |= POLLOUT;
-        if (events == 0) continue;
-        if (i >= NOFILE || !p->ofile[i]) {
-            kfree(pfds);
-            poll_sigmask_leave(p, &mask_save);
-            return -EBADF;
-        }
-        if (nf < 512) {
-            pfds[nf].fd = i;
-            pfds[nf].events = events;
-            pfds[nf].revents = 0;
-            nf++;
+    {
+        /* freestanding build has no libgcc __ctzdi2 */
+        #define KERN_CTZ64(x) ({ uint64 _x = (x); int _n = 0; \
+            if (!(_x & 0xFFFFFFFFULL)) { _n += 32; _x >>= 32; } \
+            if (!(_x & 0xFFFFULL)) { _n += 16; _x >>= 16; } \
+            if (!(_x & 0xFFULL)) { _n += 8; _x >>= 8; } \
+            if (!(_x & 0xFULL)) { _n += 4; _x >>= 4; } \
+            if (!(_x & 0x3ULL)) { _n += 2; _x >>= 2; } \
+            if (!(_x & 1ULL)) { _n += 1; } \
+            _n; })
+        size_t nwords = (setbytes + 7) / 8;
+        for (size_t wi = 0; wi < nwords; wi++) {
+            uint64 rv = 0, wv = 0;
+            size_t off = wi * 8;
+            size_t left = setbytes - off;
+            if (left > 8) left = 8;
+            memmove(&rv, rbuf + off, left);
+            memmove(&wv, wbuf + off, left);
+            uint64 bits = rv | wv;
+            while (bits) {
+                int bit = KERN_CTZ64(bits);
+                bits &= bits - 1;
+                int i = (int)(wi * 64) + bit;
+                if (i >= nfds) break;
+                short events = 0;
+                if (rv & (1ULL << bit)) events |= POLLIN;
+                if (wv & (1ULL << bit)) events |= POLLOUT;
+                if (i >= NOFILE || !p->ofile[i]) {
+                    kfree(pfds);
+                    poll_sigmask_leave(p, &mask_save);
+                    return -EBADF;
+                }
+                if (nf < 512) {
+                    pfds[nf].fd = i;
+                    pfds[nf].events = events;
+                    pfds[nf].revents = 0;
+                    nf++;
+                }
+            }
         }
     }
     /* exceptfds must still be validated: Linux returns EBADF for a bad
      * descriptor there even though this kernel has no POLLPRI sources
      * (LTP select03 "Invalid exceptfds"). */
-    for (int i = 0; i < nfds; i++) {
-        if (!(ebuf[i / 8] & (1 << (i % 8)))) continue;
-        if (i >= NOFILE || !p->ofile[i]) {
-            kfree(pfds);
-            poll_sigmask_leave(p, &mask_save);
-            return -EBADF;
+    {
+        int any = 0;
+        for (size_t i = 0; i < setbytes; i++)
+            if (ebuf[i]) { any = 1; break; }
+        if (any) {
+            for (int i = 0; i < nfds; i++) {
+                if (!(ebuf[i / 8] & (1 << (i % 8)))) continue;
+                if (i >= NOFILE || !p->ofile[i]) {
+                    kfree(pfds);
+                    poll_sigmask_leave(p, &mask_save);
+                    return -EBADF;
+                }
+            }
         }
     }
 
