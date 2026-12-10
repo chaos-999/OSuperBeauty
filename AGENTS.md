@@ -121,6 +121,12 @@ docker run --rm -v "$TREE":/w -w /w --entrypoint sh zhouzhouyi/os-contest:202605
 
 ## Current official state (durable handoff)
 
+**2026-12-10 23:25 v21.43/v21.44：管道 256K + 懒栈 + ELF 段不清零**（main `88219fb`，tag `final-v21.44-local-2692`）
+- v21.43 (`1b14caf`)：PIPESIZE 64K→256K（bw_pipe 隔离 373/476→670/755 MB/s，全量 365→700/702）；exec 的 1 MiB 用户栈改懒映射（fork+execve RV 2983→2499µs，fork+exit RV 2548→1805、LA 1953→1390）。
+- v21.44 (`88219fb`)：`uvmalloc_nz` + `exec_zero_range`，ELF 段文件页不再“先清零再被 loadseg 覆盖”（本地全量 **2692.20**，lmbench-glibc/musl +0.89/+1.14，LTP TPASS 与 v21.42 逐字一致 10203/10098，23/23 全绿）。
+- 评分公式（judge）：`score = 2 - 1/ratio`（ratio≥1），ratio<1 记 1.0，res≤0 记 0；因此 ratio 刚过 1 的格子边际收益最大。
+- 平台：v21.42 20:30 提交得 **2665.17**（目前平台最好）；v21.43/v21.44 已于 22:51 提交排队（平台启动时 clone main，即 v21.44）。
+
 **2026-12-10 17:45 v21.42：ramfs 数据缓冲不清零**（`kmalloc_nz`/`buddy_kalloc_nz`）。create 探针 +5~14%，官方全量 2691.74（lmbench-glibc 108.99→109.83），23/23 全绿。tag `final-v21.42-local-2692`。平台侧：v21.41 的 12:31 任务卡了 4.5h（疑排队或挂死），17:09 又提交一次 v21.41（队列 7），等待结果；若 v21.41 平台异常则回退 v21.40 重提。今日两个本地候选被否：调度器位图（2685.71，−3.8）、fault 路径 kalloc_nz（fork+exec ±3% 无信号）。
 
 **2026-12-10 11:20 v21.41 已合入（慢机口径）**：v21.40 平台实得 **2663.66**（05:36:05 提交，Accpted；那个 probe 因队列空立即开跑、取消失败，等于一次正式提交）。用平台完整输出逐项对比发现：平台机在 CPU 路径上比本地慢 **1.5~2.6×**（fs create 40k→19k、LA stdio 0.44→1.14、pthread serial2 0.52→0.93、iperf PARALLEL_UDP 949→444），高 ratio 格子（REVERSE_TCP 等）几乎不受影响。据此在 **217 慢机做 A/B**：v21.40=2618.23 → 组合补丁=**2623.39（+5.16）**，而同一组补丁在本地快机是 −2.6 → **CPU 节省型改动必须用慢机口径筛**。已把三补丁（ramfs 目录 refs=0/精简锁/openat 跳 dcache、socket RR 快路径、LA 只读页不标 D）合入 main：`f23aba4`，tag `final-v21.41-local-2689`。cyclictest 的 −4.9 基本不可控：关中断探针显示全程无 >1ms 段，平台 4~5ms 的 Max 是宿主抢占噪声。今晚 22:30 cron 会用 idle≥30min 逻辑尝试提交 v21.41（目标 ≥2665，最多 3 次）。
