@@ -62,6 +62,15 @@ int vmatrylazytouch(uint64 va) {
         return 0;   /* PROT_NONE: genuine fault, never map it */
     // printf("before judge vma\n");
     if (v == 0) {
+        /* v21.43: lazy exec stack (see the RISC-V path). */
+        if (va >= USTACK && va < USTACK_TOP) {
+            void *spa = kalloc();
+            if (spa == NULL) return 0;
+            int shr = mappages_try(p->pagetable, PGROUNDDOWN(va), PGSIZE, (uint64)spa,
+                                   PTE_P | PTE_PLV | PTE_MAT | PTE_D | PTE_W);
+            if (shr != 0) { kfree(spa); return shr == -2 ? 1 : 0; }
+            return 1;
+        }
         /* Defensive demand-zero page for a hole in the brk heap. */
         struct proc *owner = proc_vma_owner(p);
         if (owner->heap_start == 0 || va < owner->heap_start || va >= owner->sz) return 0;

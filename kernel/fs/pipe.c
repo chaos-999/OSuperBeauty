@@ -17,7 +17,7 @@ int pipealloc(struct file **f0, struct file **f1) {
     *f0 = *f1 = 0;
     if ((*f0 = filealloc()) == 0 || (*f1 = filealloc()) == 0) goto bad;
     if ((pi = (struct pipe *)kalloc()) == 0) goto bad;
-    if ((pi->data = kmalloc(PIPESIZE)) == 0) {
+    if ((pi->data = kmalloc_nz(PIPESIZE)) == 0) {
         kfree((char *)pi);
         pi = 0;
         goto bad;

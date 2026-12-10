@@ -17,7 +17,7 @@ struct proc;
 /* v21.16: 64 KiB ring (Linux's default pipe capacity).  With a 4 KiB ring
  * a 64 KiB write needed 16 fill/drain round trips, which is what kept
  * lmbench bw_pipe at ~14-28 MB/s against a 127 MB/s baseline. */
-#define PIPESIZE (64 * 1024)
+#define PIPESIZE (256 * 1024)
 
 struct pipe {
     struct spinlock lock;

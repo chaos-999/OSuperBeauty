@@ -36,6 +36,29 @@ int flags2perm(int flags) {
         aux[index++] = val; \
     } while (0);
 
+/* v21.43: map the exec-time stack pages that will receive argv/envp/auxv
+ * in the NEW page table.  The process still runs on the old table here,
+ * so the normal lazy-fault path (myproc()->pagetable) cannot be used. */
+static int exec_stack_map(pagetable_t pagetable, uint64 lo, uint64 hi) {
+    for (uint64 a = PGROUNDDOWN(lo); a < hi; a += PGSIZE) {
+        if (walkaddr(pagetable, a) != 0)
+            continue;
+        void *pa = kalloc();
+        if (pa == 0)
+            return -1;
+#ifdef RISCV
+        int perm = PTE_W | PTE_R | PTE_U;
+#else
+        int perm = PTE_P | PTE_W | PTE_PLV | PTE_MAT | PTE_D;
+#endif
+        if (mappages_try(pagetable, a, PGSIZE, (uint64)pa, perm) != 0) {
+            kfree(pa);
+            return -1;
+        }
+    }
+    return 0;
+}
+
 static int loadseg(pde_t *, uint64, struct inode *, uint, uint);
 
 /*
@@ -472,9 +495,9 @@ int execve(char *path, char **argv, char **envp) {
     sz = PGROUNDUP(sz);  // Only program segments, no stack
     uint64 sz1;
 
-    // Allocate stack at fixed high address
-    if ((sz1 = uvmalloc(pagetable, USTACK, USTACK_TOP, PTE_W | PTE_R | PTE_U)) == 0) goto bad;
-    uvmclear(pagetable, USTACK);  // Guard page
+    // v21.43: the 1 MiB user stack is mapped lazily on the first touch.
+    // Eagerly allocating 256 zeroed pages cost ~0.4-0.8 ms on every execve.
+    // The guard page (USTACK - PGSIZE) stays unmapped, as before.
 
     sp = USTACK_TOP;
     stackbase = USTACK;
@@ -489,6 +512,7 @@ int execve(char *path, char **argv, char **envp) {
         if (sp < stackbase) {
             goto bad;
         }
+        if (exec_stack_map(pagetable, sp, sp + strlen(envp[envc]) + 1) < 0) goto bad;
         if (copyout(pagetable, sp, envp[envc], strlen(envp[envc]) + 1) < 0) {
             goto bad;
         }
@@ -502,6 +526,7 @@ int execve(char *path, char **argv, char **envp) {
         sp -= strlen(argv[argc]) + 1;
         sp -= sp % 16;  // riscv sp must be 16-byte aligned
         if (sp < stackbase) goto bad;
+        if (exec_stack_map(pagetable, sp, sp + strlen(argv[argc]) + 1) < 0) goto bad;
         if (copyout(pagetable, sp, argv[argc], strlen(argv[argc]) + 1) < 0) goto bad;
         ustack[argc] = sp;
     }
@@ -535,23 +560,27 @@ int execve(char *path, char **argv, char **envp) {
     // Place auxv (highest among the tables)
     sp -= aux_bytes;
     if (sp < stackbase) goto bad;
+    if (exec_stack_map(pagetable, sp, sp + aux_bytes) < 0) goto bad;
     if (copyout(pagetable, sp, (char *)aux, aux_bytes) < 0) goto bad;
 
     // Place envp[] just below auxv
     sp -= env_bytes;
     if (sp < stackbase) goto bad;
+    if (exec_stack_map(pagetable, sp, sp + env_bytes) < 0) goto bad;
     if (copyout(pagetable, sp, (char *)estack, env_bytes) < 0) goto bad;
     uint64 envp_ptr = sp;
 
     // Place argv[] below envp[]
     sp -= argv_bytes;
     if (sp < stackbase) goto bad;
+    if (exec_stack_map(pagetable, sp, sp + argv_bytes) < 0) goto bad;
     if (copyout(pagetable, sp, (char *)ustack, argv_bytes) < 0) goto bad;
     uint64 argv_ptr = sp;
 
     // Finally place argc at the bottom
     sp -= sizeof(uint64);
     if (sp < stackbase) goto bad;
+    if (exec_stack_map(pagetable, sp, sp + sizeof(uint64)) < 0) goto bad;
     if (copyout(pagetable, sp, (char *)&argc, sizeof(uint64)) < 0) goto bad;
 
     // Set registers to conventional values (argv/envp pointers)
@@ -891,11 +920,9 @@ int execve(char *path, char **argv, char **envp) {
     if ((sz1 = uvmalloc(pagetable, USTACK, USTACK + USTACK_PAGE * PGSIZE,
                         PTE_P | PTE_W | PTE_PLV | PTE_MAT | PTE_D | PTE_U)) == 0)
 #else
-    if ((sz1 = uvmalloc(pagetable, USTACK, USTACK + USTACK_PAGE * PGSIZE,
-                        PTE_P | PTE_W | PTE_PLV | PTE_MAT | PTE_D)) == 0)
 #endif
-        goto bad;
-    uvmclear(pagetable, USTACK);
+    /* v21.43: lazy 1 MiB stack; mapped on the first touch (see vmatrylazytouch).
+     * The guard page below USTACK stays unmapped. */
 
     // 预留8字节，与 RISC-V 分支保持一致，有助于最终 sp 对齐
     sp -= sizeof(uint64);
@@ -906,6 +933,7 @@ int execve(char *path, char **argv, char **envp) {
         sp -= strlen(envp[envc]) + 1;
         sp -= sp % 16;
         if (sp < stackbase) goto bad;
+        if (exec_stack_map(pagetable, sp, sp + strlen(envp[envc]) + 1) < 0) goto bad;
         if (copyout(pagetable, sp, envp[envc], strlen(envp[envc]) + 1) < 0) goto bad;
         estack[envc] = sp;
     }
@@ -917,6 +945,7 @@ int execve(char *path, char **argv, char **envp) {
         sp -= strlen(argv[argc]) + 1;
         sp -= sp % 16;
         if (sp < stackbase) goto bad;
+        if (exec_stack_map(pagetable, sp, sp + strlen(argv[argc]) + 1) < 0) goto bad;
         if (copyout(pagetable, sp, argv[argc], strlen(argv[argc]) + 1) < 0) goto bad;
         ustack[argc] = sp;
     }
@@ -948,6 +977,7 @@ int execve(char *path, char **argv, char **envp) {
         memset(randbuf, 0, sizeof(randbuf));
         sp -= sizeof(randbuf);
         if (sp < stackbase) goto bad;
+        if (exec_stack_map(pagetable, sp, sp + sizeof(randbuf)) < 0) goto bad;
         if (copyout(pagetable, sp, (char *)randbuf, sizeof(randbuf)) < 0) goto bad;
         alloc_aux(aux, AT_RANDOM, sp);
     }
@@ -968,24 +998,28 @@ int execve(char *path, char **argv, char **envp) {
         // 放置 auxv
         sp -= aux_bytes;
         if (sp < stackbase) goto bad;
+        if (exec_stack_map(pagetable, sp, sp + aux_bytes) < 0) goto bad;
         if (copyout(pagetable, sp, (char *)(aux + 1), aux_bytes) < 0) goto bad;
     }
 
     // 推送环境变量指针表（紧随 argv[] 的 NULL 之后，不再额外对齐以保证紧邻）
     sp -= (envc + 1) * sizeof(uint64);
     if (sp < stackbase) goto bad;
+    if (exec_stack_map(pagetable, sp, sp + (envc + 1) * sizeof(uint64)) < 0) goto bad;
     if (copyout(pagetable, sp, (char *)estack, (envc + 1) * sizeof(uint64)) < 0) goto bad;
     uint64 envp_ptr = sp;
 
     // 推送参数指针
     sp -= (argc + 1) * sizeof(uint64);
     if (sp < stackbase) goto bad;
+    if (exec_stack_map(pagetable, sp, sp + (argc + 1) * sizeof(uint64)) < 0) goto bad;
     if (copyout(pagetable, sp, (char *)ustack, (argc + 1) * sizeof(uint64)) < 0) goto bad;
     uint64 argv_ptr = sp;
 
     // 推送argc（栈最低地址处）：形成 [argc][argv[]][NULL][envp[]][NULL][auxv[]] 的顺序
     sp -= sizeof(uint64);
     if (sp < stackbase) goto bad;
+    if (exec_stack_map(pagetable, sp, sp + sizeof(uint64)) < 0) goto bad;
     if (copyout(pagetable, sp, (char *)&argc, sizeof(uint64)) < 0) goto bad;
 
     uint64 final_sp = sp;

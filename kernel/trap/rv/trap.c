@@ -56,6 +56,16 @@ int vmatrylazytouch(uint64 va) {
         return 0;   /* PROT_NONE: genuine fault, never map it */
     // printf("here1\n");
     if (v == 0) {
+        /* v21.43: the exec stack is no longer mapped eagerly.  A fault
+         * anywhere inside [USTACK, USTACK_TOP) maps one zero page. */
+        if (va >= USTACK && va < USTACK_TOP) {
+            void *spa = kalloc();
+            if (spa == NULL) return 0;
+            int shr = mappages_try(p->pagetable, PGROUNDDOWN(va), PGSIZE,
+                                   (uint64)spa, PTE_U | PTE_R | PTE_W);
+            if (shr != 0) { kfree(spa); return shr == -2 ? 1 : 0; }
+            return 1;
+        }
         /*
          * Defensive demand-zero path for a hole in the brk heap: any
          * unmapped page between heap_start and sz may be faulted in as a
