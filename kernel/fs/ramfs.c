@@ -522,20 +522,20 @@ int ramfs_open_file(struct file *f) {
     int wr = (flags & (O_WRONLY | O_RDWR)) != 0;
     int rd = !(flags & O_WRONLY);
     ramfs_init();
-    acquire(&ramfs_lock);
+    int was_on = ramfs_lock_enter();
     struct ramfs_node *nd = ramfs_find(name, len);
     if (nd != 0) {
         if ((flags & O_EXCL) && (flags & O_CREAT)) {
-            release(&ramfs_lock);
+            ramfs_lock_exit(was_on);
             return -EEXIST;
         }
         if (nd->isdir) {
             if (wr || (flags & (O_CREAT | O_TRUNC))) {
-                release(&ramfs_lock);
+                ramfs_lock_exit(was_on);
                 return -EISDIR;
             }
         } else if (!ramfs_perm_ok(nd, rd, wr)) {
-            release(&ramfs_lock);
+            ramfs_lock_exit(was_on);
             return -EACCES;
         } else if (flags & O_TRUNC) {
             if (nd->data != 0) {
@@ -551,40 +551,38 @@ int ramfs_open_file(struct file *f) {
         f->f_type = FD_RAMFS;
         f->f_extfile = 0;
         f->private_data = nd;
-        release(&ramfs_lock);
+        ramfs_lock_exit(was_on);
         return 0;
     }
     if (!(flags & O_CREAT)) {
-        release(&ramfs_lock);
+        ramfs_lock_exit(was_on);
         return -ENOENT;
     }
     uint32 mode = (uint32)f->f_mode;
     if (mode == 0) mode = 0666;
     nd = ramfs_alloc_node(name, len, 0, mode, (uint32)p->euid, (uint32)p->egid);
     if (nd == 0) {
-        release(&ramfs_lock);
+        ramfs_lock_exit(was_on);
         return -ENOSPC;
     }
     f->f_pos = 0;
     f->f_type = FD_RAMFS;
     f->f_extfile = 0;
     f->private_data = nd;
-    release(&ramfs_lock);
+    ramfs_lock_exit(was_on);
     return 0;
 }
-
 int ramfs_close_file(struct file *f) {
     struct ramfs_node *nd = (struct ramfs_node *)f->private_data;
     if (nd == 0) return 0;
     ramfs_init();
-    acquire(&ramfs_lock);
+    int was_on = ramfs_lock_enter();
     if (nd->refs > 0) nd->refs--;
     if (nd->refs == 0 && nd->unlinked) ramfs_free_node(nd);
-    release(&ramfs_lock);
+    ramfs_lock_exit(was_on);
     f->private_data = 0;
     return 0;
 }
-
 int ramfs_read_file(struct file *f, int is_user, uint64 addr, int n) {
     int r = ramfs_do_read(f, is_user, addr, n, f->f_pos);
     if (r > 0) f->f_pos += (uint64)r;
@@ -709,31 +707,29 @@ int ramfs_stat_path(const char *path, struct kstat *st) {
     int len;
     if (ramfs_parse(path, &name, &len) != 0) return -ENOENT;
     ramfs_init();
-    acquire(&ramfs_lock);
+    int was_on = ramfs_lock_enter();
     struct ramfs_node *nd = ramfs_find(name, len);
     if (nd == 0) {
-        release(&ramfs_lock);
+        ramfs_lock_exit(was_on);
         return -ENOENT;
     }
     ramfs_fill_stat(nd, st);
-    release(&ramfs_lock);
+    ramfs_lock_exit(was_on);
     return 0;
 }
-
 int ramfs_is_dir_path(const char *path) {
     const char *name;
     int len;
     if (ramfs_parse(path, &name, &len) != 0) return -ENOENT;
     ramfs_init();
-    acquire(&ramfs_lock);
+    int was_on = ramfs_lock_enter();
     struct ramfs_node *nd = ramfs_find(name, len);
     int r;
     if (nd == 0) r = -ENOENT;
     else r = nd->isdir ? 0 : -ENOTDIR;
-    release(&ramfs_lock);
+    ramfs_lock_exit(was_on);
     return r;
 }
-
 int ramfs_mkdir_path(const char *path, uint64 mode) {
     const char *name;
     int len;
@@ -748,6 +744,19 @@ int ramfs_mkdir_path(const char *path, uint64 mode) {
     }
     nd = ramfs_alloc_node(name, len, 1, (uint32)mode, (uint32)p->euid,
                           (uint32)p->egid);
+    /*
+     * ramfs_alloc_node() starts a node at refs=1 because for a regular file
+     * that reference is owned by the creat() descriptor and dropped by
+     * close().  A directory has no such descriptor: nobody will ever call
+     * ramfs_close_file() for it, so rmdir() would mark it unlinked and then
+     * leave it allocated forever.  lmbench's lat_fs creates and removes
+     * thousands of directories (setup_names() builds one mkdir tree per
+     * benchmark interval), so that leak accumulates until the node pool is
+     * empty and every later mkdir returns ENOSPC.  Start directories
+     * unreferenced; an open(2) of the directory takes its own reference and
+     * the last close drops it.
+     */
+    if (nd != 0) nd->refs = 0;
     release(&ramfs_lock);
     return nd == 0 ? -ENOSPC : 0;
 }

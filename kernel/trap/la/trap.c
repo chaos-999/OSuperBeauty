@@ -132,17 +132,28 @@ int vmatrylazytouch(uint64 va) {
     }
     // For anonymous mappings, memory is already zeroed
 
+    /*
+     * PTE_D drives the MAP_SHARED write-back in vmaunmap_pte(): every dirty
+     * page is copied back to the file on munmap().  A page of a read-only
+     * mapping can never be modified *through the mapping*, so marking it
+     * dirty at map time only forces that 4 KiB memcpy + VFS call for
+     * nothing (measured ~2 us per page: `lat_pagefault`/`bw_mmap_rd` on
+     * /var/tmp, LMbench mmap cells).  Map read-only pages clean instead.
+     * If the VMA is later mprotect()ed writable, the first store raises
+     * PME (ecode 4, D=0) and the handler above sets D before the retry, so
+     * pages that really were written are still written back.
+     */
     int perm;
 #if defined(LOONGARCH) && defined(LA2K1000)
     // 2K1000：使用 LoongArch 用户位语义（PTE_PLV 而不是 PTE_U）
-    perm = PTE_P | PTE_PLV | PTE_MAT | PTE_D;
+    perm = PTE_P | PTE_PLV | PTE_MAT;
     if (!(v->prot & PROT_READ)) perm |= PTE_NR;
-    if (v->prot & PROT_WRITE) perm |= PTE_W;
+    if (v->prot & PROT_WRITE) perm |= PTE_W | PTE_D;
     if (!(v->prot & PROT_EXEC)) perm |= PTE_NX;
 #else
-    perm = PTE_U | PTE_MAT | PTE_P | PTE_D;
+    perm = PTE_U | PTE_MAT | PTE_P;
     if (!(v->prot & PROT_READ)) perm |= PTE_NR;
-    if (v->prot & PROT_WRITE) perm |= PTE_W;
+    if (v->prot & PROT_WRITE) perm |= PTE_W | PTE_D;
     if (!(v->prot & PROT_EXEC)) perm |= PTE_NX;
 #endif
 

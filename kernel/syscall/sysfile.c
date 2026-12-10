@@ -42,7 +42,8 @@
 #include "net/socket.h"
 
 static uint64 chmod_path(const char *absolute_path, int mode);
-static uint64 openat_common(int dirfd, char *path, int flags, int omode);
+static uint64 openat_common(int dirfd, char *path, int flags, int omode,
+                            int ramfs_hint);
 static uint64 mknod_common(int dirfd, char *path, int mode, int dev);
 
 // Minimal substring check for kernel (no libc)
@@ -654,7 +655,7 @@ uint64 sys_truncate(void) {
 
     /* Reuse the open path so the ext4 handle, ownership and mode checks
      * match ftruncate(2). */
-    uint64 fd = openat_common(AT_FDCWD, path, O_WRONLY, 0);
+    uint64 fd = openat_common(AT_FDCWD, path, O_WRONLY, 0, 0);
     if ((int64)fd < 0)
         return fd;
     struct file *f = p->ofile[fd];
@@ -805,7 +806,7 @@ static uint64 mknod_common(int dirfd, char *path, int mode, int dev) {
     int type = mode & S_IFMT;
     if (type == 0 || type == S_IFREG) {
         uint64 fd = openat_common(AT_FDCWD, absolute_path,
-                                  O_CREAT | O_WRONLY, mode & 07777);
+                                  O_CREAT | O_WRONLY, mode & 07777, 0);
         if ((int64)fd < 0)
             return fd;
         get_fops()->close(p->ofile[fd]);
@@ -883,7 +884,8 @@ static uint64 open_proc_self_fd(const char *s, int flags, int omode) {
     return fd;
 }
 
-static uint64 openat_common(int dirfd, char *path, int flags, int omode);
+static uint64 openat_common(int dirfd, char *path, int flags, int omode,
+                            int ramfs_hint);
 
 /* eventfd(2) and eventfd2(2) share one implementation; the legacy syscall
  * simply has no flags argument.  The descriptor is readable and writable
@@ -933,20 +935,25 @@ uint64 sys_eventfd2(void) {
 }
 
 uint64 sys_openat(void) {
-    {
-        int _fl;
-        argint(2, &_fl);
-        if (_fl & (O_CREAT | O_TRUNC))
-            fs_dcache_invalidate();
-    }
+    struct proc *p = myproc();
+    int dirfd = (int)p->trapframe->a0;
+    int flags = (int)p->trapframe->a2;
+    int omode = (int)p->trapframe->a3;
     char path[MAXPATH];
-    int dirfd, flags, omode;
-    argint(0, &dirfd);
-    argint(2, &flags);
-    argint(3, &omode);
-    if (argstr(1, path, MAXPATH) < 0)
+    if (copyinstr(p->pagetable, path, p->trapframe->a1, MAXPATH) < 0)
         return -1;
-    return openat_common(dirfd, path, flags, omode);
+    /*
+     * /var/tmp is served by the in-memory ramfs (openat_common's first
+     * branch) and never consults the ext4 path->inode cache, so a creat()
+     * there must not pay a full spinlock pair to bump dc_gen: lat_fs does
+     * one creat() per file, which made this the hottest dcache writer in
+     * the whole benchmark.  Decide once and hand the result to
+     * openat_common so the path is not validated twice.
+     */
+    int is_ramfs = (path[0] == '/' && ramfs_is_path(path));
+    if (!is_ramfs && (flags & (O_CREAT | O_TRUNC)))
+        fs_dcache_invalidate();
+    return openat_common(dirfd, path, flags, omode, is_ramfs ? 1 : -1);
 }
 static int is_synthetic_file(const char *path) {
     return !strcmp(path, "/etc/localtime")
@@ -1047,7 +1054,8 @@ static int is_kernel_info_file(const char *path) {
         || !strcmp(path, "/boot/config-4.19.0");
 }
 
-static uint64 openat_common(int dirfd, char *path, int flags, int omode) {
+static uint64 openat_common(int dirfd, char *path, int flags, int omode,
+                            int ramfs_hint) {
     int fd;
     struct file *f;
 
@@ -1056,7 +1064,9 @@ static uint64 openat_common(int dirfd, char *path, int flags, int omode) {
      * kernel/fs/ramfs.c).  Absolute paths take a direct route before the
      * synthetic-file tables and the ext4 bookkeeping below.
      */
-    if (path[0] == '/' && ramfs_is_path(path)) {
+    int is_ramfs = ramfs_hint ? (ramfs_hint > 0)
+                              : (path[0] == '/' && ramfs_is_path(path));
+    if (is_ramfs) {
         struct file *rf = filealloc();
         if (rf == 0) return -ENFILE;
         int rfd = fdalloc(rf);
@@ -1348,7 +1358,7 @@ struct file *fanotify_open_path(const char *path) {
     char p[MAXPATH];
     safestrcpy(p, path, sizeof(p));
     fanotify_suppress_begin();
-    int fd = openat_common(AT_FDCWD, p, O_RDONLY, 0);
+    int fd = openat_common(AT_FDCWD, p, O_RDONLY, 0, 0);
     fanotify_suppress_end();
     if (fd < 0 || fd >= NOFILE || myproc()->ofile[fd] == 0) return 0;
     struct file *f = myproc()->ofile[fd];
@@ -1530,7 +1540,7 @@ uint64 sys_openat2(void) {
         }
     }
 
-    return openat_common(dfd, path, (int)how.flags, (int)how.mode);
+    return openat_common(dfd, path, (int)how.flags, (int)how.mode, 0);
 }
 
 static int handle_path(int dfd, const char *path, int flags, char *out, int *is_link) {
@@ -1683,7 +1693,7 @@ uint64 sys_open_by_handle_at(void) {
         return -ELOOP;
     if (flags & ~0x8fffff)
         return -EINVAL;
-    return openat_common(AT_FDCWD, hpath, flags, 0);
+    return openat_common(AT_FDCWD, hpath, flags, 0, 0);
 }
 
 uint64 sys_mkdirat(void) {
