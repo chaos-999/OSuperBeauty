@@ -77,6 +77,8 @@ void itrunc(struct inode *);
 
 // kalloc.c
 void *kalloc(void);
+void *kalloc_nz(void);
+uint64 uvmalloc_nz(pagetable_t, uint64, uint64, int);
 void kfree(void *);
 void kinit(void);
 void sysvmsg_init(void);

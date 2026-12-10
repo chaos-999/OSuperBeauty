@@ -39,6 +39,23 @@ int flags2perm(int flags) {
 /* v21.43: map the exec-time stack pages that will receive argv/envp/auxv
  * in the NEW page table.  The process still runs on the old table here,
  * so the normal lazy-fault path (myproc()->pagetable) cannot be used. */
+/* v21.43: zero [lo,hi) inside a freshly mapped, non-zeroed segment. */
+static void exec_zero_range(pagetable_t pagetable, uint64 lo, uint64 hi) {
+    for (uint64 a = lo; a < hi;) {
+        uint64 pa = walkaddr(pagetable, PGROUNDDOWN(a));
+        if (pa == 0) {
+            a = PGROUNDDOWN(a) + PGSIZE;
+            continue;
+        }
+        uint64 off = a & (uint64)(PGSIZE - 1);
+        uint64 n = (uint64)PGSIZE - off;
+        if (n > hi - a)
+            n = hi - a;
+        memset((void *)(pa + off), 0, n);
+        a += n;
+    }
+}
+
 static int exec_stack_map(pagetable_t pagetable, uint64 lo, uint64 hi) {
     for (uint64 a = PGROUNDDOWN(lo); a < hi; a += PGSIZE) {
         if (walkaddr(pagetable, a) != 0)
@@ -442,10 +459,12 @@ int execve(char *path, char **argv, char **envp) {
             start_set = 1;
         }
         uint64 sz1;
-        if ((sz1 = uvmalloc(pagetable, start_vaddr, PGROUNDUP(seg_end),
-                            PTE_W | PTE_X | PTE_R | PTE_U)) == 0)
+        uint64 alloc_lo = start_vaddr;
+        uint64 alloc_hi = PGROUNDUP(seg_end);
+        if ((sz1 = uvmalloc_nz(pagetable, alloc_lo, alloc_hi,
+                               PTE_W | PTE_X | PTE_R | PTE_U)) == 0)
             goto bad;
-        start_vaddr = PGROUNDUP(seg_end);
+        start_vaddr = alloc_hi;
         sz = sz1;
 
         uint margin_size = 0;
@@ -457,6 +476,10 @@ int execve(char *path, char **argv, char **envp) {
                     ph.filesz + margin_size) < 0) {
             goto bad;
         }
+        /* loadseg wrote [PGROUNDDOWN(seg_va), seg_va+filesz); everything else
+         * in the allocation must be zero. */
+        exec_zero_range(pagetable, alloc_lo, PGROUNDDOWN(seg_va));
+        exec_zero_range(pagetable, seg_va + ph.filesz, alloc_hi);
     }
 
     /* 读取 PT_INTERP 指定的动态链接器路径。 */
@@ -859,15 +882,17 @@ int execve(char *path, char **argv, char **envp) {
             }
 
             uint64 sz1;
+            uint64 alloc_lo = PGROUNDDOWN(start_vaddr);
+            uint64 alloc_hi = PGROUNDUP(seg_va + ph.memsz);
 #ifdef LA2K1000
-            if ((sz1 = uvmalloc(pagetable, PGROUNDDOWN(start_vaddr), PGROUNDUP(seg_va + ph.memsz),
-                                PTE_P | PTE_W | PTE_PLV | PTE_MAT | PTE_D | PTE_U)) == 0)
+            if ((sz1 = uvmalloc_nz(pagetable, alloc_lo, alloc_hi,
+                                   PTE_P | PTE_W | PTE_PLV | PTE_MAT | PTE_D | PTE_U)) == 0)
 #else
-            if ((sz1 = uvmalloc(pagetable, PGROUNDDOWN(start_vaddr), PGROUNDUP(seg_va + ph.memsz),
-                                PTE_P | PTE_W | PTE_PLV | PTE_MAT | PTE_D)) == 0)
+            if ((sz1 = uvmalloc_nz(pagetable, alloc_lo, alloc_hi,
+                                   PTE_P | PTE_W | PTE_PLV | PTE_MAT | PTE_D)) == 0)
 #endif
                 goto bad;
-            start_vaddr = PGROUNDUP(seg_va + ph.memsz);
+            start_vaddr = alloc_hi;
             sz = sz1;
 
             uint margin_size = 0;
@@ -876,6 +901,8 @@ int execve(char *path, char **argv, char **envp) {
             if (loadseg(pagetable, PGROUNDDOWN(seg_va), ip, PGROUNDDOWN(ph.off),
                         ph.filesz + margin_size) < 0)
                 goto bad;
+            exec_zero_range(pagetable, alloc_lo, PGROUNDDOWN(seg_va));
+            exec_zero_range(pagetable, seg_va + ph.filesz, alloc_hi);
         }
     }
 

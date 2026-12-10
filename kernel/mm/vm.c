@@ -488,6 +488,40 @@ void uvmfirst(pagetable_t pagetable, uchar *src, uint sz) {
 
 // Allocate PTEs and physical memory to grow process from oldsz to
 // newsz, which need not be page aligned.  Returns new size or 0 on error.
+/* v21.43: same as uvmalloc() but the pages are not zeroed.  Only for
+ * callers that overwrite or zero every byte before any user access. */
+uint64 uvmalloc_nz(pagetable_t pagetable, uint64 oldsz, uint64 newsz, int xperm) {
+    char *mem;
+    uint64 a;
+
+    if (newsz < oldsz) return oldsz;
+#ifdef RISCV
+    if (uva_shadowed(oldsz, newsz - oldsz)) return 0;
+#endif
+    oldsz = PGROUNDUP(oldsz);
+    for (a = oldsz; a < newsz; a += PGSIZE) {
+        mem = kalloc_nz();
+        if (mem == 0) {
+            uvmdealloc(pagetable, a, oldsz);
+            return 0;
+        }
+#ifdef RISCV
+        if (mappages(pagetable, a, PGSIZE, (uint64)mem, PTE_R | PTE_U | xperm) != 0) {
+#elif defined(LA2K1000)
+        if (mappages(pagetable, a, PGSIZE, (uint64)mem,
+                     PTE_P | PTE_W | PTE_PLV | PTE_MAT | PTE_D | PTE_U) != 0) {
+#else
+        if (mappages(pagetable, a, PGSIZE, (uint64)mem,
+                     PTE_P | PTE_W | PTE_PLV | PTE_MAT | PTE_D) != 0) {
+#endif
+            kfree(mem);
+            uvmdealloc(pagetable, a, oldsz);
+            return 0;
+        }
+    }
+    return newsz;
+}
+
 uint64 uvmalloc(pagetable_t pagetable, uint64 oldsz, uint64 newsz, int xperm) {
 #ifdef RISCV
     char *mem;
