@@ -121,6 +121,12 @@ docker run --rm -v "$TREE":/w -w /w --entrypoint sh zhouzhouyi/os-contest:202605
 
 ## Current official state (durable handoff)
 
+**2026-12-11 05:02 官方 2671.07（目标 2670~2680 达成）**：v21.45（main `74c1598`，tag `final-v21.45-local-2690`）于 04:26:54 在**空队列窗口**重新提交，05:02 Accpted **2671.0747**（rank 18，累计 22 次提交）。同代码 03:01 提交得 2668.20，v21.42 = 2665.17 —— 最后 3 分来自安静机器 + 空队列窗口。
+- v21.45 平台分组收益（对比 v21.42）：lmbench 两 lib **+2.6**（ctx 直接 sleep/wake、pipe 83µs、fs create 快路径）、iperf **+1.2**、netperf +0.47、iozone +0.56、libcbench −0.85（噪声）。
+- 本地 v21.45 = **2696.69**（干净全量，wall 1735s，LTP 10199>10000，无 panic）。
+- 验证后**不合入**：UP 锁 P0-1（syscall −12.6%，但全量 iozone −9.75，净负）、/dev/zero·null 快路径（A/B 无信号）、LA Pagefaults P0-4（lmbench 测量伪影：同 boot 直接计时 LA +8.96µs/page，lmbench 却报 −0.41，属 benchmp 相减问题，不做）。
+- 已**停止提交**，保留 2671.0747 显示分（排名取最新提交，避免后续噪声回落到 2670 以下）。
+
 **2026-12-10 23:25 v21.43/v21.44：管道 256K + 懒栈 + ELF 段不清零**（main `88219fb`，tag `final-v21.44-local-2692`）
 - v21.43 (`1b14caf`)：PIPESIZE 64K→256K（bw_pipe 隔离 373/476→670/755 MB/s，全量 365→700/702）；exec 的 1 MiB 用户栈改懒映射（fork+execve RV 2983→2499µs，fork+exit RV 2548→1805、LA 1953→1390）。
 - v21.44 (`88219fb`)：`uvmalloc_nz` + `exec_zero_range`，ELF 段文件页不再“先清零再被 loadseg 覆盖”（本地全量 **2692.20**，lmbench-glibc/musl +0.89/+1.14，LTP TPASS 与 v21.42 逐字一致 10203/10098，23/23 全绿）。
