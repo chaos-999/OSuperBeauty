@@ -121,6 +121,8 @@ docker run --rm -v "$TREE":/w -w /w --entrypoint sh zhouzhouyi/os-contest:202605
 
 ## Current official state (durable handoff)
 
+**2026-12-10 11:20 v21.41 已合入（慢机口径）**：v21.40 平台实得 **2663.66**（05:36:05 提交，Accpted；那个 probe 因队列空立即开跑、取消失败，等于一次正式提交）。用平台完整输出逐项对比发现：平台机在 CPU 路径上比本地慢 **1.5~2.6×**（fs create 40k→19k、LA stdio 0.44→1.14、pthread serial2 0.52→0.93、iperf PARALLEL_UDP 949→444），高 ratio 格子（REVERSE_TCP 等）几乎不受影响。据此在 **217 慢机做 A/B**：v21.40=2618.23 → 组合补丁=**2623.39（+5.16）**，而同一组补丁在本地快机是 −2.6 → **CPU 节省型改动必须用慢机口径筛**。已把三补丁（ramfs 目录 refs=0/精简锁/openat 跳 dcache、socket RR 快路径、LA 只读页不标 D）合入 main：`f23aba4`，tag `final-v21.41-local-2689`。cyclictest 的 −4.9 基本不可控：关中断探针显示全程无 >1ms 段，平台 4~5ms 的 Max 是宿主抢占噪声。今晚 22:30 cron 会用 idle≥30min 逻辑尝试提交 v21.41（目标 ≥2665，最多 3 次）。
+
 **2026-12-10 02:15 217 慢机校准结果：2618.23（wall 2800s）**。同一份 v21.40 代码在 217（Xeon E5-2420 v2）跑官方 harness 得 2618.23，比本地中位 2692.1 低 **−74**；而平台 v21.31 的折扣只有 −28（wall 2335s）。分组差：iozone −26、lmbench −17.5、libcbench −12.8、iperf −5.2、netperf −4。结论：**217 比评测机还慢一档，只能当"慢机下限"，不能当评测机代理**；评测机大概在本地 i7 与 217 之间。另外修好了 217 harness 的 178s/210s 早退：`/srv/oscomp/testdata` 缺 `config.json`（`qemu.timeout:7200`），已补。
 
 **2026-12-10 02:00 今晚自动提交策略（用户授权）**：用户要求"测评机空闲 30~60 分钟后再启动；分数不理想且机器仍空闲可多次测试"，然后去休息。已部署 `automation/overnight_submit.py`（cron 02:55，日志 `/mnt/data/opencode/logs/overnight.log`）：
