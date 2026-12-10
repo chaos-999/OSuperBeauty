@@ -512,11 +512,10 @@ static int b68_wait_idle(struct b68_cache **pw, uint32_t ino,
 /* Fill one page from ext4.  Called without b68_lock; w->busy is set. */
 static int b68_fill_page(struct b68_cache *w, int idx, struct ext4_file *live) {
     if (w->page[idx] == NULL) {
-        w->page[idx] = kmalloc(B68_PAGE);
+        w->page[idx] = kmalloc_nz(B68_PAGE);
         if (w->page[idx] == NULL)
             return -ENOMEM;
     }
-    memset(w->page[idx], 0, B68_PAGE);
 
     struct ext4_file tmp = w->ef;
     if (live && live->mp == w->mp && live->inode == w->ino)
@@ -528,6 +527,8 @@ static int b68_fill_page(struct b68_cache *w, int idx, struct ext4_file *live) {
     int r = ext4_fread(&tmp, w->page[idx], B68_PAGE, &got);
     if (r != EOK)
         return -r;
+    if (got < B68_PAGE)
+        memset(w->page[idx] + got, 0, B68_PAGE - (int)got);  /* EOF tail */
     return 0;
 }
 
@@ -1046,7 +1047,7 @@ int vfs_ext_read(struct file *f, int user_addr, const uint64 addr, int n) {
             return cr;
     }
     if (user_addr) {
-        char *buf = kmalloc(n + 1);
+        char *buf = kmalloc_nz(n + 1);   /* ext4_fread/copyin fills it */
         if (buf == NULL)
             return -ENOMEM;
         r = ext4_fread(file, buf, n, &byteread);
@@ -1138,7 +1139,7 @@ int vfs_ext_readat(struct file *f, int user_addr, const uint64 addr, int n, int 
             return cr;
     }
     if (user_addr) {
-        char *buf = kmalloc(n + 1);
+        char *buf = kmalloc_nz(n + 1);   /* ext4_fread/copyin fills it */
         if (buf == NULL)
             return -ENOMEM;
         r = ext4_fread(&local, buf, n, &byteread);
@@ -1256,7 +1257,7 @@ int vfs_ext_write(struct file *f, int user_addr, const uint64 addr, int n) {
              * drop the cached pages before the direct ext4 write, otherwise
              * a later flush of an older page would overwrite it. */
             b68_invalidate(file->inode, file->mp);
-            char *buf = kmalloc(n + 1);
+            char *buf = kmalloc_nz(n + 1);   /* ext4_fread/copyin fills it */
             if (buf == NULL)
                 return -ENOMEM;
             if (copyin(myproc()->pagetable, buf, addr, n) != 0) {
@@ -1341,7 +1342,7 @@ int vfs_ext_writeat(struct file *f, int user_addr, const uint64 addr, int n, int
         int chunk = n > 128 * 1024 ? 128 * 1024 : n;
         char *buf = 0;
         while (chunk > 0) {
-            buf = kmalloc((uint64)chunk + 1);
+            buf = kmalloc_nz((uint64)chunk + 1);
             if (buf) break;
             if (chunk <= PGSIZE) break;
             chunk /= 2;
@@ -3003,7 +3004,7 @@ ssize_t vfs_ext_readi(struct inode *self, int user_addr, uint64 addr, uint off, 
     if (n > 128 * 1024)
         n = 128 * 1024;
     if (user_addr) {
-        char *buf = kmalloc(n + 1);
+        char *buf = kmalloc_nz(n + 1);   /* ext4_fread/copyin fills it */
         if (buf == NULL)
             return -ENOMEM;
         r = ext4_fread(file, buf, n, &bytesread);

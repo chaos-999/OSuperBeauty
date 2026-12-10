@@ -460,7 +460,15 @@ void usertrapret(void) {
     // we're about to switch the destination of traps from
     // kerneltrap() to usertrap(), so turn off interrupts until
     // we're back in user space, where usertrap() is correct.
-    intr_off();
+    //
+    // v21.45: one sstatus read-modify-write does the work of intr_off()
+    // plus the SPP/SPIE setup below (two CSR pairs per trap saved).
+    // SPP is only consumed by sret at the very end; clearing it here is
+    // safe for kerneltrap(), whose entry hardware re-sets it.
+    unsigned long x = r_sstatus();
+    x &= ~(SSTATUS_SPP | SSTATUS_SIE);
+    x |= SSTATUS_SPIE;
+    w_sstatus(x);
 
     // send syscalls, interrupts, and exceptions to uservec in trampoline.S
     uint64 trampoline_uservec = TRAMPOLINE + (uservec - trampoline);
@@ -501,12 +509,7 @@ void usertrapret(void) {
     // set up the registers that trampoline.S's sret will use
     // to get to user space.
 
-    // set S Previous Privilege mode to User.
-    unsigned long x = r_sstatus();
-    x &= ~SSTATUS_SPP;  // clear SPP to 0 for user mode
-    x |= SSTATUS_SPIE;  // enable interrupts in user mode
-    w_sstatus(x);
-
+    // x already has SPP=0 and SPIE=1 from the single write above.
     // set S Exception Program Counter to the saved user pc.
     w_sepc(p->trapframe->epc);
 

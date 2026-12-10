@@ -256,6 +256,10 @@ uint64 sys_read(void) {
     argint(2, &n);
     if (argfd(0, 0, &f) < 0) return -EBADF;
     if (n < 0) return -EINVAL;
+    /* ctx: pipes are the lat_ctx/lat_pipe hot path; bypass the generic
+     * fops indirection and fileread()'s f_type chain. */
+    if (f->f_type == FD_PIPE)
+        return piperead(f->f_pipe, p, n, (f->f_flags & O_NONBLOCK) != 0);
     return get_fops()->read(f, p, n);
 }
 
@@ -309,6 +313,8 @@ uint64 sys_write(void) {
     if (argfd(0, 0, &f) < 0) return -EBADF;
     if (n < 0) return -EINVAL;
 
+    if (f->f_type == FD_PIPE)
+        return pipewrite(f->f_pipe, p, n, (f->f_flags & O_NONBLOCK) != 0);
     return get_fops()->write(f, p, n);
 }
 
@@ -950,10 +956,33 @@ uint64 sys_openat(void) {
      * the whole benchmark.  Decide once and hand the result to
      * openat_common so the path is not validated twice.
      */
-    int is_ramfs = (path[0] == '/' && ramfs_is_path(path));
-    if (!is_ramfs && (flags & (O_CREAT | O_TRUNC)))
+    const char *rname;
+    int rlen;
+    uint64 rhash;
+    if (path[0] == '/' && ramfs_split_path(path, &rname, &rlen, &rhash) == 0) {
+        struct file *rf = filealloc();
+        if (rf == 0) return -ENFILE;
+        int rfd = fdalloc(rf);
+        if (rfd < 0) {
+            get_fops()->close(rf);
+            return -EMFILE;
+        }
+        rf->f_flags = flags;
+        rf->f_mode = omode;
+        memmove(rf->f_path, path, (uint64)(rname - path) + (uint64)rlen + 1);
+        int rr = ramfs_open_prepared(rf, rname, rlen, rhash);
+        if (rr < 0) {
+            get_fops()->close(rf);
+            myproc()->ofile[rfd] = 0;
+            myproc()->files->cloexec[rfd] = 0;
+            return (uint64)rr;
+        }
+        if (flags & 0x80000) myproc()->files->cloexec[rfd] = 1;
+        return rfd;
+    }
+    if (flags & (O_CREAT | O_TRUNC))
         fs_dcache_invalidate();
-    return openat_common(dirfd, path, flags, omode, is_ramfs ? 1 : -1);
+    return openat_common(dirfd, path, flags, omode, -1);
 }
 static int is_synthetic_file(const char *path) {
     return !strcmp(path, "/etc/localtime")
@@ -1890,7 +1919,7 @@ uint64 sys_execve(void) {
             argv[i] = 0;
             break;
         }
-        argv[i] = kalloc();
+        argv[i] = kmalloc_nz(PGSIZE);
         if (argv[i] == 0) {
             goto bad;
         }
@@ -1912,7 +1941,7 @@ uint64 sys_execve(void) {
                 envp[i] = 0;
                 break;
             }
-            envp[i] = kalloc();
+            envp[i] = kmalloc_nz(PGSIZE);
             if (envp[i] == 0) goto bad;
             if (fetchstr(uenv, envp[i], PGSIZE) < 0) goto bad;
         }
@@ -1921,6 +1950,10 @@ uint64 sys_execve(void) {
     }
 
     // 直接补齐 GIT_DIR/GIT_WORK_TREE/GIT_PAGER（不做 git 检测；使用栈上 cwd 缓冲）
+    /* exec-agent v12: only when the caller supplied an environment (envp==NULL
+     * means an empty environment on Linux; the fabrication also leaked 3 pages
+     * per execve(...,NULL)). */
+    if (uenvp)
     do {
         int env_count = 0;
         int have_git_dir = 0;
@@ -1940,7 +1973,7 @@ uint64 sys_execve(void) {
         int remaining = (int)NELEM(envp) - env_count - 1;  // 预留一个NULL
         if (remaining <= 0) break;
 
-        char *cwd_buf = kalloc();
+        char *cwd_buf = kmalloc_nz(PGSIZE);
         if (!cwd_buf) break;
         snprintf(cwd_buf, PGSIZE, "%s", myproc()->cwd.path);
 
@@ -1955,7 +1988,7 @@ uint64 sys_execve(void) {
         }
 
         if (!have_git_work_tree && remaining > 0) {
-            char *v2 = kalloc();
+            char *v2 = kmalloc_nz(PGSIZE);
             if (v2) {
                 snprintf(v2, PGSIZE, "GIT_WORK_TREE=%s", cwd_buf);
                 envp[env_count++] = v2;
@@ -1965,7 +1998,7 @@ uint64 sys_execve(void) {
         }
 
         if (!have_git_pager && remaining > 0) {
-            char *v3 = kalloc();
+            char *v3 = kmalloc_nz(PGSIZE);
             if (v3) {
                 snprintf(v3, PGSIZE, "GIT_PAGER=cat");
                 envp[env_count++] = v3;
@@ -3204,7 +3237,7 @@ uint64 sys_splice(void) {
         if (use_off_out) return -ESPIPE;
     }
 
-    char *buf = kalloc();
+    char *buf = kmalloc_nz(PGSIZE);
     if (buf == 0) return -1;
 
     int total_transferred = 0;

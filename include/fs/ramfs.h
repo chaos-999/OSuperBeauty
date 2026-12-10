@@ -28,6 +28,18 @@ struct linux_dirent64;
 
 int ramfs_is_path(const char *path);
 
+/* v21.45: one-pass path split for the syscall fast paths.  Fills the name
+ * pointer/length and the FNV bucket hash in a single walk; returns -1 when
+ * the path is not a valid /var/tmp name (the caller then falls back to
+ * ext4). */
+int ramfs_split_path(const char *path, const char **name, int *len,
+                     uint64 *hash);
+/* Open using a name/hash produced by ramfs_split(). */
+int ramfs_open_prepared(struct file *f, const char *name, int len,
+                        uint64 hash);
+/* Close by ramfs private_data pointer (used by fileclose's fast path). */
+int ramfs_close_private(void *private_data);
+
 int ramfs_open_file(struct file *f);
 int ramfs_close_file(struct file *f);
 int ramfs_read_file(struct file *f, int is_user, uint64 addr, int n);

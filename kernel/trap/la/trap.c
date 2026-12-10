@@ -30,6 +30,9 @@ extern int rt_throttle_active;
 
 void trapinit(void) {
     initlock(&tickslock, "time");
+    /* v21.45: FPU enable is a hart property, not a per-trap one.  Setting
+     * EUEN.FPE on every trap return cost two CSR accesses per trap. */
+    w_csr_euen(r_csr_euen() | CSR_EUEN_FPE);
     uint32 ecfg = (0U << CSR_ECFG_VS_SHIFT) | HWI_VEC | TI_VEC;
     uint64 tcfg = TIMER_TICK_CYCLES | CSR_TCFG_EN | CSR_TCFG_PER;
     w_csr_ecfg(ecfg);
@@ -478,7 +481,7 @@ page_fault_done:
     // give up the CPU if this is a timer interrupt.
     if (which_dev == 2) yield();
 
-    sig_deliver(p);
+    if (p->sig_pending || p->sig_suspend_restore) sig_deliver(p);
 
     usertrapret();
 }
@@ -564,12 +567,6 @@ void usertrapret(void) {
 
     // set up the registers that uservec.S's ertn will use
     // to get to user space.
-
-    // Enable floating point unit for user mode - critical for glibc
-    // Do this BEFORE setting privilege mode
-    uint32 euen = r_csr_euen();
-    euen |= CSR_EUEN_FPE;  // enable FPU
-    w_csr_euen(euen);
 
     // set Previous Privilege mode to User (PLV=3) and enable PIE
     uint32 x = r_csr_prmd();

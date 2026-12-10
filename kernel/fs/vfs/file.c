@@ -26,6 +26,7 @@
 #include "fanotify.h"
 #include "fs/vfs/inotify.h"
 #include "fs/ramfs.h"
+#include "lock/fastlock.h"
 
 extern struct proc proc[NPROC];
 
@@ -208,7 +209,7 @@ struct file *filealloc(void) {
     struct file *f;
     static int file_alloc_hint;
 
-    acquire(&ftable.lock);
+    int was_on = fastspin_enter(&ftable.lock);
     {
         int n;
         f = 0;
@@ -246,11 +247,11 @@ struct file *filealloc(void) {
             f->f_owner = 0;
             f->f_atime_checked = 0;
             f->f_count = 1;
-            release(&ftable.lock);
+            fastspin_exit(&ftable.lock, was_on);
             return f;
         }
     }
-    release(&ftable.lock);
+    fastspin_exit(&ftable.lock, was_on);
     return 0;
 }
 
@@ -267,10 +268,10 @@ struct file *filedup(struct file *f) {
     if (f == NULL) {
         return NULL;
     }
-    acquire(&ftable.lock);
+    int was_on = fastspin_enter(&ftable.lock);
     if (f->f_count < 1) panic("filedup");
     f->f_count++;
-    release(&ftable.lock);
+    fastspin_exit(&ftable.lock, was_on);
     return f;
 }
 
@@ -278,10 +279,30 @@ struct file *filedup(struct file *f) {
 void fileclose(struct file *f) {
     struct file ff;
 
-    acquire(&ftable.lock);
+    int was_on = fastspin_enter(&ftable.lock);
     if (f->f_count < 1) panic("fileclose");
     if (--f->f_count > 0) {
-        release(&ftable.lock);
+        fastspin_exit(&ftable.lock, was_on);
+        return;
+    }
+    /*
+     * v21.45: /var/tmp files carry no ext4 handle, no pipe and no socket, and
+     * the ramfs close only needs private_data.  Copying the whole struct file
+     * (f_path is MAXPATH=260 bytes) under the lock was the single largest
+     * fixed cost of lat_fs's close(); take the two fields the close path
+     * actually uses instead.
+     */
+    if (f->f_type == FD_RAMFS) {
+        void *pd = f->private_data;
+        f->f_count = 0;
+        f->f_type = FD_NONE;
+        f->f_extfile = 0;
+        f->f_pipe = 0;
+        f->f_socket = 0;
+        f->private_data = 0;
+        fastspin_exit(&ftable.lock, was_on);
+        kernel_flock_close(f);
+        ramfs_close_private(pd);
         return;
     }
     ff = *f;
@@ -291,7 +312,7 @@ void fileclose(struct file *f) {
     f->f_pipe = 0;
     f->f_socket = 0;
     f->private_data = 0;
-    release(&ftable.lock);
+    fastspin_exit(&ftable.lock, was_on);
 
     /* flock locks are owned by this open file description and die with its
      * last reference.  POSIX record locks are handled separately. */

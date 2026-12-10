@@ -349,19 +349,17 @@ int execve(char *path, char **argv, char **envp) {
     struct sb_state sb;
     char *sb_path;
     char **sb_argv;
-
-    {
-        int sr = exec_shebang(path, argv, &sb, &sb_path, &sb_argv);
-        if (sr < 0)
-            return sr;
-        if (sr > 0) {
-            path = sb_path;
-            argv = sb_argv;
-        }
-    }
+    int hdr_n;
 
     // printf("VF2DBG: execve path=%s\n", path);
 
+restart:
+    /* v21.45: a "#!" script is detected from the ELF header read below.
+     * The old code resolved every path with namei()+read() *before* the
+     * ELF check, so each exec walked the path twice (three times for a
+     * text file) only to discover it is not a script.  Reset the setuid
+     * state so a script's inode cannot leak flags into the interpreter. */
+    has_setuid = has_setgid = 0;
     if ((ip = namei(path)) == 0) {
         /* Linux distinguishes ENOENT from ENOTDIR (a non-directory in the
          * path prefix); ext4 namei() collapses both to ENOENT. */
@@ -403,14 +401,26 @@ int execve(char *path, char **argv, char **envp) {
     }
 
     // Check ELF header
-    if (ip->i_op->read(ip, 0, (uint64)&elf, 0, sizeof(elf)) != sizeof(elf)) {
-        ret = -ENOEXEC;  /* short/text file: let the shell run it as a script */
-        goto bad;
-    }
-
-    if (elf.magic != ELF_MAGIC) {
-        // printf("VF2DBG: execve bad ELF magic for %s (magic=0x%x)\n", path, elf.magic);
-        ret = -ENOEXEC;  // let musl/glibc know it's a script, not an ELF
+    hdr_n = ip->i_op->read(ip, 0, (uint64)&elf, 0, sizeof(elf));
+    if (hdr_n != (int)sizeof(elf) || elf.magic != ELF_MAGIC) {
+        /* Non-ELF.  Only a "#!" prefix needs exec_shebang(); a plain text
+         * file is ENOEXEC (the caller's libc may retry with /bin/sh).
+         * /tmp/hello, the file lmbench lat_proc exec execve()s, is such a
+         * text file: this path used to open it twice (once here, once in
+         * exec_shebang) and now opens it once. */
+        if (hdr_n >= 2 && ((char *)&elf)[0] == '#' && ((char *)&elf)[1] == '!') {
+            ip->i_op->unlock(ip);
+            ip = 0;
+            int sr = exec_shebang(path, argv, &sb, &sb_path, &sb_argv);
+            if (sr < 0)
+                return sr;
+            if (sr > 0) {
+                path = sb_path;
+                argv = sb_argv;
+                goto restart;
+            }
+        }
+        ret = -ENOEXEC;  /* let musl/glibc know it's a script, not an ELF */
         goto bad;
     }
 
@@ -793,17 +803,13 @@ int execve(char *path, char **argv, char **envp) {
     struct sb_state sb;
     char *sb_path;
     char **sb_argv;
+    int hdr_n;
 
-    {
-        int sr = exec_shebang(path, argv, &sb, &sb_path, &sb_argv);
-        if (sr < 0)
-            return sr;
-        if (sr > 0) {
-            path = sb_path;
-            argv = sb_argv;
-        }
-    }
-
+restart:
+    /* v21.45: detect a "#!" script from the ELF header read below instead
+     * of resolving the path with namei()+read() before the ELF check (see
+     * the RISC-V branch). */
+    has_setuid = has_setgid = 0;
     if ((ip = namei(path)) == 0) {
         int slash = -1;
         for (int si = 0; path[si]; si++)
@@ -841,11 +847,20 @@ int execve(char *path, char **argv, char **envp) {
         file_gid = ip->i_gid;
     }
 
-    if (ip->i_op->read(ip, 0, (uint64)&elf, 0, sizeof(elf)) != sizeof(elf)) {
-        ret = -ENOEXEC;  /* short/text file: let the shell run it as a script */
-        goto bad;
-    }
-    if (elf.magic != ELF_MAGIC) {
+    hdr_n = ip->i_op->read(ip, 0, (uint64)&elf, 0, sizeof(elf));
+    if (hdr_n != (int)sizeof(elf) || elf.magic != ELF_MAGIC) {
+        if (hdr_n >= 2 && ((char *)&elf)[0] == '#' && ((char *)&elf)[1] == '!') {
+            ip->i_op->unlock(ip);
+            ip = 0;
+            int sr = exec_shebang(path, argv, &sb, &sb_path, &sb_argv);
+            if (sr < 0)
+                return sr;
+            if (sr > 0) {
+                path = sb_path;
+                argv = sb_argv;
+                goto restart;
+            }
+        }
         ret = -ENOEXEC;  // 非 ELF（脚本）：让 shell 回退到解释执行
         goto bad;
     }

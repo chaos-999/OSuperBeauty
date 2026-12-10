@@ -28,6 +28,10 @@ int pipealloc(struct file **f0, struct file **f1) {
     pi->nread = 0;
     pi->slot_bytes = 0;
     pi->cap = PIPESIZE;
+    pi->rwaiter = 0;
+    pi->wwaiter = 0;
+    pi->rwaiter0 = 0;
+    pi->wwaiter0 = 0;
     initlock(&pi->lock, "pipe");
     (*f0)->f_type = FD_PIPE;
     (*f0)->f_flags = O_RDONLY;
@@ -44,14 +48,41 @@ bad:
     return -1;
 }
 
+/*
+ * v21.45 ctx: wake the reader/writer side of a pipe.  The first sleeper on
+ * a side used sleep_direct() and is reached through rwaiter0/wwaiter0; a
+ * later multi-waiter wakeup() only sees hashed sleepers, so both paths are
+ * needed.  wakeup_direct() itself falls back to wakeup_one() for a linked
+ * (hashed) proc, so the rwait==1 case is correct for either kind.
+ */
+static void pipe_wake_readers(struct pipe *pi) {
+    if (pi->rwait == 1 && pi->rwaiter)
+        wakeup_direct(pi->rwaiter, &pi->nread);
+    else if (pi->rwait > 1) {
+        wakeup(&pi->nread);
+        if (pi->rwaiter0)
+            wakeup_direct(pi->rwaiter0, &pi->nread);
+    }
+}
+
+static void pipe_wake_writers(struct pipe *pi) {
+    if (pi->wwait == 1 && pi->wwaiter)
+        wakeup_direct(pi->wwaiter, &pi->nwrite);
+    else if (pi->wwait > 1) {
+        wakeup(&pi->nwrite);
+        if (pi->wwaiter0)
+            wakeup_direct(pi->wwaiter0, &pi->nwrite);
+    }
+}
+
 void pipeclose(struct pipe *pi, int writable) {
     acquire(&pi->lock);
     if (writable) {
         pi->writeopen = 0;
-        wakeup(&pi->nread);
+        pipe_wake_readers(pi);
     } else {
         pi->readopen = 0;
-        wakeup(&pi->nwrite);
+        pipe_wake_writers(pi);
     }
     if (pi->readopen == 0 && pi->writeopen == 0) {
         release(&pi->lock);
@@ -84,7 +115,7 @@ int pipewrite(struct pipe *pi, uint64 addr, int n, int nonblock) {
             release(&pi->lock);
             return -EPIPE;
         }
-        if (killed(pr) || signal_pending(pr)) {
+        if (killed_fast(pr) || signal_pending(pr)) {
             release(&pi->lock);
             return -EINTR;
         }
@@ -93,15 +124,20 @@ int pipewrite(struct pipe *pi, uint64 addr, int n, int nonblock) {
                 release(&pi->lock);
                 return -EAGAIN;
             }
-            if (pi->rwait == 1 && pi->rwaiter)
-                wakeup_one(pi->rwaiter, &pi->nread);
-            else if (pi->rwait)
-                wakeup(&pi->nread);
-            pi->wwait++;
-            pi->wwaiter = pr;
-            sleep(&pi->nwrite, &pi->lock);
-            pi->wwait--;
-            if (pi->wwaiter == pr) pi->wwaiter = 0;
+            pipe_wake_readers(pi);
+            {
+                int first = (pi->wwait == 0);
+                if (first) pi->wwaiter0 = pr;
+                pi->wwait++;
+                pi->wwaiter = pr;
+                if (first)
+                    sleep_direct(&pi->nwrite, &pi->lock);
+                else
+                    sleep(&pi->nwrite, &pi->lock);
+                pi->wwait--;
+                if (pi->wwaiter == pr) pi->wwaiter = 0;
+                if (pi->wwaiter0 == pr) pi->wwaiter0 = 0;
+            }
         } else {
             int off = pi->nwrite % PIPESIZE;
             int chunk = n - i;
@@ -116,10 +152,7 @@ int pipewrite(struct pipe *pi, uint64 addr, int n, int nonblock) {
             i += chunk;
         }
     }
-    if (pi->rwait == 1 && pi->rwaiter)
-        wakeup_one(pi->rwaiter, &pi->nread);
-    else if (pi->rwait)
-        wakeup(&pi->nread);
+    pipe_wake_readers(pi);
     release(&pi->lock);
 
     return i;
@@ -136,7 +169,7 @@ int piperead(struct pipe *pi, uint64 addr, int n, int nonblock) {
 
     acquire(&pi->lock);
     while (pi->nread == pi->nwrite && pi->writeopen) {
-        if (killed(pr)) {
+        if (killed_fast(pr)) {
             release(&pi->lock);
             return -1;
         }
@@ -148,11 +181,19 @@ int piperead(struct pipe *pi, uint64 addr, int n, int nonblock) {
             release(&pi->lock);
             return -EINTR;
         }
-        pi->rwait++;
-        pi->rwaiter = pr;
-        sleep(&pi->nread, &pi->lock);
-        pi->rwait--;
-        if (pi->rwaiter == pr) pi->rwaiter = 0;
+        {
+            int first = (pi->rwait == 0);
+            if (first) pi->rwaiter0 = pr;
+            pi->rwait++;
+            pi->rwaiter = pr;
+            if (first)
+                sleep_direct(&pi->nread, &pi->lock);
+            else
+                sleep(&pi->nread, &pi->lock);
+            pi->rwait--;
+            if (pi->rwaiter == pr) pi->rwaiter = 0;
+            if (pi->rwaiter0 == pr) pi->rwaiter0 = 0;
+        }
     }
     for (i = 0; i < n; ) {
         if (pi->nread == pi->nwrite) break;
@@ -168,10 +209,7 @@ int piperead(struct pipe *pi, uint64 addr, int n, int nonblock) {
         pi->nread += chunk;
         i += chunk;
     }
-    if (pi->wwait == 1 && pi->wwaiter)
-        wakeup_one(pi->wwaiter, &pi->nwrite);
-    else if (pi->wwait)
-        wakeup(&pi->nwrite);
+    pipe_wake_writers(pi);
     release(&pi->lock);
     return i;
 }
@@ -195,10 +233,7 @@ int pipewrite_kernel(struct pipe *pi, uint64 addr, int n) {
 
         // Wait if pipe buffer is full
         if (pi->nwrite == pi->nread + pi->cap) {
-            if (pi->rwait == 1 && pi->rwaiter)
-                wakeup_one(pi->rwaiter, &pi->nread);
-            else if (pi->rwait)
-                wakeup(&pi->nread);
+            pipe_wake_readers(pi);
             pi->wwait++;
             pi->wwaiter = current_proc;
             sleep(&pi->nwrite, &pi->lock);
@@ -220,10 +255,7 @@ int pipewrite_kernel(struct pipe *pi, uint64 addr, int n) {
     }
 
     // Wake up any waiting readers
-    if (pi->rwait == 1 && pi->rwaiter)
-        wakeup_one(pi->rwaiter, &pi->nread);
-    else if (pi->rwait)
-        wakeup(&pi->nread);
+    pipe_wake_readers(pi);
     release(&pi->lock);
 
     return bytes_written;
@@ -258,10 +290,8 @@ int piperead_kernel(struct pipe *pi, uint64 addr, int n) {
         pi->nread += chunk;
         i += chunk;
     }
-    if (pi->wwait == 1 && pi->wwaiter)
-        wakeup_one(pi->wwaiter, &pi->nwrite);
-    else if (pi->wwait)
-        wakeup(&pi->nwrite);
+    pipe_wake_writers(pi);
     release(&pi->lock);
+
     return i;
 }

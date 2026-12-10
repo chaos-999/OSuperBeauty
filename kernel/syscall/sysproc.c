@@ -728,8 +728,7 @@ uint64 sys_shmget(void) {
             for (int j = 0; j < i; j++) kfree((void *)seg->pa[j]);
             return -ENOMEM;
         }
-        memset(pa, 0, PGSIZE);
-        seg->pa[i] = (uint64)pa;
+        seg->pa[i] = (uint64)pa;   /* kalloc() already zeroed it */
     }
     seg->used = 1;
     seg->slot = (int)(seg - shmsegs);
@@ -2099,7 +2098,9 @@ uint64 sys_ppoll(void) {
     size_t fds_size = nfds * sizeof(struct pollfd);
     struct pollfd *fds;
     if (fds_size <= PGSIZE) {
-        fds = kalloc();
+        /* Fully overwritten by copyin below; kalloc's 4 KiB memset is
+         * pure waste on a hot path (iperf/netperf poll every loop). */
+        fds = kmalloc_nz(PGSIZE);
     } else {
         fds = kmalloc(fds_size);
     }
@@ -2209,7 +2210,7 @@ uint64 sys_pselect6(void) {
      * non-LTP groups take twice the 7200s budget.  The compact form also
      * fixes an out-of-bounds read in the old revents copy loop.
      */
-    struct pollfd *pfds = kalloc();
+    struct pollfd *pfds = kmalloc_nz(PGSIZE);
     if (!pfds) {
         poll_sigmask_leave(p, &mask_save);
         return -EFAULT;
@@ -2332,8 +2333,8 @@ uint64 sys_writev(void) {
         return -EBADF;
     }
 
-    // 分配内核缓冲区来存储 iovec 数组
-    struct iovec *iov = kalloc();
+    // 分配内核缓冲区来存储 iovec 数组（copyin 会整块覆盖）
+    struct iovec *iov = kmalloc_nz(PGSIZE);
     if (!iov) {
         return -ENOMEM;
     }
@@ -2582,7 +2583,7 @@ uint64 sys_getrandom(void) {
 
     struct proc *p = myproc();
     int total = 0;
-    char *kpage = (char *)kalloc();
+    char *kpage = (char *)kmalloc_nz(PGSIZE);
     if (kpage == 0) {
         return -ENOMEM;
     }

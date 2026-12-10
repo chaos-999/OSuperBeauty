@@ -136,8 +136,8 @@ static void ramfs_free_node(struct ramfs_node *n);
  * through to ext4 exactly like the old ramfs_is_path() gate did, because
  * /var/tmp itself and everything outside it live on the real filesystem.
  */
-static int ramfs_split(const char *path, const char **name, int *len,
-                       uint64 *hash) {
+static __attribute__((always_inline)) inline int
+ramfs_split(const char *path, const char **name, int *len, uint64 *hash) {
     if (path == 0) return -1;
     for (int i = 0; i < RAMFS_PREFIX_LEN; i++)
         if (path[i] != RAMFS_PREFIX[i]) return -1;
@@ -266,8 +266,10 @@ static uint32 ramfs_bucket(uint64 h) {
     return (uint32)((h >> 32) ^ h) & (RAMFS_BUCKETS - 1);
 }
 
-static struct ramfs_node *ramfs_find(const char *name, int len) {
-    uint64 h64 = ramfs_hash64(name, len);
+/* Bucket walk with a name hash the caller already computed.  Every hot
+ * caller (creat(), unlinkat()) parses and hashes the path once; recomputing
+ * the FNV sum here walked the name a second time. */
+static struct ramfs_node *ramfs_find_h(const char *name, int len, uint64 h64) {
     uint32 h = ramfs_bucket(h64);
     for (struct ramfs_node *n = ramfs_buckets[h]; n != 0; n = n->next) {
         if (!n->used || n->unlinked) continue;
@@ -275,6 +277,10 @@ static struct ramfs_node *ramfs_find(const char *name, int len) {
         if (memcmp(n->name, name, len) == 0) return n;
     }
     return 0;
+}
+
+static struct ramfs_node *ramfs_find(const char *name, int len) {
+    return ramfs_find_h(name, len, ramfs_hash64(name, len));
 }
 
 static void ramfs_detach(struct ramfs_node *n) {
@@ -309,8 +315,9 @@ static void ramfs_free_node(struct ramfs_node *n) {
     ramfs_free = n;
 }
 
-static struct ramfs_node *ramfs_alloc_node(const char *name, int len, int isdir,
-                                           uint32 mode, uint32 uid, uint32 gid) {
+static struct ramfs_node *ramfs_alloc_node_h(const char *name, int len, int isdir,
+                                             uint32 mode, uint32 uid, uint32 gid,
+                                             uint64 nhash) {
     struct ramfs_node *n = ramfs_free;
     if (n == 0) return 0;
     ramfs_free = n->next;
@@ -321,7 +328,7 @@ static struct ramfs_node *ramfs_alloc_node(const char *name, int len, int isdir,
     memmove(n->name, name, len);
     n->name[len] = 0;
     n->nlen = (uint8)len;
-    n->nhash = ramfs_hash64(name, len);
+    n->nhash = nhash;
     n->used = 1;
     n->isdir = (uint8)(isdir != 0);
     n->unlinked = 0;
@@ -335,6 +342,12 @@ static struct ramfs_node *ramfs_alloc_node(const char *name, int len, int isdir,
     n->next = ramfs_buckets[h];
     ramfs_buckets[h] = n;
     return n;
+}
+
+static struct ramfs_node *ramfs_alloc_node(const char *name, int len, int isdir,
+                                           uint32 mode, uint32 uid, uint32 gid) {
+    return ramfs_alloc_node_h(name, len, isdir, mode, uid, gid,
+                              ramfs_hash64(name, len));
 }
 
 /* Grow the data buffer so that 'end' bytes fit.  Lock held.
@@ -441,6 +454,25 @@ static int ramfs_do_read(struct file *f, int is_user, uint64 addr, int n,
     return n;
 }
 
+/*
+ * Is [addr, addr+n) all zero?  8 bytes per iteration; unaligned loads are
+ * allowed on both targets and QEMU handles them in the TLB fast path.
+ * The caller guarantees the range is resident (user_prefault / kernel
+ * buffer), so no fault can occur here and no lock is held.
+ */
+static int ramfs_all_zero(uint64 addr, int n) {
+    const uint8 *p = (const uint8 *)addr;
+    int i = 0;
+    for (; i + 8 <= n; i += 8) {
+        uint64 v;
+        __builtin_memcpy(&v, p + i, sizeof(v));
+        if (v != 0) return 0;
+    }
+    for (; i < n; i++)
+        if (p[i] != 0) return 0;
+    return 1;
+}
+
 static int ramfs_do_write(struct file *f, int is_user, uint64 addr, int n,
                           uint64 off) {
     struct ramfs_node *nd = (struct ramfs_node *)f->private_data;
@@ -458,53 +490,41 @@ static int ramfs_do_write(struct file *f, int is_user, uint64 addr, int n,
      * at once; storing that data would exhaust the machine.  A zero-filled
      * file therefore only records its size, exactly like a sparse tmpfs
      * file backed by the shared zero page.
+     *
+     * v21.45: scan the buffer in place.  The pages were prefaulted above, so
+     * a direct load cannot fault, and the old code copied every payload into
+     * a 4 KiB stack buffer first (10 KiB of extra copy for the 10k cell).
      */
     int allzero = -1;
     if (nd->data == 0 && n > 0 && n <= 65536) {
-        static char probe[4096];
-        allzero = 1;
-        int done = 0;
-        while (done < n) {
-            int c = n - done;
-            if (c > (int)sizeof(probe)) c = (int)sizeof(probe);
-            if (is_user) {
-                if (copyin(myproc()->pagetable, probe, addr + done, c) != 0)
-                    return -EFAULT;
-            } else {
-                memmove(probe, (void *)(addr + done), c);
-            }
-            int nw = c >> 3;
-            uint64 *wp = (uint64 *)probe;
-            for (int i = 0; i < nw; i++) {
-                if (wp[i] != 0) {
-                    allzero = 0;
-                    break;
-                }
-            }
-            for (int i = nw << 3; allzero && i < c; i++) {
-                if (probe[i] != 0) allzero = 0;
-            }
-            if (allzero == 0) break;
-            done += c;
-        }
+        /* The kernel already runs on this process's page table (non-KPTI),
+         * so a direct read only needs S-mode access to U pages. */
+#ifdef RISCV
+        uint64 sv = r_sstatus();
+        if (is_user) w_sstatus(sv | SSTATUS_SUM);
+        allzero = ramfs_all_zero(addr, n);
+        if (is_user) w_sstatus(sv);
+#else
+        allzero = ramfs_all_zero(addr, n);
+#endif
     }
-    acquire(&ramfs_lock);
+    int was_on = ramfs_lock_enter();
     uint64 end = off + (uint64)n;
     if (allzero == 1 && nd->data == 0) {
         if (end > nd->size) nd->size = end;
         nd->mtime = nd->ctime = (uint64)ticks;
-        release(&ramfs_lock);
+        ramfs_lock_exit(was_on);
         return n;
     }
     int er = ramfs_ensure(nd, end);
     if (er != 0) {
-        release(&ramfs_lock);
+        ramfs_lock_exit(was_on);
         return er;
     }
     if (off > nd->size) memset(nd->data + nd->size, 0, off - nd->size);
     if (is_user) {
         if (copyin(myproc()->pagetable, nd->data + off, addr, n) != 0) {
-            release(&ramfs_lock);
+            ramfs_lock_exit(was_on);
             return -EFAULT;
         }
     } else {
@@ -512,21 +532,27 @@ static int ramfs_do_write(struct file *f, int is_user, uint64 addr, int n,
     }
     if (end > nd->size) nd->size = end;
     nd->mtime = nd->ctime = (uint64)ticks;
-    release(&ramfs_lock);
+    ramfs_lock_exit(was_on);
     return n;
 }
 
-int ramfs_open_file(struct file *f) {
-    const char *name;
-    int len;
+/*
+ * v21.45: one-pass creat().  sys_openat() has already validated and hashed
+ * the name (it must, to decide that the path belongs to the ramfs at all),
+ * so the open path used to walk the same ~20 byte name four times:
+ * ramfs_is_path() -> ramfs_parse() -> ramfs_hash64() (find) ->
+ * ramfs_hash64() (alloc).  ramfs_open_prepared() takes the name/hash the
+ * caller already has, leaving one walk in total.
+ */
+static int ramfs_open_inner(struct file *f, const char *name, int len,
+                            uint64 hash) {
     struct proc *p = myproc();
-    if (ramfs_parse(f->f_path, &name, &len) != 0) return -ENOENT;
     int flags = f->f_flags;
     int wr = (flags & (O_WRONLY | O_RDWR)) != 0;
     int rd = !(flags & O_WRONLY);
     ramfs_init();
     int was_on = ramfs_lock_enter();
-    struct ramfs_node *nd = ramfs_find(name, len);
+    struct ramfs_node *nd = ramfs_find_h(name, len, hash);
     if (nd != 0) {
         if ((flags & O_EXCL) && (flags & O_CREAT)) {
             ramfs_lock_exit(was_on);
@@ -563,7 +589,8 @@ int ramfs_open_file(struct file *f) {
     }
     uint32 mode = (uint32)f->f_mode;
     if (mode == 0) mode = 0666;
-    nd = ramfs_alloc_node(name, len, 0, mode, (uint32)p->euid, (uint32)p->egid);
+    nd = ramfs_alloc_node_h(name, len, 0, mode, (uint32)p->euid,
+                            (uint32)p->egid, hash);
     if (nd == 0) {
         ramfs_lock_exit(was_on);
         return -ENOSPC;
@@ -575,14 +602,45 @@ int ramfs_open_file(struct file *f) {
     ramfs_lock_exit(was_on);
     return 0;
 }
-int ramfs_close_file(struct file *f) {
-    struct ramfs_node *nd = (struct ramfs_node *)f->private_data;
-    if (nd == 0) return 0;
+/* Non-static entry point for the syscall fast path.  Keeping ramfs_split()
+ * static lets GCC inline it into ramfs_unlink_fast() (the remove hot path),
+ * which it did before this change: the out-of-line call cost ~0.3us per
+ * unlinkat under TCG. */
+int ramfs_split_path(const char *path, const char **name, int *len,
+                     uint64 *hash) {
+    return ramfs_split(path, name, len, hash);
+}
+
+int ramfs_open_file(struct file *f) {
+    const char *name;
+    int len;
+    uint64 hash;
+    if (ramfs_split(f->f_path, &name, &len, &hash) != 0) return -ENOENT;
+    return ramfs_open_inner(f, name, len, hash);
+}
+
+int ramfs_open_prepared(struct file *f, const char *name, int len,
+                        uint64 hash) {
+    return ramfs_open_inner(f, name, len, hash);
+}
+
+static void ramfs_close_node(void *private_data) {
+    struct ramfs_node *nd = (struct ramfs_node *)private_data;
+    if (nd == 0) return;
     ramfs_init();
     int was_on = ramfs_lock_enter();
     if (nd->refs > 0) nd->refs--;
     if (nd->refs == 0 && nd->unlinked) ramfs_free_node(nd);
     ramfs_lock_exit(was_on);
+}
+
+int ramfs_close_private(void *private_data) {
+    ramfs_close_node(private_data);
+    return 0;
+}
+
+int ramfs_close_file(struct file *f) {
+    ramfs_close_node(f->private_data);
     f->private_data = 0;
     return 0;
 }

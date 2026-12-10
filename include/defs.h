@@ -98,6 +98,8 @@ void sysvshm_release_proc(struct proc *p);
 int pipealloc(struct file **, struct file **);
 void pipeclose(struct pipe *, int);
 int piperead(struct pipe *, uint64, int, int);
+void sleep_direct(void *, struct spinlock *);
+void wakeup_direct(struct proc *, void *);
 int pipewrite(struct pipe *, uint64, int, int);
 
 // printf.c
@@ -241,6 +243,8 @@ pte_t *walk(pagetable_t, uint64, int);
 uint64 walkaddr(pagetable_t, uint64);
 int uva_shadowed(uint64, uint64);
 int copyout(pagetable_t, uint64, char *, uint64);
+int copyin_faulted(pagetable_t, char *, uint64, uint64);
+int copyout_faulted(pagetable_t, uint64, char *, uint64);
 int copyin(pagetable_t, char *, uint64, uint64);
 int copyinstr(pagetable_t, char *, uint64, uint64);
 uint64 kwalkaddr(uint64 va);

@@ -712,12 +712,12 @@ static int sb_write_user(struct sockbuf *sb, uint64 uaddr, int n, int nonblock) 
         uint32 pos = sb->w & (sb->cap - 1);
         uint32 first = sb->cap - pos;
         if (first > chunk) first = chunk;
-        if (copyin(p->pagetable, sb->data + pos, uaddr + total, first) < 0) {
+        if (copyin_faulted(p->pagetable, sb->data + pos, uaddr + total, first) < 0) {
             release(&sb->lock);
             return total > 0 ? total : -EFAULT;
         }
         if (chunk > first &&
-            copyin(p->pagetable, sb->data, uaddr + total + first,
+            copyin_faulted(p->pagetable, sb->data, uaddr + total + first,
                    chunk - first) < 0) {
             release(&sb->lock);
             return total > 0 ? total : -EFAULT;
@@ -817,12 +817,12 @@ static int sb_read_user_flags(struct sockbuf *sb, uint64 uaddr, int n,
         uint32 pos = sb->r & (sb->cap - 1);
         uint32 first = sb->cap - pos;
         if (first > chunk) first = chunk;
-        if (copyout(p->pagetable, uaddr + total, sb->data + pos, first) < 0) {
+        if (copyout_faulted(p->pagetable, uaddr + total, sb->data + pos, first) < 0) {
             release(&sb->lock);
             return total > 0 ? total : -EFAULT;
         }
         if (chunk > first &&
-            copyout(p->pagetable, uaddr + total + first, sb->data,
+            copyout_faulted(p->pagetable, uaddr + total + first, sb->data,
                     chunk - first) < 0) {
             release(&sb->lock);
             return total > 0 ? total : -EFAULT;

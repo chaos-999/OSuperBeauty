@@ -30,6 +30,10 @@ struct pipe {
     int wwait;      // writers currently sleeping on nwrite
     struct proc *rwaiter;  // the single reader sleeper, if rwait == 1
     struct proc *wwaiter;  // the single writer sleeper, if wwait == 1
+    /* v21.45 ctx: the first sleeper on each side uses sleep_direct() (no
+     * wakeup hash); it is remembered here so wake-all paths reach it. */
+    struct proc *rwaiter0;
+    struct proc *wwaiter0;
     /* 0 = byte-ring writability (default).  F_SETPIPE_SZ pins the pipe to
      * one page and switches EPOLLOUT to Linux one-slot accounting; see
      * kernel/fs/event.c pipe_poll(). */

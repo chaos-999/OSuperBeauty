@@ -849,6 +849,43 @@ int cow_break(pagetable_t pagetable, uint64 va) {
     return 0;
 }
 
+/*
+ * v21.45: variants for callers that have already prefaulted the range
+ * (the socket loopback copies run inside a ring lock and must not fault).
+ * They skip the redundant user_prefault() walk that copyin/copyout repeat.
+ */
+int copyin_faulted(pagetable_t pagetable, char *dst, uint64 srcva, uint64 len) {
+    if (len == 0) return 0;
+#ifdef RISCV
+    uint64 sv = r_sstatus();
+    w_sstatus(sv | SSTATUS_SUM);
+    memmove(dst, (void *)srcva, len);
+    w_sstatus(sv);
+    return 0;
+#else
+    return copyin(pagetable, dst, srcva, len);
+#endif
+}
+
+int copyout_faulted(pagetable_t pagetable, uint64 dstva, char *src, uint64 len) {
+    if (len == 0) return 0;
+#ifdef RISCV
+    for (uint64 a = PGROUNDDOWN(dstva); a < dstva + len; a += PGSIZE) {
+        pte_t *cpte = walk(pagetable, a, 0);
+        if (cpte == 0 || (*cpte & PTE_V) == 0) return -1;
+        if ((*cpte & PTE_COW) && cow_break(pagetable, a) < 0) return -1;
+        if ((*cpte & PTE_W) == 0) return -1;
+    }
+    uint64 sv = r_sstatus();
+    w_sstatus(sv | SSTATUS_SUM);
+    memmove((void *)dstva, src, len);
+    w_sstatus(sv);
+    return 0;
+#else
+    return copyout(pagetable, dstva, src, len);
+#endif
+}
+
 int copyout(pagetable_t pagetable, uint64 dstva, char *src, uint64 len) {
     uint64 n, va0, pa0;
     uint64 original_len = len;

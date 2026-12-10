@@ -67,6 +67,16 @@ static inline void mask_clear(uint64 *m, int i) {
     pop_off();
 }
 
+/* Callers that already hold a spinlock (interrupts off) do not need the
+ * nested push_off/pop_off pair: two CSR read-modify-writes per mask op. */
+static inline void mask_set_raw(uint64 *m, int i) {
+    m[i / 64] |= 1ULL << (i % 64);
+}
+
+static inline void mask_clear_raw(uint64 *m, int i) {
+    m[i / 64] &= ~(1ULL << (i % 64));
+}
+
 /* ctz for a nonzero 64-bit word (no libgcc in this freestanding build). */
 static inline int rq_ctz(uint64 x) {
     int n = 0;
@@ -152,7 +162,7 @@ static void wq_remove(struct proc *p) {
 /* p->state = RUNNING: also drop it from the CFS run queue. */
 void proc_set_running(struct proc *p) {
     int i = (int)(p - proc);
-    if (i >= 0 && i < NPROC) mask_clear(cfs_mask, i);
+    if (i >= 0 && i < NPROC) mask_clear_raw(cfs_mask, i);
     p->state = RUNNING;
 }
 
@@ -2211,7 +2221,10 @@ static void proc_audit(void) {
             printf("PROC_AUDIT: rq bit without runnable: idx=%d pid=%d state=%d\n", i, p->pid, p->state);
             panic("PROC_AUDIT rq stale");
         }
-        if (p->wq_linked != (p->state == SLEEPING)) {
+        /* v21.45: pipe sleepers registered through sleep_direct() are
+         * SLEEPING without being in the wakeup hash; only the reverse
+         * (linked but not sleeping) is a bug. */
+        if (p->wq_linked && p->state != SLEEPING) {
             printf("PROC_AUDIT: sleep link mismatch: idx=%d pid=%d state=%d linked=%d\n",
                    i, p->pid, p->state, p->wq_linked);
             panic("PROC_AUDIT wq");
@@ -2514,6 +2527,42 @@ void sleep(void *chan, struct spinlock *lk) {
  * on the pipe; it avoids scanning the whole NPROC table (512 entries) on
  * every token hop, which dominated lat_ctx under emulation.
  */
+/*
+ * v21.45 ctx: channel-locked direct sleep/wake.
+ *
+ * Pipes know their single waiter by pointer (pi->rwaiter/wwaiter) and every
+ * pipe wakeup happens under pi->lock, the same lock the sleeper holds until
+ * it has published p->chan/p->state.  In that setting the wakeup hash and
+ * the per-proc lock are redundant: the channel lock already serializes the
+ * sleeper's state transition.  sleep_direct() therefore skips wq_insert()
+ * and wakeup_direct() flips the sleeper to RUNNABLE with plain stores.
+ * This removes ~2us (insert) + ~5us (p->lock + wq_remove) per hop under
+ * TCG.  Multi-waiter pipes keep the hashed path for every sleeper after
+ * the first; wakeup_direct() falls back to wakeup_one() for linked procs.
+ */
+void sleep_direct(void *chan, struct spinlock *lk) {
+    struct proc *p = myproc();
+
+    acquire(&p->lock);
+    if (p->wq_linked) wq_remove(p);
+    p->chan = chan;
+    p->state = SLEEPING;
+    release(lk);
+
+    sched();
+
+    p->chan = 0;
+    release(&p->lock);
+    acquire(lk);
+}
+
+void wakeup_direct(struct proc *p, void *chan) {
+    if (p == 0 || p->state != SLEEPING || p->chan != chan) return;
+    if (p->wq_linked) { wakeup_one(p, chan); return; }
+    p->state = RUNNABLE;
+    mask_set_raw(cfs_mask, (int)(p - proc));
+}
+
 void wakeup_one(struct proc *p, void *chan) {
     if (p == 0) return;
     acquire(&p->lock);
@@ -2573,7 +2622,7 @@ void wakeup(void *chan) {
             p->wq_next = 0;
             p->wq_linked = 0;
             p->state = RUNNABLE;
-            mask_set(cfs_mask, (int)(p - proc));
+            mask_set_raw(cfs_mask, (int)(p - proc));
             release(&p->lock);
             continue;
         }
