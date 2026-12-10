@@ -281,7 +281,12 @@ void buddy_init(void) {
 }
 
 // Allocate memory using buddy allocator
-void *buddy_kalloc(uint64 size) {
+static void *buddy_kalloc_common(uint64 size, int zero);
+void *buddy_kalloc(uint64 size) { return buddy_kalloc_common(size, 1); }
+/* For callers that overwrite or never read the whole block. */
+void *buddy_kalloc_nz(uint64 size) { return buddy_kalloc_common(size, 0); }
+
+static void *buddy_kalloc_common(uint64 size, int zero) {
     if (!global_buddy) {
         panic("buddy_kalloc: buddy allocator not initialized");
     }
@@ -309,7 +314,7 @@ void *buddy_kalloc(uint64 size) {
 
     char *addr = buddy_mem_base + (offset * PGSIZE);
     release(&buddy_lock);
-    memset(addr, 0, pages * PGSIZE);  // Fill with junk like original kalloc
+    if (zero) memset(addr, 0, pages * PGSIZE);  // Fill with junk like original kalloc
     return addr;
 }
 

@@ -268,6 +268,8 @@ void qsort(void *, size_t, size_t, int (*)(const void *, const void *));
 // buddy.c
 void buddy_init(void);
 void *buddy_kalloc(uint64 size);
+void *buddy_kalloc_nz(uint64 size);
+void *kmalloc_nz(uint64);
 void buddy_kfree(void *ptr);
 uint64 buddy_get_size(void *ptr);
 

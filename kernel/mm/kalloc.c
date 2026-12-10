@@ -78,6 +78,8 @@ void kfree(void *pa) {
 
 // Allocate variable size memory
 void *kmalloc(uint64 size) { return buddy_kalloc(size); }
+/* Non-zeroing block: only for callers that overwrite or never read it. */
+void *kmalloc_nz(uint64 size) { return buddy_kalloc_nz(size); }
 
 // Allocate cleared memory
 void *kcalloc(uint n, uint64 size) {

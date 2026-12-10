@@ -349,7 +349,10 @@ static int ramfs_ensure(struct ramfs_node *n, uint64 end) {
         ncap <<= 1;
     }
     if (ramfs_data_bytes + ncap > RAMFS_DATA_LIMIT) return -ENOSPC;
-    char *nb = (char *)kmalloc(ncap);
+    /* Non-zeroing: bytes above n->size are never read (reads clamp to size)
+     * and the all-zero-file case keeps its explicit memset below.  lat_fs
+     * create allocates 512B..10KB per file; the memset was measurable. */
+    char *nb = (char *)kmalloc_nz(ncap);
     if (nb == 0) return -ENOSPC;
     ramfs_data_bytes += ncap;
     if (n->data != 0) {
