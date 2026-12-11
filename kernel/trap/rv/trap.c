@@ -101,6 +101,14 @@ int vmatrylazytouch(uint64 va) {
         if (pte && (*pte & PTE_V)) {
             if ((v->prot & (PROT_READ | PROT_WRITE | PROT_EXEC)) == 0)
                 return 0;  /* PROT_NONE: genuine fault, do not loop */
+            if ((v->prot & PROT_WRITE) && is_zero_page(PTE2PA(*pte))) {
+                /* The shared zero page is read-only everywhere: give this
+                 * mapping a private page before granting write access. */
+                if (zero_page_unshare(p->pagetable, va_aligned) != 0)
+                    return 0;
+                pte = walk(p->pagetable, va_aligned, 0);
+                if (pte == 0 || (*pte & PTE_V) == 0) return 0;
+            }
             if (v->prot & PROT_READ) *pte |= PTE_R;
             if (v->prot & PROT_WRITE) *pte |= PTE_W;
             if (v->prot & PROT_EXEC) *pte |= PTE_X | PTE_R;
@@ -110,10 +118,34 @@ int vmatrylazytouch(uint64 va) {
         }
     }
 
+    /*
+     * v21.47: a read-only mapping of an all-zero ramfs file is backed by the
+     * one shared zero page (Linux does the same for tmpfs holes).  A large
+     * one -- lat_pagefault maps a 645 MiB zero file -- otherwise allocates a
+     * page per page and dies of OOM in the 1 GiB guest.
+     */
+    uint64 va_aligned = PGROUNDDOWN(va);
+    if (v->f != NULL && vma_zero_backed(v)) {
+        int zperm = PTE_U | PTE_R;
+        if (!(v->prot & PROT_EXEC)) zperm |= 0;
+        if (mappages_try(p->pagetable, va_aligned, PGSIZE, zero_page_pa(),
+                         zperm) != 0)
+            return 1;
+        uint64 w0 = va_aligned & ~((uint64)16 * PGSIZE - 1);
+        uint64 w1 = w0 + (uint64)16 * PGSIZE;
+        if (w0 < v->addr) w0 = v->addr;
+        if (w1 > v->addr + v->length) w1 = v->addr + v->length;
+        for (uint64 za = w0; za < w1; za += PGSIZE) {
+            pte_t *zt = walk(p->pagetable, za, 0);
+            if (zt && (*zt & PTE_V)) continue;
+            mappages_try(p->pagetable, za, PGSIZE, zero_page_pa(), zperm);
+        }
+        sfence_vma();
+        return 1;
+    }
+
     void *pa = kalloc();
     if (pa == NULL) return 0;
-
-    uint64 va_aligned = PGROUNDDOWN(va);
 
     // For file-backed mappings, read from file
     if (v->f != NULL) {

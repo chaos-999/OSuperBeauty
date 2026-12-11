@@ -361,6 +361,12 @@ void timer_arm(uint64);
 
 int cow_break(pagetable_t, uint64);
 void page_ref_inc(uint64);
+void zero_page_init(void);
+uint64 zero_page_pa(void);
+int is_zero_page(uint64 pa);
+int vma_zero_backed(struct vma *v);
+int zero_page_unshare(pagetable_t pagetable, uint64 va);
+int ramfs_file_is_zero(struct file *f);
 int page_ref_dec(uint64);
 int page_ref_get(uint64);
 

@@ -818,6 +818,36 @@ int user_prefault(pagetable_t pagetable, uint64 va, uint64 len) {
     return 0;
 }
 
+/*
+ * v21.47: is this VMA a read-only mapping of an all-zero ramfs file?  Those
+ * pages are mapped to the shared zero page (see zero_page_init()).
+ */
+int vma_zero_backed(struct vma *v) {
+    if (v == 0 || v->f == 0) return 0;
+    if (!(v->prot & PROT_READ)) return 0;
+    if (v->prot & PROT_WRITE) return 0;
+    if (v->f->f_type != FD_RAMFS) return 0;
+    return ramfs_file_is_zero(v->f);
+}
+
+/*
+ * Give the caller its own zeroed page where `va' currently maps the shared
+ * zero page, so the page may be written (mprotect(PROT_WRITE) or a store
+ * after the VMA was upgraded).  No-op for any other page.
+ */
+int zero_page_unshare(pagetable_t pagetable, uint64 va) {
+    va = PGROUNDDOWN(va);
+    pte_t *pte = walk(pagetable, va, 0);
+    if (pte == 0 || (*pte & PTE_V) == 0) return 0;
+    if (!is_zero_page(PTE2PA(*pte))) return 0;
+    char *mem = kalloc();
+    if (mem == NULL) return -1;
+    uint64 flags = PTE_FLAGS(*pte);
+    *pte = PA2PTE((uint64)mem) | flags;
+    cow_flush_tlb();
+    return 0;
+}
+
 // Copy from kernel to user.
 // Copy len bytes from src to virtual address dstva in a given page table.
 // Return 0 on success, -1 on error.
@@ -953,6 +983,12 @@ int copyout(pagetable_t pagetable, uint64 dstva, char *src, uint64 len) {
                 return -1;
             }
         }
+        /*
+         * v21.47: the shared read-only zero page is mapped read-only in every
+         * process, so a kernel store here would corrupt it for all of them
+         * (Linux serves a read() into a PROT_READ mapping with EFAULT).
+         */
+        if (is_zero_page(pa0)) return -1;
         n = PGSIZE - (dstva - va0);
         if (n > len) n = len;
         memmove((void *)(pa0 + (dstva - va0)), src, n);

@@ -3294,6 +3294,10 @@ uint64 sys_mprotect(void) {
                 for (uint64 i = 0; i < (1UL << 21) / PGSIZE; i++) {
                     pte_t *pte = &pt[i];
                     if ((*pte & PTE_V) == 0) continue;
+                    /* v21.47: the shared zero page is read-only for every
+                     * mapping; a writable mapping needs a private page. */
+                    if ((prot & PROT_WRITE) && is_zero_page(PTE2PA(*pte)))
+                        zero_page_unshare(p->pagetable, va + i * PGSIZE);
                     *pte &= ~(PTE_R | PTE_W | PTE_X);
                     if (prot & PROT_READ) *pte |= PTE_R;
                     if (prot & PROT_WRITE) *pte |= PTE_W;
@@ -3307,6 +3311,8 @@ uint64 sys_mprotect(void) {
         }
         pte_t *pte = walk(p->pagetable, va, 0);
         if (pte && (*pte & PTE_V)) {
+            if ((prot & PROT_WRITE) && is_zero_page(PTE2PA(*pte)))
+                zero_page_unshare(p->pagetable, va);
             *pte &= ~(PTE_R | PTE_W | PTE_X);
 
             if (prot & PROT_READ) *pte |= PTE_R;

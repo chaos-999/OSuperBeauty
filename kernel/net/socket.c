@@ -504,6 +504,91 @@ static inline int sock_killed(struct proc *p) {
     return killed_fast(p);
 }
 
+/*
+ * v21.46 loopback sleep/wake fast path.
+ *
+ * A ring is the only channel between the two endpoints.  A writer sleeps on
+ * &sb->r (waiting for the reader to free space) and a reader sleeps on
+ * &sb->w (waiting for data); the ring lock is the channel lock.  Every 64 B
+ * netperf request/response and every partial iperf chunk pays at least one
+ * hop through this path.
+ *
+ * The generic pair costs roughly 2 us (wait-queue hash insert) + 5 us
+ * (p->lock + wq_remove) per hop under TCG (measured on the pipe path in
+ * v21.45).  As in pipe.c, the *first* sleeper on a channel registers
+ * through sleep_direct(): the ring lock already serialises its state
+ * transition, so the wake side only needs plain stores.  A second and later
+ * sleeper keeps the hashed path, and wakeup_direct() falls back to
+ * wakeup_one() for a hashed proc, so every combination stays correct.
+ *
+ * All four helpers below require sb->lock to be held on entry; the sleep
+ * helpers release it while asleep and reacquire it before returning, which
+ * is exactly sleep()'s contract.
+ */
+static void sb_wake_readers(struct sockbuf *sb) {   /* sb->lock held */
+    if (sb->rwait == 1 && sb->rwaitp) {
+        wakeup_direct(sb->rwaitp, &sb->w);
+    } else if (sb->rwait > 1) {
+        wakeup(&sb->w);
+        if (sb->rwaitp0 && sb->rwaitp0 != sb->rwaitp)
+            wakeup_direct(sb->rwaitp0, &sb->w);
+    }
+}
+
+static void sb_wake_writers(struct sockbuf *sb) {   /* sb->lock held */
+    if (sb->wwait == 1 && sb->wwaitp) {
+        wakeup_direct(sb->wwaitp, &sb->r);
+    } else if (sb->wwait > 1) {
+        wakeup(&sb->r);
+        if (sb->wwaitp0 && sb->wwaitp0 != sb->wwaitp)
+            wakeup_direct(sb->wwaitp0, &sb->r);
+    }
+}
+
+/* close()/shutdown(): every sleeper must observe closed==1.  Direct
+ * sleepers are invisible to wakeup(), so both mechanisms are driven here.
+ * sb->lock is held. */
+static void sb_wake_all_locked(struct sockbuf *sb) {
+    wakeup(&sb->w);
+    wakeup(&sb->r);
+    if (sb->rwaitp0) wakeup_direct(sb->rwaitp0, &sb->w);
+    if (sb->rwaitp && sb->rwaitp != sb->rwaitp0)
+        wakeup_direct(sb->rwaitp, &sb->w);
+    if (sb->wwaitp0) wakeup_direct(sb->wwaitp0, &sb->r);
+    if (sb->wwaitp && sb->wwaitp != sb->wwaitp0)
+        wakeup_direct(sb->wwaitp, &sb->r);
+}
+
+static void sb_sleep_writer(struct sockbuf *sb) {   /* sb->lock held */
+    struct proc *p = myproc();
+    int first = (sb->wwait == 0);
+    if (first) sb->wwaitp0 = p;
+    sb->wwait++;
+    sb->wwaitp = p;
+    if (first)
+        sleep_direct(&sb->r, &sb->lock);
+    else
+        sleep(&sb->r, &sb->lock);
+    sb->wwait--;
+    if (sb->wwaitp == p) sb->wwaitp = 0;
+    if (sb->wwaitp0 == p) sb->wwaitp0 = 0;
+}
+
+static void sb_sleep_reader(struct sockbuf *sb) {   /* sb->lock held */
+    struct proc *p = myproc();
+    int first = (sb->rwait == 0);
+    if (first) sb->rwaitp0 = p;
+    sb->rwait++;
+    sb->rwaitp = p;
+    if (first)
+        sleep_direct(&sb->w, &sb->lock);
+    else
+        sleep(&sb->w, &sb->lock);
+    sb->rwait--;
+    if (sb->rwaitp == p) sb->rwaitp = 0;
+    if (sb->rwaitp0 == p) sb->rwaitp0 = 0;
+}
+
 static int sb_write(struct sockbuf *sb, const char *p, int n, int nonblock) {
     int total = 0;
     while (n > 0) {
@@ -525,12 +610,8 @@ static int sb_write(struct sockbuf *sb, const char *p, int n, int nonblock) {
                 ns.tcp_write_eintr++;
                 return total > 0 ? total : -EINTR;
             }
-            sb->wwait++;
-            sb->wwaitp = myproc();
             ns.tcp_write_wait++;
-            sleep(&sb->r, &sb->lock);
-            sb->wwait--;
-            sb->wwaitp = 0;
+            sb_sleep_writer(sb);
             if (sock_killed(myproc()) || signal_pending_interruptible(myproc())) {
                 release(&sb->lock);
                 ns.tcp_write_eintr++;
@@ -547,20 +628,17 @@ static int sb_write(struct sockbuf *sb, const char *p, int n, int nonblock) {
         if (chunk > first) memmove(sb->data, p + first, chunk - first);
         sb->w += chunk;
         if (was_empty) poll_notify();
+        /* v21.46: publish data and wake the reader inside the same critical
+         * section.  The old code committed, dropped the lock, re-acquired it
+         * and then woke, paying a second lock round trip per syscall and
+         * leaving a window where the bytes were visible but the sleeper had
+         * not been notified. */
+        sb_wake_readers(sb);
         release(&sb->lock);
         total += (int)chunk;
         p += chunk;
         n -= (int)chunk;
     }
-    /* One wakeup per call; a 512-entry proc scan is far more expensive
-     * than the 1 KB copy it used to accompany. */
-    acquire(&sb->lock);
-    if (sb->rwait == 1 && sb->rwaitp && !sb->closed) {
-        wakeup_one(sb->rwaitp, &sb->w);
-    } else if (sb->rwait > 0 || sb->closed) {
-        wakeup(&sb->w);
-    }
-    release(&sb->lock);
     return total;
 }
 
@@ -586,12 +664,8 @@ static int sb_read_flags(struct sockbuf *sb, char *p, int n, int nonblock,
                 ns.tcp_read_eintr++;
                 return total > 0 ? total : -EINTR;
             }
-            sb->rwait++;
-            sb->rwaitp = myproc();
             ns.tcp_read_wait++;
-            sleep(&sb->w, &sb->lock);
-            sb->rwait--;
-            sb->rwaitp = 0;
+            sb_sleep_reader(sb);
             if (sock_killed(myproc()) || signal_pending_interruptible(myproc())) {
                 release(&sb->lock);
                 ns.tcp_read_eintr++;
@@ -609,6 +683,7 @@ static int sb_read_flags(struct sockbuf *sb, char *p, int n, int nonblock,
         if (!peek) sb->r += chunk;
         if (was_full && !peek) poll_notify();
         int drained = (sb->r == sb->w);
+        if (!peek) sb_wake_writers(sb);   /* v21.46: same critical section */
         release(&sb->lock);
         total += (int)chunk;
         p += chunk;
@@ -616,15 +691,6 @@ static int sb_read_flags(struct sockbuf *sb, char *p, int n, int nonblock,
         /* A stream read returns as soon as some data is available unless
          * the caller asked for MSG_WAITALL. */
         if (!waitall || drained || peek) break;
-    }
-    if (!peek) {
-        acquire(&sb->lock);
-        if (sb->wwait == 1 && sb->wwaitp && !sb->closed) {
-            wakeup_one(sb->wwaitp, &sb->r);
-        } else if (sb->wwait > 0 || sb->closed) {
-            wakeup(&sb->r);
-        }
-        release(&sb->lock);
     }
     return total;
 }
@@ -661,8 +727,7 @@ static int sb_write_user(struct sockbuf *sb, uint64 uaddr, int n, int nonblock) 
             if ((uint32)n > first) memmove(sb->data, tmp + first, n - first);
             sb->w += (uint32)n;
             if (was_empty) poll_notify();
-            if (sb->rwait == 1 && sb->rwaitp) wakeup_one(sb->rwaitp, &sb->w);
-            else if (sb->rwait > 0) wakeup(&sb->w);
+            sb_wake_readers(sb);   /* v21.46: direct O(1) wake */
             release(&sb->lock);
             return n;
         }
@@ -693,12 +758,8 @@ static int sb_write_user(struct sockbuf *sb, uint64 uaddr, int n, int nonblock) 
                 ns.tcp_write_eintr++;
                 return total > 0 ? total : -EINTR;
             }
-            sb->wwait++;
-            sb->wwaitp = myproc();
             ns.tcp_write_wait++;
-            sleep(&sb->r, &sb->lock);
-            sb->wwait--;
-            sb->wwaitp = 0;
+            sb_sleep_writer(sb);
             if (sock_killed(myproc()) || signal_pending_interruptible(myproc())) {
                 release(&sb->lock);
                 ns.tcp_write_eintr++;
@@ -724,19 +785,12 @@ static int sb_write_user(struct sockbuf *sb, uint64 uaddr, int n, int nonblock) 
         }
         sb->w += chunk;
         if (was_empty) poll_notify();
+        /* v21.46: wake inside the commit critical section (see sb_write). */
+        sb_wake_readers(sb);
         release(&sb->lock);
         total += (int)chunk;
         n -= (int)chunk;
     }
-    /* One wakeup per call; a 512-entry proc scan is far more expensive
-     * than the copy it used to accompany. */
-    acquire(&sb->lock);
-    if (sb->rwait == 1 && sb->rwaitp && !sb->closed) {
-        wakeup_one(sb->rwaitp, &sb->w);
-    } else if (sb->rwait > 0 || sb->closed) {
-        wakeup(&sb->w);
-    }
-    release(&sb->lock);
     return total;
 }
 
@@ -766,8 +820,7 @@ static int sb_read_user_flags(struct sockbuf *sb, uint64 uaddr, int n,
             if (chunk > first) memmove(tmp + first, sb->data, chunk - first);
             sb->r += chunk;
             if (was_full) poll_notify();
-            if (sb->wwait == 1 && sb->wwaitp) wakeup_one(sb->wwaitp, &sb->r);
-            else if (sb->wwait > 0 || sb->closed) wakeup(&sb->r);
+            sb_wake_writers(sb);   /* v21.46: direct O(1) wake */
             release(&sb->lock);
             if (copyout(p->pagetable, uaddr, tmp, chunk) < 0) return -EFAULT;
             return (int)chunk;
@@ -798,12 +851,8 @@ static int sb_read_user_flags(struct sockbuf *sb, uint64 uaddr, int n,
                 ns.tcp_read_eintr++;
                 return total > 0 ? total : -EINTR;
             }
-            sb->rwait++;
-            sb->rwaitp = myproc();
             ns.tcp_read_wait++;
-            sleep(&sb->w, &sb->lock);
-            sb->rwait--;
-            sb->rwaitp = 0;
+            sb_sleep_reader(sb);
             if (sock_killed(myproc()) || signal_pending_interruptible(myproc())) {
                 release(&sb->lock);
                 ns.tcp_read_eintr++;
@@ -830,21 +879,13 @@ static int sb_read_user_flags(struct sockbuf *sb, uint64 uaddr, int n,
         if (!peek) sb->r += chunk;
         if (was_full && !peek) poll_notify();
         int drained = (sb->r == sb->w);
+        if (!peek) sb_wake_writers(sb);   /* v21.46: same critical section */
         release(&sb->lock);
         total += (int)chunk;
         n -= (int)chunk;
         /* A stream read returns as soon as some data is available unless
          * the caller asked for MSG_WAITALL. */
         if (!waitall || drained || peek) break;
-    }
-    if (!peek) {
-        acquire(&sb->lock);
-        if (sb->wwait == 1 && sb->wwaitp && !sb->closed) {
-            wakeup_one(sb->wwaitp, &sb->r);
-        } else if (sb->wwait > 0 || sb->closed) {
-            wakeup(&sb->r);
-        }
-        release(&sb->lock);
     }
     return total;
 }
@@ -1427,17 +1468,15 @@ void socket_close(struct socket *s) {
         if (s->tx) {
             acquire(&s->tx->lock);
             s->tx->closed = 1;
-            wakeup(&s->tx->w);
-            wakeup(&s->tx->r);
             poll_notify();
+            sb_wake_all_locked(s->tx);
             release(&s->tx->lock);
         }
         if (s->rx) {
             acquire(&s->rx->lock);
             s->rx->closed = 1;
-            wakeup(&s->rx->w);
-            wakeup(&s->rx->r);
             poll_notify();
+            sb_wake_all_locked(s->rx);
             release(&s->rx->lock);
         }
         acquire(&socklock);
@@ -2893,15 +2932,14 @@ uint64 sys_sock_shutdown(void) {
         if (s->tx && (how == 1 || how == 2)) {
             acquire(&s->tx->lock);
             s->tx->closed = 1;
-            wakeup(&s->tx->w);
-            wakeup(&s->tx->r);
             poll_notify();
+            sb_wake_all_locked(s->tx);
             release(&s->tx->lock);
         }
         if (s->rx && (how == 0 || how == 2)) {
             acquire(&s->rx->lock);
             s->rx->closed = 1;
-            wakeup(&s->rx->r);
+            sb_wake_all_locked(s->rx);
             release(&s->rx->lock);
         }
     } else {

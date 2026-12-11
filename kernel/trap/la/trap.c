@@ -115,6 +115,13 @@ int vmatrylazytouch(uint64 va) {
                 if (pte == 0 || (*pte & PTE_V) == 0)
                     return 0;
             }
+            if ((v->prot & PROT_WRITE) && is_zero_page(PTE2PA(*pte))) {
+                /* Never hand out the shared zero page as writable. */
+                if (zero_page_unshare(p->pagetable, va_aligned) != 0)
+                    return 0;
+                pte = walk(p->pagetable, va_aligned, 0);
+                if (pte == 0 || (*pte & PTE_V) == 0) return 0;
+            }
             if (v->prot & PROT_READ) *pte &= ~PTE_NR; else *pte |= PTE_NR;
 #ifdef LOONGARCH
             if (v->prot & PROT_WRITE) *pte |= (PTE_W | PTE_D);
@@ -129,10 +136,33 @@ int vmatrylazytouch(uint64 va) {
         }
     }
 
+    /*
+     * v21.47: a read-only mapping of an all-zero ramfs file is backed by the
+     * shared zero page (see zero_page_init()).  This is what makes
+     * lat_pagefault's 645 MiB read-only zero file work in a 1 GiB guest.
+     */
+    uint64 va_aligned = PGROUNDDOWN(va);
+    if (v->f != NULL && vma_zero_backed(v)) {
+        int zperm = PTE_P | PTE_PLV | PTE_MAT;
+        if (!(v->prot & PROT_EXEC)) zperm |= PTE_NX;
+        if (mappages_try(p->pagetable, va_aligned, PGSIZE, zero_page_pa(),
+                         zperm) != 0)
+            return 1;
+        uint64 w0 = va_aligned & ~((uint64)16 * PGSIZE - 1);
+        uint64 w1 = w0 + (uint64)16 * PGSIZE;
+        if (w0 < v->addr) w0 = v->addr;
+        if (w1 > v->addr + v->length) w1 = v->addr + v->length;
+        for (uint64 za = w0; za < w1; za += PGSIZE) {
+            pte_t *zt = walk(p->pagetable, za, 0);
+            if (zt && (*zt & PTE_V)) continue;
+            mappages_try(p->pagetable, za, PGSIZE, zero_page_pa(), zperm);
+        }
+        asm volatile("invtlb 0x0,$zero,$zero");
+        return 1;
+    }
+
     void *pa = kalloc();
     if (pa == NULL) return 0;
-
-    uint64 va_aligned = PGROUNDDOWN(va);
 
     // For file-backed mappings, read one page on demand
     if (v->f != NULL) {

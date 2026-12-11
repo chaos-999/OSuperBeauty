@@ -655,6 +655,19 @@ int ramfs_readat_file(struct file *f, int is_user, uint64 addr, int n,
     return ramfs_do_read(f, is_user, addr, n, off);
 }
 
+/*
+ * v21.47: writes of an all-zero buffer only record the size (no data block is
+ * allocated), so `data == 0' means every byte of the file reads as zero.
+ * The fault path maps such a read-only file to the shared zero page.
+ */
+int ramfs_file_is_zero(struct file *f) {
+    struct ramfs_node *nd;
+    if (f == 0 || f->private_data == 0) return 0;
+    nd = (struct ramfs_node *)f->private_data;
+    if (nd->isdir) return 0;
+    return nd->data == 0;
+}
+
 int ramfs_write_file(struct file *f, int is_user, uint64 addr, int n) {
     int r = ramfs_do_write(f, is_user, addr, n, f->f_pos);
     if (r > 0) f->f_pos += (uint64)r;

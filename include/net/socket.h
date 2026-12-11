@@ -67,8 +67,14 @@ struct sockbuf {
     int refs;    /* endpoints sharing this buffer (2 for a TCP pair) */
     int rwait;   /* procs sleeping on &w (waiting for data) */
     int wwait;   /* procs sleeping on &r (waiting for space) */
-    struct proc *rwaitp;  /* the (single) reader, for O(1) wakeup */
-    struct proc *wwaitp;  /* the (single) writer, for O(1) wakeup */
+    /* v21.46: the first sleeper on each side registers through
+     * sleep_direct() and is not reachable through the wait-queue hash, so
+     * its identity is kept here (same scheme as struct pipe).  rwaitp/wwaitp
+     * are the most recent sleeper (hashed once a second one arrives). */
+    struct proc *rwaitp;  /* the last reader, for O(1) wakeup */
+    struct proc *wwaitp;  /* the last writer, for O(1) wakeup */
+    struct proc *rwaitp0; /* the first (direct) reader */
+    struct proc *wwaitp0; /* the first (direct) writer */
 };
 
 struct udp_pkt {

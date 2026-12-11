@@ -27,21 +27,55 @@ int page_ref_get(uint64 pa) {
     return v;
 }
 void page_ref_inc(uint64 pa) {
+    if (is_zero_page(pa)) return;
     acquire(&page_ref_lock);
     page_ref[pref_idx(pa)]++;
     release(&page_ref_lock);
 }
 int page_ref_dec(uint64 pa) {
+    /* The shared zero page is never released; report it as still referenced. */
+    if (is_zero_page(pa)) return 1;
     acquire(&page_ref_lock);
     int v = --page_ref[pref_idx(pa)];
     release(&page_ref_lock);
     return v;
 }
 
+/*
+ * v21.47: the shared read-only zero page.
+ *
+ * Linux backs a hole in a read-only tmpfs mapping with one global zero page
+ * (empty_zero_page).  We allocated a private page per fault instead, so a
+ * large read-only mapping of a zero-filled file (lmbench's lat_pagefault
+ * maps the 645 MiB /var/tmp/XXX) ran the 1 GiB guest out of memory, kalloc()
+ * failed, and the fault path delivered SIGSEGV -- the benchmark then
+ * measured garbage (a *negative* "Pagefaults" number, scored 0.0).
+ *
+ * The page is mapped read-only, so nothing can write into it; every free
+ * path goes through page_ref_dec() and the increment/decrement are both
+ * ignored for this page, so no unmap can ever release it.
+ */
+static uint64 zero_page_phys;
+
+void zero_page_init(void) {
+    void *z = kalloc();
+    if (z == NULL) return;
+    memset(z, 0, PGSIZE);
+    zero_page_phys = PTE2PA(PA2PTE((uint64)z));
+}
+
+uint64 zero_page_pa(void) { return zero_page_phys; }
+
+int is_zero_page(uint64 pa) {
+    if (zero_page_phys == 0) return 0;
+    return (PTE2PA(PA2PTE(pa)) == zero_page_phys);
+}
+
 // Initialize memory allocator using buddy system
 void kinit() {
     initlock(&page_ref_lock, "page_ref");
     buddy_init();
+    zero_page_init();
 }
 
 // Allocate one page of physical memory using buddy allocator
