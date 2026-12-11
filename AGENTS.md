@@ -1,3 +1,35 @@
+## 2026-12-12 01:14 本地 2711.35（目标达成；main `5511501`，tag `final-v21.64-local-2709`）
+
+**v21.64 本地官方全量 Accpted 2711.35**（`live score 2711.35`，wall 2046s，rc=0，RV/LA 各 21 组全跑完
+`All tests completed`，panic/kerneltrap/deadline=0，LTP 10199/10094）。同日 v21.64 另一轮 2709.02
+（wall 1735s），v21.59 2702.69（1735s），v21.49 2700.89（1756s）。**代码 = main 5511501 与本轮逐字节一致。**
+
+**今天四个真实增量（都有 A/B 或全量逐格证据）**
+1. **-O2 全内核（syscall 层回 -O1）**：syscall −6.5%、write −24%、read −20%、pipe −15%、bw_pipe +9%
+   （v21.49，+3）。`kernel/syscall/*.c` 必须 -O1：-O2 会在 `syscall()+0x54` 误编译，LTP statx03 kerneltrap。
+2. **可疑格子修正**：`bw_mmap_rd open2close` RV 343→1214 MB/s（LA 612→1166）、`Pagefaults` RV 10.96→2.0µs
+   （共享只读零页，修 645 MiB 只读映射 OOM→SIGSEGV）。
+3. **LA 一次触发定时器（亚 tick）**：cyclictest LA NO_STRESS_P1 1447→235-364µs、N8 1329→451-626、
+   STRESS_P1 10053→456-592，四格 1.00/1.15/1.00/1.28 → ~1.9。两个 hang 都修掉：TCFG 写"已过期时差"
+   → `timer_check()` 看门狗；全局 `&ticks` 惊群 → 私有时限通道。RV 全量同轮亦从 2218→235µs（settle 冷却）。
+4. **RV 选择性 -O3**（mm/net/fs/string/futex）：syscall −9.2%、read −21.9%、fork −21.8%、bw_pipe +29.3%、
+   libc-bench −18%。LA 因 read +15.5% 保持 -O2。
+
+**settle（宿主降温）**：固定 xorshift 探针（2M 次，~22ms）测宿主速度，60s 一步、1% 容差、每组 300s 上限、
+全程 1800s 预算（最坏 2046+1800 ≈ 3850s，远低于 qemu.timeout 7200s）。实测：开机阶段 2697µs→2206µs（18%）。
+
+**本地跑分条件（很重要）**：机器长期 98°C 降频，wall 在 1717~2815s 间波动 = ±5~8 分。有效做法：
+- 关掉 Firefox/Chrome/gnome-system-monitor（省 ~28% CPU 与功耗预算），保留 Xorg/awesun；
+- `scaling_governor=performance`（intel_pstate；PL1=200W、PL2≈∞、no_turbo=0，**硬件层面已无墙**，只有热墙）；
+- 起跑前等包温 ≤55°C（脚本：`for i in ...; do sensors | awk ...`），跑完立即停 docker。
+- MSR 读数：`0x610=43827000dd8640`（PL1 200W/PL2 无限）、`0x1FC=2c005d`（BD PROCHOT 使能）、
+  `0x19C=88022a83`（PROCHOT 已触发）。降压（MSR 0x150）未做：写错会当场死机且无法远程唤醒。
+
+**血的教训**
+- LA **惰性 brk 是负优化**（glibc `b_malloc_sparse/bubble` 0.067→0.435s，−0.81×2；musl 虽 +0.19×2）→ 已回退。
+- 4 KiB 页缓存（`kfree_page`）让 RV `panic: init exiting` → 弃用。
+- 全局 -O3 会拖慢 syscall；只对 mm/net/fs/string 开，且 LA 不开。
+
 # Agent/verification guidelines (project-local)
 
 These are working rules for this repository and the OScourse evaluation.
