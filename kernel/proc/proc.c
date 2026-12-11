@@ -1000,7 +1000,7 @@ int growproc(int n) {
 
     sz = owner->sz;
     if (n > 0) {
-#if defined(RISCV) || defined(LOONGARCH)
+#ifdef RISCV
         /*
          * v21.29: lazy heap growth (RISC-V only).  Only the break moves
          * here; pages are demand-zero filled by vmatrylazytouch()'s heap
@@ -1017,13 +1017,18 @@ int growproc(int n) {
         owner->sz = sz;
         p->sz = sz;
         return 0;
+#else
+        /* v21.59: LoongArch keeps eager brk.  Lazy growth was measured and
+         * is a large regression for glibc: b_malloc_sparse/bubble 0.067 s
+         * (eager) -> 0.435 s (lazy), because glibc's arena memset runs on
+         * freshly faulted pages (~40 us/page) instead of pre-mapped ones.
+         * musl prefers lazy (0.42 -> 0.31), but glibc loses 6x more. */
+        if ((sz = uvmalloc(p->pagetable, sz, sz + n,
+                           PTE_P | PTE_W | PTE_PLV | PTE_MAT | PTE_D)) == 0) {
+            return -1;
+        }
+        asm volatile("invtlb 0x0,$zero,$zero");
 #endif
-        /* v21.57: LoongArch also grows the break lazily.  The eager
-         * uvmalloc() zeroed and mapped every page of a brk delta that
-         * libcbench's b_malloc_big1/big2 never touch: LA 0.16 s against
-         * RV 0.043 s on the same binary.  Pages are demand-zero filled by
-         * the heap path in vmatrylazytouch(), which batches 16 pages per
-         * fault since v21.53. */
     } else if (n < 0) {
         sz = uvmdealloc(p->pagetable, sz, sz + n);
 #ifdef RISCV
