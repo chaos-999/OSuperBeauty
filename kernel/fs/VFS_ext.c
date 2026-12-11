@@ -998,6 +998,41 @@ static int b68_read(struct ext4_file *file, int user_addr, uint64_t addr,
     return 1;
 }
 
+/*
+ * v21.46: read straight into the caller's user pages.  The old user path
+ * allocated a bounce buffer, ext4_fread() into it and copyout() (two copies
+ * plus the buffer zeroing).  Writing into the direct-map address of each
+ * user page is one copy; user_prefault() has already resolved the pages and
+ * cow_break() keeps a COW page private before it is overwritten.
+ */
+static int ext4_read_user(struct ext4_file *f, uint64 uaddr, int n) {
+    struct proc *p = myproc();
+    if (n <= 0) return 0;
+    if (user_prefault(p->pagetable, uaddr, (uint64)n) != 0)
+        return -EFAULT;
+    int done = 0;
+    while (done < n) {
+        uint64 va = uaddr + (uint64)done;
+        uint64 va0 = PGROUNDDOWN(va);
+        pte_t *pte = walk(p->pagetable, va0, 0);
+        if (pte && (*pte & PTE_V) && (*pte & PTE_COW)) {
+            if (cow_break(p->pagetable, va0) < 0) break;
+            pte = walk(p->pagetable, va0, 0);
+        }
+        uint64 pa = walkaddr(p->pagetable, va0);
+        if (pa == 0) break;
+        int intra = (int)(va - va0);
+        int chunk = PGSIZE - intra;
+        if (chunk > n - done) chunk = n - done;
+        uint64 got = 0;
+        int rr = ext4_fread(f, (void *)(pa + (uint64)intra), (size_t)chunk, &got);
+        if (rr != EOK) return done > 0 ? done : -rr;
+        done += (int)got;
+        if ((int)got < chunk) break;
+    }
+    return done;
+}
+
 int vfs_ext_read(struct file *f, int user_addr, const uint64 addr, int n) {
     if (f->f_type == FD_RAMFS) return ramfs_read_file(f, user_addr, addr, n);
     uint64 byteread = 0;
@@ -1047,6 +1082,15 @@ int vfs_ext_read(struct file *f, int user_addr, const uint64 addr, int n) {
             return cr;
     }
     if (user_addr) {
+        int dd = ext4_read_user(file, addr, n);
+        if (dd < 0) return dd;
+        byteread = (uint64)dd;
+        r = EOK;
+    } else {
+        char *kbuf = (char *)addr;
+        r = ext4_fread(file, kbuf, n, &byteread);
+    }
+    if (0) {
         char *buf = kmalloc_nz(n + 1);   /* ext4_fread/copyin fills it */
         if (buf == NULL)
             return -ENOMEM;
@@ -1073,7 +1117,7 @@ int vfs_ext_read(struct file *f, int user_addr, const uint64 addr, int n) {
         }
         // printf("here2\n");
         kfree(buf);
-    } else {
+    } else if (0) {
         char *kbuf = (char *)addr;
         r = ext4_fread(file, kbuf, n, &byteread);
         if (k_str_contains(f->f_path, "gitconfig") || k_str_contains(f->f_path, "/.git/config")) {
@@ -1139,7 +1183,16 @@ int vfs_ext_readat(struct file *f, int user_addr, const uint64 addr, int n, int 
             return cr;
     }
     if (user_addr) {
-        char *buf = kmalloc_nz(n + 1);   /* ext4_fread/copyin fills it */
+        int dd = ext4_read_user(&local, addr, n);
+        if (dd < 0) return dd;
+        byteread = (uint64)dd;
+        r = EOK;
+    } else {
+        char *kbuf = (char *)addr;
+        r = ext4_fread(&local, kbuf, n, &byteread);
+    }
+    if (0) {
+        char *buf = kmalloc_nz(n + 1);
         if (buf == NULL)
             return -ENOMEM;
         r = ext4_fread(&local, buf, n, &byteread);
@@ -1166,7 +1219,7 @@ int vfs_ext_readat(struct file *f, int user_addr, const uint64 addr, int n, int 
             return -EFAULT;
         }
         kfree(buf);
-    } else {
+    } else if (0) {
         char *kbuf = (char *)addr;
         r = ext4_fread(&local, kbuf, n, &byteread);
         // if (k_str_contains(f->f_path, "gitconfig") || k_str_contains(f->f_path, "/.git/config")

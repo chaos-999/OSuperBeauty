@@ -7,6 +7,7 @@
 #include "lock/lock.h"
 #include "proc/proc.h"
 #include "defs.h"
+#include "fs/vfs/file.h"
 #include "apic.h"
 #include "extioi.h"
 #include "dev/virtio.h"
@@ -189,6 +190,33 @@ int vmatrylazytouch(uint64 va) {
         uint64 vs = v->addr, ve = v->addr + v->length;
         if (w0 < vs) w0 = vs;
         if (w1 > ve) w1 = ve;
+        /*
+         * v21.46: a ramfs file is a linear in-memory buffer, so reading each
+         * page straight into the page that will map it is a single copy.
+         * The 64 KiB batch pays a second copy through the scratch buffer and
+         * only wins when the per-call VFS cost is high (ext4).
+         */
+        if (v->f->f_type == FD_RAMFS) {
+            for (uint64 a = w0; a < w1; a += PGSIZE) {
+                if (a == va_aligned) continue;
+                pte_t *tp = walk(p->pagetable, a, 0);
+                if (tp && (*tp & PTE_V)) continue;
+                void *np = kalloc_nz();
+                if (np == NULL) break;
+                int got = get_fops()->readat(v->f, (uint64)np, PGSIZE,
+                                             v->offset + (a - v->addr));
+                if (got < 0) { kfree(np); break; }
+                if (got < (int)PGSIZE) {
+                    int tail = got > 0 ? got : 0;
+                    memset((char *)np + tail, 0, PGSIZE - tail);
+                }
+                if (mappages_try(p->pagetable, a, PGSIZE, (uint64)np, perm) != 0) {
+                    kfree(np);
+                    break;
+                }
+            }
+            return 1;
+        }
         int wlen = (int)(w1 - w0);
         char *scratch = kmalloc(wlen);
         if (scratch != NULL) {
