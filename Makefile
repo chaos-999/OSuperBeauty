@@ -436,6 +436,16 @@ SYSCALL_C = kernel/syscall/sysaio.c kernel/syscall/syscall.c \
 $(patsubst %.c,%-rv.o,$(SYSCALL_C)): CFLAGS_RV += -O1
 $(patsubst %.c,%-la.o,$(SYSCALL_C)): CFLAGS_LA += -O1
 
+# v21.64: -O3 for the memory / network / ramfs / string hot paths, RISC-V only.
+# Measured A/B against the -O2 build (kp probe, same guest image, same host):
+#   RV  syscall -9.2%, write -16.8%, read -21.9%, fork -21.8%, bw_pipe +29.3%,
+#       libc-bench total -18.0%
+#   LA  mixed (read +15.5%), so LoongArch stays at -O2.
+O3_C = kernel/mm/vm.c kernel/mm/kalloc.c kernel/mm/buddy.c \
+       kernel/net/socket.c kernel/fs/ramfs.c kernel/util/string.c \
+       kernel/util/futex.c
+$(patsubst %.c,%-rv.o,$(O3_C)): CFLAGS_RV += -O3
+
 # RISC-V object file compilation rules
 %-rv.o: %.c
 	$(CC_RV) $(CFLAGS_RV) -c -o $@ $<

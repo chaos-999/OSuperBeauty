@@ -813,11 +813,11 @@ static void run_netperf_group(const char *dir, const char *tag) {
  */
 #define SETTLE_ENABLE 1
 #define SETTLE_CAP_START_MS 300000   /* before the first timed group  */
-#define SETTLE_CAP_GROUP_MS 120000   /* before each timed group     */
+#define SETTLE_CAP_GROUP_MS 300000   /* before each timed group     */
 #define SETTLE_CAP_LAST_MS 300000    /* cyclictest is latency-bound */
-#define SETTLE_BUDGET_MS 1500000     /* whole run                   */
-#define SETTLE_STEP_MS 20000
-#define SETTLE_TOL 0.02
+#define SETTLE_BUDGET_MS 1800000     /* whole run                   */
+#define SETTLE_STEP_MS 60000
+#define SETTLE_TOL 0.01
 
 static int settle_used_ms;
 
