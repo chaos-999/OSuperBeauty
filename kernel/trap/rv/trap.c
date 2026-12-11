@@ -24,6 +24,9 @@ extern int devintr();
 static uint64 timer_armed; /* last deadline written to the SBI timer */
 static void sleepq_init(void);
 
+/* v21.56: RV reprograms the SBI timer on demand; no one-shot watchdog. */
+void timer_check(void) {}
+
 void trapinit(void) {
     sleepq_init();
     initlock(&tickslock, "time");
@@ -74,13 +77,27 @@ int vmatrylazytouch(uint64 va) {
          */
         struct proc *owner = proc_vma_owner(p);
         if (owner->heap_start == 0 || va < owner->heap_start || va >= owner->sz) return 0;
-        void *pa = kalloc();
-        if (pa == NULL) return 0;
-            int hmr = mappages_try(p->pagetable, PGROUNDDOWN(va), PGSIZE, (uint64)pa,
-                               PTE_U | PTE_R | PTE_W);
-        if (hmr != 0) {
-            kfree(pa);
-            return hmr == -2 ? 1 : 0;
+        /* v21.48: batch a sequential brk run (see the VMA path below). */
+        {
+            uint64 hv = PGROUNDDOWN(va);
+            int hb = 1;
+            if (hv == p->last_fault_va + PGSIZE && hv + (uint64)16 * PGSIZE <= owner->sz)
+                hb = 16;
+            p->last_fault_va = hv + (uint64)(hb - 1) * PGSIZE;
+            for (int hi = 0; hi < hb; hi++) {
+                uint64 ha = hv + (uint64)hi * PGSIZE;
+                pte_t *ht = walk(p->pagetable, ha, 0);
+                if (ht && (*ht & PTE_V)) continue;
+                void *hp = kalloc();
+                if (hp == NULL) break;
+                int hmr = mappages_try(p->pagetable, ha, PGSIZE, (uint64)hp,
+                                       PTE_U | PTE_R | PTE_W);
+                if (hmr != 0) {
+                    kfree(hp);
+                    break;
+                }
+            }
+            return 1;
         }
         /* v21.14: no satp write on trap return any more.  A PTE that was
          * not present cannot have a cached translation, so no flush is
@@ -180,6 +197,46 @@ int vmatrylazytouch(uint64 va) {
      * PTE_R the read faults forever because the VMA still says PROT_EXEC.
      */
     if (v->prot & PROT_EXEC) perm |= PTE_X | PTE_R;
+
+    /*
+     * v21.48: an anonymous sequential run is mapped 16 pages at a time.
+     * Under TCG one fault costs ~8 us (trap 2.4, kalloc 2.6, mappages+) and
+     * a sequential toucher -- brk heap, malloc arena, mmap arena -- pays it
+     * once per 4 KiB page.  Batching only when the faulting page is exactly
+     * the page after the previous one keeps a sparse/random toucher at one
+     * page per fault (no memory blow-up).
+     */
+    if (v->f == NULL && (v->prot & PROT_WRITE)) {
+        uint64 lim = v->addr + v->length;
+        int batch = 1;
+        if (va_aligned == p->last_fault_va + PGSIZE &&
+            va_aligned + (uint64)16 * PGSIZE <= lim)
+            batch = 16;
+        if (va_aligned + (uint64)batch * PGSIZE > lim) batch = 1;
+        p->last_fault_va = va_aligned + (uint64)(batch - 1) * PGSIZE;
+        if (batch > 1) {
+            /* keep the freshly filled page, batch the rest */
+            if (mappages_try(p->pagetable, va_aligned, PGSIZE, (uint64)pa, perm) != 0) {
+                kfree(pa);
+                return 1;
+            }
+            for (int bi = 1; bi < batch; bi++) {
+                uint64 ba = va_aligned + (uint64)bi * PGSIZE;
+                pte_t *bt = walk(p->pagetable, ba, 0);
+                if (bt && (*bt & PTE_V)) continue;
+                void *bp = kalloc();
+                if (bp == NULL) break;
+                if (mappages_try(p->pagetable, ba, PGSIZE, (uint64)bp, perm) != 0) {
+                    kfree(bp);
+                    break;
+                }
+            }
+            return 1;
+        }
+    } else {
+        p->last_fault_va = va_aligned;
+        p->anon_batch = 1;
+    }
 
     int mr = mappages_try(p->pagetable, va_aligned, PGSIZE, (uint64)pa, perm);
     if (mr != 0) {

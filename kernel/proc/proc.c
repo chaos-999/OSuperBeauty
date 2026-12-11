@@ -1000,7 +1000,7 @@ int growproc(int n) {
 
     sz = owner->sz;
     if (n > 0) {
-#ifdef RISCV
+#if defined(RISCV) || defined(LOONGARCH)
         /*
          * v21.29: lazy heap growth (RISC-V only).  Only the break moves
          * here; pages are demand-zero filled by vmatrylazytouch()'s heap
@@ -1017,13 +1017,13 @@ int growproc(int n) {
         owner->sz = sz;
         p->sz = sz;
         return 0;
-#else
-        if ((sz = uvmalloc(p->pagetable, sz, sz + n,
-                           PTE_P | PTE_W | PTE_PLV | PTE_MAT | PTE_D)) == 0) {
-            return -1;
-        }
-        asm volatile("invtlb 0x0,$zero,$zero");
 #endif
+        /* v21.57: LoongArch also grows the break lazily.  The eager
+         * uvmalloc() zeroed and mapped every page of a brk delta that
+         * libcbench's b_malloc_big1/big2 never touch: LA 0.16 s against
+         * RV 0.043 s on the same binary.  Pages are demand-zero filled by
+         * the heap path in vmatrylazytouch(), which batches 16 pages per
+         * fault since v21.53. */
     } else if (n < 0) {
         sz = uvmdealloc(p->pagetable, sz, sz + n);
 #ifdef RISCV
@@ -2287,6 +2287,8 @@ void scheduler(void) {
     c->proc = 0;
     for (;;) {
         intr_on();
+        extern void timer_check(void);
+        timer_check();
         int ran = 0;
         PROC_AUDIT_RUN();
 

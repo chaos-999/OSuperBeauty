@@ -257,6 +257,8 @@ struct proc {
     uint64 kstack_pa;             // Physical (identity) address of kernel stack
     uint64 sz;                    // Size of process memory (bytes)
     uint64 heap_start;            // First address of the lazily grown brk heap
+    uint64 last_fault_va;         // v21.48: last anonymous page fault address
+    uint64 anon_batch;            // v21.48: pages mapped by that fault
     uint64 interp_start;           // Dynamic interpreter (ld.so) load range, if any
     uint64 interp_end;
     pagetable_t pagetable;        // User page table

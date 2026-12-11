@@ -288,6 +288,9 @@ uint64 sys_mount_ext4fs(void);
 // trap.c
 struct vma *findvma(struct proc *p, uint64 va);
 int vmatrylazytouch(uint64 va);
+void timer_arm(uint64 deadline);
+void sleepq_add(struct proc *p);
+void sleepq_del(struct proc *p);
 int user_prefault(pagetable_t pagetable, uint64 va, uint64 len);
 
 // add

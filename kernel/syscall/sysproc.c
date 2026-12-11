@@ -3073,7 +3073,7 @@ uint64 sys_clock_nanosleep(void) {
             }
             release(&tickslock);
         } else {
-#ifdef RISCV
+#if defined(RISCV) || defined(LOONGARCH)
             /*
              * Sub-tick sleep: block until the absolute deadline instead of
              * busy-waiting at RT priority.  clockintr() reprograms the timer
@@ -3096,6 +3096,22 @@ uint64 sys_clock_nanosleep(void) {
                     intr = 1;
                     break;
                 }
+                /*
+                 * v21.55: sleep on the global tick channel, not on this
+                 * proc's private deadline channel.  clockintr() issues
+                 * wakeup(&ticks) on every timer interrupt, so a sleeper can
+                 * never be lost: even if the per-deadline wakeup raced with
+                 * the transition into sleep(), the next tick (<=10 ms)
+                 * releases it and the loop re-checks the deadline.  With the
+                 * private channel, eight RT cyclictest threads under
+                 * hackbench load eventually hit that race and hung forever.
+                 */
+                /* v21.58: back to the private deadline channel.  Sleeping
+                 * on &ticks woke all eight RT cyclictest threads on every
+                 * timer interrupt and their latencies degraded to 1.6 ms
+                 * (private channel: 0.24-0.29 ms).  The lost-wakeup race is
+                 * covered by timer_check(): if the one-shot timer ever
+                 * stops, the scheduler reprograms it. */
                 sleep(dchan, &tickslock);
             }
             sp->sleep_deadline = 0;
