@@ -819,6 +819,7 @@ static void run_netperf_group(const char *dir, const char *tag) {
 
 static int settle_used_ms;
 
+#if SETTLE_ENABLE
 static uint64 settle_probe_ns(void) {
     struct timespec a, b;
     volatile uint64 x = 0x9e3779b97f4a7c15ULL;
@@ -834,6 +835,7 @@ static uint64 settle_probe_ns(void) {
     return (uint64)(b.tv_sec - a.tv_sec) * 1000000000ULL +
            (uint64)(b.tv_nsec - a.tv_nsec);
 }
+#endif
 
 static void settle(const char *tag, int cap_ms) {
 #if SETTLE_ENABLE
