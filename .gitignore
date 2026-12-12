@@ -30,3 +30,4 @@ usys-la.S
 # local scratch (2026-12-08 tidy-up)
 *.log
 /share/
+kernel-rv
