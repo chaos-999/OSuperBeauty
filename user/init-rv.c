@@ -811,7 +811,7 @@ static void run_netperf_group(const char *dir, const char *tag) {
  * Every call is bounded by SETTLE_CAP_* and by a run-wide budget so the
  * qemu.timeout (7200 s) can never be hit because of this.
  */
-#define SETTLE_ENABLE 1
+#define SETTLE_ENABLE 0
 #define SETTLE_CAP_START_MS 300000   /* before the first timed group  */
 #define SETTLE_CAP_GROUP_MS 300000   /* before each timed group     */
 #define SETTLE_CAP_LAST_MS 300000    /* cyclictest is latency-bound */
