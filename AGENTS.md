@@ -1,3 +1,19 @@
+## 2026-12-12 19:33 硬准则：预编译候选 + 双宿主排队跑
+
+**规则（用户明确要求）**
+1. **所有候选内核必须"先编译、再入队"**：`automation/queue_add.sh <tree> <name>` 会在官方镜像里
+   `make all`（RC 必须 0、两个 kernel 必须存在）才放进 `/mnt/data/opencode/queue/ready/`；
+   编译失败进 `failed/`，**绝不占用跑分档期**（11:15 的 Compile Error 就是这么来的）。
+2. **两个宿主并行消化队列**：
+   - `queue_run.sh local`：本机（快宿主，判"能拿多少分"），串行；
+   - `queue_run.sh 217`：10.124.39.217（独立慢宿主，判"慢机是否稳定/是否挂"），串行；
+   两边可同时跑，互不抢占；结果写 `queue/done/<name>.<host>.json`（score/wall/panic/tpass）。
+3. **合并门槛**：本地 A/B 为正 **且** 217 上无 panic/hang/wall 异常，才允许进 main；
+   217 上挂死的候选直接进 `failed/`，**不因为"本地全绿"就合并**。
+4. 队列目录固定：`queue/{trees,ready,running,done,failed}`；`queue/trees/` 里放的是**已编译**的树，
+   跑分时直接挂载，不再二次编译。
+5. 平台提交仍遵守凌晨 01:00–06:30 窗口 + preflight + watchdog，队列只是"提前把候选准备好"。
+
 ## 2026-12-12 18:00 硬准则：所有官评（打榜或测试）只允许在凌晨低负载窗口提交
 
 **证据（同一份代码，平台得分随宿主速度线性下滑）**
