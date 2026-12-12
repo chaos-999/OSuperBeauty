@@ -2129,6 +2129,70 @@ uint64 sys_ppoll(void) {
     return result;
 }
 
+/* freestanding build has no libgcc __ctzdi2 (same form as KERN_CTZ64). */
+static int poll_bsf64(uint64 x) {
+    int n = 0;
+    if (!(x & 0xFFFFFFFFULL)) { n += 32; x >>= 32; }
+    if (!(x & 0xFFFFULL)) { n += 16; x >>= 16; }
+    if (!(x & 0xFFULL)) { n += 8; x >>= 8; }
+    if (!(x & 0xFULL)) { n += 4; x >>= 4; }
+    if (!(x & 0x3ULL)) { n += 2; x >>= 2; }
+    if (!(x & 1ULL)) { n += 1; }
+    return n;
+}
+
+/*
+ * select() fast path for descriptors that are unconditionally ready.
+ *
+ * event_poll() answers EPOLLIN/EPOLLOUT for FD_REG, FD_DEVICE and FD_MEMFD
+ * without looking at any kernel state (kernel/fs/event.c), so for those
+ * descriptors select() is only "validate the fd, hand the mask back".  When
+ * every descriptor in readfds|writefds is of such a type, pselect6() can
+ * skip the 4 KiB pollfd array, the pollfd build loop and the readiness scan
+ * entirely.  lmbench "Select on 100 fd's" is exactly this case: 100 dups of
+ * one regular file (lat_select.c open_file + initialize), selecting on
+ * writefds only.
+ *
+ * Returns 1 with *countp = number of distinct ready descriptors, 0 when the
+ * caller must fall back to the generic path (some fd is not always-ready),
+ * and -EBADF for an invalid descriptor -- Linux validates the whole set
+ * before it can block, so that check cannot be deferred.
+ */
+static int pselect_trivial(struct proc *p, const unsigned char *rbuf,
+                           const unsigned char *wbuf, size_t setbytes,
+                           int nfds, int *countp) {
+    int count = 0;
+    size_t nwords = (setbytes + 7) / 8;
+
+    for (size_t wi = 0; wi < nwords; wi++) {
+        uint64 rv = 0, wv = 0;
+        size_t off = wi * 8;
+        size_t left = setbytes - off;
+        if (left > 8) left = 8;
+        memmove(&rv, rbuf + off, left);
+        memmove(&wv, wbuf + off, left);
+        uint64 bits = rv | wv;
+        while (bits) {
+            int bit = poll_bsf64(bits);
+            bits &= bits - 1;
+            int i = (int)(wi * 64) + bit;
+            if (i >= nfds) break;
+            if (i >= NOFILE || !p->ofile[i]) return -EBADF;
+            switch (p->ofile[i]->f_type) {
+                case FD_REG:
+                case FD_DEVICE:
+                case FD_MEMFD:
+                    break;
+                default:
+                    return 0;
+            }
+            count++;
+        }
+    }
+    *countp = count;
+    return 1;
+}
+
 /*
  * pselect6 is the syscall glibc/musl use to implement select().  RISC-V
  * number 72 was previously missing, which made every lmbench subcommand
@@ -2200,6 +2264,53 @@ uint64 sys_pselect6(void) {
     if (efds_addr && copyin(p->pagetable, (char *)ebuf, efds_addr, setbytes) < 0) {
         poll_sigmask_leave(p, &mask_save);
         return -EFAULT;
+    }
+
+    /*
+     * v21.68: always-ready fast path (regular files, devices, memfds).
+     * See pselect_trivial().  Never taken for the pipe/socket/epoll
+     * descriptors that the generic path below still has to poll.
+     */
+    {
+        int trivial_count = 0;
+        int triv = pselect_trivial(p, rbuf, wbuf, setbytes, nfds,
+                                   &trivial_count);
+        if (triv < 0) {
+            poll_sigmask_leave(p, &mask_save);
+            return triv;
+        }
+        if (triv && trivial_count > 0) {
+            /* exceptfds must still be EBADF-checked (Linux order: after the
+             * read/write sets).  This kernel has no POLLPRI producers, so a
+             * valid exceptfds always comes back empty. */
+            for (int i = 0; i < nfds; i++) {
+                if (!(ebuf[i / 8] & (1 << (i % 8)))) continue;
+                if (i >= NOFILE || !p->ofile[i]) {
+                    poll_sigmask_leave(p, &mask_save);
+                    return -EBADF;
+                }
+            }
+            /* Ready set == request set: drop the bits past nfds that can
+             * still live in the last valid byte of the incoming fd_set. */
+            int tail = nfds & 7;
+            if (tail) {
+                unsigned char keep = (unsigned char)((1u << tail) - 1);
+                rbuf[nfds / 8] &= keep;
+                wbuf[nfds / 8] &= keep;
+            }
+            memset(ebuf, 0, sizeof(ebuf));
+            int rc = trivial_count;
+            if (rfds_addr && copyout(p->pagetable, rfds_addr, (char *)rbuf, setbytes) < 0)
+                rc = -EFAULT;
+            if (wfds_addr && rc >= 0 &&
+                copyout(p->pagetable, wfds_addr, (char *)wbuf, setbytes) < 0)
+                rc = -EFAULT;
+            if (efds_addr && rc >= 0 &&
+                copyout(p->pagetable, efds_addr, (char *)ebuf, setbytes) < 0)
+                rc = -EFAULT;
+            poll_sigmask_leave(p, &mask_save);
+            return rc;
+        }
     }
 
     /*
