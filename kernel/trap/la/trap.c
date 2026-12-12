@@ -29,72 +29,8 @@ extern int devintr();
 
 extern int rt_throttle_active;
 
-/*
- * v21.50: sub-tick timer programming for LoongArch (port of the RV B60
- * machinery).  Until now TCFG ran in periodic 100 Hz mode and every
- * sub-tick clock_nanosleep() busy-waited with yield(), which is why the LA
- * cyclictest cells measured 1.4 ms (one thread) and 10 ms (eight threads)
- * against a 1.3-1.9 ms baseline.  Arm the one-shot timer at the earliest
- * pending deadline instead, and wake only the owner of that deadline.
- */
-uint64 timer_next_tick;
-static uint64 timer_armed;
-extern struct proc proc[NPROC];
-int sleep_deadline_count;
-int sleep_q[NPROC];
-int sleep_qn;
-int sleep_pos[NPROC];
-
-static void sleepq_init(void) {
-    for (int i = 0; i < NPROC; i++) sleep_pos[i] = -1;
-}
-void sleepq_add(struct proc *p) {
-    int i = p - proc;
-    if (i < 0 || i >= NPROC || sleep_pos[i] >= 0) return;
-    sleep_pos[i] = sleep_qn;
-    sleep_q[sleep_qn++] = i;
-}
-static void sleepq_del_i(int k) {
-    int i = sleep_q[k];
-    sleep_pos[i] = -1;
-    int last = sleep_q[--sleep_qn];
-    if (k < sleep_qn) {
-        sleep_q[k] = last;
-        sleep_pos[last] = k;
-    }
-}
-void sleepq_del(struct proc *p) {
-    int i = p - proc;
-    if (i < 0 || i >= NPROC || sleep_pos[i] < 0) return;
-    sleepq_del_i(sleep_pos[i]);
-}
-
-/* Program the one-shot timer for `deadline` (stable-counter cycles) if it is
- * earlier than what is already armed.  Caller holds tickslock. */
-void timer_arm(uint64 deadline) {
-    if (timer_armed == 0 || deadline < timer_armed) {
-        uint64 now = r_time();
-        uint64 delta = deadline > now ? deadline - now : 1;
-        w_csr_tcfg(delta | CSR_TCFG_EN);
-        timer_armed = deadline;
-    }
-}
-
-/*
- * v21.56: watchdog for the one-shot timer.  If the tick is more than one
- * period late (a TCFG write that did not latch, an interrupt that was lost),
- * reprogram it.  Called from the scheduler, which runs on every context
- * switch and continuously in the idle loop, so a dead timer cannot outlive
- * the next scheduling event.
- */
-void timer_check(void) {
-    uint64 now = r_time();
-    if (timer_next_tick != 0 && now > timer_next_tick + TIMER_TICK_CYCLES) {
-        timer_next_tick = now + TIMER_TICK_CYCLES;
-        w_csr_tcfg(TIMER_TICK_CYCLES | CSR_TCFG_EN);
-        timer_armed = timer_next_tick;
-    }
-}
+/* v21.67: no one-shot timer on this tree; nothing to watch. */
+void timer_check(void) {}
 
 void trapinit(void) {
     initlock(&tickslock, "time");
@@ -102,11 +38,9 @@ void trapinit(void) {
      * EUEN.FPE on every trap return cost two CSR accesses per trap. */
     w_csr_euen(r_csr_euen() | CSR_EUEN_FPE);
     uint32 ecfg = (0U << CSR_ECFG_VS_SHIFT) | HWI_VEC | TI_VEC;
+    uint64 tcfg = TIMER_TICK_CYCLES | CSR_TCFG_EN | CSR_TCFG_PER;
     w_csr_ecfg(ecfg);
-    sleepq_init();
-    timer_next_tick = r_time() + TIMER_TICK_CYCLES;
-    timer_armed = timer_next_tick;
-    w_csr_tcfg(TIMER_TICK_CYCLES | CSR_TCFG_EN);   /* one-shot; clockintr re-arms */
+    w_csr_tcfg(tcfg);
     w_csr_eentry((uint64)kernelvec);
     w_csr_tlbrentry((uint64)handle_tlbr);
     w_csr_merrentry((uint64)handle_merr);
@@ -269,7 +203,7 @@ int vmatrylazytouch(uint64 va) {
     if (!(v->prot & PROT_EXEC)) perm |= PTE_NX;
 #endif
 
-    /* v21.53: batch an anonymous sequential run (see the RV path). */
+    /* v21.52: batch an anonymous sequential run (see the RV path). */
     if (v->f == NULL && (v->prot & PROT_WRITE)) {
         uint64 lim = v->addr + v->length;
         int batch = 1;
@@ -794,12 +728,8 @@ void kerneltrap() {
 void machine_trap() { panic("machine error"); }
 
 void clockintr() {
-    uint64 now = r_time();
     acquire(&tickslock);
-    if (timer_next_tick == 0 || now >= timer_next_tick) {
-        ticks++;
-        timer_next_tick = now + TIMER_TICK_CYCLES;
-    }
+    ticks++;
     rt_throttle_active = ((ticks % 20) == 0);
     /* Per-process CPU accounting for times(2).  On this target PRMD_PPLV
      * is 3 when the interrupt came from user mode, 0 from the kernel. */
@@ -820,42 +750,11 @@ void clockintr() {
             }
         }
     }
-    /* Wake the owner of every deadline that has expired, and find the next. */
-    uint64 next = timer_next_tick;
-    for (int k = sleep_qn - 1; k >= 0; k--) {
-        struct proc *pp = &proc[sleep_q[k]];
-        if (pp->sleep_deadline == 0) { sleepq_del_i(k); continue; }
-        if (pp->sleep_deadline <= now) {
-            wakeup_one(pp, &pp->sleep_deadline);
-            sleepq_del_i(k);
-        } else if (pp->sleep_deadline < next) {
-            next = pp->sleep_deadline;
-        }
-    }
-    /* Re-arm before the (slow) wakeups so an earlier deadline is not late. */
-    timer_armed = next;
-    {
-        uint64 n2 = r_time();
-        /* Never leave TCFG with an already-expired delta: the timer then
-         * stops firing, the tick stops and an RT thread never wakes (this
-         * hung cyclictest).  Clamp to [2000 cycles, one tick]. */
-        uint64 d = next > n2 + 2000 ? next - n2 : 2000;
-        if (d > TIMER_TICK_CYCLES) d = TIMER_TICK_CYCLES;
-        w_csr_tcfg(d | CSR_TCFG_EN);
-    }
     wakeup(&ticks);
     poll_notify();
     release(&tickslock);
 
     check_alarms();
-
-    timer_armed = next;
-    {
-        uint64 n2 = r_time();
-        uint64 d = next > n2 + 2000 ? next - n2 : 2000;
-        if (d > TIMER_TICK_CYCLES) d = TIMER_TICK_CYCLES;
-        w_csr_tcfg(d | CSR_TCFG_EN);
-    }
 }
 
 volatile uint64 clock_counter = 0;

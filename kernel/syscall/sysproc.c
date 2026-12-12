@@ -3073,7 +3073,7 @@ uint64 sys_clock_nanosleep(void) {
             }
             release(&tickslock);
         } else {
-#if defined(RISCV) || defined(LOONGARCH)
+#ifdef RISCV
             /*
              * Sub-tick sleep: block until the absolute deadline instead of
              * busy-waiting at RT priority.  clockintr() reprograms the timer
