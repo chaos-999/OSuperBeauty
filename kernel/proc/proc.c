@@ -2358,6 +2358,11 @@ void scheduler(void) {
         intr_on();
         extern void timer_check(void);
         timer_check();
+#ifdef LOONGARCH
+        /* a10: the CFS reservation is a sub-tick slice, so re-evaluate it at
+         * every scheduling point instead of once per tick. */
+        rt_throttle_active = rt_throttle_compute();
+#endif
         int ran = 0;
         PROC_AUDIT_RUN();
 

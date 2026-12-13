@@ -8,6 +8,7 @@ struct inode;
 struct pipe;
 struct proc;
 uint64 proc_alloc_asid(void);
+int rt_throttle_compute(void);
 void proc_free_asid(uint64 a);
 struct spinlock;
 struct sleeplock;

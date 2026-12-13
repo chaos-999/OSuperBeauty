@@ -29,6 +29,28 @@ extern int devintr();
 
 extern int rt_throttle_active;
 
+/*
+ * a10: bounded CFS reservation on LA.
+ *
+ * The old rule (`rt_throttle_active = ticks % 20 == 0`) handed SCHED_OTHER
+ * the *entire* 10 ms tick every 200 ms.  A runnable RT task then waited for
+ * the next tick, which is exactly the ~10 ms Max cyclictest reports for the
+ * STRESS_P1/P8 cells.  Keep the periodic tick as the hard backstop but let
+ * CFS own only a short slice at the start of the throttled tick: as soon as
+ * the slice elapses the scheduler's RT branch wins again, so the worst-case
+ * additional latency is the slice, not a whole tick.
+ *
+ * No timer is reprogrammed: the decision is re-evaluated at every
+ * scheduling point, so a lost wakeup can never extend it past the next
+ * 10 ms tick (which is unchanged).
+ */
+#define LA_RT_CFS_SLICE 40000ULL   /* 400 us @100 MHz */
+volatile uint64 la_rt_slice_begin;
+
+int rt_throttle_compute(void) {
+    return (ticks % 20) == 0 && (r_time() - la_rt_slice_begin) < LA_RT_CFS_SLICE;
+}
+
 /* v21.67: no one-shot timer on this tree; nothing to watch. */
 void timer_check(void) {}
 
@@ -729,7 +751,8 @@ void machine_trap() { panic("machine error"); }
 void clockintr() {
     acquire(&tickslock);
     ticks++;
-    rt_throttle_active = ((ticks % 20) == 0);
+    la_rt_slice_begin = r_time();
+    rt_throttle_active = rt_throttle_compute();
     /* Per-process CPU accounting for times(2).  On this target PRMD_PPLV
      * is 3 when the interrupt came from user mode, 0 from the kernel. */
     struct proc *cp = mycpu()->proc;

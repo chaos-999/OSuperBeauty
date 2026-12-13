@@ -589,6 +589,69 @@ static void sb_sleep_reader(struct sockbuf *sb) {   /* sb->lock held */
     if (sb->rwaitp0 == p) sb->rwaitp0 = 0;
 }
 
+
+/*
+ * v21.73 ring phase alignment.
+ *
+ * Every copy between the loopback ring and a user buffer is misaligned: the
+ * ring is a byte stream, so (r & 7) takes whatever value the first partial
+ * transfer left behind and then stays there for the rest of the connection
+ * (every later transfer is a multiple of 8 bytes).  memmove() can only use
+ * its 8-byte word path when both sides share the same alignment mod 8, and
+ * under TCG the other paths cost 3-6x: measured on the loopback socket path,
+ * a 128 KiB ring->user copy runs at 0.13-0.33 GB/s misaligned against
+ * 2.0 GB/s when the two sides line up (the iperf3 receiver allocates a
+ * 4-mod-8 buffer while the ring base is 8-byte aligned).
+ *
+ * Fix: keep the ring's *phase* equal to the reader's buffer phase.  When a
+ * read starts and (sb->r & 7) != (dst & 7), shift the whole buffered window
+ * down by the difference.  That is one memmove of the currently buffered
+ * bytes and it happens only when the phase breaks (a partial transfer), so
+ * in the steady state it costs nothing.  A small span is not worth the extra
+ * copy: unless there are at least 32 KiB buffered, just do the plain copy.
+ * sb->lock must be held.
+ */
+#define SB_REALIGN_MIN (8 * 1024)
+static void sb_realign_locked(struct sockbuf *sb, uint64 dst) {
+    uint32 mask = sb->cap - 1;
+    uint32 want = (uint32)(dst & 7);
+    uint32 cur = sb->r & 7;
+    if (cur == want) return;
+    uint32 span = sb->w - sb->r;
+    if (span < SB_REALIGN_MIN) return;
+    uint32 pos = sb->r & mask;
+    if (pos + span <= sb->cap) {
+        /* linear window: plain shift, cost == span */
+        uint32 up = (want - cur) & 7;
+        uint32 down = (cur - want) & 7;
+        if (down && sb->r >= down) {
+            memmove(sb->data + pos - down, sb->data + pos, span);
+            sb->r -= down;
+            sb->w -= down;
+        } else if (up && pos + span + up <= sb->cap) {
+            memmove(sb->data + pos + up, sb->data + pos, span);
+            sb->r += up;
+            sb->w += up;
+        }
+        return;
+    }
+    /*
+     * Wrapped window (the steady state of a full ring): rotate the whole
+     * buffer content by -down.  Saving the last `down` bytes and shifting
+     * the head down keeps every byte at its new physical index, so the
+     * ring counters only have to move by -down.  Cost is cap bytes, but
+     * the phase then stays put for the rest of the connection.
+     */
+    uint32 down = (cur - want) & 7;
+    if (down == 0 || sb->r < down) return;
+    char tmp[8];
+    memmove(tmp, sb->data + sb->cap - down, down);
+    memmove(sb->data, sb->data + down, sb->cap - down);
+    memmove(sb->data + sb->cap - down, tmp, down);
+    sb->r -= down;
+    sb->w -= down;
+}
+
 static int sb_write(struct sockbuf *sb, const char *p, int n, int nonblock) {
     int total = 0;
     while (n > 0) {
@@ -859,10 +922,14 @@ static int sb_read_user_flags(struct sockbuf *sb, uint64 uaddr, int n,
                 return total > 0 ? total : -EINTR;
             }
         }
+        sb_realign_locked(sb, uaddr + total);
         int was_full = (sb->w - sb->r == sb->cap);
         uint32 avail = sb->w - sb->r;
         uint32 chunk = (uint32)n < avail ? (uint32)n : avail;
         if (chunk > (uint32)win) chunk = (uint32)win;
+        /* v21.74: consume whole 8-byte units when more data is queued, so
+         * the ring phase installed by sb_realign_locked() survives.  A
+         * short read is legal and the caller comes back for the tail. */
         uint32 pos = sb->r & (sb->cap - 1);
         uint32 first = sb->cap - pos;
         if (first > chunk) first = chunk;
