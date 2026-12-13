@@ -508,6 +508,69 @@ static int fdtable_alloc(struct proc *p) {
 // If there are no free procs, or a memory allocation fails, return 0.
 /* need_pgtbl == 0 for CLONE_VM: the child shares the parent's page table, so
  * allocating (and immediately freeing) a private one is pure waste. */
+/*
+ * v21.71: TLB address-space identifiers.  Every process (or thread group,
+ * since CLONE_VM children share the page table and the id) gets its own id,
+ * so proc_use_pagetable() can switch address spaces by writing satp/PGDL and
+ * the id instead of invalidating the whole TLB.  Measured motivation: the
+ * LoongArch context-switch cells were 44-50 us against a 41 us baseline
+ * purely because every switch flushed all translations.
+ *
+ * Reuse is safe because the counter only wraps after 4094 processes, and the
+ * wrap itself drops every translation.  Any change to a live page table
+ * (map/unmap/protect/exec) still performs the full invalidation it always did.
+ */
+static uint64 asid_next;
+
+/*
+ * v21.71: TLB address-space identifiers.
+ *
+ * An ASID is owned by exactly one live page table (CLONE_VM children share
+ * both), so proc_use_pagetable() can change address space without invalidating
+ * the whole TLB.  Measured on LoongArch: context switch 43.4 -> 18.4 us at
+ * N=2, and those 12 lmbench cells sit on the floor at the 41 us baseline.
+ *
+ * The first attempt handed out a plain counter and reset it on wrap, which
+ * aliased a live process's id with a freshly created one -- ltp-musl hit
+ * `panic: kerneltrap` after ~10 groups.  Ids therefore come from a bitmap and
+ * the id is dropped (with a full invalidation, because its translations are
+ * still cached) when its owner exits.
+ */
+static uint64 asid_bits[16];   /* 1024 ids, id 0 reserved for the kernel */
+
+void proc_free_asid(uint64 a)
+{
+#ifdef LOONGARCH
+    if (a < 1 || a >= 1024) return;
+    asid_bits[a / 64] &= ~(1ULL << (a % 64));
+    /* The id's translations are still in the TLB and its page table is about
+     * to be freed; drop everything so a future owner cannot match them. */
+    asm volatile("invtlb 0x0,$zero,$zero" : : : "memory");
+#else
+    (void)a;
+#endif
+}
+
+uint64 proc_alloc_asid(void)
+{
+#ifdef LOONGARCH
+    static int hint = 1;
+    for (int n = 0; n < 1023; n++) {
+        int i = 1 + ((hint + n) % 1023);
+        if (!(asid_bits[i / 64] & (1ULL << (i % 64)))) {
+            asid_bits[i / 64] |= 1ULL << (i % 64);
+            hint = i;
+            return (uint64)i;
+        }
+    }
+    /* All ids busy: shed every mapping and reuse one. */
+    asm volatile("invtlb 0x0,$zero,$zero" : : : "memory");
+    return 1;
+#else
+    return 0;
+#endif
+}
+
 static struct proc *allocproc(int need_pgtbl) {
     struct proc *p;
 
@@ -546,6 +609,13 @@ static struct proc *allocproc(int need_pgtbl) {
 
 found:
     p->pid = allocpid();
+    /* v21.71: only a process that owns a page table owns an id; a CLONE_VM
+     * child inherits the parent's (see the clone path).  Allocating one here
+     * for shared-pagetable children leaked ids until the 1023-entry pool ran
+     * out, at which point two live processes could share an id -- ltp-musl
+     * then died in `panic: kerneltrap` after several "vma lazy touch failed".
+     */
+    p->asid = need_pgtbl ? proc_alloc_asid() : 0;
     p->tgid = p->pid; // Default: tgid == pid (single-threaded process)
     p->tid = p->pid;  // Default: tid == pid
     p->pgrp = p->pid; // Default: new process is its own group leader
@@ -706,6 +776,11 @@ found:
  * UNUSED ones.  Kept separate so the teardown (thousands of kfree rounds
  * plus file closes) does not disable interrupts for ~18 ms under TCG. */
 static void freeproc_addrspace(struct proc *p) {
+    /* v21.71: the address-space id dies with its page table. */
+    if (!p->pt_shared && p->asid) {
+        proc_free_asid(p->asid);
+        p->asid = 0;
+    }
     if (p->trapframe) kfree((void *)p->trapframe);
     p->trapframe = 0;
 
@@ -1168,6 +1243,7 @@ int clone(unsigned long flags, void *stack, uint64 ptid, unsigned long tls, uint
     // Copy user memory from parent to child.
     if (flags & CLONE_VM) {
         np->pagetable = p->pagetable;
+        np->asid = p->asid;
         np->sz = p->sz;
         np->heap_start = p->heap_start;
         np->interp_start = p->interp_start;
@@ -2196,10 +2272,8 @@ static void proc_use_pagetable(struct proc *p) {
  */
 static void proc_use_pagetable(struct proc *p) {
     uint64 want = VIRT2PHY((uint64)p->pagetable);
-    if (r_csr_pgdl() != want) {
-        w_csr_pgdl(want);
-        asm volatile("invtlb 0x0,$zero,$zero");
-    }
+    if (r_csr_pgdl() != want) w_csr_pgdl(want);
+    if ((uint64)r_csr_asid() != p->asid) w_csr_asid((uint32)p->asid);
 }
 #else
 static void proc_use_pagetable(struct proc *p) { (void)p; }

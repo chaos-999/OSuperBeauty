@@ -157,6 +157,8 @@ static inline void w_pmpaddr0(uint64 x) { asm volatile("csrw pmpaddr0, %0" : : "
 #define SATP_SV39 (8L << 60)
 
 #define MAKE_SATP(pagetable) (SATP_SV39 | (((uint64)pagetable) >> 12))
+/* v21.71: satp with a TLB address-space id so a switch needs no flush. */
+#define MAKE_SATP_ASID(pagetable, asid) (SATP_SV39 | (((uint64)(asid) & 0xFFFF) << 44) | (((uint64)pagetable) >> 12))
 
 // supervisor address translation and protection;
 // holds the address of the page table.
@@ -432,6 +434,7 @@ static inline void w_csr_merrentry(uint64 x) { asm volatile("csrwr %0, 0x93" : :
 static inline void w_csr_stlbps(uint32 x) { asm volatile("csrwr %0, 0x1e" : : "r"(x)); }
 
 static inline void w_csr_asid(uint32 x) { asm volatile("csrwr %0, 0x18" : : "r"(x)); }
+static inline uint32 r_csr_asid(void) { uint32 x; asm volatile("csrrd %0, 0x18" : "=r"(x)); return x; }
 
 #define CSR_TCFG_EN (1U << 0)
 #define CSR_TCFG_PER (1U << 1)

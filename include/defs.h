@@ -7,6 +7,8 @@ struct file;
 struct inode;
 struct pipe;
 struct proc;
+uint64 proc_alloc_asid(void);
+void proc_free_asid(uint64 a);
 struct spinlock;
 struct sleeplock;
 struct stat;

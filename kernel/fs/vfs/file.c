@@ -1277,8 +1277,23 @@ int fileread(struct file *f, uint64 addr, int n) {
          * read while still chunking large requests.
          */
         if (n <= 0) return 0;
-        static char zeros[512];
+        /*
+         * v21.70: 4 KiB chunks aligned to the destination page.  A 512-byte
+         * chunk means eight copyouts per 4 KiB read, and when addr is not
+         * page aligned every chunk straddles two pages, so copyout() walks
+         * and memmoves twice per chunk.  Aligning the first chunk keeps each
+         * copyout inside one page.
+         */
+        static char zeros[4096];
         int remain = n;
+        {
+            int skew = (int)(addr & (PGSIZE - 1));
+            int first = (int)(PGSIZE - skew);
+            if (first > remain) first = remain;
+            if (copyout(myproc()->pagetable, addr, zeros, first) < 0) return -1;
+            addr += first;
+            remain -= first;
+        }
         while (remain > 0) {
             int chunk = remain < (int)sizeof(zeros) ? remain : (int)sizeof(zeros);
             if (copyout(myproc()->pagetable, addr, zeros, chunk) < 0) return -1;

@@ -652,7 +652,10 @@ restart:
 #elif defined(LOONGARCH)
     /* v21.15 non-KPTI (LA): trap return no longer writes PGDL, so exec must
      * install the new image's page table here (DMW maps the kernel). */
+    proc_free_asid(p->asid);
+    p->asid = proc_alloc_asid();
     w_csr_pgdl(VIRT2PHY((uint64)p->pagetable));
+    w_csr_asid((uint32)p->asid);
     asm volatile("invtlb 0x0,$zero,$zero");
 #endif
     p->sz = sz;
@@ -1097,7 +1100,10 @@ restart:
 #elif defined(LOONGARCH)
     /* v21.15 non-KPTI (LA): install the new image's table before the old one
      * is freed; traps no longer reload PGDL. */
+    proc_free_asid(p->asid);
+    p->asid = proc_alloc_asid();
     w_csr_pgdl(VIRT2PHY((uint64)p->pagetable));
+    w_csr_asid((uint32)p->asid);
     asm volatile("invtlb 0x0,$zero,$zero");
 #endif
     p->sz = sz;
