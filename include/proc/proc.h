@@ -56,6 +56,21 @@ struct cpu {
 
 extern struct cpu cpus[NCPU];
 
+/*
+ * The current process for this hart.
+ *
+ * c->proc only ever changes in this hart's own scheduler(), which runs with
+ * interrupts off after sched(), so a plain read is stable here (Linux reads
+ * `current` the same way); the push_off()/pop_off() pair around it costs a
+ * pair of CSR read-modify-writes plus the mycpu() window on every call, and
+ * the trap path asks for the current process several times per trap.
+ * Kept inline for the same reason: a call for a CSR read and a dependent
+ * load is not free under emulation.
+ */
+static inline struct proc *myproc(void) {
+    return cpus[cpuid()].proc;
+}
+
 // per-process data for the trap handling code in trampoline.S.
 // sits in a page by itself just under the trampoline page in the
 // user page table. not specially mapped in the kernel page table.

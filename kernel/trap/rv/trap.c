@@ -380,18 +380,12 @@ static void b84_prof_dump(void) {
 // handle an interrupt, exception, or system call from user space.
 // called from trampoline.S
 //
-void usertrap(void) {
+// Slow trap path: exceptions and device interrupts.  Kept out of line so that
+// the syscall path in usertrap() below stays small enough for the current
+// process pointer to live in a register instead of being spilled around the
+// page-fault body.
+void usertrap_other(struct proc *p) {
     int which_dev = 0;
-
-#if TRAP_PROF2
-    b84_t = r_time();
-    {
-        uint64 o0 = r_time(), o1 = r_time();
-        b84p.ovh += o1 - o0;
-    }
-    if (b84p_prev) b84p.roundtrip += b84_t - b84p_prev;
-    b84p_prev = b84_t;
-#endif
 
     if ((r_sstatus() & SSTATUS_SPP) != 0) panic("usertrap: not from user mode");
 
@@ -402,48 +396,7 @@ void usertrap(void) {
     B84_STAMP(g_entry_stvec);
 #endif
 
-    struct proc *p = myproc();
-#if TRAP_PROF2
-    B84_STAMP(g_stvec_myproc);
-#endif
-
-    // save user program counter.
-    p->trapframe->epc = r_sepc();
-#if TRAP_PROF2
-    B84_STAMP(g_myproc_epc);
-#endif
-
-    if (r_scause() == 8) {
-        // system call
-        if (killed_fast(p)) {
-            exit(-1);
-        }
-#if TRAP_PROF2
-        B84_STAMP(g_epc_killed1);
-#endif
-
-        // sepc points to the ecall instruction,
-        // but we want to return to the next instruction.
-        p->trapframe->epc += 4;
-
-        // an interrupt will change sepc, scause, and sstatus,
-        // so enable only now that we're done with those registers.
-        intr_on();
-#if TRAP_PROF2
-        B84_STAMP(g_killed1_syscall);
-#endif
-
-        syscall();
-#if TRAP_PROF2
-        {
-            uint64 _nt = r_time();
-            uint64 _d = _nt - b84_t;
-            b84p.g_syscall_killed2 += _d;
-            if (_d > b84p.max_syscall) b84p.max_syscall = _d;
-            b84_t = _nt;
-        }
-#endif
-    } else if (r_scause() == 2) {
+    if (r_scause() == 2) {
         setkilled(p);
     } else if (r_scause() == 12 || r_scause() == 13 || r_scause() == 15) {
         // Page fault: Instruction (12), Load (13) or Store/AMO (15)
@@ -516,16 +469,6 @@ void usertrap(void) {
     }
 
 page_fault_done:
-#if TRAP_PROF2
-    B84_STAMP(g_syscall_killed2); /* 2nd killed() for the syscall path */
-#endif
-    if (killed_fast(p)) {
-        exit(-1);
-    }
-#if TRAP_PROF2
-    B84_STAMP(g_killed2_resched);
-#endif
-
     // give up the CPU if this is a timer interrupt.
     if (which_dev == 2) {
 #if TRAP_PROF2
@@ -534,15 +477,77 @@ page_fault_done:
         need_resched = 0;
         yield();
     }
+}
+
+//
+// handle a system call from user space.  Called from trampoline.S with the
+// user page table installed and interrupts disabled.
+//
+// Almost every user trap is a system call, a syscall from user mode can never
+// arrive with a device interrupt already asserted, and it needs none of the
+// exception machinery above, so the slow path is out of line: this function
+// only reads the cause, saves the user pc, arms stvec and dispatches.
+//
+void usertrap(void) {
+#if TRAP_PROF2
+    b84_t = r_time();
+    {
+        uint64 o0 = r_time(), o1 = r_time();
+        b84p.ovh += o1 - o0;
+    }
+    if (b84p_prev) b84p.roundtrip += b84_t - b84p_prev;
+    b84p_prev = b84_t;
+#endif
+    struct proc *p = myproc();
+    uint64 scause = r_scause();
+
+    if (scause == 8) {
+        /*
+         * Keep the entry check: a task killed while it was running user code
+         * must not block in the syscall it just issued (its SIGKILL would not
+         * be processed until that syscall returned).  A relaxed load.
+         */
+        // Send interrupts and exceptions to kerneltrap() before anything
+        // else: from this point the hart is in the kernel, and a trap must
+        // not re-enter uservec (exit() below can give up the CPU).
+        w_stvec((uint64)kernelvec);
+        if (killed_fast(p)) exit(-1);
+        // sepc points at the ecall: return to the instruction after it.
+        p->trapframe->epc = r_sepc() + 4;
+        intr_on();
+#if TRAP_PROF2
+        B84_STAMP(g_killed1_syscall);
+#endif
+        syscall(p);
+#if TRAP_PROF2
+        {
+            uint64 _nt = r_time();
+            uint64 _d = _nt - b84_t;
+            b84p.g_syscall_killed2 += _d;
+            if (_d > b84p.max_syscall) b84p.max_syscall = _d;
+            b84_t = _nt;
+        }
+#endif
+    } else {
+        // save user program counter; the exception paths use it as-is.
+        p->trapframe->epc = r_sepc();
+#if TRAP_PROF2
+        B84_STAMP(g_myproc_epc);
+#endif
+        usertrap_other(p);
+#if TRAP_PROF2
+        B84_STAMP(g_resched_sig);
+#endif
+    }
+
+    if (killed_fast(p)) {
+        exit(-1);
+    }
     if (need_resched) {
         need_resched = 0;
         if (p->state == RUNNING)
             yield();
     }
-#if TRAP_PROF2
-    B84_STAMP(g_resched_sig);
-#endif
-
 #if TRAP_PROF2
     if (p->sig_pending) b84p.sig_nz++;
 #endif
@@ -551,17 +556,16 @@ page_fault_done:
     B84_STAMP(g_sig_retentry);
 #endif
 
-    usertrapret();
+    usertrapret(p);
 }
 
 //
 // return to user space
 //
-void usertrapret(void) {
+void usertrapret(struct proc *p) {
 #if TRAP_PROF2
     B84_STAMP(g_ret_enter);
 #endif
-    struct proc *p = myproc();
 #if TRAP_PROF2
     {
         uint64 _nt = r_time();
@@ -616,9 +620,10 @@ void usertrapret(void) {
     // set up trapframe values that uservec will need when
     // the process next traps into the kernel.  kernel_satp is unused since
     // v21.14 (uservec keeps the user table installed; it maps the kernel).
+    // kernel_hartid is written by the scheduler: a process only changes hart
+    // there, and uservec() loads tp (cpuid()) from it on every trap.
     p->trapframe->kernel_sp = p->kstack + 4 * PGSIZE;  // 4-page kernel stack (match LA)
     p->trapframe->kernel_trap = (uint64)usertrap;
-    p->trapframe->kernel_hartid = r_tp();  // hartid for cpuid()
 #if TRAP_PROF2
     B84_STAMP(g_ret_sr);
 #endif

@@ -133,7 +133,7 @@ int killed(struct proc *);
 void setkilled(struct proc *);
 struct cpu *mycpu(void);
 struct cpu *getmycpu(void);
-struct proc *myproc();
+/* myproc(): static inline in include/proc/proc.h */
 void procinit(void);
 void scheduler(void) __attribute__((noreturn));
 void sched(void);
@@ -200,7 +200,7 @@ int argstr(int, char *, int);
 void argaddr(int, uint64 *);
 int fetchstr(uint64, char *, int);
 int fetchaddr(uint64, uint64 *);
-void syscall();
+void syscall(struct proc *p);
 
 // sysfile.c
 int argfd(int, int *, struct file **);
@@ -214,7 +214,7 @@ void trapinit(void);
 void trapinithart(void);
 extern struct spinlock tickslock;
 extern struct spinlock interrupt;
-void usertrapret(void);
+void usertrapret(struct proc *p);
 uint64 get_clock(void);
 uint64 get_virtio(void);
 uint64 get_uart(void);

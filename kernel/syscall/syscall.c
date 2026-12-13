@@ -554,11 +554,10 @@ static uint64 (*syscalls[])(void) = {
     [SYS_process_vm_writev] sys_process_vm_writev,
 };
 
-void syscall(void) {
-    int num;
-    struct proc *p = myproc();
-
-    num = p->trapframe->a7;
+// `p` is supplied by the trap handler, which already called myproc(): asking
+// for it again costs a CSR read plus a dependent load on every syscall.
+void syscall(struct proc *p) {
+    int num = p->trapframe->a7;
     if (num >= 0 && num < (int)NELEM(syscalls) && syscalls[num]) {
         // Use num to lookup the system call function for num, call it,
         // and store its return value in p->trapframe->a0

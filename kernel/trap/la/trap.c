@@ -349,7 +349,7 @@ void usertrap(void) {
         // so don't enable until done with those registers.
         intr_on();
 
-        syscall();
+        syscall(p);
 
     }
 #ifdef LA2K1000
@@ -575,7 +575,7 @@ page_fault_done:
 
     if (p->sig_pending || p->sig_suspend_restore) sig_deliver(p);
 
-    usertrapret();
+    usertrapret(p);
 }
 
 void trapframedump(void) {
@@ -621,8 +621,7 @@ void trapframedump(void) {
 //
 // return to user space
 //
-void usertrapret(void) {
-    struct proc *p = myproc();
+void usertrapret(struct proc *p) {
 
     // we're about to switch the destination of traps from
     // kerneltrap() to usertrap(), so turn off interrupts until

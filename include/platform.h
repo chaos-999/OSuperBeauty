@@ -201,10 +201,14 @@ static inline uint64 r_time() {
 }
 
 // enable device interrupts
-static inline void intr_on() { w_sstatus(r_sstatus() | SSTATUS_SIE); }
+//
+// csrsi/csrci are a single CSR access instead of a csrr+csrw pair.  A CSR
+// access costs ~40 ns under emulation and the trap path performs a dozen of
+// them, so the interrupt-enable on every syscall is worth the special case.
+static inline void intr_on() { asm volatile("csrsi sstatus, 2" ::: "memory"); }
 
 // disable device interrupts
-static inline void intr_off() { w_sstatus(r_sstatus() & ~SSTATUS_SIE); }
+static inline void intr_off() { asm volatile("csrci sstatus, 2" ::: "memory"); }
 
 // are device interrupts enabled?
 static inline int intr_get() {

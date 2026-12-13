@@ -379,24 +379,8 @@ struct cpu *mycpu(void) {
     return c;
 }
 
-// Return the current struct proc *, or zero if none.
-struct proc *myproc(void) {
-#if FAST_MYPROC
-    /*
-     * B84: c->proc for this hart is only changed by this hart's own
-     * scheduler(), which runs with interrupts off after sched().  So a plain
-     * read is stable here (Linux reads `current` the same way); the
-     * push_off()/pop_off() pair around it cost ~2.5us per trap under TCG.
-     */
-    return cpus[cpuid()].proc;
-#else
-    push_off();
-    struct cpu *c = mycpu();
-    struct proc *p = c->proc;
-    pop_off();
-    return p;
-#endif
-}
+// myproc() lives in include/proc/proc.h as a static inline: the trap path asks
+// for the current process several times per trap (see the comment there).
 
 /*
  * PID/TID allocation bitmap.  The old allocpid() scanned all NPROC=512
@@ -2262,6 +2246,12 @@ int rt_busy_ticks;
 static void proc_use_pagetable(struct proc *p) {
     uint64 want = MAKE_SATP(p->pagetable);
     if (r_satp() != want) w_satp(want);
+    /*
+     * uservec loads tp (cpuid()) from here on every trap from user space.  A
+     * process only changes hart here, in its own scheduler, so writing it once
+     * per dispatch instead of once per trap saves a CSR read per trap.
+     */
+    p->trapframe->kernel_hartid = r_tp();
 }
 #elif defined(LOONGARCH)
 /*
@@ -2563,7 +2553,7 @@ void forkret(void) {
 #ifdef LA2K1000
     // Quiet 2K1000: avoid stray UART chars before usertrapret
 #endif
-    usertrapret();
+    usertrapret(myproc());
 }
 
 // Atomically release lock and sleep on chan.

@@ -533,6 +533,9 @@ void sig_restore_context(void) {
 
     // 恢复原始状态
     *p->trapframe = ctx->saved_tf;
+    /* uservec() takes tp (cpuid()) from here; the scheduler writes it per
+     * dispatch, so restoring a saved trapframe must refresh it too. */
+    p->trapframe->kernel_hartid = r_tp();
     p->sig_blocked = ctx->old_mask;
 
     /*
