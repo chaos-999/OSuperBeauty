@@ -53,6 +53,7 @@
 #include <fs/ext4/ext4_super.h>
 #include <fs/ext4/ext4_trans.h>
 #include <fs/ext4/ext4_xattr.h>
+#include <fs/ext4/iozstat.h>
 
 #include <stdlib.h>
 
@@ -1832,6 +1833,8 @@ int ext4_fbmap(ext4_file *f, uint32_t iblock, int *mapped) {
 
 
 int ext4_fread(ext4_file *file, void *buf, size_t size, size_t *rcnt) {
+    IOZ_ADD(fread_calls, 1);
+    IOZ_ADD(fread_bytes, (uint64_t)size);
     uint32_t unalg;
     uint32_t iblock_idx;
     uint32_t iblock_last;

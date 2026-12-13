@@ -139,6 +139,14 @@ static int udp_next[UDPQ_N];   /* free list links */
 static int udp_head;           /* first free slot, -1 if none */
 static struct spinlock socklock;
 static int sock_inited;
+/* v21.75: rotating free-slot hints.  socket_alloc() used to scan all
+ * SOCK_MAX (512) slots and bind_socket() all BIND_MAX (256) entries on
+ * every allocation; netperf TCP_CRR allocates two sockets, two rings and
+ * two bindings per transaction, so the scans were pure per-transaction
+ * cost.  Both tables hand slots back from the hint, which now hits the
+ * slot that was released last. */
+static int sock_next_free;
+static int bind_next_free;
 static uint16 next_eph = EPHEMERAL_BASE;
 
 /* Debug counters, readable as /proc/net/netstat.  Single CPU: plain
@@ -286,21 +294,27 @@ static struct sockbuf *sb_alloc_unix(void) {
     return sb;
 }
 
+/* v21.75: derive the pool index from the address instead of scanning both
+ * pools (SOCKBUF_N + UNIXBUF_N = 552 comparisons) on every free.  netperf
+ * TCP_CRR frees two rings per transaction, where the scan was 5-6 us of a
+ * 23 us close.  Addresses inside a static array are compared as integers so
+ * the test is well defined; a pointer that matches neither range is left
+ * alone, exactly like the old "not found" case. */
 static void sb_free(struct sockbuf *sb) {
     if (!sb) return;
+    uint64 a = (uint64)sb;
+    uint64 base = (uint64)sb_pool;
+    uint64 ubase = (uint64)unixbuf_pool;
+    int si = -1, ui = -1;
+    if (a >= base && a < base + sizeof(sb_pool) &&
+        (a - base) % sizeof(struct sockbuf) == 0)
+        si = (int)((a - base) / sizeof(struct sockbuf));
+    else if (a >= ubase && a < ubase + sizeof(unixbuf_pool) &&
+             (a - ubase) % sizeof(struct sockbuf) == 0)
+        ui = (int)((a - ubase) / sizeof(struct sockbuf));
     acquire(&socklock);
-    for (int i = 0; i < SOCKBUF_N; i++) {
-        if (sb == &sb_pool[i]) {
-            sb_used[i] = 0;
-            break;
-        }
-    }
-    for (int i = 0; i < UNIXBUF_N; i++) {
-        if (sb == &unixbuf_pool[i]) {
-            unixbuf_used[i] = 0;
-            break;
-        }
-    }
+    if (si >= 0 && si < SOCKBUF_N) sb_used[si] = 0;
+    else if (ui >= 0 && ui < UNIXBUF_N) unixbuf_used[ui] = 0;
     release(&socklock);
 }
 
@@ -338,9 +352,14 @@ struct socket *socket_alloc(int type) {
     struct socket *s = 0;
     socket_init();
     acquire(&socklock);
-    for (int i = 0; i < SOCK_MAX; i++) {
+    int start = sock_next_free;
+    if (start < 0 || start >= SOCK_MAX) start = 0;
+    for (int k = 0; k < SOCK_MAX; k++) {
+        int i = start + k;
+        if (i >= SOCK_MAX) i -= SOCK_MAX;
         if (!sock_pool[i].used) {
             s = &sock_pool[i];
+            sock_next_free = (i + 1 < SOCK_MAX) ? i + 1 : 0;
             break;
         }
     }
@@ -370,8 +389,13 @@ static int bind_socket(struct socket *s, uint16 port, int type) {
             return -EADDRINUSE;
         }
     }
-    for (int i = 0; i < BIND_MAX; i++) {
+    int bstart = bind_next_free;
+    if (bstart < 0 || bstart >= BIND_MAX) bstart = 0;
+    for (int k = 0; k < BIND_MAX; k++) {
+        int i = bstart + k;
+        if (i >= BIND_MAX) i -= BIND_MAX;
         if (!bind_tab[i].s) {
+            bind_next_free = (i + 1 < BIND_MAX) ? i + 1 : 0;
             bind_tab[i].s = s;
             bind_tab[i].port = port;
             bind_tab[i].type = type;
@@ -394,6 +418,7 @@ static void unbind_socket(struct socket *s) {
         if (bind_tab[i].s == s) {
             bind_tab[i].s = 0;
             bind_tab[i].port = 0;
+            bind_next_free = i;
         }
     }
     release(&socklock);
@@ -869,10 +894,40 @@ static int sb_read_user_flags(struct sockbuf *sb, uint64 uaddr, int n,
          * Saves the redundant user_prefault walk and one lock round trip
          * for the writer wakeup.  A faulting destination consumes the bytes,
          * which is what Linux does for a partially copied recv().
+         *
+         * v21.75: a *blocking* small read used to release the lock and drop
+         * into the generic loop below, paying a second acquire, a
+         * user_prefault walk and a copyout under the lock.  netperf RR
+         * always blocks here (the response has not arrived yet), so sleep
+         * in this same critical section and lift the bytes once they are
+         * there.  sleep() releases/reacquires sb->lock, so the flag checks
+         * below are unchanged.
          */
         char tmp[256];
         acquire(&sb->lock);
-        if (sb->r != sb->w) {
+        while (sb->r == sb->w) {
+            if (sb->closed) {
+                release(&sb->lock);
+                return 0;
+            }
+            if (nonblock) {
+                release(&sb->lock);
+                return -EAGAIN;
+            }
+            if (sock_killed(myproc()) || signal_pending_interruptible(myproc())) {
+                release(&sb->lock);
+                ns.tcp_read_eintr++;
+                return -EINTR;
+            }
+            ns.tcp_read_wait++;
+            sb_sleep_reader(sb);
+            if (sock_killed(myproc()) || signal_pending_interruptible(myproc())) {
+                release(&sb->lock);
+                ns.tcp_read_eintr++;
+                return -EINTR;
+            }
+        }
+        {
             int was_full = (sb->w - sb->r == sb->cap);
             uint32 avail = sb->w - sb->r;
             uint32 chunk = (uint32)n < avail ? (uint32)n : avail;
@@ -888,12 +943,6 @@ static int sb_read_user_flags(struct sockbuf *sb, uint64 uaddr, int n,
             if (copyout(p->pagetable, uaddr, tmp, chunk) < 0) return -EFAULT;
             return (int)chunk;
         }
-        if (sb->closed || nonblock) {
-            int r = sb->closed ? 0 : -EAGAIN;
-            release(&sb->lock);
-            return r;
-        }
-        release(&sb->lock);
     }
     while (n > 0) {
         int win = n > (256 * 1024) ? (256 * 1024) : n;
@@ -963,11 +1012,38 @@ static int sb_read_user(struct sockbuf *sb, uint64 uaddr, int n, int nonblock) {
 
 /* ---------------- UDP queues ---------------- */
 
+/* v21.75: udp_enqueue() with an optional re-validation of a *cached*
+ * destination.  A UDP sender that keeps talking to the same loopback peer
+ * (netperf UDP_RR/STREAM) otherwise pays find_udp_dst() - a socklock round
+ * trip - per datagram.  The cache entry is checked inside the destination's
+ * own lock with the same predicate the scan uses (used/bound/dgram/port and
+ * the connected-peer tuple), so a stale entry can only fall back to the
+ * scan; it can never address a different endpoint than the scan would have
+ * chosen.  Sockets live in a static pool, so a stale pointer is still
+ * readable.  Returns -1 when the cached destination failed validation. */
+static int udp_enqueue_v(struct socket *dst, struct udp_pkt *pkt, int n,
+                         int validate, uint16 port, uint32 saddr,
+                         uint16 sport);
 static int udp_enqueue(struct socket *dst, struct udp_pkt *pkt, int n) {
+    return udp_enqueue_v(dst, pkt, n, 0, 0, 0, 0);
+}
+
+static int udp_enqueue_v(struct socket *dst, struct udp_pkt *pkt, int n,
+                         int validate, uint16 port, uint32 saddr,
+                         uint16 sport) {
     /* One lock round trip for the common (queue not full) case.  On a
      * full queue the packet is dropped after the lock is released, exactly
-     * as before. */
+     * as before.  A cached destination is validated inside the same critical
+     * section, so the check and the enqueue cannot straddle a close. */
     acquire(&dst->lock);
+    if (validate &&
+        !(dst->used && dst->bound && dst->type == SOCK_DGRAM &&
+          dst->lport == port &&
+          (!dst->peer_connected ||
+           (dst->rport == sport && dst->raddr == saddr)))) {
+        release(&dst->lock);
+        return -1;
+    }
     if (dst->qlen >= UDPQ_MAX) {
         release(&dst->lock);
         ns.udp_drop_qfull++;
@@ -1030,19 +1106,30 @@ static int udp_send(struct socket *s, uint32 daddr, uint16 dport, uint64 uaddr,
         udp_free(pkt);
         return -EFAULT;
     }
-    struct socket *dst = find_udp_dst(dport,
-                                      s->bound ? s->laddr : INADDR_LOOPBACK,
-                                      s->bound ? s->lport : 0);
+    uint32 src_addr = s->bound ? s->laddr : INADDR_LOOPBACK;
+    uint16 src_port = s->bound ? s->lport : 0;
+    /* The packet header is filled before the hint is tried: the cached
+     * destination must see a complete datagram, not an empty one. */
+    pkt->len = n;
+    pkt->src_addr = src_addr;
+    pkt->src_port = src_port;
+    pkt->next = 0;
+    (void)daddr;
+    /* v21.75: try the destination resolved last time first (see
+     * udp_enqueue_v); fall back to the demux scan when it no longer
+     * validates. */
+    struct socket *dst = s->udp_hint;
+    if (dst) {
+        int rr = udp_enqueue_v(dst, pkt, n, 1, dport, src_addr, src_port);
+        if (rr >= 0) return rr;
+    }
+    dst = find_udp_dst(dport, src_addr, src_port);
     /* UDP is connectionless: a missing peer is not an error. */
     if (!dst) {
         udp_free(pkt);
         return n;
     }
-    pkt->len = n;
-    pkt->src_addr = s->bound ? s->laddr : INADDR_LOOPBACK;
-    pkt->src_port = s->bound ? s->lport : 0;
-    pkt->next = 0;
-    (void)daddr;
+    s->udp_hint = dst;
     return udp_enqueue(dst, pkt, n);
 }
 
@@ -1532,18 +1619,23 @@ void socket_close(struct socket *s) {
             s->accept_q = 0;
             release(&s->lock);
         }
+        /* v21.75: a sleeper registers (rwait/wwait) while holding the ring
+         * lock and only then releases it inside sleep(), so "no sleepers"
+         * under the lock means the closed flag alone is enough - skip the
+         * two hashed wakeups and the direct-wake checks per ring.  netperf
+         * TCP_CRR closes with an idle ring: 20 us of a 23 us close. */
         if (s->tx) {
             acquire(&s->tx->lock);
             s->tx->closed = 1;
             poll_notify();
-            sb_wake_all_locked(s->tx);
+            if (s->tx->rwait || s->tx->wwait) sb_wake_all_locked(s->tx);
             release(&s->tx->lock);
         }
         if (s->rx) {
             acquire(&s->rx->lock);
             s->rx->closed = 1;
             poll_notify();
-            sb_wake_all_locked(s->rx);
+            if (s->rx->rwait || s->rx->wwait) sb_wake_all_locked(s->rx);
             release(&s->rx->lock);
         }
         acquire(&socklock);
@@ -1602,6 +1694,11 @@ void socket_close(struct socket *s) {
     s->used = 0;
     s->state = 0;
     s->bound = 0;
+    {
+        uint64 a = (uint64)s, base = (uint64)sock_pool;
+        if (a >= base && a < base + sizeof(sock_pool))
+            sock_next_free = (int)((a - base) / sizeof(struct socket));
+    }
     release(&socklock);
     if (was_listen) {
         ns.close_listen++;

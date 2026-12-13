@@ -353,6 +353,8 @@ void inotify_hook_attrib_path(const char *abs_path) {
                name);
 }
 
+int inotify_watching(void) { return in_nwatch != 0; }
+
 static void in_hook_file_common(struct file *f, unsigned int bit) {
     if (in_nwatch == 0 || !(in_interest & bit)) return;
     if (!f || f->f_type != FD_REG || f->f_extfile == 0) return;

@@ -291,3 +291,6 @@
 #define SYS_pidfd_open 434
 #define SYS_userfaultfd 444
 #define SYS_memfd_secret 447
+
+/* a15 diagnostic: dump iozone I/O counters. */
+#define SYS_iozstat 463

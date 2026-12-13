@@ -43,6 +43,8 @@
 #include <ext4_blockdev.h>
 #include <ext4_fs.h>
 #include <ext4_journal.h>
+#include <iozstat.h>
+#include "platform.h"
 
 // #include <string.h>
 #include <stdlib.h>
@@ -68,9 +70,13 @@ static void ext4_bdif_unlock(struct ext4_blockdev *bdev)
 static int ext4_bdif_bread(struct ext4_blockdev *bdev, void *buf,
 			   uint64_t blk_id, uint32_t blk_cnt)
 {
+	uint64_t t0 = IOZ_RT();
 	ext4_bdif_lock(bdev);
 	int r = bdev->bdif->bread(bdev, buf, blk_id, blk_cnt);
+	IOZ_ADD(dev_read_ticks, IOZ_RT() - t0);
 	bdev->bdif->bread_ctr++;
+	IOZ_ADD(dev_read_calls, 1);
+	IOZ_ADD(dev_read_blocks, blk_cnt);
 	ext4_bdif_unlock(bdev);
 	return r;
 }
@@ -78,9 +84,13 @@ static int ext4_bdif_bread(struct ext4_blockdev *bdev, void *buf,
 static int ext4_bdif_bwrite(struct ext4_blockdev *bdev, const void *buf,
 			    uint64_t blk_id, uint32_t blk_cnt)
 {
+	uint64_t t0 = IOZ_RT();
 	ext4_bdif_lock(bdev);
 	int r = bdev->bdif->bwrite(bdev, buf, blk_id, blk_cnt);
+	IOZ_ADD(dev_write_ticks, IOZ_RT() - t0);
 	bdev->bdif->bwrite_ctr++;
+	IOZ_ADD(dev_write_calls, 1);
+	IOZ_ADD(dev_write_blocks, blk_cnt);
 	ext4_bdif_unlock(bdev);
 	return r;
 }
@@ -262,11 +272,14 @@ int ext4_block_get(struct ext4_blockdev *bdev, struct ext4_block *b,
 	if (r != EOK)
 		return r;
 
+	IOZ_ADD(blk_get, 1);
 	if (ext4_bcache_test_flag(b->buf, BC_UPTODATE)) {
 		/* Data in the cache is up-to-date.
 		 * Reading from physical device is not required */
+		IOZ_ADD(blk_hit, 1);
 		return EOK;
 	}
+	IOZ_ADD(blk_miss, 1);
 
 	r = ext4_bdif_bread(bdev, b->data,
 			     (lba * bdev->lg_bsize + bdev->part_offset) /

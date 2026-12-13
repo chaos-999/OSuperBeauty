@@ -125,6 +125,8 @@ void ext4_ev_log(int type, int slot, const char *path);
 void ext4_ev_dump(void);
 int ext4_file_slot(void *p);
 int ext4_file_live(void *p);
+int fanotify_active(void);
+int inotify_watching(void);
 int ext4_dir_slot(void *p);
 int ext4_is_dir_handle(void *p);
 int ext4_file_ino_open_count(uint32_t ino);

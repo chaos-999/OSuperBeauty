@@ -503,6 +503,7 @@ static uint64 (*syscalls[])(void) = {
     [SYS_membarrier] sys_membarrier,
     [SYS_rseq] sys_rseq,
     [SYS_faccessat2] sys_faccessat2,
+    [SYS_iozstat] sys_iozstat,
     [SYS_fchdir] sys_fchdir,
     [SYS_mincore] sys_mincore,
 [SYS_setitimer] sys_setitimer,

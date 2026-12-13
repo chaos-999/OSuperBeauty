@@ -140,6 +140,10 @@ struct socket {
     struct proc *qwaitp;  /* single recvfrom sleeper, O(1) wakeup */
     int qwait;            /* number of recvfrom sleepers */
 
+    /* v21.75: loopback datagram destination resolved by the last send;
+     * re-validated inside the destination's lock before every use. */
+    struct socket *udp_hint;
+
     struct spinlock lock;
 };
 

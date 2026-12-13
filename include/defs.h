@@ -284,6 +284,7 @@ uint64 buddy_get_size(void *ptr);
 
 // sysext4.c
 uint64 sys_mount_ext4fs(void);
+uint64 sys_iozstat(void);
 
 // number of elements in fixed-size array
 #define NELEM(x) (sizeof(x) / sizeof((x)[0]))

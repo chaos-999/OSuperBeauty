@@ -39,6 +39,7 @@
 #include "pipe.h"
 #include "eventfd.h"
 #include "errno.h"
+#include "fs/ext4/iozstat.h"
 #include "net/socket.h"
 
 static uint64 chmod_path(const char *absolute_path, int mode);
@@ -252,6 +253,7 @@ uint64 sys_read(void) {
     int n;
     uint64 p;
 
+    uint64_t _t0 = IOZ_RT();
     argaddr(1, &p);
     argint(2, &n);
     if (argfd(0, 0, &f) < 0) return -EBADF;
@@ -260,7 +262,28 @@ uint64 sys_read(void) {
      * fops indirection and fileread()'s f_type chain. */
     if (f->f_type == FD_PIPE)
         return piperead(f->f_pipe, p, n, (f->f_flags & O_NONBLOCK) != 0);
-    return get_fops()->read(f, p, n);
+    /* a15: a regular file is the hot path of every read benchmark (iozone
+     * 1 KiB records, stdio, bw_file_rd).  fileread()'s job for it is only
+     * the write-only check, the "fd points at a directory handle" check and
+     * the two event hooks, so do exactly those and skip the ~15-way f_type
+     * chain (2.0 us of a 11 us read on the fast host, 5.2 us on the slow
+     * one).  The hooks are no-ops unless fanotify/inotify have a watcher. */
+    if (f->f_type == FD_REG) {
+        if (f->f_flags & O_WRONLY) return -EBADF;
+        if (f->f_extfile && ext4_is_dir_handle(f->f_extfile)) return -EISDIR;
+        IOZ_ADD(sysread_pre_ticks, IOZ_RT() - _t0);
+        int _rr = vfs_ext_read(f, 1, p, n);
+        if (_rr > 0 && (fanotify_active() || inotify_watching())) {
+            fanotify_access_event(f);
+            inotify_hook_access(f);
+        }
+        IOZ_ADD(sysread_all_ticks, IOZ_RT() - _t0);
+        return _rr;
+    }
+    IOZ_ADD(sysread_pre_ticks, IOZ_RT() - _t0);
+    uint64_t _r = get_fops()->read(f, p, n);
+    IOZ_ADD(sysread_all_ticks, IOZ_RT() - _t0);
+    return _r;
 }
 
 uint64 sys_pread64(void) {

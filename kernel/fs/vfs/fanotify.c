@@ -68,6 +68,7 @@ static int fano_active;
 static int fano_suppress;
 
 void fanotify_suppress_begin(void) { fano_suppress++; }
+int fanotify_active(void) { return fano_active != 0; }
 void fanotify_suppress_end(void) { if (fano_suppress > 0) fano_suppress--; }
 
 void fanotify_init(void) {

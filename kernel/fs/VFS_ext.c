@@ -25,6 +25,43 @@
 
 #include "fs/ext4/ext4.h"
 #include "fs/ioctl.h"
+#include "fs/ext4/iozstat.h"
+
+struct ioz_stats ioz_st;
+
+uint64 sys_iozstat(void) {
+    printf("IOZSTAT b68_read=%lu hit=%lu fallback=%lu fb_out=%lu fb_busy=%lu fb_noslot=%lu\n",
+           (unsigned long)ioz_st.b68_read_call, (unsigned long)ioz_st.b68_hit,
+           (unsigned long)ioz_st.b68_fallback, (unsigned long)ioz_st.b68_fb_outside,
+           (unsigned long)ioz_st.b68_fb_busy, (unsigned long)ioz_st.b68_fb_noslot);
+    printf("IOZSTAT b68_fill_pages=%lu zero_pages=%lu evict=%lu slides=%lu flush_sect=%lu rd_bytes=%lu\n",
+           (unsigned long)ioz_st.b68_fill_pages, (unsigned long)ioz_st.b68_zero_pages,
+           (unsigned long)ioz_st.b68_evict, (unsigned long)ioz_st.b68_slides,
+           (unsigned long)ioz_st.b68_flush_pages, (unsigned long)ioz_st.b68_read_bytes);
+    printf("IOZSTAT blk_get=%lu blk_hit=%lu blk_miss=%lu dev_rd_calls=%lu dev_rd_blk=%lu dev_wr_calls=%lu dev_wr_blk=%lu\n",
+           (unsigned long)ioz_st.blk_get, (unsigned long)ioz_st.blk_hit,
+           (unsigned long)ioz_st.blk_miss, (unsigned long)ioz_st.dev_read_calls,
+           (unsigned long)ioz_st.dev_read_blocks, (unsigned long)ioz_st.dev_write_calls,
+           (unsigned long)ioz_st.dev_write_blocks);
+    printf("IOZSTAT rd_calls=%lu whole_ns=%lu b68_ns=%lu copy_ns=%lu\n",
+           (unsigned long)ioz_st.read_sys_calls, (unsigned long)(ioz_st.read_whole_ticks * 100ULL),
+           (unsigned long)(ioz_st.read_b68_ticks * 100ULL),
+           (unsigned long)(ioz_st.read_copy_ticks * 100ULL));
+    printf("IOZSTAT sysread_ns=%lu sysread_pre_ns=%lu\n",
+           (unsigned long)(ioz_st.sysread_all_ticks * 100ULL),
+           (unsigned long)(ioz_st.sysread_pre_ticks * 100ULL));
+    printf("IOZSTAT pf_ns=%lu flush_ns=%lu alloc_ns=%lu prep_ns=%lu\n",
+           (unsigned long)(ioz_st.read_pf_ticks * 100ULL),
+           (unsigned long)(ioz_st.read_flush_ticks * 100ULL),
+           (unsigned long)(ioz_st.read_alloc_ticks * 100ULL),
+           (unsigned long)(ioz_st.read_prep_ticks * 100ULL));
+    printf("IOZSTAT fread_calls=%lu fread_bytes=%lu fill_ns=%lu dev_rd_ns=%lu dev_wr_ns=%lu\n",
+           (unsigned long)ioz_st.fread_calls, (unsigned long)ioz_st.fread_bytes,
+           (unsigned long)(ioz_st.b68_fill_ticks * 100ULL),
+           (unsigned long)(ioz_st.dev_read_ticks * 100ULL),
+           (unsigned long)(ioz_st.dev_write_ticks * 100ULL));
+    return 0;
+}
 
 #if B89_PROF
 uint64 b89p_acc[16];
@@ -391,6 +428,24 @@ struct b68_cache {
 static struct b68_cache b68_c[B68_SLOTS];
 static struct spinlock b68_lock;
 static uint32_t b68_ctr;
+/* a15: number of slots holding dirty sectors.  Reads used to take
+ * b68_lock and scan all B68_SLOTS slots on *every* read just to find out
+ * that nothing was dirty.  A lock-free look at this counter answers that
+ * question in one load. */
+static volatile int b68_dirty_slots;
+/* a15: last slot returned by b68_alloc(); the common case is one file
+ * being read repeatedly, so try it before scanning the table. */
+static int b68_hint = -1;
+
+/* b68_lock held. */
+static int b68_any_dirty(struct b68_cache *w);
+static void b68_recount_dirty(void) {
+    int n = 0;
+    for (int i = 0; i < B68_SLOTS; i++)
+        if (b68_c[i].used && b68_any_dirty(&b68_c[i]))
+            n++;
+    b68_dirty_slots = n;
+}
 
 static struct b68_cache *b68_find(uint32_t ino, struct ext4_mountpoint *mp) {
     for (int i = 0; i < B68_SLOTS; i++) {
@@ -450,15 +505,23 @@ static int b68_inode_dirty(uint32_t ino, struct ext4_mountpoint *mp) {
 
 /* b68_lock held. */
 static struct b68_cache *b68_alloc(uint32_t ino, struct ext4_mountpoint *mp) {
+    if (b68_hint >= 0) {
+        struct b68_cache *h = &b68_c[b68_hint];
+        if (h->used && h->ino == ino && h->mp == mp)
+            return h;
+    }
     struct b68_cache *w = b68_find(ino, mp);
-    if (w)
+    if (w) {
+        b68_hint = (int)(w - b68_c);
         return w;
+    }
     for (int i = 0; i < B68_SLOTS; i++) {
         if (!b68_c[i].used) {
             memset(&b68_c[i], 0, sizeof(b68_c[i]));
             b68_c[i].used = 1;
             b68_c[i].ino = ino;
             b68_c[i].mp = mp;
+            b68_hint = i;
             return &b68_c[i];
         }
     }
@@ -466,12 +529,16 @@ static struct b68_cache *b68_alloc(uint32_t ino, struct ext4_mountpoint *mp) {
     for (int i = 0; i < B68_SLOTS; i++) {
         if (!b68_c[i].busy && !b68_any_dirty(&b68_c[i])) {
             struct b68_cache *victim = &b68_c[i];
+            IOZ_ADD(b68_evict, 1);
             b68_drop_pages(victim);
             victim->ino = ino;
             victim->mp = mp;
+            b68_hint = i;
+            b68_recount_dirty();
             return victim;
         }
     }
+    IOZ_ADD(b68_fb_noslot, 1);
     return NULL;
 }
 
@@ -524,7 +591,9 @@ static int b68_fill_page(struct b68_cache *w, int idx, struct ext4_file *live) {
     tmp.fpos = w->base + (uint64_t)idx * B68_PAGE;
     tmp.fsize = w->fsize;
     uint64_t got = 0;
+    uint64_t t0 = IOZ_RT();
     int r = ext4_fread(&tmp, w->page[idx], B68_PAGE, &got);
+    IOZ_ADD(b68_fill_ticks, IOZ_RT() - t0);
     if (r != EOK)
         return -r;
     if (got < B68_PAGE)
@@ -571,6 +640,7 @@ static int b68_do_flush(struct b68_cache *w, struct ext4_file *live) {
                 len = fsize - off;
             tmp.fpos = off;
             uint64_t wrote = 0;
+            IOZ_ADD(b68_flush_pages, (uint64_t)(sec - start));
             r = ext4_fwrite(&tmp, w->page[i] + start * 1024, len, &wrote);
             if (r != EOK || wrote != len) {
                 if (r == EOK)
@@ -594,6 +664,8 @@ static int b68_do_flush(struct b68_cache *w, struct ext4_file *live) {
 /* Write back one inode's dirty pages.  Waits for a busy slot (F4). */
 static int b68_flush_inode(uint32_t ino, struct ext4_mountpoint *mp) {
     int r = 0;
+    if (b68_dirty_slots == 0)
+        return 0; /* nothing anywhere: no lock, no scan (a15) */
     acquire(&b68_lock);
     struct b68_cache *w = b68_find(ino, mp);
     if (!w) {
@@ -615,6 +687,7 @@ static int b68_flush_inode(uint32_t ino, struct ext4_mountpoint *mp) {
     acquire(&b68_lock);
     w->busy = 0;
     w->busy_pid = 0;
+    b68_recount_dirty();
     if (w->waiters) wakeup(w);
     release(&b68_lock);
     return r;
@@ -647,6 +720,7 @@ static void b68_flush_all(void) {
         acquire(&b68_lock);
         w->busy = 0;
         w->busy_pid = 0;
+        b68_recount_dirty();
         if (w->waiters) wakeup(w);
         release(&b68_lock);
     }
@@ -664,6 +738,8 @@ static void b68_reset(void) {
         b68_drop_pages(w);
         memset(w, 0, sizeof(*w));
     }
+    b68_hint = -1;
+    b68_recount_dirty();
     release(&b68_lock);
 }
 
@@ -676,6 +752,7 @@ static void b68_invalidate(uint32_t ino, struct ext4_mountpoint *mp) {
     if (w && b68_wait_idle(&w, ino, mp) == 0) {
         b68_drop_pages(w);
         w->fsize = 0;
+        b68_recount_dirty();
     }
     release(&b68_lock);
 }
@@ -708,6 +785,7 @@ static int b68_prepare(struct b68_cache *w, uint64_t off, int len,
          * disk read per 4 KiB page before overwriting the whole page.
          */
         if (w->base + (uint64_t)i * B68_PAGE >= w->fsize) {
+            IOZ_ADD(b68_zero_pages, 1);
             if (w->page[i] == NULL) {
                 w->page[i] = kmalloc(B68_PAGE);
                 if (w->page[i] == NULL)
@@ -719,6 +797,7 @@ static int b68_prepare(struct b68_cache *w, uint64_t off, int len,
             continue;
         }
         release(&b68_lock);
+        IOZ_ADD(b68_fill_pages, 1);
         int r = b68_fill_page(w, i, live);
         acquire(&b68_lock);
         if (r != 0)
@@ -747,10 +826,12 @@ static int b68_prepare(struct b68_cache *w, uint64_t off, int len,
  */
 static int b68_slide(struct b68_cache *w, uint64_t off) {
     int r = 0;
+    IOZ_ADD(b68_slides, 1);
     if (b68_any_dirty(w)) {
         release(&b68_lock);
         r = b68_do_flush(w, NULL);
         acquire(&b68_lock);
+        b68_recount_dirty();
         if (r != EOK)
             return r;
     }
@@ -885,6 +966,8 @@ static int b68_write(struct ext4_file *file, int user_addr, uint64_t addr,
     *written = (uint64_t)done;
     w->busy = 0;
     w->busy_pid = 0;
+    if (b68_any_dirty(w))
+        b68_dirty_slots = 1; /* at least this slot; exact value not needed */
     if (w->waiters) wakeup(w);
     release(&b68_lock);
     if (copy_err)
@@ -900,21 +983,29 @@ static int b68_read(struct ext4_file *file, int user_addr, uint64_t addr,
         return 0;
     if (off >= file->fsize)
         return 0; /* let ext4_fread refresh i_size and decide EOF */
+    IOZ_ADD(b68_read_call, 1);
 
     /* B82/F1: fault the copyout destination in before taking b68_lock. */
+    uint64_t pf0 = IOZ_RT();
     if (user_addr && user_prefault(myproc()->pagetable, addr, (uint64_t)n) != 0)
         return 0;
+    IOZ_ADD(read_pf_ticks, IOZ_RT() - pf0);
 
+    uint64_t al0 = IOZ_RT();
     acquire(&b68_lock);
     struct b68_cache *w = b68_alloc(file->inode, file->mp);
     if (!w) {
         release(&b68_lock);
+        IOZ_ADD(b68_fallback, 1);
         return 0;
     }
     if (b68_wait_idle(&w, file->inode, file->mp) != 0) {
         release(&b68_lock);
+        IOZ_ADD(b68_fallback, 1);
+        IOZ_ADD(b68_fb_busy, 1);
         return 0;
     }
+    IOZ_ADD(read_alloc_ticks, IOZ_RT() - al0);
     w->ef = *file;
     b68_rw_handle(&w->ef);
     if (w->fsize < file->fsize)
@@ -946,16 +1037,21 @@ static int b68_read(struct ext4_file *file, int user_addr, uint64_t addr,
             w->busy_pid = 0;
             if (w->waiters) wakeup(w);
             release(&b68_lock);
+            IOZ_ADD(b68_fallback, 1);
+            IOZ_ADD(b68_fb_outside, 1);
             return 0;
         }
     }
 
+    uint64_t pr0 = IOZ_RT();
     int pr = b68_prepare(w, off, n, file);
+    IOZ_ADD(read_prep_ticks, IOZ_RT() - pr0);
     if (pr != 0) {
         w->busy = 0;
         w->busy_pid = 0;
         if (w->waiters) wakeup(w);
         release(&b68_lock);
+        IOZ_ADD(b68_fallback, 1);
         return 0;
     }
 
@@ -966,6 +1062,7 @@ static int b68_read(struct ext4_file *file, int user_addr, uint64_t addr,
     int copy_err = 0;
     /* B82/F5: copy with the lock released (busy keeps the pages stable). */
     release(&b68_lock);
+    uint64_t copy_t0 = IOZ_RT();
     while ((uint64_t)done < total) {
         uint64_t pos = off + (uint64_t)done - w->base;
         int idx = (int)(pos / B68_PAGE);
@@ -974,8 +1071,12 @@ static int b68_read(struct ext4_file *file, int user_addr, uint64_t addr,
         if (chunk > total - (uint64_t)done)
             chunk = (uint32_t)(total - (uint64_t)done);
         if (user_addr) {
-            if (copyout(myproc()->pagetable, addr + done,
-                        (char *)w->page[idx] + intra, chunk) != 0) {
+            /* a15: the destination was already faulted in above, so use the
+             * "pages are present" copy: copyout() would walk the page table
+             * for user_prefault() a second time on every record (one extra
+             * page walk per 1 KiB read). */
+            if (copyout_faulted(myproc()->pagetable, addr + done,
+                                (char *)w->page[idx] + intra, chunk) != 0) {
                 /* Linux returns -EFAULT when nothing could be delivered and
                  * the partial count otherwise (LTP read02 checks EFAULT). */
                 copy_err = 1;
@@ -986,6 +1087,7 @@ static int b68_read(struct ext4_file *file, int user_addr, uint64_t addr,
         }
         done += (int)chunk;
     }
+    IOZ_ADD(read_copy_ticks, IOZ_RT() - copy_t0);
     acquire(&b68_lock);
     w->lru = ++b68_ctr;
     w->busy = 0;
@@ -993,6 +1095,8 @@ static int b68_read(struct ext4_file *file, int user_addr, uint64_t addr,
     if (w->waiters) wakeup(w);
     release(&b68_lock);
     *got = (uint64_t)done;
+    IOZ_ADD(b68_hit, 1);
+    IOZ_ADD(b68_read_bytes, (uint64_t)done);
     if (copy_err && done == 0)
         return -EFAULT;
     return 1;
@@ -1033,9 +1137,19 @@ static int ext4_read_user(struct ext4_file *f, uint64 uaddr, int n) {
     return done;
 }
 
+static int vfs_ext_read_inner(struct file *f, int user_addr, const uint64 addr, int n);
+
 int vfs_ext_read(struct file *f, int user_addr, const uint64 addr, int n) {
+    uint64 t0 = IOZ_RT();
+    int rr = vfs_ext_read_inner(f, user_addr, addr, n);
+    IOZ_ADD(read_whole_ticks, IOZ_RT() - t0);
+    return rr;
+}
+
+static int vfs_ext_read_inner(struct file *f, int user_addr, const uint64 addr, int n) {
     if (f->f_type == FD_RAMFS) return ramfs_read_file(f, user_addr, addr, n);
     uint64 byteread = 0;
+    IOZ_ADD(read_sys_calls, 1);
     struct ext4_file *file = (struct ext4_file *)f->f_extfile;
     if (file == NULL) {
         return -EBADF;
@@ -1058,16 +1172,15 @@ int vfs_ext_read(struct file *f, int user_addr, const uint64 addr, int n) {
     vfs_ext_touch_atime(f, 0);
     if (n <= 0)
         return 0;
-    /* B68: read-after-write must observe bytes still in the write window. */
-    if (b68_flush_inode(file->inode, file->mp) != 0)
-        return -EIO;
     /* Reads may be short; cap the kernel bounce buffer so a huge userspace
      * count (or an int-truncated size_t) cannot panic the kernel. */
     if (n > 128 * 1024)
         n = 128 * 1024;
     {
         uint64_t b68got = 0;
+        uint64_t rb0 = IOZ_RT();
         int cr = b68_read(file, user_addr, addr, n, file->fpos, &b68got);
+        IOZ_ADD(read_b68_ticks, IOZ_RT() - rb0);
         if (k_str_contains(f->f_path, "tfile_lseek")) {
             printf("B68 RDDBG path=%s fpos=%lu fsize=%lu n=%d cr=%d got=%lu\n",
                    f->f_path, (unsigned long)file->fpos,
@@ -1080,6 +1193,21 @@ int vfs_ext_read(struct file *f, int user_addr, const uint64 addr, int n) {
         }
         if (cr < 0)
             return cr;
+    }
+    /*
+     * a15: the window could not serve this read, so the bytes have to come
+     * back out of ext4 - which can only see data that reached it.  Flush
+     * this inode's dirty window pages *here* instead of on entry to every
+     * read: serving a read out of the window (the sequential case, and all
+     * of iozone's read-back phases) needs no flush at all, and iozone's
+     * random-write phase used to pay a full write-back per 1 KiB read.
+     */
+    {
+        uint64_t fl0 = IOZ_RT();
+        int flr = b68_flush_inode(file->inode, file->mp);
+        IOZ_ADD(read_flush_ticks, IOZ_RT() - fl0);
+        if (flr != 0)
+            return -EIO;
     }
     if (user_addr) {
         int dd = ext4_read_user(file, addr, n);
