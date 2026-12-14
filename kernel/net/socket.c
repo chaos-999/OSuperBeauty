@@ -1044,6 +1044,15 @@ static int udp_enqueue_v(struct socket *dst, struct udp_pkt *pkt, int n,
         release(&dst->lock);
         return -1;
     }
+    /* Defensive: a datagram whose length is outside the payload array can
+     * only come from a corrupted pool slot; enqueueing it would let
+     * recvfrom() copy past the end of a user buffer.  Drop it instead. */
+    if (pkt->len < 0 || pkt->len > UDPQ_DATA) {
+        release(&dst->lock);
+        ns.udp_drop_pool++;
+        udp_free(pkt);
+        return n;
+    }
     if (dst->qlen >= UDPQ_MAX) {
         release(&dst->lock);
         ns.udp_drop_qfull++;
@@ -1192,9 +1201,15 @@ static int udp_recv_ex(struct socket *s, uint64 uaddr, int n, int nonblock,
     }
     release(&s->lock);
 
-    int copy = pkt->len < n ? pkt->len : n;
+    /* Defensive: the copyout length is bounded by both the datagram length
+     * and the caller's buffer; a pool slot carrying a garbage length must
+     * never be allowed to write past the user's buffer. */
+    int plen = pkt->len;
+    if (plen < 0) plen = 0;
+    if (plen > UDPQ_DATA) plen = UDPQ_DATA;
+    int copy = plen < n ? plen : n;
     ns.udp_recv++;
-    int trunc = (n < pkt->len) ? MSG_TRUNC : 0;
+    int trunc = (n < plen) ? MSG_TRUNC : 0;
     if (copy > 0 && copyout(p->pagetable, uaddr, pkt->data, copy) < 0) {
         if (!peek) udp_free(pkt);
         return -EFAULT;
@@ -1257,7 +1272,7 @@ static int udp_recv_ex(struct socket *s, uint64 uaddr, int n, int nonblock,
             return -EFAULT;
         }
     }
-    int len = pkt->len;
+    int len = plen;
     if (!peek) udp_free(pkt);
     return copy < len ? copy : len + (trunc ? 0 : 0);
 }

@@ -253,7 +253,31 @@ void proc_fresh_set(struct proc *p, int on) {
     if (on) fresh_mask[i / 64] |= bit;
     else    fresh_mask[i / 64] &= ~bit;
     p->fresh = on;
+    /*
+     * a21 (LA only): the fresh boost is a *one-turn* priority inversion,
+     * not a 200-turn one.
+     *
+     * clockintr() on LA is a 100 Hz periodic tick with no sub-tick sleep:
+     * an RT task's clock_nanosleep() is a yield() busy-wait, so the RT
+     * branch always has a RUNNABLE task and every scheduler pass goes to
+     * RT.  A clone()/fork() used to hand the boosted CFS task 200
+     * consecutive wins ahead of it; at the measured ~13 us per win that
+     * is a ~2.5 ms starvation window per thread creation, and it is
+     * exactly what the cyclictest P1/P8 Max was made of (witness ring:
+     * 15+ consecutive fresh dispatches of the creator between two of the
+     * RT worker's yields).  Two turns are enough: the first dispatch of a
+     * fresh task is already a full turn, so it still runs libc startup
+     * and sched_setscheduler().  The two wakeup paths already used 2.
+     *
+     * RV keeps 200: its RT tasks block in a real sub-tick sleep, so the
+     * RT branch is usually empty there and nothing needs changing on that
+     * architecture (its kernel stays byte-identical to the base tree).
+     */
+#ifdef LOONGARCH
+    p->fresh_ticks = on ? 2 : 0;
+#else
     p->fresh_ticks = on ? 200 : 0;
+#endif
     pop_off();
 }
 

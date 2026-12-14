@@ -94,18 +94,36 @@ void ext4_ev_dump(void) {
     }
 }
 
+/*
+ * a23: a handle is always &table.array[i] for some i, so the slot index is
+ * plain pointer arithmetic inside the table object.  The linear scan these
+ * two functions used to do walked all NFILE (512) entries, and the read path
+ * asks for it twice per syscall: ext4_file_live() in vfs_ext_read() and
+ * ext4_is_dir_handle() in sys_read().  For a *file* handle the directory
+ * probe never matches, so it scanned all 512 slots: measured 2500 of the
+ * 4750 guest instructions a 1 KiB iozone read costs (-icount, shift=0).
+ *
+ * The range check keeps the old "is this pointer one of ours" validation and
+ * the modulo keeps a stale interior pointer from being mistaken for a slot.
+ * sizeof() stays a literal at both call sites so the index math needs no
+ * 64-bit divide helper.
+ */
 int ext4_file_slot(void *p) {
     if (!p) return -1;
-    for (int i = 0; i < NFILE; i++)
-        if (p == &ext4_file_table.file[i]) return i;
-    return -1;
+    uint64 base = (uint64)&ext4_file_table.file[0], q = (uint64)p;
+    if (q < base || q >= base + sizeof(struct ext4_file) * NFILE) return -1;
+    uint64 off = q - base;
+    if (off % sizeof(struct ext4_file)) return -1;
+    return (int)(off / sizeof(struct ext4_file));
 }
 
 int ext4_dir_slot(void *p) {
     if (!p) return -1;
-    for (int i = 0; i < NFILE; i++)
-        if (p == &ext4_dir_table.dir[i]) return i;
-    return -1;
+    uint64 base = (uint64)&ext4_dir_table.dir[0], q = (uint64)p;
+    if (q < base || q >= base + sizeof(struct ext4_dir) * NFILE) return -1;
+    uint64 off = q - base;
+    if (off % sizeof(struct ext4_dir)) return -1;
+    return (int)(off / sizeof(struct ext4_dir));
 }
 
 int ext4_file_live(void *p) {

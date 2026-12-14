@@ -1181,11 +1181,6 @@ static int vfs_ext_read_inner(struct file *f, int user_addr, const uint64 addr, 
         uint64_t rb0 = IOZ_RT();
         int cr = b68_read(file, user_addr, addr, n, file->fpos, &b68got);
         IOZ_ADD(read_b68_ticks, IOZ_RT() - rb0);
-        if (k_str_contains(f->f_path, "tfile_lseek")) {
-            printf("B68 RDDBG path=%s fpos=%lu fsize=%lu n=%d cr=%d got=%lu\n",
-                   f->f_path, (unsigned long)file->fpos,
-                   (unsigned long)file->fsize, n, cr, (unsigned long)b68got);
-        }
         if (cr == 1) {
             file->fpos += b68got;
             f->f_pos = file->fpos;
@@ -1291,14 +1286,14 @@ int vfs_ext_readat(struct file *f, int user_addr, const uint64 addr, int n, int 
         return 0;
     if (offset < 0)
         return 0;
-    if (b68_flush_inode(file->inode, file->mp) != 0)
-        return -EIO;
     /* Private ext4_file copy: the struct file is shared by every process
      * that maps this file.  fseek/fread/fseek on the shared fpos races when
      * many workers fault the same libc page, and a lost race read a page
-     * from the wrong file offset (garbage code -> illegal instruction). */
-    ext4_file local = *file;
-    local.fpos = (uint64)offset;
+     * from the wrong file offset (garbage code -> illegal instruction).
+     * a23: only the ext4 fallback below needs it; the b68 window path is
+     * served by inode+offset and never looks at the copy, so it is made
+     * after the window attempt (iozone's pread readers pay one 48-byte
+     * struct copy per 1 KiB record for nothing otherwise). */
     int r;
     if (n > 128 * 1024)
         n = 128 * 1024;
@@ -1310,6 +1305,16 @@ int vfs_ext_readat(struct file *f, int user_addr, const uint64 addr, int n, int 
         if (cr < 0)
             return cr;
     }
+    /*
+     * a23: the per-pread write-back (a15 left it here) only matters for the
+     * ext4 fallback below: a window-served read returns the newest data from
+     * the window itself, so a pwrite-then-pread sequence does not need to
+     * push 1 MiB back to ext4 between every 1 KiB pread.
+     */
+    if (b68_flush_inode(file->inode, file->mp) != 0)
+        return -EIO;
+    ext4_file local = *file;
+    local.fpos = (uint64)offset;
     if (user_addr) {
         int dd = ext4_read_user(&local, addr, n);
         if (dd < 0) return dd;
@@ -3133,10 +3138,23 @@ int vfs_ext_futimens(struct file *f, const struct timespec *ts) {
     return resp == EOK ? 0 : -resp;
 }
 
+/*
+ * v21.75: resolve the path through the same path->inode-location cache that
+ * stat()/open() use.  namei() is execve()'s path resolver, and
+ * ext4_raw_inode_fill() below it runs a full lwext4 generic open (directory
+ * walk + inode reference) on every exec; a cached hit reads the inode table
+ * entry from the block cache instead.  Measured on the slow host, resolving
+ * /tmp/hello cost 137-164us of a 160us execve().
+ *
+ * Symlinks keep the old behaviour: the cache deliberately does not follow
+ * them (dc_lookup_meta() reports the link itself), so a softlink falls back
+ * to ext4_raw_inode_fill(), which opens the target exactly like before.
+ */
 struct inode *vfs_ext_namei(const char *name) {
     struct inode *inode = NULL;
     struct ext4_inode *ext4_i = NULL;
-    uint32_t ino;
+    uint32_t ino = 0;
+    struct ext4_sblock *sb = NULL;
 
     inode = get_inode();
     if (inode == NULL) {
@@ -3144,7 +3162,15 @@ struct inode *vfs_ext_namei(const char *name) {
     }
 
     ext4_i = (struct ext4_inode *)(&(inode->i_info));
-    int r = ext4_raw_inode_fill(name, &ino, ext4_i);
+    int r = dc_lookup_meta(name, &ino, ext4_i, &sb);
+    if (r == EOK && ext4_inode_type(sb, ext4_i) != EXT4_INODE_MODE_SOFTLINK) {
+        strncpy(inode->i_info.fname, name, EXT4_PATH_LONG_MAX - 1);
+        inode->i_ino = ino;
+        inode->i_op = &ext4_inode_op;
+        return inode;
+    }
+
+    r = ext4_raw_inode_fill(name, &ino, ext4_i);
     if (r != EOK) {
         free_inode(inode);
         return NULL;

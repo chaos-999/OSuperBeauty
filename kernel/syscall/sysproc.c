@@ -3688,7 +3688,11 @@ uint64 sys_ftruncate(void) {
     if (!get_fops()->writable(f)) return -EINVAL;
     if (f->f_type == FD_MEMFD)
         return memfd_truncate((struct memfd *)f->private_data, length);
-    if (f->f_type != FD_REG) return -EINVAL;
+    /* v21.75: /var/tmp files are regular files that happen to live in the
+     * in-memory filesystem; vfs_ext_ftruncate() already handles FD_RAMFS,
+     * but this gate rejected them with EINVAL (Linux truncates tmpfs files
+     * through ftruncate() like any other regular file). */
+    if (f->f_type != FD_REG && f->f_type != FD_RAMFS) return -EINVAL;
 
     return vfs_ext_ftruncate(f, length);
 }

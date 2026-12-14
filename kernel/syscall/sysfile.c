@@ -254,9 +254,15 @@ uint64 sys_read(void) {
     uint64 p;
 
     uint64_t _t0 = IOZ_RT();
-    argaddr(1, &p);
-    argint(2, &n);
-    if (argfd(0, 0, &f) < 0) return -EBADF;
+    /* a23: read the three arguments straight out of the trapframe.  The
+     * generic helpers each call myproc() again (argraw()->myproc()), which
+     * on this kernel is cpus[cpuid()].proc: three extra cpuid CSR reads for
+     * a 1 KiB iozone record.  Argument validation is the same. */
+    struct proc *_p = myproc();
+    int _fd = (int)_p->trapframe->a0;
+    p = _p->trapframe->a1;
+    n = (int)_p->trapframe->a2;
+    if (_fd < 0 || _fd >= NOFILE || (f = _p->ofile[_fd]) == 0) return -EBADF;
     if (n < 0) return -EINVAL;
     /* ctx: pipes are the lat_ctx/lat_pipe hot path; bypass the generic
      * fops indirection and fileread()'s f_type chain. */
@@ -292,10 +298,13 @@ uint64 sys_pread64(void) {
     uint64 p;
     uint64 offset;
 
-    argaddr(1, &p);
-    argint(2, &n);
-    argaddr(3, &offset);
-    if (argfd(0, 0, &f) < 0) return -EBADF;
+    /* a23: one myproc() instead of four (see sys_read). */
+    struct proc *_pp = myproc();
+    int _pfd = (int)_pp->trapframe->a0;
+    p = _pp->trapframe->a1;
+    n = (int)_pp->trapframe->a2;
+    offset = _pp->trapframe->a3;
+    if (_pfd < 0 || _pfd >= NOFILE || (f = _pp->ofile[_pfd]) == 0) return -EBADF;
 
     // pread64 requires user address handling
     if (f->f_type == FD_REG) {
@@ -1893,20 +1902,30 @@ uint64 sys_execve(void) {
     argaddr(2, &uenvp);
 
     /* Linux execve errno: a bad user pointer is EFAULT, a pathname longer
-     * than PATH_MAX is ENAMETOOLONG.  argstr() cannot tell them apart. */
+     * than PATH_MAX is ENAMETOOLONG.  argstr() cannot tell them apart.
+     *
+     * v21.75: copy the name with one copyinstr() instead of one copyin()
+     * per byte (a 24 byte path cost 24 page-table walks + 24 one-byte
+     * memmoves on every exec, which is where a fork+execve that only
+     * probes a non-ELF file spent a measurable slice of its time).  When
+     * copyinstr() fails, a single-byte probe tells the two errnos apart
+     * exactly like unlinkat() does. */
     {
         uint64 upath;
         argaddr(0, &upath);
-        int k, comp = 0;
-        for (k = 0; k < MAXPATH; k++) {
-            if (copyin(myproc()->pagetable, &path[k], upath + k, 1) < 0)
+        struct proc *p = myproc();
+        if (copyinstr(p->pagetable, path, upath, MAXPATH) < 0) {
+            char c;
+            if (upath == 0 || copyin(p->pagetable, &c, upath, 1) < 0)
                 return -EFAULT;
-            if (path[k] == '\0') break;
-            /* Linux NAME_MAX is 255 bytes per component. */
+            return -ENAMETOOLONG;
+        }
+        /* Linux NAME_MAX is 255 bytes per component. */
+        int comp = 0;
+        for (int k = 0; path[k] != '\0'; k++) {
             if (path[k] == '/') comp = 0;
             else if (++comp > 255) return -ENAMETOOLONG;
         }
-        if (k == MAXPATH) return -ENAMETOOLONG;
     }
 
     /*
