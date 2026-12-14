@@ -1,3 +1,45 @@
+## 2026-12-14 13:45 **白天进展：cyclictest +4.4、iozone +5.2、四族缺口 38.9→30.9**
+
+**217 慢机三连（同一天、同一棵树系列，逐族对比）**
+| 版本 | 总分 | cyclictest | iozone | iperf | netperf | 四族缺口 |
+|---|---:|---:|---:|---:|---:|---:|
+| v2187 = v21.74+A20 | 2675.99 | 21.3 | 146.2 | 39.4 | 34.2 | 38.9 |
+| v2191 = +A21 | 2678.01 | **25.7** | 144.8 | 39.3 | 34.2 | 34.5 |
+| v2193 = +A23 | **2681.31** | 25.4 | **150.0** | 39.4 | 34.3 | **30.9** |
+
+**A21（cyclictest，用户点名的最大可动缺口）**
+- 真因：`proc_fresh_set()` 的 `fresh_ticks = 200` 让被 boost 的 CFS 任务**连续 200 次**抢在可运行 RT 前；
+  LA 的 RT 任务忙等（每次调度都先给 RT），boost 必须抢它 → 200×13µs ≈ 2.5ms，正好是 P1/P8 的 Max。
+- 改法：LA 上 200 → 2（一行，`#ifdef LOONGARCH`）。隔离 8/8 格零重叠（P1 2036→221µs）、全量 +4.4。
+- **RV 不能照搬**（A21b 实测 q200 13.10 / q2 12.21 / q4 13.14 / q8 12.82，噪声内）：
+  RV 的 RT 确实阻塞在一次性 deadline 上，RT 可运行分支多数时候为空，boost 无从抢。
+
+**A23（读路径，一天里最便宜的一刀）**
+- 用 `qemu -icount shift=0`（guest 时钟=执行指令数）拿到与宿主无关的成本：1 KiB iozone 记录
+  **4670 → 1690 条指令（2.76×）**、1 字节 read **4465 → 1413（3.16×）**。
+- 真因：`sys_read` 里 `ext4_is_dir_handle()` → `ext4_dir_slot()` 每次读线性扫满 NFILE=512 槽
+  （文件句柄永不匹配目录表），占 2500/4750 条指令 → 改 O(1) 范围+模运算。
+- 另删：`sys_read`/`sys_pread64` 从 trapframe 取参（省 3~4 次 myproc/cpuid）、读热路径 debug 字符串扫描、
+  a15 遗留的 pread per-call flush + 48B `ext4_file` 拷贝。
+- 真机：iozone 4 readers 49.5→135.3 MB/s（2.73×）、4 random 70.4→173.8（2.47×）；217 iozone 144.8→150.0。
+- 外溢：所有小 read 便宜 3×（libcbench stdio / busybox / lmbench Simple read）。
+
+**A20（fs/fork/exec，+1.8 on 217）**：`vfs_ext_namei` 改走 `dc_lookup_meta`（execve 的 161µs 里 namei 占 137µs）、
+`sys_execve` 一次 `copyinstr` 取代逐字节 copyin、修 `ftruncate` 对 ramfs 返回 EINVAL 的 POSIX bug
+（selftest：基树 FAIL:256 → 修后 OK:0）；fork+execve 815.7→717.5µs。
+
+**今日被否（都有全量或精确证据）**
+- **A18 完整 TCP**：实现是真的（握手/seq/ack/窗口/MSS/拥塞控制/乱序重组/FIN/RST，内核自测 16/16、
+  用户探针 9 项），但**净 −0.5~−0.7 分** —— 以前那个 shim 无视 `SO_RCVBUF`（窗口恒 1 MiB）才虚高，
+  真按 16 KB 窗口限流后 netperf TCP_STREAM 252→149、RR 3439→1918。不合并，留作正确性参考。
+- **A19 陷入/切换**：hop 33~37µs 里 ~24µs 是 **QEMU 写 satp 后全量刷 soft-TLB + 逐页重填**，
+  调度器仅 3.5µs；2MiB 内核大页（慢 3×）、PTE_G（无变化）都试过。它删的真工作让 pipe 4B 写读对 −5%。
+- **A17 UDP 结构重排**：LA 大赢（UDP 827→1720 等），但 **RV 官方 iperf 接收端 SIGSEGV**（整组 0 分）；
+  已收敛为"纯追加布局"（原字段地址不变，只有 data 10→16）+ 长度钳位，RV 24/24 通过。
+- A16（LA 1ms tick）、A6/A5（一次性定时器）、A12（读窗口）、A11（virtio 轮询）、A22 的 mprotect 捷径。
+
+**方法沉淀**：`qemu -icount shift=0` 可把"每操作指令数"当成本指标，不受共享机器负载影响 —— 今天最有用的新工具。
+
 ## 2026-12-14 07:15 **夜间结果：本地 2728 / 217 2674.17 / 平台 2687.2（v21.74 已落地）**
 
 **v21.74 = main `688633e`**（= v21.73 + A15 iozone 读路径 + A14 netperf），全量证据：
