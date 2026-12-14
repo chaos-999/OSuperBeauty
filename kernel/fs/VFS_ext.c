@@ -919,7 +919,28 @@ static int b68_write(struct ext4_file *file, int user_addr, uint64_t addr,
     uint64_t fpos = file->fpos;
     int done = 0;
     int copy_err = 0;
-    release(&b68_lock);
+    /*
+     * a23b: same as the read path - a request that fits in one page and whose
+     * source was prefaulted before the lock needs no fault and no I/O during
+     * the copy, so the ring lock can stay held (one acquire/release pair
+     * instead of two).  Larger writes keep the unlocked copy.
+     */
+    int fast = 0;
+    if (n > 0 && n <= PGSIZE) {
+        fast = 1;
+        if (user_addr) {
+            pagetable_t pt = myproc()->pagetable;
+            for (uint64_t a = PGROUNDDOWN(addr); a <= (addr + (uint64_t)n - 1); a += PGSIZE) {
+                pte_t *pte = walk(pt, a, 0);
+                if (pte == 0 || (*pte & PTE_V) == 0) {
+                    fast = 0;
+                    break;
+                }
+            }
+        }
+    }
+    if (!fast)
+        release(&b68_lock);
     while (done < n) {
         uint64_t off = fpos + (uint64_t)done - w->base;
         int idx = (int)(off / B68_PAGE);
@@ -938,7 +959,8 @@ static int b68_write(struct ext4_file *file, int user_addr, uint64_t addr,
         }
         done += (int)chunk;
     }
-    acquire(&b68_lock);
+    if (!fast)
+        acquire(&b68_lock);
 
     /* Register exactly the bytes that were copied (F3 done under the lock). */
     int reg = 0;
@@ -1060,8 +1082,39 @@ static int b68_read(struct ext4_file *file, int user_addr, uint64_t addr,
         total = (uint64_t)n;
     int done = 0;
     int copy_err = 0;
-    /* B82/F5: copy with the lock released (busy keeps the pages stable). */
-    release(&b68_lock);
+    /*
+     * a23b: one lock pair for the small-record path.
+     *
+     * B82/F5 released the ring lock around the copy because a user-page fault
+     * under a spinlock is fatal (B80/F1-F2).  That is only true for a
+     * destination that still has to be faulted in: user_prefault() ran before
+     * the lock, copyout_faulted() re-checks V/COW/PTE_W under the lock and
+     * reports -1 instead of letting the store fault, and cow_break() only
+     * kallocs (it never sleeps).  For a request that fits in one page there is
+     * therefore nothing in the copy that can sleep or do I/O, so it is safe to
+     * keep the lock and drop two acquire/release pairs per 1 KiB iozone read.
+     * Large copies keep the old unlocked path.
+     */
+    int fast = 0;
+    if (total > 0 && total <= (uint64_t)PGSIZE) {
+        fast = 1;
+        if (user_addr) {
+            /* Re-validate under the lock: if the destination was unmapped or
+             * remapped since user_prefault() we take the slow path, so neither
+             * version of copyout_faulted() has to touch a not-present page. */
+            pagetable_t pt = myproc()->pagetable;
+            for (uint64_t a = PGROUNDDOWN(addr); a <= (addr + total - 1); a += PGSIZE) {
+                pte_t *pte = walk(pt, a, 0);
+                if (pte == 0 || (*pte & PTE_V) == 0) {
+                    fast = 0;
+                    break;
+                }
+            }
+        }
+    }
+    /* B82/F5: large copies keep the lock released (busy keeps pages stable). */
+    if (!fast)
+        release(&b68_lock);
     uint64_t copy_t0 = IOZ_RT();
     while ((uint64_t)done < total) {
         uint64_t pos = off + (uint64_t)done - w->base;
@@ -1088,7 +1141,8 @@ static int b68_read(struct ext4_file *file, int user_addr, uint64_t addr,
         done += (int)chunk;
     }
     IOZ_ADD(read_copy_ticks, IOZ_RT() - copy_t0);
-    acquire(&b68_lock);
+    if (!fast)
+        acquire(&b68_lock);
     w->lru = ++b68_ctr;
     w->busy = 0;
     w->busy_pid = 0;

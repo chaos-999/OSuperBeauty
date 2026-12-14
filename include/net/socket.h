@@ -77,31 +77,10 @@ struct sockbuf {
     struct proc *wwaitp0; /* the first (direct) writer */
 };
 
-/* The payload is the object every UDP syscall copies: sendto() memmoves
- * user->data and recvfrom() memmoves data->user.  Keep data[] at an
- * 8-byte-aligned offset (it used to sit at offset 10, so *every* loopback
- * datagram copy ran memmove's 2-byte / shift-merge fallback: measured
- * 0.35 GB/s for the recv copy against 1.7 GB/s once both sides share an
- * 8-byte phase).  Pointers first, payload last, so the offset is a
- * compile-time constant for both architectures. */
-/* v21.76 (a17): the payload is the object every UDP syscall copies -
- * sendto() memmoves user->data, recvfrom() memmoves data->user - so keep it
- * at an 8-byte-aligned offset.  It used to sit at offset 10, which made
- * 100% of the loopback datagram copies run memmove()'s 2-byte/shift-merge
- * fallback (measured 0.35 GB/s for the recv copy against 2.0 GB/s once both
- * sides share an 8-byte phase).
- *
- * The padding member is deliberate: every other field keeps exactly the
- * offset it had before (len 0, src_addr 4, src_port 8, next 32784,
- * src_sock 32792) and sizeof() stays 32800, so the change cannot affect any
- * code that reaches those fields, and it costs no memory.  Only data[]
- * moves (10 -> 16). */
 struct udp_pkt {
     int len;
     uint32 src_addr;
     uint16 src_port;
-    uint16 pad16;               /* explicit padding: keeps data[] 8-aligned */
-    uint32 pad32;               /* (offset 16) without moving any other field */
     char data[UDPQ_DATA];
     struct udp_pkt *next;
     /* AF_UNIX datagram sender: recvfrom() needs its bound pathname to
