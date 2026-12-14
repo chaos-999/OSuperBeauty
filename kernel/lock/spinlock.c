@@ -29,12 +29,10 @@ void acquire(struct spinlock *lk) {
     //   amoswap.w.aq a5, a5, (s1)
     while (__sync_lock_test_and_set(&lk->locked, 1) != 0);
 
-    // Tell the C compiler and the processor to not move loads or stores
-    // past this point, to ensure that the critical section's memory
-    // references happen strictly after the lock is acquired.
-    // On RISC-V, this emits a fence instruction.
-    __sync_synchronize();
-
+    // __sync_lock_test_and_set already carries acquire semantics
+    // (RISC-V amoswap.w.aq / LoongArch amswap_db.w); the explicit
+    // __sync_synchronize() that used to follow it emitted a second,
+    // redundant full fence.
     // Record info about lock acquisition for holding() and debugging.
     lk->cpu = mycpu();
 }
@@ -45,21 +43,10 @@ void release(struct spinlock *lk) {
 
     lk->cpu = 0;
 
-    // Tell the C compiler and the CPU to not move loads or stores
-    // past this point, to ensure that all the stores in the critical
-    // section are visible to other CPUs before the lock is released,
-    // and that loads in the critical section occur strictly before
-    // the lock is released.
-    // On RISC-V, this emits a fence instruction.
-    __sync_synchronize();
-
-    // Release the lock, equivalent to lk->locked = 0.
-    // This code doesn't use a C assignment, since the C standard
-    // implies that an assignment might be implemented with
-    // multiple store instructions.
-    // On RISC-V, sync_lock_release turns into an atomic swap:
-    //   s1 = &lk->locked
-    //   amoswap.w zero, zero, (s1)
+    // Release the lock with release semantics (RISC-V emits fence rw,w
+    // before the store; LoongArch amswap_db.w is already a full barrier).
+    // The extra __sync_synchronize() that used to precede it was a second
+    // full fence.
     __sync_lock_release(&lk->locked);
 
     pop_off();
@@ -81,8 +68,9 @@ void push_off(void) {
     int old = intr_get();
 
     intr_off();
-    if (mycpu()->noff == 0) mycpu()->intena = old;
-    mycpu()->noff += 1;
+    struct cpu *c = mycpu();
+    if (c->noff == 0) c->intena = old;
+    c->noff += 1;
 }
 
 void pop_off(void) {

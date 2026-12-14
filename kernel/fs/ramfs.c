@@ -443,7 +443,7 @@ static int ramfs_do_read(struct file *f, int is_user, uint64 addr, int n,
                 uint64 skew = (addr + done) & (PGSIZE - 1);
                 int first = (int)(PGSIZE - skew);
                 if (first > n) first = n;
-                if (copyout(myproc()->pagetable, addr + done, zpage, first) != 0) {
+                if (copyout_faulted(myproc()->pagetable, addr + done, zpage, first) != 0) {
                     release(&ramfs_lock);
                     return -EFAULT;
                 }
@@ -452,7 +452,7 @@ static int ramfs_do_read(struct file *f, int is_user, uint64 addr, int n,
             while (done < n) {
                 int c = n - done;
                 if (c > (int)sizeof(zpage)) c = (int)sizeof(zpage);
-                if (copyout(myproc()->pagetable, addr + done, zpage, c) != 0) {
+                if (copyout_faulted(myproc()->pagetable, addr + done, zpage, c) != 0) {
                     release(&ramfs_lock);
                     return -EFAULT;
                 }
@@ -462,7 +462,7 @@ static int ramfs_do_read(struct file *f, int is_user, uint64 addr, int n,
             memset((void *)addr, 0, n);
         }
     } else if (is_user) {
-        if (copyout(myproc()->pagetable, addr, nd->data + off, n) != 0) {
+        if (copyout_faulted(myproc()->pagetable, addr, nd->data + off, n) != 0) {
             release(&ramfs_lock);
             return -EFAULT;
         }
@@ -543,7 +543,7 @@ static int ramfs_do_write(struct file *f, int is_user, uint64 addr, int n,
     }
     if (off > nd->size) memset(nd->data + nd->size, 0, off - nd->size);
     if (is_user) {
-        if (copyin(myproc()->pagetable, nd->data + off, addr, n) != 0) {
+        if (copyin_faulted(myproc()->pagetable, nd->data + off, addr, n) != 0) {
             ramfs_lock_exit(was_on);
             return -EFAULT;
         }

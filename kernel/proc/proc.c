@@ -171,7 +171,7 @@ void proc_set_running(struct proc *p) {
 void proc_set_runnable(struct proc *p) {
     int i = (int)(p - proc);
     if (p->wq_linked) wq_remove(p);
-    if (i >= 0 && i < NPROC) mask_set(cfs_mask, i);
+    if (i >= 0 && i < NPROC) mask_set_raw(cfs_mask, i);
     p->state = RUNNABLE;
 }
 
@@ -180,7 +180,7 @@ void proc_set_runnable(struct proc *p) {
 void proc_set_runnable_nolock(struct proc *p) {
     int i = (int)(p - proc);
     if (p->wq_linked) wq_remove(p);
-    if (i >= 0 && i < NPROC) mask_set(cfs_mask, i);
+    if (i >= 0 && i < NPROC) mask_set_raw(cfs_mask, i);
     p->state = RUNNABLE;
 }
 
@@ -212,7 +212,7 @@ static void zt_clear(struct proc *p) {
  * reap queue. */
 void proc_not_runnable(struct proc *p) {
     int i = (int)(p - proc);
-    if (i >= 0 && i < NPROC) mask_clear(cfs_mask, i);
+    if (i >= 0 && i < NPROC) mask_clear_raw(cfs_mask, i);   /* p->lock held */
     if (p->tid != p->tgid) zt_add(p);
 }
 
@@ -220,7 +220,7 @@ void proc_not_runnable(struct proc *p) {
 void proc_set_stopped(struct proc *p) {
     int i = (int)(p - proc);
     if (p->wq_linked) wq_remove(p);
-    if (i >= 0 && i < NPROC) mask_clear(cfs_mask, i);
+    if (i >= 0 && i < NPROC) mask_clear_raw(cfs_mask, i);   /* p->lock held */
     p->state = STOPPED;
 }
 
@@ -228,7 +228,7 @@ void proc_set_stopped(struct proc *p) {
 void proc_set_unused(struct proc *p) {
     int i = (int)(p - proc);
     if (p->wq_linked) wq_remove(p);
-    if (i >= 0 && i < NPROC) mask_clear(cfs_mask, i);
+    if (i >= 0 && i < NPROC) mask_clear_raw(cfs_mask, i);   /* p->lock held */
     zt_clear(p);
     p->state = UNUSED;
 }
@@ -306,6 +306,72 @@ struct proc *initproc;
 int nextpid = 1;
 struct spinlock pid_lock;
 
+/*
+ * A26: compact pid/tid -> proc[] slot index.
+ *
+ * The signal send path (send_signal/send_signal_tid/send_signal_mesgq) needs
+ * to turn a pid into a `struct proc *`.  Walking proc[] for that is very
+ * expensive here: `struct proc` embeds the 6144-entry VMA array, so adjacent
+ * slots are hundreds of KB apart, and the walk has to take each p->lock (an
+ * atomic test-and-set) before it may even read p->pid.  Measured on the slow
+ * host: ~13 ticks (1.3us) per visited slot, i.e. ~340us for a target that
+ * sits near the end of the table, versus ~1us for one in slot 0.  lmbench's
+ * "Signal handler overhead" (kill(getpid(), SIGUSR1) 2e3 times) therefore
+ * reported 200-400us instead of the ~20us the same syscall takes in an early
+ * slot.
+ *
+ * The index is written where p->pid/p->tid are, under pid_lock (the leaf
+ * lock): allocproc(), the CLONE_THREAD path and freeproc_tail().  Readers do
+ * not need the lock -- they re-validate the slot they got under p->lock and
+ * fall back to the linear scan when the index is stale, so a bug here can
+ * only cost time, never lose a signal.
+ */
+#ifndef PID_MAX
+#define PID_MAX 32768
+#endif
+static uint16_t pid_slot[PID_MAX];
+#define PID_SLOT_FREE 0xFFFF
+
+static void pid_slot_bind(int id, int slot) {
+    if (id <= 0 || id >= PID_MAX) return;
+    acquire(&pid_lock);
+    pid_slot[id] = (uint16_t)slot;
+    release(&pid_lock);
+}
+
+static void pid_slot_clear(int id) {
+    if (id <= 0 || id >= PID_MAX) return;
+    acquire(&pid_lock);
+    pid_slot[id] = PID_SLOT_FREE;
+    release(&pid_lock);
+}
+
+/*
+ * Return the task whose pid (want_tid == 0) or tid (want_tid != 0) equals
+ * `id`, with p->lock HELD.  Returns 0 when there is no such task; the caller
+ * must not hold p->lock for the result.
+ */
+struct proc *proc_lookup_id(int id, int want_tid) {
+    if (id <= 0 || id >= PID_MAX) return 0;
+    int slot = pid_slot[id];
+    if (slot < NPROC) {
+        struct proc *p = &proc[slot];
+        acquire(&p->lock);
+        if (p->state != UNUSED && (want_tid ? p->tid : p->pid) == id) return p;
+        release(&p->lock);
+    }
+    /* Slow path: the index was stale (a thread-group leader exiting while a
+     * sibling still owns the pid, or a slot recycled under us). */
+    struct proc *p;
+    for (p = proc; p < &proc[NPROC]; p++) {
+        if (p->pid != id && p->tid != id) continue;
+        acquire(&p->lock);
+        if (p->state != UNUSED && (want_tid ? p->tid : p->pid) == id) return p;
+        release(&p->lock);
+    }
+    return 0;
+}
+
 extern void forkret(void);
 static void freeproc(struct proc *p);
 
@@ -378,6 +444,7 @@ void procinit(void) {
     }
 
     initlock(&pid_lock, "nextpid");
+    for (int i = 0; i < PID_MAX; i++) pid_slot[i] = PID_SLOT_FREE;
     initlock(&wait_lock, "wait_lock");
     initlock(&wq_lock, "wq");
     for (p = proc; p < &proc[NPROC]; p++) {
@@ -387,24 +454,9 @@ void procinit(void) {
     }
 }
 
-// Must be called with interrupts disabled,
-// to prevent race with process being moved
-// to a different CPU.
-int cpuid() {
-    int id = r_tp();
-    return id;
-}
-
-// Return this CPU's cpu struct.
-// Interrupts must be disabled.
-struct cpu *mycpu(void) {
-    int id = cpuid();
-    struct cpu *c = &cpus[id];
-    return c;
-}
-
-// myproc() lives in include/proc/proc.h as a static inline: the trap path asks
-// for the current process several times per trap (see the comment there).
+// cpuid()/mycpu()/myproc() live in include/proc/proc.h as static inlines:
+// the trap path asks for the current process several times per trap and
+// every lock operation reads the per-cpu struct (see the comment there).
 
 /*
  * PID/TID allocation bitmap.  The old allocpid() scanned all NPROC=512
@@ -417,7 +469,6 @@ struct cpu *mycpu(void) {
  * freeproc_tail() releases both.  Protected by pid_lock (always the leaf
  * lock: allocproc() acquires it while holding the new slot's p->lock).
  */
-#define PID_MAX 32768
 static uint64 pid_used[PID_MAX / 64];
 
 static void pid_mark(int pid, int on) {
@@ -617,6 +668,7 @@ static struct proc *allocproc(int need_pgtbl) {
 
 found:
     p->pid = allocpid();
+    pid_slot_bind(p->pid, (int)(p - proc));
     /* v21.71: only a process that owns a page table owns an id; a CLONE_VM
      * child inherits the parent's (see the clone path).  Allocating one here
      * for shared-pagetable children leaked ids until the 1023-entry pool ran
@@ -857,6 +909,8 @@ static void freeproc_addrspace(struct proc *p) {
 static void freeproc_tail(struct proc *p) {
     /* Return the pid/tid to the allocator bitmap (see allocpid()). */
     pid_release(p->pid, p->tid);
+    pid_slot_clear(p->pid);
+    pid_slot_clear(p->tid);
     p->pid = 0;
     p->tid = 0;
     p->parent = 0;
@@ -1320,6 +1374,7 @@ int clone(unsigned long flags, void *stack, uint64 ptid, unsigned long tls, uint
     if (flags & CLONE_THREAD) {
         np->tgid = p->tgid;
         np->tid = allocpid();  // Unique thread ID
+        pid_slot_bind(np->tid, (int)(np - proc));
         /* Threads must share the heap break, otherwise two threads calling
          * brk() map overlapping pages and mappages() panics on remap. */
         np->leader = p->leader ? p->leader : p;
@@ -2503,7 +2558,7 @@ void scheduler(void) {
                     break;
                 }
                 /* Stale bit: drop it and try the next candidate. */
-                mask_clear(cfs_mask, idx);
+                mask_clear_raw(cfs_mask, idx);   /* p->lock held */
                 release(&p->lock);
             }
         }

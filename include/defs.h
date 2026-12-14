@@ -117,7 +117,6 @@ int printf_highlight(const char *color, char *fmt, ...);
 void backtrace(void);
 
 // proc.c
-int cpuid(void);
 void exit(int);
 int fork(void);
 int growproc(int);
@@ -132,7 +131,6 @@ void sleepq_add(struct proc *);
 void sleepq_del(struct proc *);
 int killed(struct proc *);
 void setkilled(struct proc *);
-struct cpu *mycpu(void);
 struct cpu *getmycpu(void);
 /* myproc(): static inline in include/proc/proc.h */
 void procinit(void);

@@ -179,11 +179,25 @@ static int exec_load_interp(pagetable_t pagetable, struct inode *ip,
 #elif defined(LOONGARCH)
         int perm = PTE_P | PTE_W | PTE_PLV | PTE_MAT | PTE_D;
 #endif
+        /* kalloc() already zeroes the page.  The old loop zeroed every
+         * interpreter page twice (kalloc + memset) and then cleared BSS a
+         * third time.  Use kalloc_nz() and zero only the bytes outside the
+         * file image [va, va+filesz) in each mapped page; loadseg() writes
+         * that image directly. */
+        uint64 fstart = va;
+        uint64 fend = va + ph.filesz;
         for (uint64 pg = PGROUNDDOWN(va); pg < PGROUNDUP(vend); pg += PGSIZE) {
-            char *mem = kalloc();
+            char *mem = kalloc_nz();
             if (mem == 0)
                 return -1;
-            memset(mem, 0, PGSIZE);
+            if (pg < fstart) {
+                uint64 z = (fstart < pg + PGSIZE) ? (fstart - pg) : PGSIZE;
+                memset(mem, 0, z);
+            }
+            if (pg + PGSIZE > fend) {
+                uint64 s = (fend > pg) ? (fend - pg) : 0;
+                memset(mem + s, 0, PGSIZE - s);
+            }
             if (mappages(pagetable, pg, PGSIZE, (uint64)mem, perm) < 0) {
                 kfree(mem);
                 return -1;
@@ -195,21 +209,6 @@ static int exec_load_interp(pagetable_t pagetable, struct inode *ip,
         if (ph.filesz != 0 &&
             loadseg(pagetable, va, ip, ph.off, ph.filesz) < 0)
             return -1;
-
-        /* 清零 BSS。 */
-        if (ph.memsz > ph.filesz) {
-            uint64 bss = va + ph.filesz;
-            for (uint64 pg = PGROUNDDOWN(bss); pg < vend; pg += PGSIZE) {
-                uint64 pa = walkaddr(pagetable, pg);
-                if (pa == 0)
-                    continue;
-                uint64 skip = (pg < bss) ? (bss - pg) : 0;
-                uint64 len = PGSIZE - skip;
-                if (pg + len > vend)
-                    len = vend - pg;
-                memset((void *)(pa + skip), 0, len);
-            }
-        }
     }
 
     *entry_out = base + lelf.entry;
@@ -1221,6 +1220,12 @@ static int loadseg_buf(pagetable_t pagetable, uint64 va, struct inode *ip,
     return 0;
 }
 
+/* Reusable 64 KiB exec bounce buffer.  It is only used when the try-lock
+ * succeeds; a concurrent exec falls back to a private allocation, so the
+ * buffer never needs to be held across a sleep or a spinlock. */
+static char exec_bounce[64 * 1024] __attribute__((aligned(PGSIZE)));
+static volatile int exec_bounce_busy;
+
 static int loadseg(pagetable_t pagetable, uint64 va, struct inode *ip, uint offset, uint sz) {
     /*
      * Read the segment in 64 KiB chunks instead of one read() per 4 KiB
@@ -1230,21 +1235,34 @@ static int loadseg(pagetable_t pagetable, uint64 va, struct inode *ip, uint offs
      * by 16x; the per-page copy into the already-mapped user pages is a
      * plain memmove.  Fall back to one page when the bigger allocation is
      * not available, then to failure (the caller reports ENOMEM).
+     *
+     * The buffer is fully overwritten by i_op->read() before it is copied
+     * out, so use non-zeroing memory (kmalloc zeroed 64 KiB on every
+     * segment) and reuse one static buffer when it is free.
      */
     char *kbuf;
     uint bufsz = 64 * 1024;
     int r;
+    int from_static = 0;
 
     if (sz == 0)
         return 0;
-    kbuf = kmalloc(bufsz);
-    if (kbuf == 0) {
-        bufsz = PGSIZE;
-        kbuf = kmalloc(bufsz);
-        if (kbuf == 0)
-            return -1;
+    if (__sync_lock_test_and_set(&exec_bounce_busy, 1) == 0) {
+        kbuf = exec_bounce;
+        from_static = 1;
+    } else {
+        kbuf = kmalloc_nz(bufsz);
+        if (kbuf == 0) {
+            bufsz = PGSIZE;
+            kbuf = kmalloc_nz(bufsz);
+            if (kbuf == 0)
+                return -1;
+        }
     }
     r = loadseg_buf(pagetable, va, ip, offset, sz, kbuf, bufsz);
-    kfree(kbuf);
+    if (from_static)
+        __sync_lock_release(&exec_bounce_busy);
+    else
+        kfree(kbuf);
     return r;
 }

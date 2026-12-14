@@ -1123,12 +1123,6 @@ uint64 sys_mmap(void) {
     argaddr(5, &offset);
 
 
-    if (strcmp(myproc()->name, "git") == 0) {
-        // printf("DEBUG: sys_mmap ENTER pid=%d addr=%lx sz=%lx prot=0x%x flags=0x%x fd=%d
-        // off=%lx\n", myproc()->pid, addr, sz, prot, flags, fd, offset);
-    }
-
-
     /* Linux: mmap(2) with length 0 or without exactly one of
      * MAP_SHARED/MAP_PRIVATE is EINVAL (LTP mmap06 cases 7/8).  The old
      * code silently allocated for length 0. */
@@ -1144,9 +1138,6 @@ uint64 sys_mmap(void) {
     // Only get file pointer if not anonymous mapping
     if (fd != -1) {
         if (argfd(4, &fd, &f) < 0) {
-            if (strcmp(myproc()->name, "git") == 0) {
-                // printf("DEBUG: sys_mmap argfd failed (fd=%d)\n", fd);
-            }
             return -EBADF;
         }
         if (f->f_type == FD_MEMFD && (prot & PROT_WRITE) &&
@@ -1159,10 +1150,6 @@ uint64 sys_mmap(void) {
             return -EACCES;
         if ((!get_fops()->readable(f) && (prot & (PROT_READ))) ||
             (!get_fops()->writable(f) && (prot & PROT_WRITE) && !(flags & MAP_PRIVATE))) {
-            if (strcmp(myproc()->name, "git") == 0) {
-                // printf("DEBUG: sys_mmap bad prot vs file perms (readable=%d writable=%d)\n",
-                // get_fops()->readable(f), get_fops()->writable(f));
-            }
             return -EACCES;
         }
     }
@@ -1289,21 +1276,9 @@ uint64 sys_mmap(void) {
     }
 
     // printf("mmap: v->addr + PGSIZE = %lx\n", v->addr + PGSIZE);
-    if (strcmp(myproc()->name, "git") == 0) {
-        // printf("DEBUG: sys_mmap VMA addr=%lx len=%lx prot=0x%x flags=0x%x fd=%d off=%lx
-        // type=%s\n", v->addr, v->length, v->prot, v->flags, fd, v->offset, v->f ? "file" :
-        // "anon");
-    }
-
     if (sz_zero) {
-        if (strcmp(myproc()->name, "git") == 0) {
-            // printf("DEBUG: sys_mmap RETURN %lx (sz_zero path)\n", v->addr + PGSIZE);
-        }
         return v->addr + PGSIZE;
     } else {
-        if (strcmp(myproc()->name, "git") == 0) {
-            // printf("DEBUG: sys_mmap RETURN %lx\n", v->addr);
-        }
         return v->addr;
     }
 }
@@ -2902,13 +2877,6 @@ uint64 sys_fstatat(void) {
                     return pr;
             }
         }
-        if (strcmp(myproc()->name, "git") == 0) {
-            if (strcmp(pathname, ".") == 0 || strncmp(pathname, ".git", 4) == 0 ||
-                strcmp(absolute_path, myproc()->cwd.path) == 0) {
-                // printf("DEBUG: sys_fstatat pid=%d name=git path='%s' abs='%s'\n", myproc()->pid,
-                // pathname, absolute_path);
-            }
-        }
         int r = vfs_ext_stat(absolute_path, &kbuf, (flags & AT_SYMLINK_NOFOLLOW) ? 1 : 0);
         if (r < 0) {
             /* Root skipped the up-front prefix walk.  Re-run it *before* the
@@ -2929,14 +2897,6 @@ uint64 sys_fstatat(void) {
             }
             if (r < 0) {
                 return r;
-            }
-        }
-        if (strcmp(myproc()->name, "git") == 0) {
-            if (strcmp(pathname, ".") == 0 || strncmp(pathname, ".git", 4) == 0 ||
-                strcmp(absolute_path, myproc()->cwd.path) == 0) {
-                // Keep format specifiers minimal to avoid unsupported formats in kernel printf
-                // printf("DEBUG: sys_fstatat stat dev=%lu ino=%lu mode=0x%x for '%s'\n", (unsigned
-                // long)kbuf.st_dev, (unsigned long)kbuf.st_ino, (int)kbuf.st_mode, absolute_path);
             }
         }
         if (copyout(myproc()->pagetable, st, (char *)(&kbuf), sizeof(kbuf)) < 0) {

@@ -301,6 +301,14 @@ typedef uint64 *pagetable_t;  // 512 PTEs
 // that have the high bit set.
 #define MAXVA (1L << (9 + 9 + 9 + 12 - 1))
 
+// a27: single register move (tp = hartid), inline everywhere instead of an
+// out-of-line function call on every myproc()/lock operation.
+#ifndef __ASSEMBLER__
+static inline int cpuid(void) {
+    return (int)r_tp();
+}
+#endif
+
 #elif defined(LOONGARCH)
 
 #include <larchintrin.h>
@@ -578,4 +586,11 @@ static inline void intr_off() { w_csr_crmd(r_csr_crmd() & ~CSR_CRMD_IE); }
 
 typedef uint64 pte_t;
 typedef uint64 *pagetable_t;
+
+// a27: inline cpuid() (see RISCV branch).
+#ifndef __ASSEMBLER__
+static inline int cpuid(void) {
+    return (int)r_tp();
+}
+#endif
 #endif

@@ -1,5 +1,6 @@
 #include "types.h"
 #include "platform.h"
+#include "memlayout.h"
 #include "defs.h"
 #include "time.h"
 #include "errno.h"
@@ -949,7 +950,7 @@ static int b68_write(struct ext4_file *file, int user_addr, uint64_t addr,
         if (chunk > (uint32_t)(n - done))
             chunk = (uint32_t)(n - done);
         if (user_addr) {
-            if (copyin(myproc()->pagetable, (char *)w->page[idx] + intra,
+            if (copyin_faulted(myproc()->pagetable, (char *)w->page[idx] + intra,
                        addr + done, chunk) != 0) {
                 copy_err = 1;
                 break;
@@ -1096,22 +1097,13 @@ static int b68_read(struct ext4_file *file, int user_addr, uint64_t addr,
      * Large copies keep the old unlocked path.
      */
     int fast = 0;
-    if (total > 0 && total <= (uint64_t)PGSIZE) {
+    if (total > 0 && total <= (uint64_t)PGSIZE)
         fast = 1;
-        if (user_addr) {
-            /* Re-validate under the lock: if the destination was unmapped or
-             * remapped since user_prefault() we take the slow path, so neither
-             * version of copyout_faulted() has to touch a not-present page. */
-            pagetable_t pt = myproc()->pagetable;
-            for (uint64_t a = PGROUNDDOWN(addr); a <= (addr + total - 1); a += PGSIZE) {
-                pte_t *pte = walk(pt, a, 0);
-                if (pte == 0 || (*pte & PTE_V) == 0) {
-                    fast = 0;
-                    break;
-                }
-            }
-        }
-    }
+    /* copyout_faulted() itself re-walks and rejects a page that is not
+     * present (V) or not writable, so the old pre-check walk here only
+     * decided whether to drop the lock; for a bad page both paths return
+     * -EFAULT.  Dropping the redundant walk saves one page-table walk per
+     * 1 KiB iozone record. */
     /* B82/F5: large copies keep the lock released (busy keeps pages stable). */
     if (!fast)
         release(&b68_lock);
@@ -1177,8 +1169,13 @@ static int ext4_read_user(struct ext4_file *f, uint64 uaddr, int n) {
             if (cow_break(p->pagetable, va0) < 0) break;
             pte = walk(p->pagetable, va0, 0);
         }
-        uint64 pa = walkaddr(p->pagetable, va0);
-        if (pa == 0) break;
+        /* Reuse the PTE from the COW walk instead of resolving the same VA
+         * a second time with walkaddr() on every page. */
+        if (pte == 0 || (*pte & PTE_V) == 0 || (*pte & PTE_U) == 0) break;
+        uint64 pa = PTE2PA(*pte);
+#ifdef LOONGARCH
+        pa |= DMWIN_MASK;
+#endif
         int intra = (int)(va - va0);
         int chunk = PGSIZE - intra;
         if (chunk > n - done) chunk = n - done;

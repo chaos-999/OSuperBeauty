@@ -167,7 +167,6 @@ static int pvm_lazy_touch(struct proc *p, uint64 va) {
 
     pa = kalloc();
     if (!pa) return 0;
-    memset(pa, 0, PGSIZE);
     mr = mappages_try(p->pagetable, a, PGSIZE, (uint64)pa, perm);
     if (mr != 0) {
         kfree(pa);

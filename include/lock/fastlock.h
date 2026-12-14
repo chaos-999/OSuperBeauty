@@ -30,12 +30,10 @@ static inline int fastspin_enter(struct spinlock *lk) {
     was_on = (old & CSR_CRMD_IE) != 0;
 #endif
     while (__sync_lock_test_and_set(&lk->locked, 1) != 0) { }
-    __sync_synchronize();
     return was_on;
 }
 
 static inline void fastspin_exit(struct spinlock *lk, int was_on) {
-    __sync_synchronize();
     __sync_lock_release(&lk->locked);
 #ifdef RISCV
     if (was_on)

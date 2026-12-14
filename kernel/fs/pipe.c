@@ -146,7 +146,7 @@ int pipewrite(struct pipe *pi, uint64 addr, int n, int nonblock) {
             if (chunk > space) chunk = space;
             if (chunk > avail) chunk = avail;
             if (chunk <= 0) break;
-            if (copyin(pr->pagetable, &pi->data[off], addr + i, chunk) == -1)
+            if (copyin_faulted(pr->pagetable, &pi->data[off], addr + i, chunk) == -1)
                 break;
             pi->nwrite += chunk;
             i += chunk;
@@ -204,7 +204,7 @@ int piperead(struct pipe *pi, uint64 addr, int n, int nonblock) {
         if (chunk > space) chunk = space;
         if (chunk > avail) chunk = avail;
         if (chunk <= 0) break;
-        if (copyout(pr->pagetable, addr + i, &pi->data[off], chunk) == -1)
+        if (copyout_faulted(pr->pagetable, addr + i, &pi->data[off], chunk) == -1)
             break;
         pi->nread += chunk;
         i += chunk;

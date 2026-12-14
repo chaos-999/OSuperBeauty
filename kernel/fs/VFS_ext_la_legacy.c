@@ -1511,10 +1511,6 @@ int vfs_ext_statx(struct file *f, struct statx *st) {
     acquiresleep(&ext4_mount_sleeplock);
     int r = ext4_fs_get_inode_ref(&file->mp->fs, file->inode, &ref);
     if (r != EOK) {
-        if (strcmp(myproc()->name, "git") == 0) {
-            // printf("DEBUG: vfs_ext_statx ext4_fs_get_inode_ref failed path='%s' rc=%d\n",
-            // f->f_path, r);
-        }
         releasesleep(&ext4_mount_sleeplock);
         return -r;
     }
@@ -1538,11 +1534,6 @@ int vfs_ext_statx(struct file *f, struct statx *st) {
     st->stx_ctime.tv_nsec = ext4_inode_get_change_inode_time_nsec(sb2, ref.inode);
     st->stx_mtime.tv_sec = ext4_inode_get_modif_time64(sb2, ref.inode);
     st->stx_mtime.tv_nsec = ext4_inode_get_modif_time_nsec(sb2, ref.inode);
-
-    if (strcmp(myproc()->name, "git") == 0) {
-        // printf("DEBUG: vfs_ext_statx ok path='%s' mode=0%o size=%lu blksize=%u blocks=%lu\n",
-        // f->f_path, st->stx_mode, st->stx_size, st->stx_blksize, st->stx_blocks);
-    }
 
     // Release the inode-table block reference; it was leaked before.
     r = ext4_fs_put_inode_ref(&ref);

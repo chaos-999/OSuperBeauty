@@ -118,6 +118,7 @@ void sig_default_action(struct proc *p, int signum);
 void sig_restore_context(void);
 int sig_register(int signum, struct sigaction *act, struct sigaction *oldact);
 int sig_mask_change(int how, sigset_t *set, sigset_t *oldset);
+struct proc *proc_lookup_id(int id, int want_tid);
 int send_signal(int pid, int sig);
 int send_signal_all(int sig);
 int send_signal_thread(int tid, int sig);

@@ -479,11 +479,6 @@ uint64 sys_statx(void) {
                 return pr;
         }
 
-        if (strcmp(myproc()->name, "git") == 0) {
-            // printf("DEBUG: sys_statx PATH pid=%d dirfd=%d path='%s' abs='%s' flags=0x%x
-            // mask=0x%x\n", myproc()->pid, dirfd, pathname, absolute_path, flags, mask);
-        }
-
         struct filesystem *fs = get_fs_from_path(absolute_path);
         if (fs == NULL || fs->type != EXT4) {
             return -1;
@@ -492,9 +487,6 @@ uint64 sys_statx(void) {
         struct kstat kst;
         int r = vfs_ext_stat(absolute_path, &kst, (flags & AT_SYMLINK_NOFOLLOW) ? 1 : 0);
         if (r < 0) {
-            if (strcmp(myproc()->name, "git") == 0) {
-                // printf("DEBUG: sys_statx PATH stat fail abs='%s' rc=%d\n", absolute_path, r);
-            }
             return r;
         }
 
@@ -525,10 +517,6 @@ uint64 sys_statx(void) {
         if (copyout(myproc()->pagetable, ust, (char *)&stx, sizeof(stx)) < 0) {
             return -1;
         }
-        if (strcmp(myproc()->name, "git") == 0) {
-            // printf("DEBUG: sys_statx PATH ok abs='%s' mode=0%o size=%lu blksize=%u blocks=%lu\n",
-            // absolute_path, stx.stx_mode, stx.stx_size, stx.stx_blksize, stx.stx_blocks);
-        }
         return 0;
     }
 
@@ -539,14 +527,7 @@ uint64 sys_statx(void) {
 
     // Fallback: file-descriptor based statx (original behavior)
     if (argfd(0, &fd, &f) < 0) return -EBADF;
-    if (strcmp(myproc()->name, "git") == 0) {
-        // printf("DEBUG: sys_statx FD pid=%d fd=%d path='%s' flags=0x%x mask=0x%x\n",
-        // myproc()->pid, fd, f ? f->f_path : "<null>", flags, mask);
-    }
     int rc = get_fops()->statx(f, ust);
-    if (strcmp(myproc()->name, "git") == 0) {
-        // printf("DEBUG: sys_statx FD ret=%d for path='%s'\n", rc, f ? f->f_path : "<null>");
-    }
     return rc;
 }
 
@@ -1873,9 +1854,6 @@ uint64 sys_chdir(void) {
         }
     }
     strncpy(p->cwd.path, absolute_path, MAXPATH);
-    if (strcmp(p->name, "git") == 0 || strcmp(p->name, "busybox") == 0) {
-        // printf("DEBUG: sys_chdir pid=%d name=%s to='%s'\n", p->pid, p->name, absolute_path);
-    }
     return 0;
 }
 
@@ -2178,11 +2156,6 @@ uint64 sys_getcwd(void) {
     }
     if (copyout(myproc()->pagetable, buf, path, slen + 1) < 0) {
         return -EFAULT;
-    }
-    // DEBUG for git/busybox
-    if (strcmp(myproc()->name, "git") == 0 || strcmp(myproc()->name, "busybox") == 0) {
-        // printf("DEBUG: sys_getcwd pid=%d name=%s cwd='%s' len=%d\n", myproc()->pid,
-        // myproc()->name, path, slen);
     }
     // Linux ABI: return number of bytes in the pathname (excluding the terminating NUL)
     return slen;
@@ -3103,10 +3076,6 @@ uint64 sys_renameat2(void) {
     get_absolute_path(oldpath, old_dirpath, oldpath_abs);
     get_absolute_path(newpath, new_dirpath, newpath_abs);
 
-    if (strcmp(myproc()->name, "git") == 0) {
-        // printf("DEBUG: sys_renameat2 '%s' -> '%s' flags=%d\n", oldpath_abs, newpath_abs, flags);
-    }
-
     if (!strcmp(oldpath_abs, "/proc/interrupts")) {
         return -1;
     }
@@ -3135,9 +3104,6 @@ uint64 sys_renameat2(void) {
         }
 
         int ret = vfs_ext_frename(oldpath_abs, newpath_abs);
-        if (strcmp(myproc()->name, "git") == 0) {
-            // printf("DEBUG: sys_renameat2 result=%d\n", ret);
-        }
         if (ret < 0) {
             return -1;
         }

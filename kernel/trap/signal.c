@@ -659,18 +659,12 @@ static int signal_wake(struct proc *p, int sig) {
 // 发送信号到进程
 int send_signal(int pid, int sig) {
     if (!sig_valid(sig)) return -EINVAL;
-    struct proc *p;
-    for (p = proc; p < &proc[NPROC]; p++) {
-        acquire(&p->lock);
-        if (p->state != UNUSED && p->pid == pid) {
-            int notify = signal_wake(p, sig);
-            release(&p->lock);
-            if (notify) proc_wake_parent(p);
-            return 0;
-        }
-        release(&p->lock);
-    }
-    return -ESRCH;
+    struct proc *p = proc_lookup_id(pid, 0);   /* returns p->lock held */
+    if (!p) return -ESRCH;
+    int notify = signal_wake(p, sig);
+    release(&p->lock);
+    if (notify) proc_wake_parent(p);
+    return 0;
 }
 
 /*
@@ -680,40 +674,28 @@ int send_signal(int pid, int sig) {
  */
 int send_signal_mesgq(int pid, int sig, uint64 value, int spid, int suid) {
     if (!sig_valid(sig)) return -EINVAL;
-    struct proc *p;
-    for (p = proc; p < &proc[NPROC]; p++) {
-        acquire(&p->lock);
-        if (p->state != UNUSED && p->pid == pid) {
-            p->sigq_signo = sig;
-            p->sigq_code = SI_MESGQ;
-            p->sigq_value = value;
-            p->sigq_pid = spid;
-            p->sigq_uid = suid;
-            int notify = signal_wake(p, sig);
-            release(&p->lock);
-            if (notify) proc_wake_parent(p);
-            return 0;
-        }
-        release(&p->lock);
-    }
-    return -ESRCH;
+    struct proc *p = proc_lookup_id(pid, 0);   /* returns p->lock held */
+    if (!p) return -ESRCH;
+    p->sigq_signo = sig;
+    p->sigq_code = SI_MESGQ;
+    p->sigq_value = value;
+    p->sigq_pid = spid;
+    p->sigq_uid = suid;
+    int notify = signal_wake(p, sig);
+    release(&p->lock);
+    if (notify) proc_wake_parent(p);
+    return 0;
 }
 
 // 发送信号到指定线程（pthread_cancel/tkill/tgkill 走这里）
 int send_signal_tid(int tid, int sig) {
     if (!sig_valid(sig)) return -EINVAL;
-    struct proc *p;
-    for (p = proc; p < &proc[NPROC]; p++) {
-        acquire(&p->lock);
-        if (p->state != UNUSED && p->tid == tid) {
-            int notify = signal_wake(p, sig);
-            release(&p->lock);
-            if (notify) proc_wake_parent(p);
-            return 0;
-        }
-        release(&p->lock);
-    }
-    return -ESRCH;
+    struct proc *p = proc_lookup_id(tid, 1);   /* returns p->lock held */
+    if (!p) return -ESRCH;
+    int notify = signal_wake(p, sig);
+    release(&p->lock);
+    if (notify) proc_wake_parent(p);
+    return 0;
 }
 
 /*

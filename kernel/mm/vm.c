@@ -158,7 +158,6 @@ pte_t *walk(pagetable_t pagetable, uint64 va, int alloc) {
             pagetable = (pagetable_t)PTE2PA(*pte);
         } else {
             if (!alloc || (pagetable = (pde_t *)kalloc()) == 0) return 0;
-            memset(pagetable, 0, PGSIZE);
             *pte = PA2PTE(pagetable) | PTE_V;
         }
     }
@@ -172,7 +171,6 @@ pte_t *walk(pagetable_t pagetable, uint64 va, int alloc) {
                 return 0;
             }
 
-            memset(pagetable, 0, PGSIZE);
             *pte = PA2PTE(pagetable) | PTE_V;
         }
     }
@@ -191,7 +189,6 @@ pte_t *walk_device(pagetable_t pagetable, uint64 va, int alloc) {
                 return 0;
             }
 
-            memset(pagetable, 0, PGSIZE);
             *pte = PA2PTE(pagetable) | PTE_V | DMWIN1_MASK;
         }
     }
@@ -453,7 +450,6 @@ pagetable_t uvmcreate() {
     pagetable_t pagetable;
     pagetable = (pagetable_t)kalloc();
     if (pagetable == 0) return 0;
-    memset(pagetable, 0, PGSIZE);
     return pagetable;
 }
 
@@ -712,7 +708,6 @@ static int wipe_map_va(pagetable_t old, pagetable_t new, uint64 va) {
     void *mem = kalloc();
     if (mem == 0)
         return -1;
-    memset(mem, 0, PGSIZE);
     if (mappages(new, va, PGSIZE, (uint64)mem, PTE_W | PTE_R | PTE_U) != 0) {
         kfree(mem);
         return -1;
@@ -887,19 +882,35 @@ int cow_break(pagetable_t pagetable, uint64 va) {
 int copyin_faulted(pagetable_t pagetable, char *dst, uint64 srcva, uint64 len) {
     if (len == 0) return 0;
 #ifdef RISCV
+    (void)pagetable;
     uint64 sv = r_sstatus();
     w_sstatus(sv | SSTATUS_SUM);
     memmove(dst, (void *)srcva, len);
     w_sstatus(sv);
     return 0;
 #else
-    return copyin(pagetable, dst, srcva, len);
+    /* Caller prefaulted.  Resolve each page once and copy through the
+     * LoongArch direct-map (DMW) alias; a kernel-mode access through the
+     * user VA itself can hit a stale invalid TLB entry and kerneltrap. */
+    while (len > 0) {
+        uint64 va0 = PGROUNDDOWN(srcva);
+        uint64 pa0 = walkaddr(pagetable, va0);
+        if (pa0 == 0) return -1;
+        uint64 n = PGSIZE - (srcva - va0);
+        if (n > len) n = len;
+        memmove(dst, (void *)(pa0 + (srcva - va0)), n);
+        len -= n;
+        dst += n;
+        srcva = va0 + PGSIZE;
+    }
+    return 0;
 #endif
 }
 
 int copyout_faulted(pagetable_t pagetable, uint64 dstva, char *src, uint64 len) {
     if (len == 0) return 0;
 #ifdef RISCV
+    (void)pagetable;
     for (uint64 a = PGROUNDDOWN(dstva); a < dstva + len; a += PGSIZE) {
         pte_t *cpte = walk(pagetable, a, 0);
         if (cpte == 0 || (*cpte & PTE_V) == 0) return -1;
@@ -912,7 +923,28 @@ int copyout_faulted(pagetable_t pagetable, uint64 dstva, char *src, uint64 len) 
     w_sstatus(sv);
     return 0;
 #else
-    return copyout(pagetable, dstva, src, len);
+    /* One walk per page: validate/break COW and reuse the same PTE for the
+     * direct-map (DMW) copy.  The old fallback to copyout() walked the page
+     * table twice per page (COW check + walkaddr).  A kernel-mode store
+     * through the user VA is avoided: stale invalid TLB entries turn it into
+     * a kerneltrap (LTP read02). */
+    while (len > 0) {
+        uint64 va0 = PGROUNDDOWN(dstva);
+        pte_t *cpte = walk(pagetable, va0, 0);
+        if (cpte == 0 || (*cpte & PTE_V) == 0 || (*cpte & PTE_P) == 0)
+            return -1;
+        if ((*cpte & PTE_COW) && cow_break(pagetable, va0) < 0) return -1;
+        if ((*cpte & PTE_W) == 0) return -1;
+        if (is_zero_page(PTE2PA(*cpte))) return -1;
+        uint64 pa = PTE2PA(*cpte) | DMWIN_MASK;
+        uint64 n = PGSIZE - (dstva - va0);
+        if (n > len) n = len;
+        memmove((void *)(pa + (dstva - va0)), src, n);
+        len -= n;
+        src += n;
+        dstva = va0 + PGSIZE;
+    }
+    return 0;
 #endif
 }
 
@@ -963,10 +995,6 @@ int copyout(pagetable_t pagetable, uint64 dstva, char *src, uint64 len) {
         if (pa0 == 0) {
             // Try lazy allocation for user pages
             if (!vmatrylazytouch(va0)) {
-                if (strcmp(myproc()->name, "git") == 0) {
-                    // printf("DEBUG: copyout vmatrylazytouch failed pid=%d va0=%lx dstva=%lx
-                    // len_remain=%lu\n", myproc()->pid, va0, dstva, len);
-                }
                 printf(
                     "copyout failed: va0 = %lx, dstva = %lx, remaining len = %ld, copied = %ld\n",
                     va0, dstva, len, original_len - len);
@@ -975,10 +1003,6 @@ int copyout(pagetable_t pagetable, uint64 dstva, char *src, uint64 len) {
             // Retry after lazy allocation
             pa0 = walkaddr(pagetable, va0);
             if (pa0 == 0) {
-                if (strcmp(myproc()->name, "git") == 0) {
-                    // printf("DEBUG: copyout still unmapped after lazy touch pid=%d va0=%lx\n",
-                    // myproc()->pid, va0);
-                }
                 printf("copyout failed after lazy touch: va0 = %lx\n", va0);
                 return -1;
             }

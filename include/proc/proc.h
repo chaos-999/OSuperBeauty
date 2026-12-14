@@ -2,6 +2,7 @@
 
 #include "fs/vfs/file.h"
 #include "time.h"
+#include "platform.h"
 
 #define S_ISUID 04000  // set-user-ID bit
 #define S_ISGID 02000  // set-group-ID bit
@@ -55,6 +56,18 @@ struct cpu {
 };
 
 extern struct cpu cpus[NCPU];
+
+/*
+ * a27: cpuid()/mycpu() used to be out-of-line in proc.c while myproc() was
+ * already a static inline.  Every myproc()/push_off()/pop_off()/lock path
+ * therefore paid a function call for `mv tp` (527 `bl <cpuid>` in the LA
+ * kernel alone).  cpuid() is inline in platform.h; mycpu() is inline here
+ * (all callers include proc.h).  Safe with interrupts on or off: tp is fixed
+ * per hart and never changes after start().
+ */
+static inline struct cpu *mycpu(void) {
+    return &cpus[cpuid()];
+}
 
 /*
  * The current process for this hart.

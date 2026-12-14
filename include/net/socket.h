@@ -81,6 +81,14 @@ struct udp_pkt {
     int len;
     uint32 src_addr;
     uint16 src_port;
+#ifdef LOONGARCH
+    /* LA only: data[] lands at offset 16 (8-byte aligned) so the loopback
+     * datagram copies take memmove's fast path (0.21 -> 1.17 GB/s).  RV keeps
+     * the historical layout: the aligned variants crashed the RV iperf3
+     * receiver on the 217 slow host twice (PF loop -> SIGSEGV, iperf 39->32). */
+    uint16 pad16;
+    uint32 pad32;
+#endif
     char data[UDPQ_DATA];
     struct udp_pkt *next;
     /* AF_UNIX datagram sender: recvfrom() needs its bound pathname to
