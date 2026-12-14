@@ -11,9 +11,61 @@ extern char sig_trampoline[];
 
 extern struct proc proc[NPROC];
 
+/*
+ * v2203: signal context pool.  Every delivered signal used to kalloc() a 4 KiB
+ * page (zeroing all of it under the buddy lock) and kfree() it on sigreturn.
+ * struct sig_context is only a saved trapframe + mask + two pointers (~350 B),
+ * and an empty-handler signal round trip does no other allocation, so the page
+ * zeroing dominated signal latency (lmbench Signal handler overhead).
+ * A small static pool avoids the buddy allocator entirely; overflow falls back
+ * to kalloc()/kfree() so deep nesting and many concurrent tasks stay correct.
+ */
+#define SIG_CTX_POOL 64
+static struct sig_context sig_ctx_pool[SIG_CTX_POOL];
+static uint64 sig_ctx_used;
+static volatile int sig_ctx_busy;
+
+static struct sig_context *sig_ctx_alloc(void)
+{
+    push_off();
+    while (__sync_lock_test_and_set(&sig_ctx_busy, 1)) { }
+    uint64 u = sig_ctx_used;
+    int idx = -1;
+    if (u != ~0ULL) {
+        for (idx = 0; idx < SIG_CTX_POOL; idx++) {
+            if (!(u & (1ULL << idx))) {
+                sig_ctx_used = u | (1ULL << idx);
+                break;
+            }
+        }
+    }
+    __sync_lock_release(&sig_ctx_busy);
+    pop_off();
+    if (idx >= 0) return &sig_ctx_pool[idx];
+    return (struct sig_context *)kalloc();
+}
+
+static void sig_ctx_free(struct sig_context *ctx)
+{
+    if (ctx == 0) return;
+    if (ctx >= &sig_ctx_pool[0] && ctx < &sig_ctx_pool[SIG_CTX_POOL]) {
+        int idx = (int)(ctx - &sig_ctx_pool[0]);
+        push_off();
+        while (__sync_lock_test_and_set(&sig_ctx_busy, 1)) { }
+        sig_ctx_used &= ~(1ULL << idx);
+        __sync_lock_release(&sig_ctx_busy);
+        pop_off();
+        return;
+    }
+    kfree(ctx);
+}
+
 // 初始化进程的信号处理系统
 void sig_init(struct proc *p) {
-    p->sig_handlers = (struct sig_handlers *)kalloc();
+    /* v2203: kalloc() zeroed a whole 4 KiB page and then the loop below
+     * rewrote every default field with zero (SIG_DFL == 0).  Zero only the
+     * actual struct size from a non-zeroed block instead. */
+    p->sig_handlers = (struct sig_handlers *)kmalloc_nz(sizeof(struct sig_handlers));
     if (!p->sig_handlers) {
         panic("sig_init: out of memory");
     }
@@ -21,13 +73,6 @@ void sig_init(struct proc *p) {
     memset(p->sig_handlers, 0, sizeof(struct sig_handlers));
     initlock(&p->sig_handlers->lock, "sighandlers");
     p->sig_handlers->refcount = 1;  // 初始引用计数为 1
-
-    // 初始化默认处理器
-    for (int i = 1; i <= MAX_SIGNALS; i++) {
-        p->sig_handlers->handlers[i].sa_handler = SIG_DFL;
-        sig_emptyset(&p->sig_handlers->handlers[i].sa_mask);
-        p->sig_handlers->handlers[i].sa_flags = 0;
-    }
 
     sig_emptyset(&p->sig_blocked);
     p->sig_pending = 0;
@@ -50,7 +95,7 @@ void sig_cleanup(struct proc *p) {
     struct sig_context *ctx = p->sig_context;
     while (ctx) {
         struct sig_context *next = ctx->prev;
-        kfree(ctx);
+        sig_ctx_free(ctx);
         ctx = next;
     }
     p->sig_context = 0;
@@ -358,7 +403,7 @@ static void apply_mcontext(struct trapframe *tf, uint8 *mc) {
 // 处理信号入口
 void sig_handler_entry(struct proc *p, int signum, struct sigaction *sa) {
     // 分配信号上下文
-    struct sig_context *ctx = (struct sig_context *)kalloc();
+    struct sig_context *ctx = sig_ctx_alloc();
     if (!ctx) {
         p->killed = 1;
         return;
@@ -568,7 +613,7 @@ void sig_restore_context(void) {
 
     // 释放上下文
     p->sig_context = ctx->prev;
-    kfree(ctx);
+    sig_ctx_free(ctx);
 }
 
 int signal_pending(struct proc *p) {

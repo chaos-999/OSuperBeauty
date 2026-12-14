@@ -146,7 +146,18 @@ struct socket {
     struct udp_pkt *qtail;
     int qlen;
     struct proc *qwaitp;  /* single recvfrom sleeper, O(1) wakeup */
+    /* a24: the first sleeper on a datagram queue registers through
+     * sleep_direct() (the queue lock is the channel lock), so it is not
+     * reachable through the wait-queue hash and is woken with two plain
+     * stores.  Same scheme as the stream rings and pipe.c. */
+    struct proc *qwaitp0;
     int qwait;            /* number of recvfrom sleepers */
+
+    /* a24: one recycled datagram packet owned by this socket.  In a UDP
+     * request/response exchange each socket allocates the packets it sends
+     * and frees the ones it receives, so its own receive frees can feed its
+     * next send and the global packet pool (and its lock) stays cold. */
+    struct udp_pkt *pkt_spare;
 
     /* v21.75: loopback datagram destination resolved by the last send;
      * re-validated inside the destination's lock before every use. */

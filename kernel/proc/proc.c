@@ -610,6 +610,19 @@ void proc_free_asid(uint64 a)
 #endif
 }
 
+/* v2203: release an ASID id without flushing the TLB.  Only valid when the
+ * caller guarantees a full invalidation happens before the id can be reused
+ * (exec switches to a fresh page table/ASID and then invalidates once). */
+void proc_drop_asid(uint64 a)
+{
+#ifdef LOONGARCH
+    if (a < 1 || a >= 1024) return;
+    asid_bits[a / 64] &= ~(1ULL << (a % 64));
+#else
+    (void)a;
+#endif
+}
+
 uint64 proc_alloc_asid(void)
 {
 #ifdef LOONGARCH
@@ -630,7 +643,7 @@ uint64 proc_alloc_asid(void)
 #endif
 }
 
-static struct proc *allocproc(int need_pgtbl) {
+static struct proc *allocproc(int need_pgtbl, unsigned long cflags) {
     struct proc *p;
 
     /* Reserve emergency slots so the stress tool cannot fill the whole
@@ -710,6 +723,12 @@ found:
      */
     for (int vi = 0; vi < p->vma_n; vi++) p->vmas[vi].valid = 0;
     p->vma_n = 0;
+    p->vma_lo = 0;
+    p->vma_free_addr = 0;
+    p->vma_free_len = 0;
+    p->vma_holes = 0;
+    p->vma_hint = -1;
+    p->vma_hint2 = -1;
     memset(p->shm_attach, 0, sizeof(p->shm_attach));
     p->clear_child_tid = 0;
     p->robust_list_head = 0;
@@ -784,17 +803,52 @@ found:
     p->files = 0;
     p->ofile = 0;
 
-    // signal init
-    sig_init(p);
+    /*
+     * a22: a CLONE_THREAD child replaces both of these with the parent's
+     * shared objects a few lines later in clone(), so allocating them here
+     * only to free them again costs one kalloc + one 4KB memset + one kfree
+     * per thread (measured 20us of the ~50us clone() under TCG, and
+     * libcbench creates 2500 threads per cell).  Leaving them NULL is safe:
+     * freeproc()'s fdtable_put() already accepts NULL and sig_cleanup() is
+     * guarded below.
+     */
+    if ((cflags & (CLONE_SIGHAND | CLONE_FILES)) && me != 0 && me->sig_handlers) {
+        /* Take the parent's objects right here: the slot must never be
+         * visible with a NULL handler table (a timer interrupt can schedule
+         * another task that signals this pid mid-clone). */
+        struct proc *pp = me;
+        if (cflags & CLONE_SIGHAND) {
+            acquire(&pp->sig_handlers->lock);
+            pp->sig_handlers->refcount++;
+            release(&pp->sig_handlers->lock);
+            p->sig_handlers = pp->sig_handlers;
+            p->sig_blocked = pp->sig_blocked;
+            p->sig_context = 0;
+            p->sig_pending = 0;
+        } else {
+            sig_init(p);
+        }
+    } else {
+        sig_init(p);
+    }
 
     /*
      * Allocate the fd table after sig_init(): the failure path below calls
      * freeproc(), which needs a valid signal-handler table to clean up.
      */
-    if (fdtable_alloc(p) < 0) {
-        freeproc(p);
-        release(&p->lock);
-        return 0;
+    if (!(cflags & CLONE_FILES) || me == 0 || me->files == 0) {
+        if (fdtable_alloc(p) < 0) {
+            freeproc(p);
+            release(&p->lock);
+            return 0;
+        }
+    } else {
+        struct proc *pp = me;
+        acquire(&pp->files->lock);
+        pp->files->ref++;
+        release(&pp->files->lock);
+        p->files = pp->files;
+        p->ofile = pp->files->fd;
     }
 
     // Allocate a trapframe page.
@@ -870,7 +924,7 @@ static void freeproc_addrspace(struct proc *p) {
         p->vma_n = 0;
     }
 
-    sig_cleanup(p);
+    if (p->sig_handlers) sig_cleanup(p);
 
     // flush any buffered console output (last line may not end with \n)
     console_flush(p);
@@ -1076,7 +1130,7 @@ void userinit(void) {
 #ifdef RISCV
     struct proc *p;
 
-    p = allocproc(1);
+    p = allocproc(1, 0);
     initproc = p;
 
     // allocate one user page and copy initcode's instructions
@@ -1099,7 +1153,7 @@ void userinit(void) {
 #elif defined(LOONGARCH)
     struct proc *p;
 
-    p = allocproc(1);
+    p = allocproc(1, 0);
     initproc = p;
 
     // allocate one user page and copy initcode's instructions
@@ -1188,7 +1242,7 @@ int fork(void) {
     struct proc *p = myproc();
 
     // Allocate process.
-    if ((np = allocproc(1)) == 0) {
+    if ((np = allocproc(1, 0)) == 0) {
         return -1;
     }
 
@@ -1209,6 +1263,12 @@ int fork(void) {
             }
         }
         np->vma_n = vo->vma_n;
+        np->vma_lo = vo->vma_lo;
+        np->vma_free_addr = vo->vma_free_addr;
+        np->vma_free_len = vo->vma_free_len;
+        np->vma_holes = vo->vma_holes;
+        np->vma_hint = vo->vma_hint;
+        np->vma_hint2 = vo->vma_hint2;
         sysvshm_fork(np, vo, 0);
     }
 
@@ -1298,7 +1358,7 @@ int clone(unsigned long flags, void *stack, uint64 ptid, unsigned long tls, uint
 
     // Allocate process.  CLONE_VM children share our page table, so do not
     // build one just to free it again (see allocproc()).
-    if ((np = allocproc(!(flags & CLONE_VM))) == 0) {
+    if ((np = allocproc(!(flags & CLONE_VM), flags)) == 0) {
         return -1;
     }
 
@@ -1382,18 +1442,9 @@ int clone(unsigned long flags, void *stack, uint64 ptid, unsigned long tls, uint
 
     // CLONE_SIGHAND: share signal handler table (increment refcount)
     if (flags & CLONE_SIGHAND) {
-        /*
-         * allocproc() called sig_init(np), which allocated a private table
-         * with refcount 1.  Replacing the pointer with the parent's shared
-         * table without releasing it leaked one page per thread (2500
-         * threads per libcbench pthread test!).  Drop the private table
-         * first; its refcount is 1 so sig_cleanup() frees it.
-         */
-        sig_cleanup(np);
-        acquire(&p->sig_handlers->lock);
-        p->sig_handlers->refcount++;
-        release(&p->sig_handlers->lock);
-        np->sig_handlers = p->sig_handlers;  // 共享指针，不复制
+        /* allocproc() already shared the handler table (a22); nothing to do
+         * here.  Before a22 it allocated a private table and freed it again
+         * on every thread creation. */
     } else {
         /*
          * fork() (no CLONE_SIGHAND): the child must inherit a *copy* of the
@@ -1478,13 +1529,8 @@ int clone(unsigned long flags, void *stack, uint64 ptid, unsigned long tls, uint
          * thread semantics).  allocproc() gave np a private empty table; drop
          * that page and take a reference on the parent's table instead.
          */
-        struct fdtable *fresh = np->files;
-        acquire(&p->files->lock);
-        p->files->ref++;
-        release(&p->files->lock);
-        np->files = p->files;
-        np->ofile = p->files->fd;
-        kfree(fresh);
+        /* allocproc() already took a reference on the parent's fd table. */
+        (void)0;
     }
 
     // Handle filesystem info based on flags

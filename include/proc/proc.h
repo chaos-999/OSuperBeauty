@@ -301,6 +301,27 @@ struct proc {
     char console_buf[256];        // Per-process console write buffer
     int console_buf_pos;          // Position in console_buf
     int vma_n;                    // High-water mark of used VMA slots
+    /*
+     * a22: O(1) hints for the mmap/mprotect/munmap paths.  libcbench's
+     * pthread cases keep 2500 thread-stack VMAs alive, so every full scan of
+     * the VMA array cost tens of microseconds (2500*2500 = O(n^2) per test).
+     *
+     *   vma_lo    lowest VMA address inside the anon-mmap window, 0 = unknown
+     *             (recomputed by one scan after any unmap in that window).
+     *             [vma_lo - len, vma_lo) is provably free for any len.
+     *   vma_holes an invalidated slot exists below vma_n (a fresh VMA may
+     *             have to reuse it).
+     *   vma_hint  slot of the most recently created/updated VMA, -1 = none.
+     */
+    uint64 vma_lo;
+    uint64 vma_free_addr;         /* most recently unmapped VMA, reused by the
+                                   * next same-or-smaller mmap (glibc frees and
+                                   * re-creates one thread stack at a time) */
+    uint64 vma_free_len;
+    int vma_holes;
+    int vma_hint;
+    int vma_hint2;                /* a29: sibling slot created by a split of
+                                   * the hinted VMA, -1 = none */
     struct vma vmas[NVMA];        // Virtual Memory Areas for mmap
     int shm_attach[SHM_MAX_SEGS]; // SysV shm attachments held by this address space
     uint64 clear_child_tid;       // Clear child tid

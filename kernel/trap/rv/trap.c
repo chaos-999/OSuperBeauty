@@ -40,6 +40,23 @@ void trapinit(void) {
 
 struct vma *findvma(struct proc *p, uint64 va) {
     p = proc_vma_owner(p);
+    /* v2204: try the recently created/updated VMA slots first.  A fault or
+     * copyout usually touches the newest mapping (a fresh thread stack or
+     * mmap), and with thousands of live VMAs the linear scan below was
+     * O(n) per page.  The fallback scan is unchanged, so a stale hint can
+     * only cost one extra comparison. */
+    int hi = p->vma_hint;
+    if (hi >= 0 && hi < p->vma_n) {
+        struct vma *h = &p->vmas[hi];
+        if (h->valid == 1 && va >= h->addr && va < h->addr + h->length)
+            return h;
+    }
+    hi = p->vma_hint2;
+    if (hi >= 0 && hi < p->vma_n) {
+        struct vma *h = &p->vmas[hi];
+        if (h->valid == 1 && va >= h->addr && va < h->addr + h->length)
+            return h;
+    }
     for (int i = 0; i < p->vma_n; i++) {
         struct vma *vv = &p->vmas[i];
         // if (vv->valid == 1) {

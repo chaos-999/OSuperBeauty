@@ -651,11 +651,15 @@ restart:
 #elif defined(LOONGARCH)
     /* v21.15 non-KPTI (LA): trap return no longer writes PGDL, so exec must
      * install the new image's page table here (DMW maps the kernel). */
-    proc_free_asid(p->asid);
+    /* v2203: allocate the new ASID while the old one is still marked used
+     * (so it cannot alias), switch PGDL/ASID, invalidate once, then release
+     * the old id.  This removes two redundant full invtlb flushes per exec. */
+    uint64 old_asid = p->asid;
     p->asid = proc_alloc_asid();
     w_csr_pgdl(VIRT2PHY((uint64)p->pagetable));
     w_csr_asid((uint32)p->asid);
     asm volatile("invtlb 0x0,$zero,$zero");
+    proc_drop_asid(old_asid);
 #endif
     p->sz = sz;
     p->heap_start = sz;                     // Process size only includes program segments, not stack
@@ -704,6 +708,12 @@ restart:
     p->tg_shared = 0;
     p->leader = p;
     p->vma_n = 0;
+    p->vma_lo = 0;
+    p->vma_free_addr = 0;
+    p->vma_free_len = 0;
+    p->vma_holes = 0;
+    p->vma_hint = -1;
+    p->vma_hint2 = -1;
     p->clear_child_tid = 0;
     p->robust_list_head = 0;
     p->did_exec = 1;
@@ -1099,11 +1109,15 @@ restart:
 #elif defined(LOONGARCH)
     /* v21.15 non-KPTI (LA): install the new image's table before the old one
      * is freed; traps no longer reload PGDL. */
-    proc_free_asid(p->asid);
+    /* v2203: allocate the new ASID while the old one is still marked used
+     * (so it cannot alias), switch PGDL/ASID, invalidate once, then release
+     * the old id.  This removes two redundant full invtlb flushes per exec. */
+    uint64 old_asid = p->asid;
     p->asid = proc_alloc_asid();
     w_csr_pgdl(VIRT2PHY((uint64)p->pagetable));
     w_csr_asid((uint32)p->asid);
     asm volatile("invtlb 0x0,$zero,$zero");
+    proc_drop_asid(old_asid);
 #endif
     p->sz = sz;
     p->heap_start = sz;
@@ -1158,6 +1172,12 @@ restart:
     p->tg_shared = 0;
     p->leader = p;
     p->vma_n = 0;
+    p->vma_lo = 0;
+    p->vma_free_addr = 0;
+    p->vma_free_len = 0;
+    p->vma_holes = 0;
+    p->vma_hint = -1;
+    p->vma_hint2 = -1;
     p->clear_child_tid = 0;
     p->robust_list_head = 0;
     p->did_exec = 1;

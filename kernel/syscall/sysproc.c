@@ -21,6 +21,14 @@
 #include "futex.h"
 #include "errno.h"
 
+/*
+ * a22: anon-mmap window used by the vma_lo hint.  Everything above
+ * USTACK - 64G is "the mmap area": 8192 8MB thread stacks, far more than
+ * any benchmark creates, while still far above the image/heap and LTP's
+ * fixed reservations.  Outside this window the old full scan is used.
+ */
+#define VMA_WINDOW_LO (USTACK - (1ULL << 36))
+
 uint ticks0;
 
 char syslogbuffer[1024];
@@ -261,9 +269,7 @@ uint64 sys_shutdown(void) {
 
 uint64 sys_brk(void) {
     uint64 addr;
-    uint64 n;
-
-    argaddr(0, &n);
+    uint64 n = myproc()->trapframe->a0;
     {
         struct proc *mp = myproc();
         struct proc *owner = (mp->leader && mp->leader->state != UNUSED) ? mp->leader : mp;
@@ -293,10 +299,11 @@ uint64 sys_clone3(void) {
 int sys_clone(void) {
     int flags;
     uint64 stack, tls, ctid, ptid;
+    struct proc *cp = myproc();
 
-    argint(0, &flags);
-    argaddr(1, &stack);
-    argaddr(2, &ptid);
+    flags = (int)cp->trapframe->a0;
+    stack = cp->trapframe->a1;
+    ptid = cp->trapframe->a2;
 
     /* Creating a new namespace requires CAP_SYS_ADMIN in the owning user
      * namespace.  The LTP sandbox drops to an unprivileged uid, so
@@ -311,15 +318,15 @@ int sys_clone(void) {
      * RISC-V musl/glibc clone ABI:
      * clone(flags, stack, ptid, tls, ctid)
      */
-    argaddr(3, &tls);
-    argaddr(4, &ctid);
+    tls = cp->trapframe->a3;
+    ctid = cp->trapframe->a4;
 #elif defined(LOONGARCH)
     /*
      * LoongArch musl clone ABI:
      * clone(flags, stack, ptid, ctid, tls)
      */
-    argaddr(3, &ctid);
-    argaddr(4, &tls);
+    ctid = cp->trapframe->a3;
+    tls = cp->trapframe->a4;
 #endif
     return clone(flags, (void *)stack, (uint64)ptid, tls, (uint64)ctid);
 }
@@ -459,63 +466,90 @@ static int find_vma_by_addr(struct proc *p, uint64 addr) {
  * Without the split the usable stack stayed PROT_NONE, so a new thread's
  * first stack write faulted forever (LTP gettid02).
  */
+static void vma_mprotect_one(struct proc *vo, int idx, uint64 addr, uint64 len,
+                             int prot) {
+    struct vma *v = &vo->vmas[idx];
+    uint64 vs = v->addr, ve = vs + v->length, end = addr + len;
+    uint64 s = addr > vs ? addr : vs;
+    uint64 e = end < ve ? end : ve;
+    if (s >= e) return;
+
+    /*
+     * A shmat() attachment is counted per address space, not per byte
+     * range.  Splitting the VMA would make the reference bookkeeping
+     * ambiguous and could free a segment while a sibling piece still
+     * maps it, so apply mprotect to the whole attachment.
+     */
+    if (v->shm != 0) {
+        v->prot = prot;
+        return;
+    }
+
+    if (s == vs && e == ve) {
+        v->prot = prot;
+        return;
+    }
+
+    int want_head = s > vs;
+    int want_tail = e < ve;
+    if (vo->vma_n + want_head + want_tail > NVMA) {
+        /* Cannot represent the split; keep the old whole-VMA behaviour. */
+        v->prot = prot;
+        return;
+    }
+
+    struct vma save = *v;
+    int new0 = -1, new1 = -1;
+    if (want_head) {
+        new0 = vo->vma_n;
+        struct vma *nv = &vo->vmas[vo->vma_n++];
+        *nv = save;
+        nv->length = s - vs;
+        nv->valid = 1;
+        if (nv->f) get_fops()->dup(nv->f);
+    }
+    if (want_tail) {
+        new1 = vo->vma_n;
+        struct vma *nv = &vo->vmas[vo->vma_n++];
+        *nv = save;
+        nv->addr = e;
+        nv->offset = save.offset + (e - vs);
+        nv->length = ve - e;
+        nv->valid = 1;
+        if (nv->f) get_fops()->dup(nv->f);
+    }
+
+    v->addr = s;
+    v->offset = save.offset + (s - vs);
+    v->length = e - s;
+    v->prot = prot;
+    if (idx == vo->vma_hint)
+        vo->vma_hint2 = (new0 >= 0) ? new0 : new1;
+    else if (idx == vo->vma_hint2)
+        vo->vma_hint2 = -1;
+}
+
 static void vma_mprotect_range(struct proc *vo, uint64 addr, uint64 len, int prot) {
+    /*
+     * a29: VMAs never overlap, so when the hinted VMA contains the whole
+     * range it is the only VMA the scan below could touch.  pthread_create
+     * mprotects its fresh stack while thousands of VMAs are alive; the full
+     * scan was O(n^2) over a whole libcbench run.  Apply the exact same
+     * split/prot update to that one VMA.
+     */
+    if (vo->vma_hint >= 0 && vo->vma_hint < vo->vma_n) {
+        struct vma *hv = &vo->vmas[vo->vma_hint];
+        if (hv->valid && hv->addr <= addr && hv->addr + hv->length >= addr + len) {
+            vma_mprotect_one(vo, vo->vma_hint, addr, len, prot);
+            return;
+        }
+    }
     int orig_n = vo->vma_n;
 
     for (int i = 0; i < orig_n; i++) {
         struct vma *v = &vo->vmas[i];
         if (!v->valid) continue;
-        uint64 vs = v->addr, ve = vs + v->length, end = addr + len;
-        uint64 s = addr > vs ? addr : vs;
-        uint64 e = end < ve ? end : ve;
-        if (s >= e) continue;
-
-        /*
-         * A shmat() attachment is counted per address space, not per byte
-         * range.  Splitting the VMA would make the reference bookkeeping
-         * ambiguous and could free a segment while a sibling piece still
-         * maps it, so apply mprotect to the whole attachment.
-         */
-        if (v->shm != 0) {
-            v->prot = prot;
-            continue;
-        }
-
-        if (s == vs && e == ve) {
-            v->prot = prot;
-            continue;
-        }
-
-        int want_head = s > vs;
-        int want_tail = e < ve;
-        if (vo->vma_n + want_head + want_tail > NVMA) {
-            /* Cannot represent the split; keep the old whole-VMA behaviour. */
-            v->prot = prot;
-            continue;
-        }
-
-        struct vma save = *v;
-        if (want_head) {
-            struct vma *nv = &vo->vmas[vo->vma_n++];
-            *nv = save;
-            nv->length = s - vs;
-            nv->valid = 1;
-            if (nv->f) get_fops()->dup(nv->f);
-        }
-        if (want_tail) {
-            struct vma *nv = &vo->vmas[vo->vma_n++];
-            *nv = save;
-            nv->addr = e;
-            nv->offset = save.offset + (e - vs);
-            nv->length = ve - e;
-            nv->valid = 1;
-            if (nv->f) get_fops()->dup(nv->f);
-        }
-
-        v->addr = s;
-        v->offset = save.offset + (s - vs);
-        v->length = e - s;
-        v->prot = prot;
+        vma_mprotect_one(vo, i, addr, len, prot);
     }
 }
 
@@ -523,6 +557,21 @@ static void vma_mprotect_range(struct proc *vo, uint64 addr, uint64 len, int pro
 static int mmap_replace_range(struct proc *vo, pagetable_t pt, uint64 addr, uint64 sz) {
     uint64 end = addr + sz;
     int removed = 0;
+    /* a22: a slot may be freed and the lowest window VMA may move up. */
+    vo->vma_holes = 1;
+    vo->vma_lo = 0;
+    vo->vma_free_len = 0;
+    /*
+     * a22: remember the range that this unmap emptied completely, so the
+     * next mmap of the same size lands on the same address.  glibc's
+     * pthread_create/munmap cycle expects that (its per-thread page tables
+     * and stack stay warm), and it is what the old "search from USTACK"
+     * always picked when the hole was the topmost one.  The pieces are
+     * merged while they overlap, so a stack that an earlier mprotect split
+     * into a PROT_NONE guard plus the usable part is still one range.
+     */
+    uint64 free_lo = 0, free_hi = 0;
+    int free_bad = 0;
     for (int i = 0; i < vo->vma_n; i++) {
         struct vma *v = &vo->vmas[i];
         if (!v->valid) continue;
@@ -545,6 +594,20 @@ static int mmap_replace_range(struct proc *vo, pagetable_t pt, uint64 addr, uint
         if (s == vs && e == ve) {
             if (v->f) get_fops()->close(v->f);
             v->valid = 0;
+            /* Remember it: glibc's pthread_create/munmap cycle frees and
+             * re-creates the same 8MB stack, and landing on the same address
+             * keeps its page tables and stack cache warm. */
+            if (free_bad || vs == 0) {
+                /* ignore (shm or already inconsistent) */
+            } else if (free_lo == free_hi) {
+                free_lo = vs;
+                free_hi = ve;
+            } else if (vs <= free_hi && ve >= free_lo) {
+                if (vs < free_lo) free_lo = vs;
+                if (ve > free_hi) free_hi = ve;
+            } else {
+                free_bad = 1;
+            }
         } else if (s == vs) {
             v->offset += e - s;
             v->addr = e;
@@ -552,6 +615,7 @@ static int mmap_replace_range(struct proc *vo, pagetable_t pt, uint64 addr, uint
         } else if (e == ve) {
             v->length = s - vs;
         } else {
+            free_bad = 1;
             /* hole in the middle: keep the head and copy the tail */
             if (vo->vma_n < NVMA) {
                 struct vma *nv = &vo->vmas[vo->vma_n++];
@@ -560,11 +624,17 @@ static int mmap_replace_range(struct proc *vo, pagetable_t pt, uint64 addr, uint
                 nv->offset = v->offset + (e - vs);
                 nv->length = ve - e;
                 if (nv->f) get_fops()->dup(nv->f);
+                vo->vma_hint = (int)(nv - vo->vmas);
+                vo->vma_hint2 = i;
             }
             v->length = s - vs;
         }
     }
     while (vo->vma_n > 0 && !vo->vmas[vo->vma_n - 1].valid) vo->vma_n--;
+    if (!free_bad && free_lo != free_hi) {
+        vo->vma_free_addr = free_lo;
+        vo->vma_free_len = free_hi - free_lo;
+    }
     return removed;
 }
 
@@ -798,6 +868,7 @@ uint64 sys_shmat(void) {
     v->offset = 0;
     v->shm = 0;
     v->wipe_on_fork = 0;
+    vo->vma_hint = (int)(v - vo->vmas);
 
 #ifdef LOONGARCH
     int perm = PTE_U | PTE_MAT | PTE_P | PTE_D | PTE_W;
@@ -1115,12 +1186,15 @@ uint64 sys_mmap(void) {
     struct file *f = NULL;
     int sz_zero = 0;
 
-    argaddr(0, &addr);
-    argaddr(1, &sz);
-    argint(2, &prot);
-    argint(3, &flags);
-    argint(4, &fd);
-    argaddr(5, &offset);
+    {
+        struct proc *mp = myproc();
+        addr = mp->trapframe->a0;
+        sz = mp->trapframe->a1;
+        prot = (int)mp->trapframe->a2;
+        flags = (int)mp->trapframe->a3;
+        fd = (int)mp->trapframe->a4;
+        offset = mp->trapframe->a5;
+    }
 
 
     /* Linux: mmap(2) with length 0 or without exactly one of
@@ -1174,6 +1248,7 @@ uint64 sys_mmap(void) {
             return -EINVAL;
         }
         mmap_replace_range(vo, p->pagetable, addr, sz);
+        vo->vma_free_len = 0;
 #ifdef RISCV
         /* v21.14: MAP_FIXED may have unmapped old PTEs; the trap return no
          * longer writes satp, so publish the unmapping here. */
@@ -1185,9 +1260,17 @@ uint64 sys_mmap(void) {
 #endif
     }
 
-    /* Reuse an invalidated slot when possible. */
-    for (int i = 0; i < vo->vma_n; i++) {
-        if (!vo->vmas[i].valid) { v = &vo->vmas[i]; break; }
+    /*
+     * Reuse an invalidated slot when possible.  vma_holes is a hint: it is
+     * raised whenever a VMA is invalidated and only cleared by a scan that
+     * finds no hole, so "no holes" is always trustworthy and a stale "holes"
+     * just costs one scan.
+     */
+    if (vo->vma_holes) {
+        for (int i = 0; i < vo->vma_n; i++) {
+            if (!vo->vmas[i].valid) { v = &vo->vmas[i]; break; }
+        }
+        if (!v) vo->vma_holes = 0;
     }
     if (!v) {
         if (vo->vma_n >= NVMA) return -ENOMEM;
@@ -1208,23 +1291,64 @@ uint64 sys_mmap(void) {
          * [cursor-sz, cursor); mappings elsewhere (the brk heap, fixed
          * reservations) do not move the cursor.
          */
-        uint64 cursor = USTACK;
-        for (;;) {
-            int moved = 0;
-            if (cursor <= sz + PGSIZE) return -ENOMEM;
+        /*
+         * a22: vma_lo is the lowest VMA in the window, so [vma_lo - sz,
+         * vma_lo) is free for any sz and the search below can be skipped.
+         * libcbench's 2500-thread cases made the O(n) inner loop / O(n)
+         * outer loop cost 70us per mmap (2500^2 array reads per test).
+         */
+        uint64 cursor;
+        if (vo->vma_free_len >= sz && vo->vma_free_addr >= VMA_WINDOW_LO &&
+            vo->vma_free_addr + sz <= USTACK) {
+            addr = vo->vma_free_addr;
+            vo->vma_free_len = 0;
+            if (vo->vma_lo != 0 && addr < vo->vma_lo) vo->vma_lo = addr;
+            goto mmap_addr_done;
+        }
+        if (vo->vma_lo == 0) {
+            uint64 lo = USTACK;
             for (int i = 0; i < vo->vma_n; i++) {
                 struct vma *vv = &vo->vmas[i];
                 if (!vv->valid) continue;
-                uint64 vs = vv->addr, ve = vv->addr + vv->length;
-                if (ve <= cursor - sz || vs >= cursor) continue;
-                cursor = PGROUNDDOWN(vs);
-                moved = 1;
+                if (vv->addr < VMA_WINDOW_LO) continue;
+                if (vv->addr < lo) lo = vv->addr;
             }
-            if (!moved) break;
+            vo->vma_lo = lo;
         }
-        addr = cursor - sz;
-        /* Never land in the kernel windows shared into every user table. */
-        if (uva_shadowed(addr, sz)) return -ENOMEM;
+        cursor = vo->vma_lo;
+        if (cursor > sz + PGSIZE && cursor - sz >= VMA_WINDOW_LO) {
+            /* This placement may land inside the cached hole; the hole is no
+             * longer wholly free, so drop it (the reuse check above is the
+             * only place allowed to hand it out). */
+            vo->vma_free_len = 0;
+            addr = cursor - sz;
+            if (uva_shadowed(addr, sz)) return -ENOMEM;
+            /* The new mapping becomes the lowest one in the window; keep the
+             * cached horizon below it or the next mmap would hand out an
+             * overlapping range. */
+            vo->vma_lo = addr;
+        } else {
+            cursor = USTACK;
+            for (;;) {
+                int moved = 0;
+                if (cursor <= sz + PGSIZE) return -ENOMEM;
+                for (int i = 0; i < vo->vma_n; i++) {
+                    struct vma *vv = &vo->vmas[i];
+                    if (!vv->valid) continue;
+                    uint64 vs = vv->addr, ve = vv->addr + vv->length;
+                    if (ve <= cursor - sz || vs >= cursor) continue;
+                    cursor = PGROUNDDOWN(vs);
+                    moved = 1;
+                }
+                if (!moved) break;
+            }
+            addr = cursor - sz;
+            /* Never land in the kernel windows shared into every user table. */
+            if (uva_shadowed(addr, sz)) return -ENOMEM;
+            vo->vma_free_len = 0;
+            if (addr >= VMA_WINDOW_LO && addr < vo->vma_lo) vo->vma_lo = addr;
+        }
+mmap_addr_done:;
     }
     v->valid = 1;
 
@@ -1236,6 +1360,9 @@ uint64 sys_mmap(void) {
     v->offset = offset;
     v->shm = 0;
     v->wipe_on_fork = 0;
+    /* a22: remember the slot for the O(1) mprotect fast path. */
+    vo->vma_hint = (int)(v - vo->vmas);
+    vo->vma_hint2 = -1;
 
 #ifdef LOONGARCH
     /*
@@ -1285,8 +1412,11 @@ uint64 sys_mmap(void) {
 
 uint64 sys_munmap(void) {
     uint64 addr, sz;
-    argaddr(0, &addr);
-    argaddr(1, &sz);
+    {
+        struct proc *mp = myproc();
+        addr = mp->trapframe->a0;
+        sz = mp->trapframe->a1;
+    }
     if (sz == 0) return -EINVAL;
     /* Linux munmap(2): addr must be page aligned and the whole range must
      * lie inside the process address space (munmap03 cases 1/3). */
@@ -1307,7 +1437,55 @@ uint64 sys_munmap(void) {
      * PROT_NONE guard and a usable part, every thread exit left the usable
      * VMA behind.  That would exhaust NVMA in libcbench's 2500-thread test.
      */
-    int removed = mmap_replace_range(vo, p->pagetable, start, end - start);
+    int removed = -1;
+    /*
+     * a29: O(1) munmap for the pthread stack lifecycle: a mapping (or the two
+     * pieces created by the guard-page mprotect split) that exactly tiles the
+     * unmapped range.  Without it every thread exit scanned the whole VMA
+     * table, which is O(n^2) across libcbench's thousands of threads.
+     */
+    {
+        int ha = vo->vma_hint;
+        int hb = vo->vma_hint2;
+        struct vma *va = (ha >= 0 && ha < vo->vma_n) ? &vo->vmas[ha] : 0;
+        struct vma *vb = (hb >= 0 && hb < vo->vma_n) ? &vo->vmas[hb] : 0;
+        if (va && va->valid && va->shm == 0 &&
+            va->addr == start && va->addr + va->length == end) {
+            removed = vmaunmap(p->pagetable, start, end - start, va);
+            if (va->f) get_fops()->close(va->f);
+            va->valid = 0;
+            vo->vma_holes = 1;
+            vo->vma_lo = 0;
+            vo->vma_free_addr = start;
+            vo->vma_free_len = end - start;
+            vo->vma_hint = -1;
+            vo->vma_hint2 = -1;
+            while (vo->vma_n > 0 && !vo->vmas[vo->vma_n - 1].valid) vo->vma_n--;
+        } else if (va && vb && va != vb && va->valid && vb->valid &&
+                   va->shm == 0 && vb->shm == 0) {
+            uint64 a0 = va->addr, a1 = a0 + va->length;
+            uint64 b0 = vb->addr, b1 = b0 + vb->length;
+            int ok = (a0 == start && a1 == b0 && b1 == end) ||
+                     (b0 == start && b1 == a0 && a1 == end);
+            if (ok) {
+                removed = vmaunmap(p->pagetable, a0, a1 - a0, va);
+                removed += vmaunmap(p->pagetable, b0, b1 - b0, vb);
+                if (va->f) get_fops()->close(va->f);
+                if (vb->f) get_fops()->close(vb->f);
+                va->valid = 0;
+                vb->valid = 0;
+                vo->vma_holes = 1;
+                vo->vma_lo = 0;
+                vo->vma_free_addr = start;
+                vo->vma_free_len = end - start;
+                vo->vma_hint = -1;
+                vo->vma_hint2 = -1;
+                while (vo->vma_n > 0 && !vo->vmas[vo->vma_n - 1].valid) vo->vma_n--;
+            }
+        }
+    }
+    if (removed < 0)
+        removed = mmap_replace_range(vo, p->pagetable, start, end - start);
     if (removed) {
 #ifdef RISCV
         /* v21.14: the unmapped pages were freed; flush before returning to
@@ -2044,16 +2222,12 @@ static int poll_wait_ready(struct proc *p, struct pollfd *fds, nfds_t nfds,
 }
 
 uint64 sys_ppoll(void) {
-    uint64 fds_addr, timeout_addr, sigmask_addr, sigsetsize;
-    uint64 nfds;
-
-    argaddr(0, &fds_addr);
-    argaddr(1, &nfds);
-    argaddr(2, &timeout_addr);
-    argaddr(3, &sigmask_addr);
-    argaddr(4, &sigsetsize);
-
     struct proc *p = myproc();
+    uint64 fds_addr = p->trapframe->a0;
+    uint64 nfds = p->trapframe->a1;
+    uint64 timeout_addr = p->trapframe->a2;
+    uint64 sigmask_addr = p->trapframe->a3;
+    uint64 sigsetsize = p->trapframe->a4;
     if (nfds > NOFILE) return -EINVAL;
 
     uint64 deadline;
@@ -2174,22 +2348,18 @@ static int pselect_trivial(struct proc *p, const unsigned char *rbuf,
  * abort with "unknown sys call 72" before doing any measurement.
  */
 uint64 sys_pselect6(void) {
-    int nfds;
-    uint64 rfds_addr, wfds_addr, efds_addr, timeout_addr, sigmask_addr;
-
-    argint(0, &nfds);
-    argaddr(1, &rfds_addr);
-    argaddr(2, &wfds_addr);
-    argaddr(3, &efds_addr);
-    argaddr(4, &timeout_addr);
-    argaddr(5, &sigmask_addr);
+    struct proc *p = myproc();
+    int nfds = (int)p->trapframe->a0;
+    uint64 rfds_addr = p->trapframe->a1;
+    uint64 wfds_addr = p->trapframe->a2;
+    uint64 efds_addr = p->trapframe->a3;
+    uint64 timeout_addr = p->trapframe->a4;
+    uint64 sigmask_addr = p->trapframe->a5;
 
     /* select()'s nfds is FD_SETSIZE (1024) even when the process only has
      * NOFILE descriptors.  Rejecting nfds > NOFILE made netperf's
      * select(FD_SETSIZE, ...) fail immediately with EINVAL. */
     if (nfds < 0 || nfds > 1024) return -EINVAL;
-
-    struct proc *p = myproc();
     uint64 deadline;
     int err = ppoll_calc(p, timeout_addr, &deadline);
     if (err < 0) return err;
@@ -2807,24 +2977,22 @@ uint64 sys_settimeofday(void) {
 
 uint64 sys_fstatat(void) {
     char pathname[MAXPATH];
-    int dirfd, flags;
-    uint64 st;
-    argint(0, &dirfd);
-    if (argstr(1, pathname, MAXPATH) < 0) {
+    struct proc *fp = myproc();
+    int dirfd = (int)fp->trapframe->a0;
+    uint64 pa = fp->trapframe->a1;
+    uint64 st = fp->trapframe->a2;
+    int flags = (int)fp->trapframe->a3;
+    if (copyinstr(fp->pagetable, pathname, pa, MAXPATH) < 0) {
         /* Linux distinguishes a bad pointer (EFAULT) from an over-long
          * path (ENAMETOOLONG); nftw01 blocks 23/24 check the latter. */
-        uint64 pa;
         char c;
-        argaddr(1, &pa);
-        if (pa == 0 || copyin(myproc()->pagetable, &c, pa, 1) < 0)
+        if (pa == 0 || copyin(fp->pagetable, &c, pa, 1) < 0)
             return -EFAULT;
         return -ENAMETOOLONG;
     }
     // if (strcmp(pathname, "./basicx") == 0) {
     //   printf("-----------------\n");
     // }
-    argaddr(2, &st);
-    argint(3, &flags);
     /* Linux newfstatat accepts AT_SYMLINK_NOFOLLOW, AT_NO_AUTOMOUNT,
      * AT_EMPTY_PATH and the AT_STATX_SYNC_* bits; anything else is EINVAL
      * (fstatat01 case 4 passes 9999). */
@@ -3285,8 +3453,6 @@ uint64 sys_mremap(void) {
     argaddr(2, &new_size);  // 修复：直接传递uint64指针
     argint(3, &flags);
 
-    printf("here\n");
-
     struct proc *p = myproc();
 
     // Find the VMA for the old address
@@ -3310,11 +3476,10 @@ uint64 sys_mprotect(void) {
     uint64 len;  // 修复：使用uint64而不是size_t
     int prot;
 
-    argaddr(0, &addr);
-    argaddr(1, &len);  // 修复：直接传递uint64指针
-    argint(2, &prot);
-
     struct proc *p = myproc();
+    addr = p->trapframe->a0;
+    len = p->trapframe->a1;
+    prot = (int)p->trapframe->a2;
 
     if (len == 0) return 0;
     if (prot & ~(PROT_READ | PROT_WRITE | PROT_EXEC)) return -EINVAL;
@@ -3328,31 +3493,55 @@ uint64 sys_mprotect(void) {
      * kernel RAM to user mode. */
     if (uva_shadowed(addr, len)) return -ENOMEM;
 
+    /*
+     * a22: pthread_create mprotects the thread stack it just mmap()ed, and
+     * libcbench keeps 2500 such VMAs alive, so the full scan below cost 42us
+     * per call (100ms of a 0.9s test).  VMAs never overlap each other, so if
+     * the most recently created VMA covers the whole range it is the ONLY
+     * VMA the scan could have looked at: run exactly the checks it would
+     * have run on it and skip the scan.  Anything else (a partial range, a
+     * split, addr == 0) still takes the exact path.
+     */
     {
         struct proc *vo = proc_vma_owner(p);
-        int covered = 0;
-        for (int i = 0; i < vo->vma_n; i++) {
-            struct vma *v = &vo->vmas[i];
-            if (!v->valid) continue;
-            if (v->addr + v->length <= addr || v->addr >= addr + len) continue;
-            covered = 1;
-            if (!v->f) continue;
-            /* mprotect01 case 3: a MAP_SHARED read-only file mapping cannot
-             * be made writable; Linux returns EACCES. */
-            if ((v->flags & MAP_SHARED) && (prot & PROT_WRITE) &&
-                !get_fops()->writable(v->f))
-                return -EACCES;
-            if (v->f->f_type == FD_MEMFD && (v->flags & MAP_SHARED) &&
-                (prot & PROT_WRITE) &&
-                (memfd_seals((struct memfd *)v->f->private_data) & F_SEAL_WRITE))
-                return -EPERM;
+        struct vma *hv = 0;
+        if (vo->vma_hint >= 0 && vo->vma_hint < vo->vma_n) {
+            struct vma *v = &vo->vmas[vo->vma_hint];
+            if (v->valid && v->addr <= addr && v->addr + v->length >= addr + len)
+                hv = v;
         }
-        /* mprotect01 case 1: a range starting at NULL is never a real
-         * mapping.  Do not turn every unmapped range into ENOMEM: glibc
-         * and musl mprotect the RELRO ranges of the kernel-loaded main
-         * executable, which are not registered as VMAs (all LTP execs
-         * failed with exit 127 when this was unconditional). */
-        if (!covered && addr == 0) return -ENOMEM;
+        if (hv) {
+            if (hv->f && (hv->flags & MAP_SHARED) && (prot & PROT_WRITE)) {
+                /* mprotect01 case 3: a MAP_SHARED read-only file mapping
+                 * cannot be made writable; Linux returns EACCES. */
+                if (!get_fops()->writable(hv->f)) return -EACCES;
+                if (hv->f->f_type == FD_MEMFD &&
+                    (memfd_seals((struct memfd *)hv->f->private_data) & F_SEAL_WRITE))
+                    return -EPERM;
+            }
+        } else {
+            int covered = 0;
+            for (int i = 0; i < vo->vma_n; i++) {
+                struct vma *v = &vo->vmas[i];
+                if (!v->valid) continue;
+                if (v->addr + v->length <= addr || v->addr >= addr + len) continue;
+                covered = 1;
+                if (!v->f) continue;
+                if ((v->flags & MAP_SHARED) && (prot & PROT_WRITE) &&
+                    !get_fops()->writable(v->f))
+                    return -EACCES;
+                if (v->f->f_type == FD_MEMFD && (v->flags & MAP_SHARED) &&
+                    (prot & PROT_WRITE) &&
+                    (memfd_seals((struct memfd *)v->f->private_data) & F_SEAL_WRITE))
+                    return -EPERM;
+            }
+            /* mprotect01 case 1: a range starting at NULL is never a real
+             * mapping.  Do not turn every unmapped range into ENOMEM: glibc
+             * and musl mprotect the RELRO ranges of the kernel-loaded main
+             * executable, which are not registered as VMAs (all LTP execs
+             * failed with exit 127 when this was unconditional). */
+            if (!covered && addr == 0) return -ENOMEM;
+        }
     }
 
     /*
@@ -3363,6 +3552,18 @@ uint64 sys_mprotect(void) {
      */
     int changed = 0;
     uint64 va = addr;
+    /*
+     * a22: a present PTE always has a level-0 page table above it, so when no
+     * 2MB chunk of the range has one there is nothing to update.  The loop
+     * below used to walk the head/tail partial chunks page by page, which is
+     * 256 walk() calls for pthread_create's 8MB lazily-mapped thread stack
+     * (83us of a 0.65s test on the fast host, more on the platform).
+     */
+    for (uint64 a = addr & ~(uint64)UVM_CHUNK_MASK; a < addr + len; a += (1UL << 21)) {
+        if (uvm_2m_pt(p->pagetable, a)) goto mprot_walk;
+    }
+    goto mprot_walk_done;
+mprot_walk:
     while (va < addr + len) {
         /*
          * Walk whole 2MB chunks: skip subtrees that do not exist and scan a
@@ -3412,8 +3613,18 @@ uint64 sys_mprotect(void) {
         }
         va += PGSIZE;
     }
-
-    vma_mprotect_range(proc_vma_owner(p), addr, len, prot);
+mprot_walk_done:
+    {
+        struct proc *vo = proc_vma_owner(p);
+        /*
+         * a22: keep the exact per-VMA update (vma_mprotect_range handles the
+         * guard-page split and shm attachments).  A "the hint VMA covers the
+         * whole range, so just set its prot" shortcut was measured to break
+         * LTP waitid01/02: the hint is not always the VMA the scan would
+         * have picked.
+         */
+        vma_mprotect_range(vo, addr, len, prot);
+    }
 
     /* Flush the TLB only when a present PTE actually changed: a protection
      * update on an untouched lazy range needs no flush (same TCG cost as
@@ -3437,13 +3648,16 @@ uint64 sys_futex(void) {
     int op, val, val2 = 0, val3 = 0;
 
     // futex(uaddr, op, val, timeout/val2, uaddr2, val3)
-    argaddr(0, &uaddr);
-    argint(1, &op);
-    argint(2, &val);
-    argaddr(3, &timeout);  // timeout pointer for WAIT/WAIT_BITSET
-    argint(3, &val2);      // nr_requeue for FUTEX_REQUEUE/CMP_REQUEUE
-    argaddr(4, &uaddr2);
-    argint(5, &val3);  // bitset for WAIT_BITSET/WAKE_BITSET, cmpval for CMP_REQUEUE
+    {
+        struct proc *fp = myproc();
+        uaddr = fp->trapframe->a0;
+        op = (int)fp->trapframe->a1;
+        val = (int)fp->trapframe->a2;
+        timeout = fp->trapframe->a3;  // timeout pointer for WAIT/WAIT_BITSET
+        val2 = (int)fp->trapframe->a3; // nr_requeue for REQUEUE/CMP_REQUEUE
+        uaddr2 = fp->trapframe->a4;
+        val3 = (int)fp->trapframe->a5;
+    }
 
     /*
      * Strip FUTEX_PRIVATE_FLAG (128) and FUTEX_CLOCK_REALTIME (256).

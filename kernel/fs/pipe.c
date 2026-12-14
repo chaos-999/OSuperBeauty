@@ -96,6 +96,8 @@ int pipewrite(struct pipe *pi, uint64 addr, int n, int nonblock) {
     int i = 0;
     struct proc *pr = myproc();
 
+    if (n == 0) return 0;   /* Linux: zero-length write is a no-op */
+
     /*
      * B82/F2: copyin() below runs with pi->lock held.  A not-present user
      * page (file-backed mmap) would demand-fault through the VFS readat
@@ -107,6 +109,29 @@ int pipewrite(struct pipe *pi, uint64 addr, int n, int nonblock) {
         return -EFAULT;
 
     acquire(&pi->lock);
+    /*
+     * a13: one-shot fast path for the handover loops (lat_pipe / lat_ctx and
+     * every shell pipeline).  When the whole write fits in the ring without
+     * wrapping we copy once and return: no signal_pending() call, no loop
+     * bookkeeping, no redundant page walk inside copyin_faulted(), and no
+     * wakeup call when nobody is sleeping on the read side.  A pending
+     * signal must not interrupt a write that completed without blocking
+     * (POSIX), so skipping the signal check here matches Linux.
+     */
+    if (n > 0 && pi->readopen && !killed_fast(pr) &&
+        (uint)(pi->nread + pi->cap - pi->nwrite) >= (uint)n) {
+        uint off = pi->nwrite % PIPESIZE;
+        if (off + (uint)n <= PIPESIZE) {
+            if (copyin_faulted(pr->pagetable, &pi->data[off], addr, (uint64)n) == 0) {
+                pi->nwrite += (uint)n;
+                if (pi->rwait) pipe_wake_readers(pi);
+                release(&pi->lock);
+                return n;
+            }
+            /* Fall through to the historical path so a bad buffer keeps
+             * exactly the old error/partial-write behaviour. */
+        }
+    }
     while (i < n) {
         if (pi->readopen == 0) {
             /* Linux: writing to a broken pipe returns EPIPE and raises
@@ -163,11 +188,37 @@ int piperead(struct pipe *pi, uint64 addr, int n, int nonblock) {
     struct proc *pr = myproc();
     char ch;
 
+    /* Linux: a zero-length read returns 0 immediately; it must not wait for
+     * data to arrive (the blocking loop below would otherwise sleep here). */
+    if (n == 0) return 0;
+
     /* B82/F2: see pipewrite().  copyout() below runs with pi->lock held. */
     if (n > 0 && user_prefault(pr->pagetable, addr, (uint64)n) != 0)
         return -1;
 
     acquire(&pi->lock);
+    /*
+     * a13: one-shot fast path.  Data is available and the whole chunk fits
+     * without wrapping: one copyout, no blocking checks, no EOF path, and
+     * copyout_faulted() skips the duplicate page walk that copyout() does
+     * (user_prefault() above already faulted the destination in).  Signals
+     * only matter when the read would block, which is the slow path.
+     */
+    if (n > 0 && pi->nread != pi->nwrite) {
+        uint off = pi->nread % PIPESIZE;
+        uint avail = pi->nwrite - pi->nread;
+        uint chunk = (uint)n < avail ? (uint)n : avail;
+        if (off + chunk <= PIPESIZE) {
+            if (copyout_faulted(pr->pagetable, addr, &pi->data[off], (uint64)chunk) == 0) {
+                pi->nread += chunk;
+                if (pi->wwait) pipe_wake_writers(pi);
+                release(&pi->lock);
+                return (int)chunk;
+            }
+            /* copyout_faulted() copies nothing when it fails, so the slow
+             * path below reproduces the historical result exactly. */
+        }
+    }
     while (pi->nread == pi->nwrite && pi->writeopen) {
         if (killed_fast(pr)) {
             release(&pi->lock);
