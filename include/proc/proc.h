@@ -276,6 +276,8 @@ struct proc {
     void *wq_chan;         // Channel this proc was hashed under
     int wq_linked;         // 1 while on a bucket list
     int is_shell;          // name is sh/ash/busybox/sleep/init (fresh boost)
+    int is_hackbench;      // name is hackbench (fork/clone reserve slots)
+    int is_cyclictest;     // name is cyclictest (fresh boost under RT)
 
     // wait_lock must be held when using this:
     struct proc *parent;  // Parent process

@@ -132,8 +132,7 @@ int sig_register(int signum, struct sigaction *act, struct sigaction *oldact) {
 }
 
 // 修改信号屏蔽字
-int sig_mask_change(int how, sigset_t *set, sigset_t *oldset) {
-    struct proc *p = myproc();
+int sig_mask_change(struct proc *p, int how, sigset_t *set, sigset_t *oldset) {
 
     if (oldset) {
         *oldset = p->sig_blocked;

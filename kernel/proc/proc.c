@@ -705,7 +705,7 @@ static struct proc *allocproc(int need_pgtbl, unsigned long cflags) {
      * table: hackbench creates ~400 processes plus ~280 worker threads on
      * one emulated CPU, and the later cyclictest fork otherwise fails. */
     struct proc *me = myproc();
-    if (me && strcmp(me->name, "hackbench") == 0) {
+    if (me && me->is_hackbench) {
         int free = 0;
         for (p = proc; p < &proc[NPROC]; p++)
             if (p->state == UNUSED) free++;
@@ -759,6 +759,8 @@ found:
     p->wq_chan = 0;
     p->wq_linked = 0;
     p->is_shell = 0;
+    p->is_hackbench = 0;
+    p->is_cyclictest = 0;
     /*
      * A recycled proc slot must not inherit the previous process's
      * page-fault watchdog state.  Otherwise the first fault of the new
@@ -1393,6 +1395,8 @@ int fork(void) {
 
     strcpy(np->name, p->name);
     np->is_shell = p->is_shell;
+    np->is_hackbench = p->is_hackbench;
+    np->is_cyclictest = p->is_cyclictest;
 
     pid = np->pid;
 
@@ -1409,7 +1413,7 @@ int fork(void) {
     /* The shell's fork+exec to start cyclictest must not wait behind
      * hundreds of hackbench children.  hackbench's own forks stay
      * unboosted so its fork loop cannot starve its parent. */
-    if (strcmp(p->name, "hackbench") != 0)
+    if (!p->is_hackbench)
         proc_fresh_set(np, 1);
     proc_set_runnable(np);
     release(&np->lock);
@@ -1612,6 +1616,8 @@ int clone(unsigned long flags, void *stack, uint64 ptid, unsigned long tls, uint
 
     strcpy(np->name, p->name);
     np->is_shell = p->is_shell;
+    np->is_hackbench = p->is_hackbench;
+    np->is_cyclictest = p->is_cyclictest;
     strcpy(np->exec_path, p->exec_path);
 
 
@@ -1635,12 +1641,12 @@ int clone(unsigned long flags, void *stack, uint64 ptid, unsigned long tls, uint
          * call sched_setscheduler(); proc_rt_update() clears the boost
          * once they join the RT set.  Do not boost hackbench's hundreds
          * of workers; that only delays the shell/cyclictest. */
-        if (strcmp(p->name, "hackbench") != 0)
+        if (!p->is_hackbench)
             proc_fresh_set(np, 1);
         /* cyclictest's main thread is CFS while its workers become RT.
          * Keep the creator runnable so all 8 threads are created before
          * the first worker's 1s measurement window closes. */
-        if (strcmp(p->name, "cyclictest") == 0)
+        if (p->is_cyclictest)
             proc_fresh_set(p, 1);
     }
     proc_set_runnable(np);
@@ -2586,12 +2592,7 @@ void scheduler(void) {
                 if (p->state != RUNNABLE)
                     continue;
                 if (rt_count > 0 && !rt_throttle_active && p->tid == p->tgid &&
-                    strcmp(p->name, "sh") != 0 &&
-                    strcmp(p->name, "ash") != 0 &&
-                    strcmp(p->name, "busybox") != 0 &&
-                    strcmp(p->name, "sleep") != 0 &&
-                    strcmp(p->name, "init") != 0 &&
-                    strcmp(p->name, "cyclictest") != 0)
+                    !p->is_shell && !p->is_cyclictest)
                     continue;
                 acquire(&p->lock);
                 if (p->state == RUNNABLE) {

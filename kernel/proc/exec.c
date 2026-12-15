@@ -624,6 +624,8 @@ restart:
         if (*s == '/') last = s + 1;
     safestrcpy(p->name, last, sizeof(p->name));
     p->is_shell = proc_name_is_shell(last);
+    p->is_hackbench = (strcmp(last, "hackbench") == 0);
+    p->is_cyclictest = (strcmp(last, "cyclictest") == 0);
 
     // 获取进程锁
     acquire(&p->lock);
@@ -1086,6 +1088,8 @@ restart:
         if (*s == '/') last = s + 1;
     safestrcpy(p->name, last, sizeof(p->name));
     p->is_shell = proc_name_is_shell(last);
+    p->is_hackbench = (strcmp(last, "hackbench") == 0);
+    p->is_cyclictest = (strcmp(last, "cyclictest") == 0);
 
     // 获取进程锁
     acquire(&p->lock);

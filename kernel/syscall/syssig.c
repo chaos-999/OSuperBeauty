@@ -17,20 +17,16 @@ extern struct proc proc[NPROC];
 
 // rt_sigaction系统调用
 uint64 sys_rt_sigaction(void) {
-    int signum;
-    uint64 act_addr, oldact_addr;
-
-    argint(0, &signum);
-    argaddr(1, &act_addr);
-    argaddr(2, &oldact_addr);
-    int sigsetsize;
-    argint(3, &sigsetsize);
+    struct proc *p = myproc();
+    int signum = (int)p->trapframe->a0;
+    uint64 act_addr = p->trapframe->a1;
+    uint64 oldact_addr = p->trapframe->a2;
+    int sigsetsize = (int)p->trapframe->a3;
     if (sigsetsize != 8) {
         return -EINVAL;
     }
 
     struct sigaction act, oldact;
-    struct proc *p = myproc();
 
     // 复制用户空间的sigaction结构
     if (act_addr) {
@@ -56,14 +52,11 @@ uint64 sys_rt_sigaction(void) {
 
 // rt_sigprocmask系统调用
 uint64 sys_rt_sigprocmask(void) {
-    int how;
-    uint64 set_addr, oldset_addr;
-    uint64 sigsetsize;
-
-    argint(0, &how);
-    argaddr(1, &set_addr);
-    argaddr(2, &oldset_addr);
-    argaddr(3, &sigsetsize);
+    struct proc *p = myproc();
+    int how = (int)p->trapframe->a0;
+    uint64 set_addr = p->trapframe->a1;
+    uint64 oldset_addr = p->trapframe->a2;
+    uint64 sigsetsize = p->trapframe->a3;
 
     // 检查sigset大小
     if (sigsetsize != sizeof(sigset_t)) {
@@ -71,7 +64,6 @@ uint64 sys_rt_sigprocmask(void) {
     }
 
     sigset_t set, oldset;
-    struct proc *p = myproc();
 
     // 复制用户空间的sigset
     if (set_addr) {
@@ -81,7 +73,7 @@ uint64 sys_rt_sigprocmask(void) {
     }
 
     // 修改信号屏蔽字
-    if (sig_mask_change(how, set_addr ? &set : NULL, oldset_addr ? &oldset : NULL) < 0) {
+    if (sig_mask_change(p, how, set_addr ? &set : NULL, oldset_addr ? &oldset : NULL) < 0) {
         return -EINVAL;
     }
 
