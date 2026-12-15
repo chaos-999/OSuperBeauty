@@ -81,6 +81,7 @@ void itrunc(struct inode *);
 
 // kalloc.c
 void *kalloc(void);
+void kfree_phys_many(uint64 *pas, int n);
 void *kalloc_nz(void);
 uint64 uvmalloc_nz(pagetable_t, uint64, uint64, int);
 void kfree(void *);
@@ -233,6 +234,7 @@ void kvminithart(void);
 void kvmmap(pagetable_t, uint64, uint64, uint64, uint64);
 int mappages(pagetable_t, uint64, uint64, uint64, uint64);
 int mappages_try(pagetable_t, uint64, uint64, uint64, uint64);
+int map_anon_batch(pagetable_t, uint64, int, int);
 pagetable_t uvmcreate(void);
 void uvmfirst(pagetable_t, uchar *, uint);
 uint64 uvmalloc(pagetable_t, uint64, uint64, int);
@@ -247,6 +249,7 @@ int uva_shadowed(uint64, uint64);
 int copyout(pagetable_t, uint64, char *, uint64);
 int copyin_faulted(pagetable_t, char *, uint64, uint64);
 int copyout_faulted(pagetable_t, uint64, char *, uint64);
+int zeroout_faulted(pagetable_t, uint64, uint64);
 int copyin(pagetable_t, char *, uint64, uint64);
 int copyinstr(pagetable_t, char *, uint64, uint64);
 uint64 kwalkaddr(uint64 va);

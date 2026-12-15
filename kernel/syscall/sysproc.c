@@ -267,6 +267,11 @@ uint64 sys_shutdown(void) {
     return 0;
 }
 
+static inline void vma_note_range(struct proc *vo, uint64 addr, uint64 len) {
+    if (vo->vma_min == 0 || addr < vo->vma_min) vo->vma_min = addr;
+    if (addr + len > vo->vma_max) vo->vma_max = addr + len;
+}
+
 uint64 sys_brk(void) {
     uint64 addr;
     uint64 n = myproc()->trapframe->a0;
@@ -506,6 +511,7 @@ static void vma_mprotect_one(struct proc *vo, int idx, uint64 addr, uint64 len,
         *nv = save;
         nv->length = s - vs;
         nv->valid = 1;
+        vma_note_range(vo, nv->addr, nv->length);
         if (nv->f) get_fops()->dup(nv->f);
     }
     if (want_tail) {
@@ -516,6 +522,7 @@ static void vma_mprotect_one(struct proc *vo, int idx, uint64 addr, uint64 len,
         nv->offset = save.offset + (e - vs);
         nv->length = ve - e;
         nv->valid = 1;
+        vma_note_range(vo, nv->addr, nv->length);
         if (nv->f) get_fops()->dup(nv->f);
     }
 
@@ -624,6 +631,7 @@ static int mmap_replace_range(struct proc *vo, pagetable_t pt, uint64 addr, uint
                 nv->offset = v->offset + (e - vs);
                 nv->length = ve - e;
                 if (nv->f) get_fops()->dup(nv->f);
+                vma_note_range(vo, nv->addr, nv->length);
                 vo->vma_hint = (int)(nv - vo->vmas);
                 vo->vma_hint2 = i;
             }
@@ -869,6 +877,7 @@ uint64 sys_shmat(void) {
     v->shm = 0;
     v->wipe_on_fork = 0;
     vo->vma_hint = (int)(v - vo->vmas);
+    vma_note_range(vo, v->addr, v->length);
 
 #ifdef LOONGARCH
     int perm = PTE_U | PTE_MAT | PTE_P | PTE_D | PTE_W;
@@ -1363,6 +1372,7 @@ mmap_addr_done:;
     /* a22: remember the slot for the O(1) mprotect fast path. */
     vo->vma_hint = (int)(v - vo->vmas);
     vo->vma_hint2 = -1;
+    vma_note_range(vo, v->addr, v->length);
 
 #ifdef LOONGARCH
     /*

@@ -122,7 +122,10 @@ static uint64 futex_wait_common(uint64 uaddr, uint32 val, uint32 bitset, uint64 
 
     while (!waiter.woken && p->killed == 0 && !signal_pending(p)) {
         if (!timed) {
-            sleep(&waiter, &bucket->lock);
+            /* v2211: the bucket lock is the channel lock; use the same
+             * direct sleep/wake scheme as pipes (no wait-hash insert/remove
+             * and no per-waiter p->lock round trip on every futex hop). */
+            sleep_direct(&waiter, &bucket->lock);
             continue;
         }
         if ((int64)(deadline - (uint64)ticks) <= 0) {
@@ -182,6 +185,10 @@ static uint64 futex_wake_common(uint64 uaddr, int nr_wake, uint32 bitset) {
 
     if (bitset == 0) return -EINVAL;
     if (nr_wake <= 0) return 0;
+    /* v2215: empty-bucket lockless fast path (safe: a waiter that adds
+     * after this check re-reads the futex word under the lock and sees the
+     * changed value). */
+    if (bucket->waiters.next == &bucket->waiters) return 0;
 
     acquire(&bucket->lock);
 
@@ -198,7 +205,7 @@ static uint64 futex_wake_common(uint64 uaddr, int nr_wake, uint32 bitset) {
          */
         if (waiter->uaddr == uaddr && (waiter->bitset & bitset) && !waiter->woken) {
             waiter->woken = 1;
-            wakeup(waiter);
+            wakeup_direct(waiter->p, waiter);
             woken++;
         }
     }

@@ -1,4 +1,5 @@
 #include "types.h"
+extern void usertrap(void);
 #include "param.h"
 #include "memlayout.h"
 #include "platform.h"
@@ -217,6 +218,9 @@ void proc_not_runnable(struct proc *p) {
 }
 
 /* RUNNABLE/SLEEPING -> STOPPED. */
+static void proc_active_set(int slot);
+static void proc_active_clear(int slot);
+
 void proc_set_stopped(struct proc *p) {
     int i = (int)(p - proc);
     if (p->wq_linked) wq_remove(p);
@@ -231,6 +235,7 @@ void proc_set_unused(struct proc *p) {
     if (i >= 0 && i < NPROC) mask_clear_raw(cfs_mask, i);   /* p->lock held */
     zt_clear(p);
     p->state = UNUSED;
+    proc_active_clear(i);
 }
 
 /* Tasks that get a fresh turn when they wake (wakeup()): shell-like
@@ -329,6 +334,56 @@ struct spinlock pid_lock;
 #ifndef PID_MAX
 #define PID_MAX 32768
 #endif
+/* v2205: bitmap of non-UNUSED proc slots so waitpid/wait4 only walk live
+ * slots instead of 512 dead entries (lmbench fork+execve/wait). */
+static uint64 proc_active[(NPROC + 63) / 64];
+static void proc_active_set(int slot) {
+    __sync_fetch_and_or(&proc_active[slot >> 6], 1ULL << (slot & 63));
+}
+static void proc_active_clear(int slot) {
+    __sync_fetch_and_and(&proc_active[slot >> 6], ~(1ULL << (slot & 63)));
+}
+static int proc_lowbit(uint64 w) {
+    int b = 0;
+    if (!(w & 0xffffffffULL)) { b += 32; w >>= 32; }
+    if (!(w & 0xffffULL)) { b += 16; w >>= 16; }
+    if (!(w & 0xffULL)) { b += 8; w >>= 8; }
+    if (!(w & 0xfULL)) { b += 4; w >>= 4; }
+    if (!(w & 0x3ULL)) { b += 2; w >>= 2; }
+    if (!(w & 1ULL)) b += 1;
+    return b;
+}
+static int proc_free_next(int *cur) {
+    int i = *cur;
+    while (i < NPROC) {
+        int base = (i >> 6) << 6;
+        uint64 freebits = ~proc_active[i >> 6] & (~0ULL << (i & 63));
+        if (freebits) {
+            int s = base + proc_lowbit(freebits);
+            if (s >= NPROC) return -1;
+            *cur = s + 1;
+            return s;
+        }
+        i = base + 64;
+    }
+    return -1;
+}
+
+static int proc_active_next(int *cur) {
+    int i = *cur;
+    while (i < NPROC) {
+        int base = (i >> 6) << 6;
+        uint64 w = proc_active[i >> 6] & (~0ULL << (i & 63));
+        if (w) {
+            int s = base + proc_lowbit(w);
+            *cur = s + 1;
+            return s;
+        }
+        i = base + 64;
+    }
+    return -1;
+}
+
 static uint16_t pid_slot[PID_MAX];
 #define PID_SLOT_FREE 0xFFFF
 
@@ -664,9 +719,11 @@ static struct proc *allocproc(int need_pgtbl, unsigned long cflags) {
      */
     {
         static int proc_alloc_hint;
+        int cur = proc_alloc_hint;
         for (int n = 0; n < NPROC; n++) {
-            int idx = proc_alloc_hint + n;
-            if (idx >= NPROC) idx -= NPROC;
+            int idx = proc_free_next(&cur);
+            if (idx < 0) { cur = 0; idx = proc_free_next(&cur); }
+            if (idx < 0) return 0;
             p = &proc[idx];
             acquire(&p->lock);
             if (p->state == UNUSED) {
@@ -697,6 +754,7 @@ found:
     p->sched_priority = 0;
     p->leader = p;    // Default: own thread group
     p->state = USED;
+    proc_active_set((int)(p - proc));
     p->wq_next = 0;
     p->wq_chan = 0;
     p->wq_linked = 0;
@@ -729,6 +787,8 @@ found:
     p->vma_holes = 0;
     p->vma_hint = -1;
     p->vma_hint2 = -1;
+    p->vma_min = 0;
+    p->vma_max = 0;
     memset(p->shm_attach, 0, sizeof(p->shm_attach));
     p->clear_child_tid = 0;
     p->robust_list_head = 0;
@@ -851,16 +911,19 @@ found:
         p->ofile = pp->files->fd;
     }
 
-    // Allocate a trapframe page.
-    if ((p->trapframe = (struct trapframe *)kalloc()) == 0) {
+    // Allocate a trapframe page.  Only sizeof(struct trapframe) bytes are
+    // ever read/written (the page is mapped without PTE_U), so avoid the
+    // 4 KiB kalloc() zeroing: 2500 pthread_create calls in libcbench paid
+    // 10 MiB of dead stores.
+    if ((p->trapframe = (struct trapframe *)kalloc_nz()) == 0) {
         freeproc(p);
         release(&p->lock);
         return 0;
     }
-#ifdef LA2K1000
-    // 避免第一次 userret 从未初始化的陷阱帧恢复出随机寄存器/era
-    memset(p->trapframe, 0, PGSIZE);
-#endif
+    memset(p->trapframe, 0, sizeof(struct trapframe));
+    p->trapframe->kernel_sp = p->kstack + 4 * PGSIZE;
+    p->trapframe->kernel_trap = (uint64)usertrap;
+    p->trapframe->kernel_hartid = r_tp();
 
     if (need_pgtbl) {
         // An empty user page table.
@@ -1209,16 +1272,14 @@ int growproc(int n) {
         p->sz = sz;
         return 0;
 #else
-        /* v21.59: LoongArch keeps eager brk.  Lazy growth was measured and
-         * is a large regression for glibc: b_malloc_sparse/bubble 0.067 s
-         * (eager) -> 0.435 s (lazy), because glibc's arena memset runs on
-         * freshly faulted pages (~40 us/page) instead of pre-mapped ones.
-         * musl prefers lazy (0.42 -> 0.31), but glibc loses 6x more. */
-        if ((sz = uvmalloc(p->pagetable, sz, sz + n,
-                           PTE_P | PTE_W | PTE_PLV | PTE_MAT | PTE_D)) == 0) {
-            return -1;
-        }
-        asm volatile("invtlb 0x0,$zero,$zero");
+        /* v2218: LA lazy brk (v2212 was +2.8 on 217 libcbench via tiny/malloc
+         * cells) with 16-page anonymous fault batching. */
+        if (uva_shadowed(sz, n)) return -1;
+        if (sz + n < sz) return -1;
+        sz = sz + n;
+        owner->sz = sz;
+        p->sz = sz;
+        return 0;
 #endif
     } else if (n < 0) {
         sz = uvmdealloc(p->pagetable, sz, sz + n);
@@ -1269,6 +1330,8 @@ int fork(void) {
         np->vma_holes = vo->vma_holes;
         np->vma_hint = vo->vma_hint;
         np->vma_hint2 = vo->vma_hint2;
+        np->vma_min = vo->vma_min;
+        np->vma_max = vo->vma_max;
         sysvshm_fork(np, vo, 0);
     }
 
@@ -1287,6 +1350,9 @@ int fork(void) {
 
     // copy saved user registers.
     *(np->trapframe) = *(p->trapframe);
+    np->trapframe->kernel_sp = np->kstack + 4 * PGSIZE;
+    np->trapframe->kernel_trap = (uint64)usertrap;
+    np->trapframe->kernel_hartid = r_tp();
 
     // Cause fork to return 0 in the child.
     np->trapframe->a0 = 0;
@@ -1416,6 +1482,9 @@ int clone(unsigned long flags, void *stack, uint64 ptid, unsigned long tls, uint
 
     // Copy saved user registers.
     *(np->trapframe) = *(p->trapframe);
+    np->trapframe->kernel_sp = np->kstack + 4 * PGSIZE;
+    np->trapframe->kernel_trap = (uint64)usertrap;
+    np->trapframe->kernel_hartid = r_tp();
 
     // Cause clone to return 0 in the child.
     np->trapframe->a0 = 0;
@@ -1589,7 +1658,7 @@ int clone(unsigned long flags, void *stack, uint64 ptid, unsigned long tls, uint
         acquire(&wait_lock);
         while (!np->vfork_done) {
             if (p->killed) break;
-            sleep(np, &wait_lock);
+            sleep_direct(np, &wait_lock);
         }
         release(&wait_lock);
         if (p->killed) return -1;
@@ -1679,14 +1748,17 @@ void robust_list_mark_dead(struct proc *p, uint64 head) {
     int limit = ROBUST_LIST_LIMIT;
 
     if (!head || head >= MAXVA) return;
-    if (copyin(p->pagetable, (char *)&futex_off, head + 8, sizeof(futex_off)) < 0) return;
-    copyin(p->pagetable, (char *)&pending, head + 16, sizeof(pending));
-    if (copyin(p->pagetable, (char *)&entry, head, sizeof(entry)) < 0) return;
+    if (copyin_faulted(p->pagetable, (char *)&futex_off, head + 8, sizeof(futex_off)) < 0)
+        if (copyin(p->pagetable, (char *)&futex_off, head + 8, sizeof(futex_off)) < 0) return;
+    copyin_faulted(p->pagetable, (char *)&pending, head + 16, sizeof(pending));
+    if (copyin_faulted(p->pagetable, (char *)&entry, head, sizeof(entry)) < 0)
+        if (copyin(p->pagetable, (char *)&entry, head, sizeof(entry)) < 0) return;
 
     while (entry && entry != head && limit-- > 0) {
         uint64 next;
         if (entry < PGSIZE || entry >= MAXVA) break;
-        if (copyin(p->pagetable, (char *)&next, entry, sizeof(next)) < 0) break;
+        if (copyin_faulted(p->pagetable, (char *)&next, entry, sizeof(next)) < 0)
+            if (copyin(p->pagetable, (char *)&next, entry, sizeof(next)) < 0) break;
         if (entry != pending)
             robust_mark_one(p, entry + (int64)futex_off);
         entry = next;
@@ -1719,7 +1791,8 @@ void exit(int status) {
         for (;;) {
             struct proc *q;
             int alive = 0;
-            for (q = proc; q < &proc[NPROC]; q++) {
+            for (int _cur = 0, _sl; (_sl = proc_active_next(&_cur)) >= 0; ) {
+                q = &proc[_sl];
                 if (q == p || q->state == UNUSED) continue;
                 if (q->tgid != p->tgid || q->tid == q->tgid) continue;
                 acquire(&q->lock);
@@ -1756,7 +1829,8 @@ void exit(int status) {
      */
     if (p->clear_child_tid) {
         int clear = 0;
-        copyout(p->pagetable, p->clear_child_tid, (char *)&clear, sizeof(clear));
+        if (copyout_faulted(p->pagetable, p->clear_child_tid, (char *)&clear, sizeof(clear)) < 0)
+            copyout(p->pagetable, p->clear_child_tid, (char *)&clear, sizeof(clear));
         // 唤醒等在 ctid 上的 futex 等待者（pthread_join 用）
         extern uint64 futex_wake(uint64 uaddr, int nr_wake);
         futex_wake(p->clear_child_tid, 1);
@@ -1813,15 +1887,17 @@ void exit(int status) {
          * a vfork parent that never calls wait4() still needs the wake. */
     }
 
-    // Parent might be sleeping in wait().
-    wakeup(p->parent);
+    // Parent might be sleeping in wait().  Non-leader threads are not
+    // wait()able children: waking the group's parent and queueing SIGCHLD
+    // for every pthread_exit was pure overhead for the 2500-thread tests.
+    if (!is_thread && p->parent) wakeup_direct(p->parent, p->parent);
 
     /* CLONE_VFORK child: unblock the parent even if it never wait()s. */
     p->vfork_done = 1;
-    wakeup(p);
+    if (p->parent) wakeup_direct(p->parent, p);
 
     // Send SIGCHLD to parent (ignored by default, caught by sigtimedwait)
-    if (p->parent && p->parent->state != UNUSED) {
+    if (!is_thread && p->parent && p->parent->state != UNUSED) {
         p->parent->sig_pending |= (1ULL << (SIGCHLD - 1));
         // Wake ticks so sigtimedwait sleep loop immediately re-checks zombies
         extern uint ticks;
@@ -1854,7 +1930,8 @@ int wait(uint64 addr) {
     for (;;) {
         // Scan through table looking for exited children.
         havekids = 0;
-        for (pp = proc; pp < &proc[NPROC]; pp++) {
+        for (int _cur = 0, _sl; (_sl = proc_active_next(&_cur)) >= 0; ) {
+            pp = &proc[_sl];
             if (pp->parent == p) {
                 // make sure the child isn't still in exit() or swtch().
                 acquire(&pp->lock);
@@ -1885,7 +1962,7 @@ int wait(uint64 addr) {
         }
 
         // Wait for a child to exit.
-        sleep(p, &wait_lock);  // DOC: wait-sleep
+        sleep_direct(p, &wait_lock);  // DOC: wait-sleep
     }
 }
 
@@ -1910,7 +1987,8 @@ int waitpid(int target_pid, uint64 wstatus_addr, int options) {
         havekids = 0;
         found_pid = -1;
 
-        for (pp = proc; pp < &proc[NPROC]; pp++) {
+        for (int _cur = 0, _sl; (_sl = proc_active_next(&_cur)) >= 0; ) {
+            pp = &proc[_sl];
             if (pp->parent == p) {
                 havekids = 1;
 
@@ -1973,7 +2051,8 @@ int waitpid(int target_pid, uint64 wstatus_addr, int options) {
         // If waiting for a specific PID, verify it exists as our child
         if (target_pid > 0) {
             int child_exists = 0;
-            for (pp = proc; pp < &proc[NPROC]; pp++) {
+            for (int _cur = 0, _sl; (_sl = proc_active_next(&_cur)) >= 0; ) {
+                pp = &proc[_sl];
                 if (pp->parent == p && pp->pid == target_pid && pp->state != ZOMBIE) {
                     child_exists = 1;
                     break;
@@ -1991,7 +2070,7 @@ int waitpid(int target_pid, uint64 wstatus_addr, int options) {
         }
 
         // Wait for a child to exit
-        sleep(p, &wait_lock);
+        sleep_direct(p, &wait_lock);
     }
 }
 
@@ -2044,7 +2123,8 @@ int wait4(int pid, uint64 wstatus_addr, int options) {
     for (;;) {
         havekids = 0;
 
-        for (pp = proc; pp < &proc[NPROC]; pp++) {
+        for (int _cur = 0, _sl; (_sl = proc_active_next(&_cur)) >= 0; ) {
+            pp = &proc[_sl];
             if (!wait_child_match(pp, p, pid)) continue;
 
             acquire(&pp->lock);
@@ -2120,7 +2200,7 @@ int wait4(int pid, uint64 wstatus_addr, int options) {
             return -1;
         }
 
-        sleep(p, &wait_lock);
+        sleep_direct(p, &wait_lock);
     }
 }
 
@@ -2245,7 +2325,7 @@ int waitid(int idtype, int id, uint64 infop, int options) {
             return -EINTR;
         }
 
-        sleep(p, &wait_lock);
+        sleep_direct(p, &wait_lock);
     }
 }
 
@@ -2272,7 +2352,7 @@ void proc_stop(struct proc *p, int sig) {
 
     if (par) {
         acquire(&wait_lock);
-        wakeup(par);
+        wakeup_direct(par, par);
         release(&wait_lock);
     }
 
@@ -2309,7 +2389,7 @@ void proc_ptrace_stop(struct proc *p, int sig) {
 
     if (par) {
         acquire(&wait_lock);
-        wakeup(par);
+        wakeup_direct(par, par);
         release(&wait_lock);
     }
 
@@ -2331,7 +2411,7 @@ void proc_wake_parent(struct proc *p) {
     release(&p->lock);
     if (par) {
         acquire(&wait_lock);
-        wakeup(par);
+        wakeup_direct(par, par);
         release(&wait_lock);
     }
 }
@@ -2389,6 +2469,7 @@ static void proc_use_pagetable(struct proc *p) {
     uint64 want = VIRT2PHY((uint64)p->pagetable);
     if (r_csr_pgdl() != want) w_csr_pgdl(want);
     if ((uint64)r_csr_asid() != p->asid) w_csr_asid((uint32)p->asid);
+    p->trapframe->kernel_hartid = r_tp();
 }
 #else
 static void proc_use_pagetable(struct proc *p) { (void)p; }

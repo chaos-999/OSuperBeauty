@@ -322,6 +322,10 @@ struct proc {
     int vma_hint;
     int vma_hint2;                /* a29: sibling slot created by a split of
                                    * the hinted VMA, -1 = none */
+    uint64 vma_min;               /* v2205: conservative lower/upper bounds of
+                                   * all VMAs (0 = unknown).  findvma() skips
+                                   * the whole table when va is outside. */
+    uint64 vma_max;
     struct vma vmas[NVMA];        // Virtual Memory Areas for mmap
     int shm_attach[SHM_MAX_SEGS]; // SysV shm attachments held by this address space
     uint64 clear_child_tid;       // Clear child tid

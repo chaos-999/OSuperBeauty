@@ -40,6 +40,8 @@ void trapinit(void) {
 
 struct vma *findvma(struct proc *p, uint64 va) {
     p = proc_vma_owner(p);
+    if (p->vma_min && (va < p->vma_min || (p->vma_max && va >= p->vma_max)))
+        return 0;
     /* v2204: try the recently created/updated VMA slots first.  A fault or
      * copyout usually touches the newest mapping (a fresh thread stack or
      * mmap), and with thousands of live VMAs the linear scan below was
@@ -101,19 +103,7 @@ int vmatrylazytouch(uint64 va) {
             if (hv == p->last_fault_va + PGSIZE && hv + (uint64)16 * PGSIZE <= owner->sz)
                 hb = 16;
             p->last_fault_va = hv + (uint64)(hb - 1) * PGSIZE;
-            for (int hi = 0; hi < hb; hi++) {
-                uint64 ha = hv + (uint64)hi * PGSIZE;
-                pte_t *ht = walk(p->pagetable, ha, 0);
-                if (ht && (*ht & PTE_V)) continue;
-                void *hp = kalloc();
-                if (hp == NULL) break;
-                int hmr = mappages_try(p->pagetable, ha, PGSIZE, (uint64)hp,
-                                       PTE_U | PTE_R | PTE_W);
-                if (hmr != 0) {
-                    kfree(hp);
-                    break;
-                }
-            }
+            map_anon_batch(p->pagetable, hv, hb, PTE_U | PTE_R | PTE_W);
             return 1;
         }
         /* v21.14: no satp write on trap return any more.  A PTE that was
@@ -233,17 +223,7 @@ int vmatrylazytouch(uint64 va) {
                 kfree(pa);
                 return 1;
             }
-            for (int bi = 1; bi < batch; bi++) {
-                uint64 ba = va_aligned + (uint64)bi * PGSIZE;
-                pte_t *bt = walk(p->pagetable, ba, 0);
-                if (bt && (*bt & PTE_V)) continue;
-                void *bp = kalloc();
-                if (bp == NULL) break;
-                if (mappages_try(p->pagetable, ba, PGSIZE, (uint64)bp, perm) != 0) {
-                    kfree(bp);
-                    break;
-                }
-            }
+            map_anon_batch(p->pagetable, va_aligned + PGSIZE, batch - 1, perm);
             return 1;
         }
     } else {
@@ -630,8 +610,7 @@ void usertrapret(struct proc *p) {
     // v21.14 (uservec keeps the user table installed; it maps the kernel).
     // kernel_hartid is written by the scheduler: a process only changes hart
     // there, and uservec() loads tp (cpuid()) from it on every trap.
-    p->trapframe->kernel_sp = p->kstack + 4 * PGSIZE;  // 4-page kernel stack (match LA)
-    p->trapframe->kernel_trap = (uint64)usertrap;
+    /* v2217: kernel_sp/kernel_trap are fixed at proc setup/creation. */
 #if TRAP_PROF2
     B84_STAMP(g_ret_sr);
 #endif

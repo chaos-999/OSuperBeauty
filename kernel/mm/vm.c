@@ -295,8 +295,16 @@ int mappages(pagetable_t pagetable, uint64 va, uint64 size, uint64 pa, uint64 pe
     a = PGROUNDDOWN(va);
     last = PGROUNDDOWN(va + size - 1);
     // printf("mappages: va: %lx, size: %lx, pa: %lx, perm: %lx\n", va, size, pa, perm);
+    pte_t *l0 = 0;
     for (;;) {
-        if ((pte = walk(pagetable, a, 1)) == 0) return -1;
+        int li = PX(0, a);
+        if (l0 == 0 || li == 0) {
+            pte = walk(pagetable, a, 1);
+            if (pte == 0) return -1;
+            l0 = (li == 0) ? pte : (pte - li);
+        } else {
+            pte = &l0[li];
+        }
         if (*pte & PTE_V) {
             // printf("mappages remap panic: va=%lx, pte=%lx, pa=%lx, perm=%lx, DMWIN_MASK=%lx\n",
             //        a, *pte, PTE2PA(*pte), perm, DMWIN_MASK);
@@ -320,6 +328,31 @@ int mappages(pagetable_t pagetable, uint64 va, uint64 size, uint64 pa, uint64 pe
  * installed instead of panicking in mappages().  Returns -2 if the PTE
  * was already valid.
  */
+/* v2209: map up to n demand-zero pages starting at va, reusing the leaf
+ * page-table page across the batch.  Pages already present are skipped.
+ * Returns 0 on success, -1 on page-table allocation failure, -2 on OOM. */
+int map_anon_batch(pagetable_t pagetable, uint64 va, int n, int perm)
+{
+    pte_t *l0 = 0;
+    for (int i = 0; i < n; i++) {
+        uint64 a = va + (uint64)i * PGSIZE;
+        int li = PX(0, a);
+        pte_t *pte;
+        if (l0 == 0 || li == 0) {
+            pte = walk(pagetable, a, 1);
+            if (pte == 0) return -1;
+            l0 = (li == 0) ? pte : (pte - li);
+        } else {
+            pte = &l0[li];
+        }
+        if (*pte & PTE_V) continue;
+        void *p = kalloc();
+        if (p == 0) return -2;
+        *pte = PA2PTE((uint64)p) | perm | PTE_V;
+    }
+    return 0;
+}
+
 int mappages_try(pagetable_t pagetable, uint64 va, uint64 size, uint64 pa, uint64 perm) {
     uint64 a, last;
     pte_t *pte;
@@ -327,8 +360,16 @@ int mappages_try(pagetable_t pagetable, uint64 va, uint64 size, uint64 pa, uint6
     if (size == 0) return -1;
     a = PGROUNDDOWN(va);
     last = PGROUNDDOWN(va + size - 1);
+    pte_t *l0 = 0;
     for (;;) {
-        if ((pte = walk(pagetable, a, 1)) == 0) return -1;
+        int li = PX(0, a);
+        if (l0 == 0 || li == 0) {
+            pte = walk(pagetable, a, 1);
+            if (pte == 0) return -1;
+            l0 = (li == 0) ? pte : (pte - li);
+        } else {
+            pte = &l0[li];
+        }
         if (*pte & PTE_V) return -2;
         *pte = PA2PTE(pa) | perm | PTE_V;
         if (a == last) break;
@@ -416,32 +457,38 @@ void uvmunmap(pagetable_t pagetable, uint64 va, uint64 npages, int do_free) {
 
     if ((va % PGSIZE) != 0)
         panic("uvmunmap: not aligned");
+    pte_t *l0 = 0;
 
+    uint64 fb[32];
+    int nfb = 0;
     for (a = va; a < va + npages * PGSIZE; a += PGSIZE) {
         if ((a & UVM_CHUNK_MASK) == 0) {
             uint64 he = uvm_hole_end(pagetable, a);
             if (he > a) {
                 a = he - PGSIZE;
+                l0 = 0;
                 continue;
             }
         }
-        if ((pte = walk(pagetable, a, 0)) == 0)
-            continue;
+        int li = PX(0, a);
+        if (l0 == 0 || li == 0) {
+            pte = walk(pagetable, a, 0);
+            if (pte == 0) { l0 = 0; continue; }
+            l0 = (li == 0) ? pte : (pte - li);
+        } else {
+            pte = &l0[li];
+        }
         if ((*pte & PTE_V) == 0)
             continue;
         if (PTE_FLAGS(*pte) == PTE_V)
             panic("uvmunmap: not a leaf");
         if (do_free) {
-            uint64 pa = PTE2PA(*pte);
-            uint64 pv = pa;
-#ifdef LOONGARCH
-            pv |= DMWIN_MASK;
-#endif
-            if (page_ref_dec(pa) == 0)
-                kfree((void *)pv);
+            fb[nfb++] = PTE2PA(*pte);
+            if (nfb == 32) { kfree_phys_many(fb, nfb); nfb = 0; }
         }
         *pte = 0;
     }
+    if (nfb) kfree_phys_many(fb, nfb);
 }
 
 // create an empty user page table.
@@ -528,22 +575,30 @@ uint64 uvmalloc(pagetable_t pagetable, uint64 oldsz, uint64 newsz, int xperm) {
     if (uva_shadowed(oldsz, newsz - oldsz)) return 0;
 
     oldsz = PGROUNDUP(oldsz);
+    pte_t *l0 = 0;
     for (a = oldsz; a < newsz; a += PGSIZE) {
         mem = kalloc();
         if (mem == 0) {
             uvmdealloc(pagetable, a, oldsz);
             return 0;
         }
-        /* kalloc()/buddy_kalloc() already returns a zeroed page (see
-         * kernel/mm/kalloc.c), so the extra memset here was 4 KiB of dead
-         * work per page.  brk() maps 128 KiB..1 MiB per call in libcbench's
-         * malloc cases, i.e. 30-250 pages, and this memset alone cost ~0.7 us
-         * per page under emulation. */
-        if (mappages(pagetable, a, PGSIZE, (uint64)mem, PTE_R | PTE_U | xperm) != 0) {
-            kfree(mem);
-            uvmdealloc(pagetable, a, oldsz);
-            return 0;
+        /* v2208: cache the lowest-level page-table page across consecutive
+         * pages instead of calling walk() for every 4 KiB. */
+        int li = PX(0, a);
+        pte_t *pte;
+        if (l0 == 0 || li == 0) {
+            pte = walk(pagetable, a, 1);
+            if (pte == 0) {
+                kfree(mem);
+                uvmdealloc(pagetable, a, oldsz);
+                return 0;
+            }
+            l0 = (li == 0) ? pte : (pte - li);
+        } else {
+            pte = &l0[li];
         }
+        if (*pte & PTE_V) panic("mappages: remap");
+        *pte = PA2PTE((uint64)mem) | (PTE_R | PTE_U | xperm) | PTE_V;
     }
 #elif defined(LOONGARCH)
     char *mem;
@@ -552,6 +607,7 @@ uint64 uvmalloc(pagetable_t pagetable, uint64 oldsz, uint64 newsz, int xperm) {
     if (newsz < oldsz) return oldsz;
 
     oldsz = PGROUNDUP(oldsz);
+    pte_t *l0 = 0;
     for (a = oldsz; a < newsz; a += PGSIZE) {
         mem = kalloc();
         if (mem == 0) {
@@ -559,18 +615,25 @@ uint64 uvmalloc(pagetable_t pagetable, uint64 oldsz, uint64 newsz, int xperm) {
             return 0;
         }
         /* kalloc() already zeroes the page; see the RISC-V branch above. */
-
-#ifdef LA2K1000
-        if (mappages(pagetable, a, PGSIZE, (uint64)mem,
-                     PTE_P | PTE_W | PTE_PLV | PTE_MAT | PTE_D | PTE_U) != 0) {
-#else
-        if (mappages(pagetable, a, PGSIZE, (uint64)mem,
-                     PTE_P | PTE_W | PTE_PLV | PTE_MAT | PTE_D) != 0) {
-#endif
-            kfree(mem);
-            uvmdealloc(pagetable, a, oldsz);
-            return 0;
+        int li = PX(0, a);
+        pte_t *pte;
+        if (l0 == 0 || li == 0) {
+            pte = walk(pagetable, a, 1);
+            if (pte == 0) {
+                kfree(mem);
+                uvmdealloc(pagetable, a, oldsz);
+                return 0;
+            }
+            l0 = (li == 0) ? pte : (pte - li);
+        } else {
+            pte = &l0[li];
         }
+        if (*pte & PTE_V) panic("mappages: remap");
+#ifdef LA2K1000
+        *pte = PA2PTE((uint64)mem) | (PTE_P | PTE_W | PTE_PLV | PTE_MAT | PTE_D | PTE_U) | PTE_V;
+#else
+        *pte = PA2PTE((uint64)mem) | (PTE_P | PTE_W | PTE_PLV | PTE_MAT | PTE_D) | PTE_V;
+#endif
     }
 #endif
     return newsz;
@@ -1079,6 +1142,25 @@ int copyin(pagetable_t pagetable, char *dst, uint64 srcva, uint64 len) {
     return 0;
 }
 
+/* v2210: zero a user range whose pages are already resident.  A zero-filled
+ * ramfs read used to copy every 4 KiB chunk from a static zero page; memset
+ * through the resolved physical/DMW alias halves the memory traffic (load +
+ * store) and removes the per-chunk call overhead (bw_file_rd open2close). */
+int zeroout_faulted(pagetable_t pagetable, uint64 dstva, uint64 len)
+{
+    while (len > 0) {
+        uint64 va0 = PGROUNDDOWN(dstva);
+        uint64 pa0 = walkaddr(pagetable, va0);
+        if (pa0 == 0) return -1;
+        uint64 n = PGSIZE - (dstva - va0);
+        if (n > len) n = len;
+        memset((void *)(pa0 + (dstva - va0)), 0, (uint)n);
+        dstva += n;
+        len -= n;
+    }
+    return 0;
+}
+
 // Copy a null-terminated string from user to kernel.
 // Copy bytes to dst from virtual address srcva in a given page table,
 // until a '\0', or max.
@@ -1101,20 +1183,27 @@ int copyinstr(pagetable_t pagetable, char *dst, uint64 srcva, uint64 max) {
         if (n > max) n = max;
 
         char *p = (char *)(pa0 + (srcva - va0));
-        while (n > 0) {
-            if (*p == '\0') {
-                *dst = '\0';
-                got_null = 1;
+        /* v2215: scan for NUL a word at a time, then memmove the prefix;
+         * lets openat/unlinkat/exec path fetch stride 8 bytes per loop. */
+        uint64 k = 0;
+        while (k + 8 <= n) {
+            uint64 w;
+            __builtin_memcpy(&w, p + k, 8);
+            if (((w - 0x0101010101010101ULL) & ~w & 0x8080808080808080ULL) != 0)
                 break;
-            } else {
-                *dst = *p;
-            }
-            --n;
-            --max;
-            p++;
-            dst++;
+            k += 8;
         }
-
+        while (k < n && p[k] != '\0') k++;
+        if (k > 0) {
+            memmove(dst, p, k);
+            dst += k;
+            max -= k;
+        }
+        if (k < n) {
+            *dst = '\0';
+            got_null = 1;
+            break;
+        }
         srcva = va0 + PGSIZE;
     }
     if (got_null) {

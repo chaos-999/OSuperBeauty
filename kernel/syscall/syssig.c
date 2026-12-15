@@ -296,20 +296,12 @@ uint64 sys_tgkill(void) {
     if (tgid < 0 || tid < 0)
         return -EINVAL;
 
-    struct proc *target = 0;
-    for (struct proc *p = proc; p < &proc[NPROC]; p++) {
-        acquire(&p->lock);
-        if (p->state != UNUSED && p->tid == tid) {
-            if (p->tgid != tgid) {
-                release(&p->lock);
-                return -ESRCH;
-            }
-            target = p;
-            release(&p->lock);
-            break;
-        }
-        release(&p->lock);
-    }
+    struct proc *target = proc_lookup_id(tid, 1); /* p->lock held */
     if (!target) return -ESRCH;
+    if (target->tgid != tgid) {
+        release(&target->lock);
+        return -ESRCH;
+    }
+    release(&target->lock);
     return send_signal_tid(tid, sig);
 }

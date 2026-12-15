@@ -714,6 +714,8 @@ restart:
     p->vma_holes = 0;
     p->vma_hint = -1;
     p->vma_hint2 = -1;
+    p->vma_min = 0;
+    p->vma_max = 0;
     p->clear_child_tid = 0;
     p->robust_list_head = 0;
     p->did_exec = 1;
@@ -1178,6 +1180,8 @@ restart:
     p->vma_holes = 0;
     p->vma_hint = -1;
     p->vma_hint2 = -1;
+    p->vma_min = 0;
+    p->vma_max = 0;
     p->clear_child_tid = 0;
     p->robust_list_head = 0;
     p->did_exec = 1;

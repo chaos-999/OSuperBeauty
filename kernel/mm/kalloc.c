@@ -110,6 +110,32 @@ void kfree(void *pa) {
     buddy_kfree(pa);
 }
 
+/* v2208: drop page references for a batch of user pages and free those
+ * whose refcount reached zero, taking page_ref_lock once and paying kfree
+ * per page.  Called from uvmunmap() for contiguous unmaps (brk shrink,
+ * munmap, process teardown) instead of locking per page. */
+void kfree_phys_many(uint64 *pas, int n)
+{
+    uint64 freeps[32];
+    int nf = 0;
+    if (n <= 0) return;
+    acquire(&page_ref_lock);
+    for (int i = 0; i < n; i++) {
+        uint64 pa = pas[i];
+        if (is_zero_page(pa)) continue;
+        int v = --page_ref[pref_idx(pa)];
+        if (v == 0) freeps[nf++] = pa;
+    }
+    release(&page_ref_lock);
+    for (int i = 0; i < nf; i++) {
+        uint64 pv = freeps[i];
+#ifdef LOONGARCH
+        pv |= DMWIN_MASK;
+#endif
+        kfree((void *)pv);
+    }
+}
+
 // Allocate variable size memory
 void *kmalloc(uint64 size) { return buddy_kalloc(size); }
 /* Non-zeroing block: only for callers that overwrite or never read it. */

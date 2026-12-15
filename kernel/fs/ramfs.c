@@ -425,38 +425,9 @@ static int ramfs_do_read(struct file *f, int is_user, uint64 addr, int n,
     acquire(&ramfs_lock);
     if (nd->data == 0) {
         if (is_user) {
-            /* 4 KiB per copyout: a 512 KiB read of a zero-filled file used
-             * to issue 2048 256-byte copyouts (~370 MB/s under TCG). */
-            static char zpage[4096];
-            int done = 0;
-            /*
-             * v21.70: start the first chunk on a destination page boundary.
-             * A 4 KiB copyout issued at an odd user address straddles two
-             * pages, so copyout() has to walk and memmove twice (the second
-             * memmove moves 1..7 bytes).  Measured on LoongArch with a
-             * zero-filled ramfs file: 16 MiB read at off=0 -> 2263 MB/s,
-             * off=1 -> 293 MB/s; aligning the first chunk removes the gap
-             * (same data, off=1 -> 1844-2263 MB/s in the non-zero path,
-             * which already copies page-aligned).
-             */
-            {
-                uint64 skew = (addr + done) & (PGSIZE - 1);
-                int first = (int)(PGSIZE - skew);
-                if (first > n) first = n;
-                if (copyout_faulted(myproc()->pagetable, addr + done, zpage, first) != 0) {
-                    release(&ramfs_lock);
-                    return -EFAULT;
-                }
-                done = first;
-            }
-            while (done < n) {
-                int c = n - done;
-                if (c > (int)sizeof(zpage)) c = (int)sizeof(zpage);
-                if (copyout_faulted(myproc()->pagetable, addr + done, zpage, c) != 0) {
-                    release(&ramfs_lock);
-                    return -EFAULT;
-                }
-                done += c;
+            if (zeroout_faulted(myproc()->pagetable, addr, (uint64)n) != 0) {
+                release(&ramfs_lock);
+                return -EFAULT;
             }
         } else {
             memset((void *)addr, 0, n);
@@ -483,6 +454,26 @@ static int ramfs_do_read(struct file *f, int is_user, uint64 addr, int n,
 static int ramfs_all_zero(uint64 addr, int n) {
     const uint8 *p = (const uint8 *)addr;
     int i = 0;
+    for (; i + 64 <= n; i += 64) {
+        uint64 a, b, c, d, e, f, g, h;
+        __builtin_memcpy(&a, p + i, 8);
+        __builtin_memcpy(&b, p + i + 8, 8);
+        __builtin_memcpy(&c, p + i + 16, 8);
+        __builtin_memcpy(&d, p + i + 24, 8);
+        __builtin_memcpy(&e, p + i + 32, 8);
+        __builtin_memcpy(&f, p + i + 40, 8);
+        __builtin_memcpy(&g, p + i + 48, 8);
+        __builtin_memcpy(&h, p + i + 56, 8);
+        if ((a | b | c | d | e | f | g | h) != 0) return 0;
+    }
+    for (; i + 32 <= n; i += 32) {
+        uint64 a, b, c, d;
+        __builtin_memcpy(&a, p + i, 8);
+        __builtin_memcpy(&b, p + i + 8, 8);
+        __builtin_memcpy(&c, p + i + 16, 8);
+        __builtin_memcpy(&d, p + i + 24, 8);
+        if ((a | b | c | d) != 0) return 0;
+    }
     for (; i + 8 <= n; i += 8) {
         uint64 v;
         __builtin_memcpy(&v, p + i, sizeof(v));

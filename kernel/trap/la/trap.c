@@ -75,6 +75,8 @@ void trapinit(void) {
 
 struct vma *findvma(struct proc *p, uint64 va) {
     p = proc_vma_owner(p);
+    if (p->vma_min && (va < p->vma_min || (p->vma_max && va >= p->vma_max)))
+        return 0;
     /* v2204: try the recently created/updated VMA slots first.  A fault or
      * copyout usually touches the newest mapping (a fresh thread stack or
      * mmap), and with thousands of live VMAs the linear scan below was
@@ -120,18 +122,26 @@ int vmatrylazytouch(uint64 va) {
         /* Defensive demand-zero page for a hole in the brk heap. */
         struct proc *owner = proc_vma_owner(p);
         if (owner->heap_start == 0 || va < owner->heap_start || va >= owner->sz) return 0;
-        void *pa = kalloc();
-        if (pa == NULL) return 0;
     #if defined(LOONGARCH) && defined(LA2K1000)
         int perm = PTE_P | PTE_PLV | PTE_W | PTE_MAT | PTE_D;
 #else
         int perm = PTE_U | PTE_MAT | PTE_P | PTE_D | PTE_W;
 #endif
-        int hmr = mappages_try(p->pagetable, PGROUNDDOWN(va), PGSIZE, (uint64)pa, perm);
+        uint64 hv = PGROUNDDOWN(va);
+        int hb = 1;
+        if (hv == p->last_fault_va + PGSIZE &&
+            hv + (uint64)16 * PGSIZE <= owner->sz)
+            hb = 16;
+        p->last_fault_va = hv + (uint64)(hb - 1) * PGSIZE;
+        void *pa = kalloc();
+        if (pa == NULL) return 0;
+        int hmr = mappages_try(p->pagetable, hv, PGSIZE, (uint64)pa, perm);
         if (hmr != 0) {
             kfree(pa);
             return hmr == -2 ? 1 : 0;
         }
+        if (hb > 1)
+            map_anon_batch(p->pagetable, hv + PGSIZE, hb - 1, perm);
         /* New PTE: no stale translation can exist; no invtlb needed. */
         return 1;
     }
@@ -256,17 +266,7 @@ int vmatrylazytouch(uint64 va) {
                 kfree(pa);
                 return 1;
             }
-            for (int bi = 1; bi < batch; bi++) {
-                uint64 ba = va_aligned + (uint64)bi * PGSIZE;
-                pte_t *bt = walk(p->pagetable, ba, 0);
-                if (bt && (*bt & PTE_V)) continue;
-                void *bp = kalloc();
-                if (bp == NULL) break;
-                if (mappages_try(p->pagetable, ba, PGSIZE, (uint64)bp, perm) != 0) {
-                    kfree(bp);
-                    break;
-                }
-            }
+            map_anon_batch(p->pagetable, va_aligned + PGSIZE, batch - 1, perm);
             return 1;
         }
     } else {
@@ -691,9 +691,7 @@ void usertrapret(struct proc *p) {
     // set up trapframe values that uservec will need when
     // the process next re-enters the kernel.  kernel_pgdl is unused since
     // v21.15 (uservec keeps the user table installed; DMW maps the kernel).
-    p->trapframe->kernel_sp = p->kstack + 4* PGSIZE;  // DMW kernel stack
-    p->trapframe->kernel_trap = (uint64)usertrap;
-    p->trapframe->kernel_hartid = r_tp();  // hartid for cpuid()
+    /* v2217: kernel_sp/kernel_trap/kernel_hartid set at proc setup and dispatch. */
 
     // set up the registers that uservec.S's ertn will use
     // to get to user space.
