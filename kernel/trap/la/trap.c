@@ -670,23 +670,7 @@ void usertrapret(struct proc *p) {
     // send syscalls, interrupts, and exceptions to uservec.S
     w_csr_eentry((uint64)uservec);
 
-    /*
-     * Threads created with CLONE_VM share the parent's page table, so the
-     * TRAPFRAME slot may still point at another thread's trapframe.  Point it
-     * at this proc's own trapframe before user registers are saved/restored.
-     * v21.15: trap return no longer writes PGDL, so flush this PTE here.
-     */
-    if (p->tg_shared) {
-        pte_t *tfpte = walk(p->pagetable, TRAPFRAME, 0);
-        if (tfpte && PTE2PA(*tfpte) != VIRT2PHY((uint64)p->trapframe)) {
-#ifdef LA2K1000
-            *tfpte = PA2PTE((uint64)p->trapframe) | PTE_P | PTE_W | PTE_MAT | PTE_D | PTE_U | PTE_V;
-#else
-            *tfpte = PA2PTE((uint64)p->trapframe) | PTE_NX | PTE_P | PTE_W | PTE_MAT | PTE_D | PTE_V;
-#endif
-            asm volatile("invtlb 0x0,$zero,$zero");
-        }
-    }
+    /* v2224: uservec/userret operate on p->trapframe via SAVE0. */
 
     // set up trapframe values that uservec will need when
     // the process next re-enters the kernel.  kernel_pgdl is unused since
@@ -725,7 +709,7 @@ void usertrapret(struct proc *p) {
     // jump to uservec.S (a kernel DMW address).  Since v21.15 the user page
     // table is already installed (non-KPTI), so userret only restores the
     // user registers and returns with ertn.
-    userret(TRAPFRAME);
+    userret((uint64)p->trapframe);
 }
 
 // interrupts and exceptions from kernel code go here via kernelvec,

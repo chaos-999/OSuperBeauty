@@ -586,20 +586,7 @@ void usertrapret(struct proc *p) {
     B84_STAMP(g_ret_tg);
 #endif
 
-    /*
-     * Threads created with CLONE_VM share the parent's page table, so the
-     * TRAPFRAME slot may still point at the trapframe of whichever thread
-     * returned to user space last.  Point it at this proc's own trapframe:
-     * uservec/userret save and restore the user registers there.
-     */
-    if (p->tg_shared) {
-        pte_t *tfpte = walk(p->pagetable, TRAPFRAME, 0);
-        if (tfpte && PTE2PA(*tfpte) != (uint64)p->trapframe) {
-            *tfpte = PA2PTE((uint64)p->trapframe) | PTE_R | PTE_W | PTE_V;
-            sfence_vma();
-        }
-
-    }
+    /* v2224: uservec/userret take the trapframe address from sscratch. */
 
 #if TRAP_PROF2
     B84_STAMP(g_ret_tf);
@@ -625,6 +612,7 @@ void usertrapret(struct proc *p) {
     // jump to userret in trampoline.S at the top of memory.  Since v21.14
     // the user page table is already installed (non-KPTI), so userret only
     // restores the user registers and returns with sret.
+    asm volatile("csrw sscratch, %0" : : "r"((uint64)p->trapframe));
     uint64 trampoline_userret = TRAMPOLINE + (userret - trampoline);
 #if TRAP_PROF2
     B84_STAMP(g_ret_call);
@@ -751,7 +739,7 @@ void clockintr() {
         if (pp->sleep_deadline <= now) {
             /* Wake only the owner of the expired deadline (the old code did
              * wakeup(&ticks), rousing every clock_nanosleep caller). */
-            wakeup_one(pp, &pp->sleep_deadline);
+            wakeup_direct(pp, &pp->sleep_deadline);
             sleepq_del_i(k);
         } else if (pp->sleep_deadline < next) {
             next = pp->sleep_deadline;

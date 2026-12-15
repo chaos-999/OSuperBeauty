@@ -15,6 +15,8 @@ void buddy_dump(struct buddy *);
 // Kernel-specific buddy allocator functions
 void buddy_init(void);
 void *buddy_kalloc(uint64 size);
+void *buddy_kalloc_nz(uint64 size);
+int buddy_kalloc_batch(int n, void **out);
 void buddy_kfree(void *ptr);
 uint64 buddy_get_size(void *ptr);
 

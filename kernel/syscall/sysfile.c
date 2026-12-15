@@ -481,11 +481,11 @@ uint64 sys_fstatfs(void) {
 
 uint64 sys_fstat(void) {
     struct file *f;
-    uint64 st;  // user pointer to struct stat
-
-    argaddr(1, &st);
-    if (argfd(0, 0, &f) < 0) return -EBADF;
-    return get_fops()->fstat(f, st);
+    struct proc *p = myproc();
+    int fd = (int)p->trapframe->a0;
+    uint64 st = p->trapframe->a1;  // user pointer to struct stat
+    if (fd < 0 || fd >= NOFILE || (f = p->ofile[fd]) == 0) return -EBADF;
+    return filestat(f, st);
 }
 
 uint64 sys_statx(void) {

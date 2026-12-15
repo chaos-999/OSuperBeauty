@@ -334,6 +334,9 @@ int mappages(pagetable_t pagetable, uint64 va, uint64 size, uint64 pa, uint64 pe
 int map_anon_batch(pagetable_t pagetable, uint64 va, int n, int perm)
 {
     pte_t *l0 = 0;
+    pte_t *pp[64];
+    void *pb[64];
+    int cnt = 0;
     for (int i = 0; i < n; i++) {
         uint64 a = va + (uint64)i * PGSIZE;
         int li = PX(0, a);
@@ -346,10 +349,23 @@ int map_anon_batch(pagetable_t pagetable, uint64 va, int n, int perm)
             pte = &l0[li];
         }
         if (*pte & PTE_V) continue;
-        void *p = kalloc();
-        if (p == 0) return -2;
-        *pte = PA2PTE((uint64)p) | perm | PTE_V;
+        if (cnt >= 64) return -2;
+        pp[cnt++] = pte;
     }
+    if (cnt == 0) return 0;
+    int got = kalloc_batch(cnt, pb);
+    if (got < cnt) {
+        for (int i = got; i < cnt; i++) {
+            pb[i] = kalloc();
+            if (pb[i] == 0) {
+                for (int j = 0; j < i; j++) kfree(pb[j]);
+                return -2;
+            }
+            got = i + 1;
+        }
+    }
+    for (int i = 0; i < cnt; i++)
+        *pp[i] = PA2PTE((uint64)pb[i]) | perm | PTE_V;
     return 0;
 }
 
@@ -868,6 +884,23 @@ int user_prefault(pagetable_t pagetable, uint64 va, uint64 len) {
     if (p == 0 || pagetable != p->pagetable) return 0;
     uint64 end = va + len;
     if (end < va) return -1; /* wrap */
+    /* v2220: resident fast path.  Most copies are into already-faulted user
+     * buffers; one 2MB-page-table walk + direct PTE checks beats walkaddr()
+     * (two/three level walks) for every 4 KiB page. */
+    if (va < MAXVA && end <= MAXVA && !uva_shadowed(va, len)) {
+        uint64 base = va & ~((1UL << 21) - 1);
+        if (end <= base + (1UL << 21)) {
+            pte_t *pt = uvm_2m_pt(pagetable, base);
+            if (pt) {
+                int all = 1;
+                for (uint64 a = PGROUNDDOWN(va); a < end; a += PGSIZE) {
+                    pte_t pte = pt[(a - base) / PGSIZE];
+                    if (!(pte & PTE_V) || !(pte & PTE_U)) { all = 0; break; }
+                }
+                if (all) return 0;
+            }
+        }
+    }
     for (uint64 a = PGROUNDDOWN(va); a < end; a += PGSIZE) {
         if (walkaddr(pagetable, a) == 0) {
             if (!vmatrylazytouch(a)) return -1;
@@ -955,6 +988,35 @@ int copyin_faulted(pagetable_t pagetable, char *dst, uint64 srcva, uint64 len) {
     /* Caller prefaulted.  Resolve each page once and copy through the
      * LoongArch direct-map (DMW) alias; a kernel-mode access through the
      * user VA itself can hit a stale invalid TLB entry and kerneltrap. */
+    {
+        uint64 end0 = srcva + len;
+        if (srcva < MAXVA && end0 <= MAXVA && end0 >= srcva &&
+            !uva_shadowed(srcva, len)) {
+            uint64 base = srcva & ~((1UL << 21) - 1);
+            if (end0 <= base + (1UL << 21)) {
+                pte_t *pt = uvm_2m_pt(pagetable, base);
+                if (pt) {
+                    int ok = 1;
+                    for (uint64 a = PGROUNDDOWN(srcva); a < end0; a += PGSIZE) {
+                        pte_t pte = pt[(a - base) / PGSIZE];
+                        if (!(pte & PTE_V) || !(pte & PTE_U)) { ok = 0; break; }
+                    }
+                    if (ok) {
+                        while (len > 0) {
+                            uint64 va0 = PGROUNDDOWN(srcva);
+                            pte_t pte = pt[(va0 - base) / PGSIZE];
+                            uint64 pa = PTE2PA(pte) | DMWIN_MASK;
+                            uint64 n = PGSIZE - (srcva - va0);
+                            if (n > len) n = len;
+                            memmove(dst, (void *)(pa + (srcva - va0)), n);
+                            len -= n; dst += n; srcva = va0 + PGSIZE;
+                        }
+                        return 0;
+                    }
+                }
+            }
+        }
+    }
     while (len > 0) {
         uint64 va0 = PGROUNDDOWN(srcva);
         uint64 pa0 = walkaddr(pagetable, va0);
@@ -974,6 +1036,34 @@ int copyout_faulted(pagetable_t pagetable, uint64 dstva, char *src, uint64 len) 
     if (len == 0) return 0;
 #ifdef RISCV
     (void)pagetable;
+    /* v2220: single 2MB leaf-table lookup replaces per-page walk(). */
+    {
+        uint64 end = dstva + len;
+        if (dstva < MAXVA && end <= MAXVA && end >= dstva &&
+            !uva_shadowed(dstva, len)) {
+            uint64 base = dstva & ~((1UL << 21) - 1);
+            if (end <= base + (1UL << 21)) {
+                pte_t *pt = uvm_2m_pt(pagetable, base);
+                if (pt) {
+                    int ok = 1;
+                    for (uint64 a = PGROUNDDOWN(dstva); a < end; a += PGSIZE) {
+                        pte_t pte = pt[(a - base) / PGSIZE];
+                        if (!(pte & PTE_V) || (pte & PTE_COW) || !(pte & PTE_W)) {
+                            ok = 0;
+                            break;
+                        }
+                    }
+                    if (ok) {
+                        uint64 sv = r_sstatus();
+                        w_sstatus(sv | SSTATUS_SUM);
+                        memmove((void *)dstva, src, len);
+                        w_sstatus(sv);
+                        return 0;
+                    }
+                }
+            }
+        }
+    }
     for (uint64 a = PGROUNDDOWN(dstva); a < dstva + len; a += PGSIZE) {
         pte_t *cpte = walk(pagetable, a, 0);
         if (cpte == 0 || (*cpte & PTE_V) == 0) return -1;
@@ -991,6 +1081,40 @@ int copyout_faulted(pagetable_t pagetable, uint64 dstva, char *src, uint64 len) 
      * table twice per page (COW check + walkaddr).  A kernel-mode store
      * through the user VA is avoided: stale invalid TLB entries turn it into
      * a kerneltrap (LTP read02). */
+    /* v2220: fast path when the whole range sits in one 2MB leaf table and
+     * has no COW pages: fetch the leaf table once, validate direct entries,
+     * then copy via DMW. */
+    {
+        uint64 end0 = dstva + len;
+        if (dstva < MAXVA && end0 <= MAXVA && end0 >= dstva &&
+            !uva_shadowed(dstva, len)) {
+            uint64 base = dstva & ~((1UL << 21) - 1);
+            if (end0 <= base + (1UL << 21)) {
+                pte_t *pt = uvm_2m_pt(pagetable, base);
+                if (pt) {
+                    int ok = 1;
+                    for (uint64 a = PGROUNDDOWN(dstva); a < end0; a += PGSIZE) {
+                        pte_t pte = pt[(a - base) / PGSIZE];
+                        if (!(pte & PTE_V) || !(pte & PTE_P) ||
+                            (pte & PTE_COW) || !(pte & PTE_W) ||
+                            is_zero_page(PTE2PA(pte))) { ok = 0; break; }
+                    }
+                    if (ok) {
+                        while (len > 0) {
+                            uint64 va0 = PGROUNDDOWN(dstva);
+                            pte_t pte = pt[(va0 - base) / PGSIZE];
+                            uint64 pa = PTE2PA(pte) | DMWIN_MASK;
+                            uint64 n = PGSIZE - (dstva - va0);
+                            if (n > len) n = len;
+                            memmove((void *)(pa + (dstva - va0)), src, n);
+                            len -= n; src += n; dstva = va0 + PGSIZE;
+                        }
+                        return 0;
+                    }
+                }
+            }
+        }
+    }
     while (len > 0) {
         uint64 va0 = PGROUNDDOWN(dstva);
         pte_t *cpte = walk(pagetable, va0, 0);
@@ -1044,17 +1168,59 @@ int copyout(pagetable_t pagetable, uint64 dstva, char *src, uint64 len) {
         }
     }
 #endif
+#ifdef LOONGARCH
+    /* v2222: common writable, non-COW buffer in one 2MB leaf table. */
+    {
+        uint64 end0 = dstva + len;
+        if (dstva < MAXVA && end0 <= MAXVA && end0 >= dstva &&
+            !uva_shadowed(dstva, len)) {
+            uint64 base = dstva & ~((1UL << 21) - 1);
+            if (end0 <= base + (1UL << 21)) {
+                pte_t *pt = uvm_2m_pt(pagetable, base);
+                if (pt) {
+                    int ok = 1;
+                    for (uint64 a = PGROUNDDOWN(dstva); a < end0; a += PGSIZE) {
+                        pte_t pte = pt[(a - base) / PGSIZE];
+                        if (!(pte & PTE_V) || !(pte & PTE_P) ||
+                            (pte & PTE_COW) || !(pte & PTE_W) ||
+                            is_zero_page(PTE2PA(pte))) { ok = 0; break; }
+                    }
+                    if (ok) {
+                        while (len > 0) {
+                            uint64 va0 = PGROUNDDOWN(dstva);
+                            pte_t pte = pt[(va0 - base) / PGSIZE];
+                            uint64 pa = PTE2PA(pte) | DMWIN_MASK;
+                            uint64 n = PGSIZE - (dstva - va0);
+                            if (n > len) n = len;
+                            memmove((void *)(pa + (dstva - va0)), src, n);
+                            len -= n; src += n; dstva = va0 + PGSIZE;
+                        }
+                        return 0;
+                    }
+                }
+            }
+        }
+    }
+#endif
 
     while (len > 0) {
         va0 = PGROUNDDOWN(dstva);
-        {
-            pte_t *cpte = walk(pagetable, va0, 0);
-            if (cpte && (*cpte & PTE_V) && (*cpte & PTE_COW)) {
+        pte_t *cpte = walk(pagetable, va0, 0);
+        pa0 = 0;
+        if (cpte && (*cpte & PTE_V) && (*cpte & PTE_U)) {
+            if (*cpte & PTE_COW) {
                 if (cow_break(pagetable, va0) < 0)
                     return -1;
+                cpte = walk(pagetable, va0, 0);
+                if (!cpte || (*cpte & PTE_V) == 0) cpte = 0;
+            }
+            if (cpte) {
+                pa0 = PTE2PA(*cpte);
+#ifdef LOONGARCH
+                pa0 |= DMWIN_MASK;
+#endif
             }
         }
-        pa0 = walkaddr(pagetable, va0);
         if (pa0 == 0) {
             // Try lazy allocation for user pages
             if (!vmatrylazytouch(va0)) {
@@ -1064,11 +1230,15 @@ int copyout(pagetable_t pagetable, uint64 dstva, char *src, uint64 len) {
                 return -1;
             }
             // Retry after lazy allocation
-            pa0 = walkaddr(pagetable, va0);
-            if (pa0 == 0) {
+            cpte = walk(pagetable, va0, 0);
+            if (cpte == 0 || (*cpte & PTE_V) == 0 || (*cpte & PTE_U) == 0) {
                 printf("copyout failed after lazy touch: va0 = %lx\n", va0);
                 return -1;
             }
+            pa0 = PTE2PA(*cpte);
+#ifdef LOONGARCH
+            pa0 |= DMWIN_MASK;
+#endif
         }
         /*
          * v21.47: the shared read-only zero page is mapped read-only in every
@@ -1113,6 +1283,37 @@ int copyin(pagetable_t pagetable, char *dst, uint64 srcva, uint64 len) {
         }
     }
 #endif
+#ifdef LOONGARCH
+    {
+        uint64 end0 = srcva + len;
+        if (srcva < MAXVA && end0 <= MAXVA && end0 >= srcva &&
+            !uva_shadowed(srcva, len)) {
+            uint64 base = srcva & ~((1UL << 21) - 1);
+            if (end0 <= base + (1UL << 21)) {
+                pte_t *pt = uvm_2m_pt(pagetable, base);
+                if (pt) {
+                    int ok = 1;
+                    for (uint64 a = PGROUNDDOWN(srcva); a < end0; a += PGSIZE) {
+                        pte_t pte = pt[(a - base) / PGSIZE];
+                        if (!(pte & PTE_V) || !(pte & PTE_U)) { ok = 0; break; }
+                    }
+                    if (ok) {
+                        while (len > 0) {
+                            uint64 va0 = PGROUNDDOWN(srcva);
+                            pte_t pte = pt[(va0 - base) / PGSIZE];
+                            uint64 pa = PTE2PA(pte) | DMWIN_MASK;
+                            uint64 n = PGSIZE - (srcva - va0);
+                            if (n > len) n = len;
+                            memmove(dst, (void *)(pa + (srcva - va0)), n);
+                            len -= n; dst += n; srcva = va0 + PGSIZE;
+                        }
+                        return 0;
+                    }
+                }
+            }
+        }
+    }
+#endif
 
     while (len > 0) {
         va0 = PGROUNDDOWN(srcva);
@@ -1148,9 +1349,32 @@ int copyin(pagetable_t pagetable, char *dst, uint64 srcva, uint64 len) {
  * store) and removes the per-chunk call overhead (bw_file_rd open2close). */
 int zeroout_faulted(pagetable_t pagetable, uint64 dstva, uint64 len)
 {
+    /* v2226: reuse the 2MB leaf table across pages instead of a full
+     * three-level walk per 4 KiB page. */
+    uint64 cur_base = (uint64)-1;
+    pte_t *cur_pt = 0;
     while (len > 0) {
         uint64 va0 = PGROUNDDOWN(dstva);
-        uint64 pa0 = walkaddr(pagetable, va0);
+        uint64 pa0 = 0;
+        if (dstva < MAXVA && !uva_shadowed(dstva, 1)) {
+            uint64 base = va0 & ~((1UL << 21) - 1);
+            if (base != cur_base) {
+                cur_base = base;
+                cur_pt = uvm_2m_pt(pagetable, base);
+            }
+            if (cur_pt) {
+                pte_t pte = cur_pt[(va0 - base) / PGSIZE];
+                if ((pte & PTE_V) && (pte & PTE_U)) {
+                    pa0 = PTE2PA(pte);
+#ifdef LOONGARCH
+                    pa0 |= DMWIN_MASK;
+#endif
+                }
+            }
+        } else {
+            cur_base = (uint64)-1;
+            cur_pt = 0;
+        }
         if (pa0 == 0) return -1;
         uint64 n = PGSIZE - (dstva - va0);
         if (n > len) n = len;

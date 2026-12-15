@@ -27,14 +27,10 @@ uservec:
         # user page table.
         #
 
-        # save user a0 in sscratch so
-        # a0 can be used to get at TRAPFRAME.
-        csrw sscratch, a0
-
-        # each process has a separate p->trapframe memory area,
-        # but it's mapped to the same virtual address
-        # (TRAPFRAME) in every process's user page table.
-        li a0, TRAPFRAME
+        # v2224: sscratch holds this thread's p->trapframe kernel address
+        # (set by usertrapret).  Swap user a0 into sscratch so a0 becomes the
+        # trapframe pointer; no per-thread TRAPFRAME PTE remap or TLB flush.
+        csrrw a0, sscratch, a0
         
         # save the user registers in TRAPFRAME
         sd ra, 40(a0)
@@ -97,7 +93,7 @@ userret:
         # table: the scheduler installs it on a context switch and execve()
         # installs the new image's table before freeing the old one.
 
-        li a0, TRAPFRAME
+        csrr a0, sscratch
 
         # restore all but a0 from TRAPFRAME
         ld ra, 40(a0)

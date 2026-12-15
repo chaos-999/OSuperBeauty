@@ -140,6 +140,19 @@ void kfree_phys_many(uint64 *pas, int n)
 void *kmalloc(uint64 size) { return buddy_kalloc(size); }
 /* Non-zeroing block: only for callers that overwrite or never read it. */
 void *kmalloc_nz(uint64 size) { return buddy_kalloc_nz(size); }
+/* v2225: batch of zeroed one-page blocks with one page_ref_lock. */
+int kalloc_batch(int n, void **out)
+{
+    int got = buddy_kalloc_batch(n, out);
+    if (got > 0) {
+        acquire(&page_ref_lock);
+        for (int i = 0; i < got; i++)
+            page_ref[pref_idx((uint64)out[i])] = 1;
+        release(&page_ref_lock);
+    }
+    return got;
+}
+
 /* Non-zeroing page: for callers that overwrite it before any user access. */
 void *kalloc_nz(void) {
     void *r = buddy_kalloc_nz(PGSIZE);

@@ -286,6 +286,24 @@ void *buddy_kalloc(uint64 size) { return buddy_kalloc_common(size, 1); }
 /* For callers that overwrite or never read the whole block. */
 void *buddy_kalloc_nz(uint64 size) { return buddy_kalloc_common(size, 0); }
 
+/* v2225: allocate several independent order-0 pages under one buddy_lock.
+ * Each page is a normal one-page buddy block, so individual kfree() works. */
+int buddy_kalloc_batch(int n, void **out)
+{
+    int got = 0;
+    if (n <= 0 || !global_buddy) return 0;
+    acquire(&buddy_lock);
+    while (got < n) {
+        int offset = buddy_alloc(global_buddy, 1);
+        if (offset < 0) break;
+        if ((uint64)(offset + 1) * PGSIZE > buddy_mem_size) continue;
+        out[got++] = buddy_mem_base + (offset * PGSIZE);
+    }
+    release(&buddy_lock);
+    for (int i = 0; i < got; i++) memset(out[i], 0, PGSIZE);
+    return got;
+}
+
 static void *buddy_kalloc_common(uint64 size, int zero) {
     if (!global_buddy) {
         panic("buddy_kalloc: buddy allocator not initialized");

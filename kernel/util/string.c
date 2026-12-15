@@ -22,6 +22,13 @@ void *memset(void *dst, int c, uint n) {
         *cdst++ = (uchar)c;
         n--;
     }
+    while (n >= 64) {
+        uint64 *w = (uint64 *)cdst;
+        w[0] = v; w[1] = v; w[2] = v; w[3] = v;
+        w[4] = v; w[5] = v; w[6] = v; w[7] = v;
+        cdst += 64;
+        n -= 64;
+    }
     while (n >= 32) {
         ((uint64 *)cdst)[0] = v;
         ((uint64 *)cdst)[1] = v;

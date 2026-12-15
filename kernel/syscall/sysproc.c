@@ -184,12 +184,10 @@ uint64 sys_uptime(void) {
 }
 
 uint64 sys_gettimeofday(void) {
-    uint64 tv_addr, tz_addr;
+    struct proc *gp = myproc();
+    uint64 tv_addr = gp->trapframe->a0, tz_addr = gp->trapframe->a1;
     struct timeval tv;
     static uint64 last_timestamp = 0;  // 确保单调性
-
-    argaddr(0, &tv_addr);
-    argaddr(1, &tz_addr);
 
     if (tv_addr == 0) {
         return -EFAULT;  // EFAULT - Invalid pointer
@@ -231,7 +229,7 @@ uint64 sys_gettimeofday(void) {
     tv.tv_usec = unix_usec;
 
     // Copy the result to user space
-    if (copyout(myproc()->pagetable, tv_addr, (char *)&tv, sizeof(tv)) < 0) {
+    if (copyout(gp->pagetable, tv_addr, (char *)&tv, sizeof(tv)) < 0) {
         return -EFAULT;  // EFAULT - Copy to user space failed
     }
 
@@ -240,7 +238,7 @@ uint64 sys_gettimeofday(void) {
         struct timezone tz;
         tz.tz_minuteswest = 0;  // UTC timezone
         tz.tz_dsttime = 0;      // No DST information
-        if (copyout(myproc()->pagetable, tz_addr, (char *)&tz, sizeof(tz)) < 0) {
+        if (copyout(gp->pagetable, tz_addr, (char *)&tz, sizeof(tz)) < 0) {
             return -EFAULT;  // EFAULT - Copy to user space failed
         }
     }
@@ -337,14 +335,13 @@ int sys_clone(void) {
 }
 
 uint64 sys_nanosleep(void) {
-    uint64 req_addr, rem_addr;
-    argaddr(0, &req_addr);
-    argaddr(1, &rem_addr);
+    struct proc *np = myproc();
+    uint64 req_addr = np->trapframe->a0, rem_addr = np->trapframe->a1;
     struct timespec req, rem;
-    if (copyin(myproc()->pagetable, (char *)(&req), req_addr, sizeof(req)) < 0) {
+    if (copyin(np->pagetable, (char *)(&req), req_addr, sizeof(req)) < 0) {
         return -EFAULT;
     }
-    if (rem_addr != 0 && copyin(myproc()->pagetable, (char *)(&rem), rem_addr, sizeof(rem)) < 0) {
+    if (rem_addr != 0 && copyin(np->pagetable, (char *)(&rem), rem_addr, sizeof(rem)) < 0) {
         // do nothing, as we don't write back to 'rem'
     }
     if (req.tv_sec < 0 || req.tv_nsec < 0 || req.tv_nsec >= 1000000000) {
@@ -2879,10 +2876,9 @@ uint64 sys_getrandom(void) {
 }
 
 uint64 sys_clock_gettime(void) {
-    uint64 addr;
-    int clockid;
-    argint(0, &clockid);
-    argaddr(1, &addr);
+    struct proc *gp = myproc();
+    int clockid = (int)gp->trapframe->a0;
+    uint64 addr = gp->trapframe->a1;
 
     struct timespec ts;
     switch (clockid) {
@@ -2905,15 +2901,14 @@ uint64 sys_clock_gettime(void) {
         default:
             return -EINVAL;
     }
-    if (copyout(myproc()->pagetable, (uint64)addr, (char *)&ts, sizeof(ts)) < 0) return -EFAULT;
+    if (copyout(gp->pagetable, (uint64)addr, (char *)&ts, sizeof(ts)) < 0) return -EFAULT;
     return 0;
 }
 
 uint64 sys_clock_getres(void) {
-    uint64 addr;
-    int clockid;
-    argint(0, &clockid);
-    argaddr(1, &addr);
+    struct proc *rp = myproc();
+    int clockid = (int)rp->trapframe->a0;
+    uint64 addr = rp->trapframe->a1;
 
     switch (clockid) {
         case CLOCK_REALTIME:
@@ -3144,17 +3139,18 @@ uint64 sys_clock_nanosleep(void) {
     int is_busybox_workaround = 0;
 
     // Get arguments: clockid, flags, request timespec, remainder timespec
-    argint(0, &clockid);
-    argint(1, &flags);
-    argaddr(2, &req_addr);
-    argaddr(3, &rem_addr);
+    struct proc *np = myproc();
+    clockid = (int)np->trapframe->a0;
+    flags = (int)np->trapframe->a1;
+    req_addr = np->trapframe->a2;
+    rem_addr = np->trapframe->a3;
 
     // printf("[clock_nanosleep] PID=%d: called with clockid=%d, flags=0x%x, req_addr=0x%lx,
     // rem_addr=0x%lx\n",
     //       myproc()->pid, clockid, flags, req_addr, rem_addr);
 
     // Copy request timespec from user space
-    if (copyin(myproc()->pagetable, (char *)&req, req_addr, sizeof(req)) < 0) {
+    if (copyin(np->pagetable, (char *)&req, req_addr, sizeof(req)) < 0) {
         // printf("[clock_nanosleep] PID=%d: EFAULT - failed to copy request timespec from user
         // space, returning -1\n", myproc()->pid);
         return -EFAULT;  // EFAULT
@@ -3361,7 +3357,7 @@ uint64 sys_clock_nanosleep(void) {
                  * (private channel: 0.24-0.29 ms).  The lost-wakeup race is
                  * covered by timer_check(): if the one-shot timer ever
                  * stops, the scheduler reprograms it. */
-                sleep(dchan, &tickslock);
+                sleep_direct(dchan, &tickslock);
             }
             sp->sleep_deadline = 0;
             sleep_deadline_count--;
@@ -3380,10 +3376,11 @@ uint64 sys_clock_nanosleep(void) {
             // For short delays, use busy waiting for higher precision
             // This provides nanosecond-level precision for the final phase
             int busy_loop_count = 0;
+            struct proc *bp = myproc();
             while (rdtime() < target_time) {
                 busy_loop_count++;
-                if (killed(myproc()) || signal_pending_interruptible(myproc())) {
-                    int rv = nsleep_write_rem(myproc(), rem_addr, flags,
+                if (bp->killed || signal_pending_interruptible(bp)) {
+                    int rv = nsleep_write_rem(bp, rem_addr, flags,
                                               start_time, sleep_duration);
                     return rv < 0 ? rv : -EINTR;
                 }

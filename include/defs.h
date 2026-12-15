@@ -81,6 +81,7 @@ void itrunc(struct inode *);
 
 // kalloc.c
 void *kalloc(void);
+int kalloc_batch(int n, void **out);
 void kfree_phys_many(uint64 *pas, int n);
 void *kalloc_nz(void);
 uint64 uvmalloc_nz(pagetable_t, uint64, uint64, int);
