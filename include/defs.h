@@ -149,7 +149,8 @@ extern int pollwait_n;
 void wakeup_one(struct proc *, void *);
 void proc_set_runnable(struct proc *);        /* requires p->lock */
 void proc_set_runnable_nolock(struct proc *); /* requires interrupts off */
-void proc_set_running(struct proc *);         /* requires p->lock */
+void proc_set_running(struct proc *);
+int sched_other_runnable(void);         /* requires p->lock */
 void proc_not_runnable(struct proc *);        /* RUNNABLE -> ZOMBIE */
 void proc_set_stopped(struct proc *);         /* -> STOPPED */
 void proc_set_unused(struct proc *);          /* freeproc() */

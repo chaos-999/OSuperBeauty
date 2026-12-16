@@ -3377,6 +3377,7 @@ uint64 sys_clock_nanosleep(void) {
             // This provides nanosecond-level precision for the final phase
             int busy_loop_count = 0;
             struct proc *bp = myproc();
+            int short_wait = remaining_time <= (FREQUENCY / 500); /* <= 2ms */
             while (rdtime() < target_time) {
                 busy_loop_count++;
                 if (bp->killed || signal_pending_interruptible(bp)) {
@@ -3384,10 +3385,12 @@ uint64 sys_clock_nanosleep(void) {
                                               start_time, sleep_duration);
                     return rv < 0 ? rv : -EINTR;
                 }
-                /* LA has no sub-tick sleep_deadline: yield every iteration so
-                 * all 8 RT cyclictest threads get a turn instead of one
-                 * busy-waiting thread starving the rest. */
-                yield();
+                /* LA has no sub-tick sleep_deadline: yield so other runnable
+                 * RT/CFS tasks get a turn.  If this is an isolated short sleep
+                 * (<=2ms) and nothing else is runnable, spin instead: each
+                 * yield round-trips scheduler + swtch and only adds latency. */
+                if (!short_wait || sched_other_runnable())
+                    yield();
             }
 #endif
             break;

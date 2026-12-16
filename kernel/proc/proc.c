@@ -161,6 +161,16 @@ static void wq_remove(struct proc *p) {
 }
 
 /* p->state = RUNNING: also drop it from the CFS run queue. */
+/* v2235: hint for the LA sub-tick clock_nanosleep busy-wait loop: when no
+ * other task is runnable, yielding every spin only burns scheduler cycles.
+ * Only a hint; races can at worst cause one extra or one missed yield. */
+int sched_other_runnable(void) {
+    if (rt_count > 1 || fresh_count > 0) return 1;
+    for (int w = 0; w < NPROC / 64; w++)
+        if (cfs_mask[w] != 0) return 1;
+    return 0;
+}
+
 void proc_set_running(struct proc *p) {
     int i = (int)(p - proc);
     if (i >= 0 && i < NPROC) mask_clear_raw(cfs_mask, i);
