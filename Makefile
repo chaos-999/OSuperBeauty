@@ -92,7 +92,7 @@ FAST_MYPROC ?= 1
 # trap dispatch) and gives a measured 6-24% on the syscall/pipe cells.
 # -fno-strict-aliasing is required: the kernel aliases structures through
 # uint64 pointers (virtio_pci.c warns under -O2) and must not be miscompiled.
-CFLAGS_COMMON = -Wall -Werror -O2 -fno-strict-aliasing -fno-omit-frame-pointer -ggdb -gdwarf-2
+CFLAGS_COMMON = -Wall -Werror -O2 -fno-strict-aliasing -fomit-frame-pointer -ggdb -gdwarf-2
 CFLAGS_COMMON += -MD
 CFLAGS_COMMON += -ffreestanding -fno-common -nostdlib
 CFLAGS_COMMON += -fno-builtin-strncpy -fno-builtin-strncmp -fno-builtin-strlen -fno-builtin-memset
