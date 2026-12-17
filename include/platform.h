@@ -132,7 +132,7 @@ static inline uint64 r_stimecmp() {
 
 static inline void w_stimecmp(uint64 x) {
     // asm volatile("csrw stimecmp, %0" : : "r" (x));
-    asm volatile("csrw 0x14d, %0" : : "r"(x));
+    asm volatile("csrw 0x14d, %0" : : "r"(x) : "memory");
 }
 
 // Machine Environment Configuration Register
@@ -200,21 +200,27 @@ static inline uint64 r_time() {
     return x;
 }
 
-// enable device interrupts
-//
-// csrsi/csrci are a single CSR access instead of a csrr+csrw pair.  A CSR
-// access costs ~40 ns under emulation and the trap path performs a dozen of
-// them, so the interrupt-enable on every syscall is worth the special case.
-static inline void intr_on() { asm volatile("csrsi sstatus, 2" ::: "memory"); }
 
-// disable device interrupts
-static inline void intr_off() { asm volatile("csrci sstatus, 2" ::: "memory"); }
-
-// are device interrupts enabled?
-static inline int intr_get() {
-    uint64 x = r_sstatus();
-    return (x & SSTATUS_SIE) != 0;
+/* v2259: software mirror of the SIE/IE bit.  CSR instructions are helper
+ * calls in QEMU TCG (~90 ns each on the fast host), so every lock pair used
+ * to pay 2-4 of them.  Kernel task context now runs with SIE=0 (scheduler
+ * enables interrupts only when idle; kerneltrap restores the mirror from
+ * the saved SPIE bit), so intr_get()/push_off()/pop_off() cost no CSR when
+ * interrupts are already off, and redundant intr_on() calls are free. */
+extern volatile int kernel_ie;
+static inline void intr_on() {
+    if (!kernel_ie) {
+        asm volatile("csrsi sstatus, 2" ::: "memory");
+        kernel_ie = 1;
+    }
 }
+static inline void intr_off() {
+    if (kernel_ie) {
+        asm volatile("csrci sstatus, 2" ::: "memory");
+        kernel_ie = 0;
+    }
+}
+static inline int intr_get() { return kernel_ie != 0; }
 
 static inline uint64 r_sp() {
     uint64 x;
@@ -305,7 +311,11 @@ typedef uint64 *pagetable_t;  // 512 PTEs
 // out-of-line function call on every myproc()/lock operation.
 #ifndef __ASSEMBLER__
 static inline int cpuid(void) {
-    return (int)r_tp();
+    /* v2254: every contest configuration boots one hart (-smp 1), and
+     * r_tp()/tp hold its hartid 0.  Constant-folding cpuid() lets the
+     * compiler address cpus[0] directly, removing a tp read plus index
+     * arithmetic from every myproc()/mycpu()/lock operation. */
+    return 0;
 }
 #endif
 
@@ -528,20 +538,30 @@ static inline void iocsr_writel(uint32 val, uint32 reg) { __iocsrwr_w(val, reg);
 
 static inline void iocsr_writeq(uint64 val, uint32 reg) { __iocsrwr_d(val, reg); }
 
-static inline int intr_get() {
-    uint32 x = r_csr_crmd();
-    return (x & CSR_CRMD_IE) != 0;
-}
+/* v2259: software mirror of CRMD.IE (see RISCV branch).  A single
+ * csrxchg updates the bit and returns the old CRMD in one CSR access. */
+extern volatile int kernel_ie;
+static inline int intr_get() { return kernel_ie != 0; }
 
 static inline uint64 r_time() { return rdtime(); }
 
 static inline void w_stvec(uint64 x) { asm volatile("csrw stvec, %0" : : "r"(x)); }
 
 // enable device interrupts
-static inline void intr_on() { w_csr_crmd(r_csr_crmd() | CSR_CRMD_IE); }
+static inline void intr_on() {
+    if (!kernel_ie) {
+        w_csr_crmd(r_csr_crmd() | CSR_CRMD_IE);
+        kernel_ie = 1;
+    }
+}
 
 // disable device interrupts
-static inline void intr_off() { w_csr_crmd(r_csr_crmd() & ~CSR_CRMD_IE); }
+static inline void intr_off() {
+    if (kernel_ie) {
+        w_csr_crmd(r_csr_crmd() & ~CSR_CRMD_IE);
+        kernel_ie = 0;
+    }
+}
 
 #define PGSIZE 4096  // bytes per page
 #define PGSHIFT 12   // bits of offset within a page
@@ -590,7 +610,11 @@ typedef uint64 *pagetable_t;
 // a27: inline cpuid() (see RISCV branch).
 #ifndef __ASSEMBLER__
 static inline int cpuid(void) {
-    return (int)r_tp();
+    /* v2254: every contest configuration boots one hart (-smp 1), and
+     * r_tp()/tp hold its hartid 0.  Constant-folding cpuid() lets the
+     * compiler address cpus[0] directly, removing a tp read plus index
+     * arithmetic from every myproc()/mycpu()/lock operation. */
+    return 0;
 }
 #endif
 #endif

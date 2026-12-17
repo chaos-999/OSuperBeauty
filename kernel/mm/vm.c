@@ -975,6 +975,69 @@ int cow_break(pagetable_t pagetable, uint64 va) {
  * (the socket loopback copies run inside a ring lock and must not fault).
  * They skip the redundant user_prefault() walk that copyin/copyout repeat.
  */
+/* v2256: single-walk user copy for resident buffers (pipe fast path).
+ * Returns 0 on success, -1 if the range is not wholly resident / not
+ * writable / spans 2MB windows; the caller then takes the prefault fallback.
+ * Copying through the direct-map alias avoids the per-copy SUM CSR toggles on
+ * RV and the duplicate leaf-table walk on LA. */
+int copyin_resident(pagetable_t pagetable, char *dst, uint64 srcva, uint len) {
+    if (len == 0) return 0;
+    uint64 end = srcva + len;
+    if (srcva >= MAXVA || end > MAXVA || end < srcva || uva_shadowed(srcva, len))
+        return -1;
+    uint64 base = srcva & ~((1UL << 21) - 1);
+    if (end > base + (1UL << 21)) return -1;
+    pte_t *pt = uvm_2m_pt(pagetable, base);
+    if (!pt) return -1;
+    for (uint64 a = PGROUNDDOWN(srcva); a < end; a += PGSIZE) {
+        pte_t pte = pt[(a - base) / PGSIZE];
+        if (!(pte & PTE_V) || !(pte & PTE_U)) return -1;
+    }
+    while (len > 0) {
+        uint64 va0 = PGROUNDDOWN(srcva);
+        pte_t pte = pt[(va0 - base) / PGSIZE];
+        uint64 pa = PTE2PA(pte);
+#ifdef LOONGARCH
+        pa |= DMWIN_MASK;
+#endif
+        uint64 n = PGSIZE - (srcva - va0);
+        if (n > len) n = len;
+        memmove(dst, (void *)(pa + (srcva - va0)), n);
+        len -= n; dst += n; srcva = va0 + PGSIZE;
+    }
+    return 0;
+}
+
+int copyout_resident(pagetable_t pagetable, uint64 dstva, const char *src, uint len) {
+    if (len == 0) return 0;
+    uint64 end = dstva + len;
+    if (dstva >= MAXVA || end > MAXVA || end < dstva || uva_shadowed(dstva, len))
+        return -1;
+    uint64 base = dstva & ~((1UL << 21) - 1);
+    if (end > base + (1UL << 21)) return -1;
+    pte_t *pt = uvm_2m_pt(pagetable, base);
+    if (!pt) return -1;
+    for (uint64 a = PGROUNDDOWN(dstva); a < end; a += PGSIZE) {
+        pte_t pte = pt[(a - base) / PGSIZE];
+        if (!(pte & PTE_V) || !(pte & PTE_U) || !(pte & PTE_W) ||
+            (pte & PTE_COW) || is_zero_page(PTE2PA(pte)))
+            return -1;
+    }
+    while (len > 0) {
+        uint64 va0 = PGROUNDDOWN(dstva);
+        pte_t pte = pt[(va0 - base) / PGSIZE];
+        uint64 pa = PTE2PA(pte);
+#ifdef LOONGARCH
+        pa |= DMWIN_MASK;
+#endif
+        uint64 n = PGSIZE - (dstva - va0);
+        if (n > len) n = len;
+        memmove((void *)(pa + (dstva - va0)), src, n);
+        len -= n; src += n; dstva = va0 + PGSIZE;
+    }
+    return 0;
+}
+
 int copyin_faulted(pagetable_t pagetable, char *dst, uint64 srcva, uint64 len) {
     if (len == 0) return 0;
 #ifdef RISCV
@@ -1138,6 +1201,15 @@ int copyout_faulted(pagetable_t pagetable, uint64 dstva, char *src, uint64 len) 
 int copyout(pagetable_t pagetable, uint64 dstva, char *src, uint64 len) {
     uint64 n, va0, pa0;
     uint64 original_len = len;
+#ifdef RISCV
+    /* v2259: resident copies go through the direct map with one leaf-table
+     * walk; avoids user_prefault duplication and the 3 SUM CSR instructions
+     * (r_sstatus + set + clear) per call.  Non-resident/COW ranges fall
+     * through to the historical path below. */
+    if (len <= 0xffffffffULL &&
+        copyout_resident(pagetable, dstva, src, (uint)len) == 0)
+        return 0;
+#endif
 
 #ifdef RISCV
     /*
@@ -1262,6 +1334,11 @@ int copyout(pagetable_t pagetable, uint64 dstva, char *src, uint64 len) {
 // Return 0 on success, -1 on error.
 int copyin(pagetable_t pagetable, char *dst, uint64 srcva, uint64 len) {
     uint64 n, va0, pa0;
+#ifdef RISCV
+    if (len <= 0xffffffffULL &&
+        copyin_resident(pagetable, dst, srcva, (uint)len) == 0)
+        return 0;
+#endif
 
 #ifdef RISCV
     /*

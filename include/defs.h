@@ -111,6 +111,7 @@ int pipewrite(struct pipe *, uint64, int, int);
 // printf.c
 int printf(char *, ...) __attribute__((format(printf, 1, 2)));
 void panic(char *) __attribute__((noreturn));
+void trap_kernelvec_arm(void);
 void printfinit(void);
 void set_text_color(const char *color);
 void reset_text_color(void);
@@ -250,6 +251,8 @@ uint64 walkaddr(pagetable_t, uint64);
 int uva_shadowed(uint64, uint64);
 int copyout(pagetable_t, uint64, char *, uint64);
 int copyin_faulted(pagetable_t, char *, uint64, uint64);
+int copyin_resident(pagetable_t, char *, uint64, uint);
+int copyout_resident(pagetable_t, uint64, const char *, uint);
 int copyout_faulted(pagetable_t, uint64, char *, uint64);
 int zeroout_faulted(pagetable_t, uint64, uint64);
 int copyin(pagetable_t, char *, uint64, uint64);

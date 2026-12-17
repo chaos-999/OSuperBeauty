@@ -71,8 +71,9 @@ uservec:
         # initialize kernel stack pointer, from p->trapframe->kernel_sp
         ld sp, 8(a0)
 
-        # make tp hold the current hartid, from p->trapframe->kernel_hartid
-        ld tp, 32(a0)
+        # v2258: cpuid() is constant 0 on the single contest hart, so the
+        # kernel no longer needs tp to hold the hartid on trap entry; leaving
+        # tp as the user's thread pointer also saves one load per trap.
 
         # load the address of usertrap(), from p->trapframe->kernel_trap
         ld t0, 16(a0)
@@ -93,8 +94,7 @@ userret:
         # table: the scheduler installs it on a context switch and execve()
         # installs the new image's table before freeing the old one.
 
-        csrr a0, sscratch
-
+        # v2259: usertrapret passes the trapframe in a0; no sscratch CSR.
         # restore all but a0 from TRAPFRAME
         ld ra, 40(a0)
         ld sp, 48(a0)

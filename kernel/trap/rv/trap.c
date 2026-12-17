@@ -5,6 +5,8 @@
 #include <lock/lock.h>
 #include <proc/proc.h>
 #include "defs.h"
+
+static volatile int tick_from_kernel;
 #include "fs/vfs/file.h"
 #include <lib/sbi.h>
 #include <mem.h>
@@ -34,7 +36,7 @@ void trapinit(void) {
     // 设置初始的时钟中断
     extern uint64 timer_next_tick;
     timer_next_tick = r_time() + 100000;
-    SBI_SET_TIMER(timer_next_tick);
+    w_stimecmp(timer_next_tick);
     timer_armed = timer_next_tick;
 }
 
@@ -309,7 +311,17 @@ int vmatrylazytouch(uint64 va) {
 }
 
 // set up to take exceptions and traps while in the kernel.
-void trapinithart(void) { w_stvec((uint64)kernelvec); }
+int trap_vec_kernel = 1;
+void trap_kernelvec_arm(void) {
+    if (!trap_vec_kernel) {
+        w_stvec((uint64)kernelvec);
+        trap_vec_kernel = 1;
+    }
+}
+void trapinithart(void) {
+    w_stvec((uint64)kernelvec);
+    trap_vec_kernel = 1;
+}
 
 #if TRAP_PROF2
 /*
@@ -372,26 +384,23 @@ static void b84_prof_dump(void) {
 // the syscall path in usertrap() below stays small enough for the current
 // process pointer to live in a register instead of being spilled around the
 // page-fault body.
-void usertrap_other(struct proc *p) {
+void usertrap_other(struct proc *p, uint64 scause, uint64 sepc) {
     int which_dev = 0;
 
-    if ((r_sstatus() & SSTATUS_SPP) != 0) panic("usertrap: not from user mode");
-
-    // send interrupts and exceptions to kerneltrap(),
-    // since we're now in the kernel.
-    w_stvec((uint64)kernelvec);
+    /* v2262: stvec stays at uservec while the kernel runs with SIE=0;
+     * the scheduler arms kernelvec only before enabling idle interrupts. */
 #if TRAP_PROF2
     B84_STAMP(g_entry_stvec);
 #endif
 
-    if (r_scause() == 2) {
+    if (scause == 2) {
         setkilled(p);
-    } else if (r_scause() == 12 || r_scause() == 13 || r_scause() == 15) {
+    } else if (scause == 12 || scause == 13 || scause == 15) {
         // Page fault: Instruction (12), Load (13) or Store/AMO (15)
         // scause 12 matters for mmap(PROT_EXEC): glibc's loader maps libc
         // lazily and the first instruction fetch must populate the page.
         uint64 va = r_stval();
-        if (r_scause() == 15) {
+        if (scause == 15) {
             struct vma *pv = findvma(p, va);
             if (pv && !(pv->prot & PROT_WRITE)) {
                 p->sig_pending |= (1ULL << (SIGSEGV - 1));
@@ -413,18 +422,18 @@ void usertrap_other(struct proc *p) {
          * Deliver SIGSEGV instead of spinning forever; the LTP tests
          * install handlers and expect EFAULT/SIGSEGV.
          */
-        if (va == p->fault_va && r_sepc() == p->fault_sepc) {
+        if (va == p->fault_va && sepc == p->fault_sepc) {
             p->fault_cnt++;
         } else {
             p->fault_va = va;
-            p->fault_sepc = r_sepc();
+            p->fault_sepc = sepc;
             p->fault_cnt = 1;
         }
         if (p->fault_cnt > 8) {
             p->fault_cnt = 0;
             if (p->fault_reports < 3) {
                 printf("PF loop pid=%d va=%lx pc=%lx -> SIGSEGV\n",
-                       p->pid, va, r_sepc());
+                       p->pid, va, sepc);
                 p->fault_reports++;
             }
             p->sig_pending |= (1ULL << (SIGSEGV - 1));
@@ -442,17 +451,17 @@ void usertrap_other(struct proc *p) {
             pte_t *npte = walk(p->pagetable, PGROUNDDOWN(va), 0);
             int ok = npte && (*npte & PTE_V) && (*npte & PTE_U);
             if (ok) {
-                if (r_scause() == 12) ok = (*npte & PTE_X) != 0;
-                else if (r_scause() == 13) ok = (*npte & PTE_R) != 0;
-                else if (r_scause() == 15) ok = (*npte & PTE_W) != 0;
+                if (scause == 12) ok = (*npte & PTE_X) != 0;
+                else if (scause == 13) ok = (*npte & PTE_R) != 0;
+                else if (scause == 15) ok = (*npte & PTE_W) != 0;
             }
             if (ok) p->fault_cnt = 0;
         }
     } else if ((which_dev = devintr()) != 0) {
         // ok
     } else {
-        printf("usertrap(): unexpected scause 0x%lx pid=%d\n", r_scause(), p->pid);
-        printf("            sepc=0x%lx stval=0x%lx\n", r_sepc(), r_stval());
+        printf("usertrap(): unexpected scause 0x%lx pid=%d\n", scause, p->pid);
+        printf("            sepc=0x%lx stval=0x%lx\n", sepc, r_stval());
         setkilled(p);
     }
 
@@ -488,6 +497,7 @@ void usertrap(void) {
 #endif
     struct proc *p = myproc();
     uint64 scause = r_scause();
+    kernel_ie = 0;   /* hardware cleared SIE on trap entry */
 
     if (scause == 8) {
         /*
@@ -495,14 +505,12 @@ void usertrap(void) {
          * must not block in the syscall it just issued (its SIGKILL would not
          * be processed until that syscall returned).  A relaxed load.
          */
-        // Send interrupts and exceptions to kerneltrap() before anything
-        // else: from this point the hart is in the kernel, and a trap must
-        // not re-enter uservec (exit() below can give up the CPU).
-        w_stvec((uint64)kernelvec);
+        /* v2262: kernelvec is armed lazily before idle interrupts. */
         if (killed_fast(p)) exit(-1);
         // sepc points at the ecall: return to the instruction after it.
         p->trapframe->epc = r_sepc() + 4;
-        intr_on();
+        /* v2259: keep SIE=0 while in the syscall (locks then cost no CSR);
+         * scheduler enables interrupts when it idles or sleeps. */
 #if TRAP_PROF2
         B84_STAMP(g_killed1_syscall);
 #endif
@@ -518,11 +526,16 @@ void usertrap(void) {
 #endif
     } else {
         // save user program counter; the exception paths use it as-is.
-        p->trapframe->epc = r_sepc();
+        uint64 old_epc = p->trapframe->epc;
+        uint64 sepc = r_sepc();
+        p->trapframe->epc = sepc;
+        if ((scause & (1ULL << 63)) && sepc == old_epc)
+            tick_from_kernel = 1;   /* timer IRQ was pending across a syscall */
 #if TRAP_PROF2
         B84_STAMP(g_myproc_epc);
 #endif
-        usertrap_other(p);
+        usertrap_other(p, scause, sepc);
+        tick_from_kernel = 0;
 #if TRAP_PROF2
         B84_STAMP(g_resched_sig);
 #endif
@@ -570,18 +583,17 @@ void usertrapret(struct proc *p) {
     // kerneltrap() to usertrap(), so turn off interrupts until
     // we're back in user space, where usertrap() is correct.
     //
-    // v21.45: one sstatus read-modify-write does the work of intr_off()
-    // plus the SPP/SPIE setup below (two CSR pairs per trap saved).
-    // SPP is only consumed by sret at the very end; clearing it here is
-    // safe for kerneltrap(), whose entry hardware re-sets it.
-    unsigned long x = r_sstatus();
-    x &= ~(SSTATUS_SPP | SSTATUS_SIE);
-    x |= SSTATUS_SPIE;
-    w_sstatus(x);
+    /* v2260: on a trap from user mode hardware already left SPP=0,
+     * SPIE=1, SIE=0; with kernel traps disabled while in the trap
+     * (kernel_ie=0) and every tmp w_sstatus (SUM) restoring its snapshot,
+     * sstatus is already in the exact shape sret needs.  Saves 2 CSRs. */
 
     // send syscalls, interrupts, and exceptions to uservec in trampoline.S
-    uint64 trampoline_uservec = TRAMPOLINE + (uservec - trampoline);
-    w_stvec(trampoline_uservec);
+    if (trap_vec_kernel) {
+        uint64 trampoline_uservec = TRAMPOLINE + (uservec - trampoline);
+        w_stvec(trampoline_uservec);
+        trap_vec_kernel = 0;
+    }
 #if TRAP_PROF2
     B84_STAMP(g_ret_tg);
 #endif
@@ -622,13 +634,14 @@ void usertrapret(struct proc *p) {
         b84_prof_dump();
     }
 #endif
-    ((void (*)(void))trampoline_userret)();
+    ((void (*)(uint64))trampoline_userret)((uint64)p->trapframe);
 }
 
 // interrupts and exceptions from kernel code go here via kernelvec,
 // on whatever the current kernel stack is.
 void kerneltrap() {
     int which_dev = 0;
+    kernel_ie = 0;   /* hardware cleared SIE on trap entry */
 #if TRAP_PROF2
     if (!b84p_done) b84p.kern_trap++;
 #endif
@@ -652,6 +665,8 @@ void kerneltrap() {
     // so restore trap registers for use by kernelvec.S's sepc instruction.
     w_sepc(sepc);
     w_sstatus(sstatus);
+    /* sret restores SIE from SPIE (the pre-trap SIE captured at entry). */
+    kernel_ie = (sstatus & SSTATUS_SPIE) != 0;
 }
 
 uint64 timer_next_tick;
@@ -662,7 +677,7 @@ extern int rt_busy_ticks;
 // Program the timer for an earlier deadline if needed.  Caller holds tickslock.
 void timer_arm(uint64 deadline) {
     if (timer_armed == 0 || deadline < timer_armed) {
-        SBI_SET_TIMER(deadline);
+        w_stimecmp(deadline);
         timer_armed = deadline;
     }
 }
@@ -728,7 +743,7 @@ void clockintr() {
          * privilege level selects user vs system time. */
         struct proc *cp = mycpu()->proc;
         if (cp && cp->state == RUNNING) {
-            if (r_sstatus() & SSTATUS_SPP) cp->stime++;
+            if (tick_from_kernel || (r_sstatus() & SSTATUS_SPP)) cp->stime++;
             else cp->utime++;
         }
     }
@@ -747,7 +762,7 @@ void clockintr() {
     }
     /* Program the next deadline before wakeup()/check_alarms()/proc locks:
      * those can take ~1 ms in TCG and used to postpone an earlier deadline. */
-    SBI_SET_TIMER(next);
+    w_stimecmp(next);
     timer_armed = next;
     if (ticked)
         wakeup(&ticks);
@@ -758,7 +773,7 @@ void clockintr() {
     if (ticked)
         check_alarms();
 
-    SBI_SET_TIMER(next);
+    w_stimecmp(next);
     timer_armed = next;
 
 }

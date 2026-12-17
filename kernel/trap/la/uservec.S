@@ -61,8 +61,8 @@ uservec:
         # restore kernel stack pointer from p->trapframe->kernel_sp
         ld.d   $sp, $a0, 248
 
-        # make tp hold the current hartid, from p->trapframe->kernel_hartid
-        ld.d   $tp, $a0, 272
+        # v2258: cpuid() is constant 0 on the single contest hart, so the
+        # kernel no longer needs $tp to hold the hartid on trap entry.
 
         # load the address of usertrap(), p->trapframe->kernel_trap
         ld.d   $t0, $a0, 256

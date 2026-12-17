@@ -54,6 +54,14 @@ int rt_throttle_compute(void) {
 /* v21.67: no one-shot timer on this tree; nothing to watch. */
 void timer_check(void) {}
 
+int trap_vec_kernel = 1;
+void trap_kernelvec_arm(void) {
+    if (!trap_vec_kernel) {
+        w_csr_eentry((uint64)kernelvec);
+        trap_vec_kernel = 1;
+    }
+}
+
 void trapinit(void) {
     initlock(&tickslock, "time");
     /* v21.45: FPU enable is a hart property, not a per-trap one.  Setting
@@ -64,6 +72,7 @@ void trapinit(void) {
     w_csr_ecfg(ecfg);
     w_csr_tcfg(tcfg);
     w_csr_eentry((uint64)kernelvec);
+    trap_vec_kernel = 1;
     w_csr_tlbrentry((uint64)handle_tlbr);
     w_csr_merrentry((uint64)handle_merr);
     intr_on();
@@ -352,29 +361,30 @@ int vmatrylazytouch(uint64 va) {
 // handle an interrupt, exception, or system call from user space.
 // called from uservec.S
 //
+static volatile int tick_from_kernel;
 void usertrap(void) {
+    kernel_ie = 0;   /* hardware cleared CRMD.IE on trap entry */
     int which_dev = 0;
 
-    if ((r_csr_prmd() & PRMD_PPLV) == 0) panic("usertrap: not from user mode");
-
-    // send interrupts and exceptions to kerneltrap(),
-    // since we're now in the kernel.
-    w_csr_eentry((uint64)kernelvec);
-
+    /* v2262: eentry stays at uservec while CRMD.IE=0; the scheduler arms
+     * kernelvec only before enabling idle interrupts. */
     struct proc *p = myproc();
 
-    // save user program counter.
-    p->trapframe->era = r_csr_era();
-
-#ifdef LA2K1000
+    // v2261: cache era/estat once per trap instead of 3-6 CSR re-reads.
+    uint64 era_val = r_csr_era();
     uint32 estat_val = r_csr_estat();
     uint32 ecode_val = (estat_val & CSR_ESTAT_ECODE) >>
-                       16;  // mmexport: 0x1 PIL, 0x2 PIS, 0x3 PIF, 0x8 ADEF/ADEM, 0xB SYS
+                       16;  // 0x1 PIL, 0x2 PIS, 0x3 PIF, 0x8 ADEF/ADEM, 0xB SYS
     uint32 esubcode_val = (estat_val >> 22) & 0x1F;  // 当 ecode==0x8 时，0=ADEF, 1=ADEM
 
+    // save user program counter.
+    uint64 old_era = p->trapframe->era;
+    p->trapframe->era = era_val;
+
+#ifdef LA2K1000
     if (ecode_val == 0xb) {
 #else
-    if (((r_csr_estat() & CSR_ESTAT_ECODE) >> 16) == 0xb) {
+    if (ecode_val == 0xb) {
 #endif
         // system call
 
@@ -384,10 +394,8 @@ void usertrap(void) {
         // but we want to return to the next instruction.
         p->trapframe->era += 4;
 
-        // an interrupt will change crmd & prmd registers,
-        // so don't enable until done with those registers.
-        intr_on();
-
+        // v2259: keep CRMD.IE=0 through the syscall (locks cost no CSR);
+        // scheduler enables interrupts when idling or blocking.
         syscall(p);
 
     }
@@ -416,7 +424,7 @@ void usertrap(void) {
     } else if (ecode_val == 0x9) {
         // ALE：地址非对齐。最小软件模拟常见的 load/store，避免进程被误杀
         uint32 bad_instr = 0;
-        uint64 era_u = r_csr_era();
+        uint64 era_u = era_val;
         // 优先用 copyin 获取指令；失败则直接通过 walkaddr 获取内核可访问地址读取
         if (copyin(p->pagetable, (char *)&bad_instr, era_u, sizeof(uint32)) < 0) {
             uint64 pa_instr = walkaddr(p->pagetable, era_u);
@@ -529,16 +537,14 @@ void usertrap(void) {
     ale_done:;
     }
 #else
-    else if ((((r_csr_estat() & CSR_ESTAT_ECODE) >> 16) == 0x1 ||
-              ((r_csr_estat() & CSR_ESTAT_ECODE) >> 16) == 0x2 ||
-              ((r_csr_estat() & CSR_ESTAT_ECODE) >> 16) == 0x3 ||
-              ((r_csr_estat() & CSR_ESTAT_ECODE) >> 16) == 0x4)) {
+    else if (ecode_val == 0x1 || ecode_val == 0x2 || ecode_val == 0x3 ||
+             ecode_val == 0x4) {
         // Page fault: PIL/PIS/PIF (0x1/0x2/0x3) -> lazy alloc.
         // PIF (instruction fetch) is required for mmap(PROT_EXEC): glibc's
         // loader maps libc lazily and the first fetch must populate the page.
         uint64 va = r_csr_badv();
         {
-            uint64 ecode = (r_csr_estat() & CSR_ESTAT_ECODE) >> 16;
+            uint64 ecode = ecode_val;
             pte_t *cpte = walk(p->pagetable, PGROUNDDOWN(va), 0);
             /*
              * A store into a mapping without PROT_WRITE is a real SIGSEGV
@@ -575,7 +581,7 @@ void usertrap(void) {
              * or run a user handler. */
             if (p->fault_reports < 3) {
                 printf("vma lazy touch failed: badv=%lx era=%lx pid=%d tid=%d\n",
-                       va, r_csr_era(), p->pid, p->tid);
+                       va, era_val, p->pid, p->tid);
                 p->fault_reports++;
             }
             p->sig_pending |= (1ULL << (SIGSEGV - 1));
@@ -591,19 +597,24 @@ void usertrap(void) {
         asm volatile("invtlb 0x0,$zero,$zero");
     }
 #endif
-    else if ((which_dev = devintr()) != 0) {
-        // ok
-    } else {
+    else {
+        if (era_val == old_era) tick_from_kernel = 1;
+        if ((which_dev = devintr()) != 0) {
+            tick_from_kernel = 0;
+            // ok
+        } else {
+            tick_from_kernel = 0;
     unexpected_scause:
 #ifdef LA2K1000
         printf("usertrap(): unexpected trapcause %x pid=%d\n", estat_val, p->pid);
         printf("            ecode=%x esub=%x era=%lx badv=%lx badi=%x\n", ecode_val, esubcode_val,
                r_csr_era(), r_csr_badv(), r_csr_badi());
 #else
-        printf("usertrap(): unexpected trapcause %x pid=%d\n", r_csr_estat(), p->pid);
-        printf("            era=%ld badi=%x\n", r_csr_era(), r_csr_badi());
+        printf("usertrap(): unexpected trapcause %x pid=%d\n", estat_val, p->pid);
+        printf("            era=%ld badi=%x\n", era_val, r_csr_badi());
 #endif
         p->killed = 1;
+        }
     }
 
 page_fault_done:
@@ -668,7 +679,10 @@ void usertrapret(struct proc *p) {
     intr_off();
 
     // send syscalls, interrupts, and exceptions to uservec.S
-    w_csr_eentry((uint64)uservec);
+    if (trap_vec_kernel) {
+        w_csr_eentry((uint64)uservec);
+        trap_vec_kernel = 0;
+    }
 
     /* v2224: uservec/userret operate on p->trapframe via SAVE0. */
 
@@ -680,17 +694,9 @@ void usertrapret(struct proc *p) {
     // set up the registers that uservec.S's ertn will use
     // to get to user space.
 
-    // set Previous Privilege mode to User (PLV=3) and enable PIE
-    uint32 x = r_csr_prmd();
-#ifdef LA2K1000
-    x &= ~PRMD_PPLV;
-    x |= (3U << 0);
-    x |= PRMD_PIE;
-#else
-    x |= PRMD_PPLV;
-    x |= PRMD_PIE;
-#endif
-    w_csr_prmd(x);
+    // v2260: PRMD is not otherwise live across the return; a constant write
+    // (PPLV=3, PIE=1) replaces r_csr_prmd + w_csr_prmd (saves 1 CSR).
+    w_csr_prmd(PRMD_PPLV | PRMD_PIE);
 
 #ifdef LA2K1000
     // 2K1000: 保持 CRMD 不变，避免引入页表模式切换等副作用
@@ -716,6 +722,7 @@ void usertrapret(struct proc *p) {
 // on whatever the current kernel stack is.
 void kerneltrap() {
     int which_dev = 0;
+    kernel_ie = 0;   /* hardware cleared CRMD.IE on trap entry */
     uint64 era = r_csr_era();
     uint64 prmd = r_csr_prmd();
 
@@ -743,6 +750,8 @@ void kerneltrap() {
     // so restore trap registers for use by kernelvec.S's instruction.
     w_csr_era(era);
     w_csr_prmd(prmd);
+    /* ertn restores IE from PRMD.PIE (the pre-trap IE captured at entry). */
+    kernel_ie = (prmd & PRMD_PIE) != 0;
 }
 
 void machine_trap() { panic("machine error"); }
@@ -756,19 +765,17 @@ void clockintr() {
      * is 3 when the interrupt came from user mode, 0 from the kernel. */
     struct proc *cp = mycpu()->proc;
     if (cp && cp->state == RUNNING) {
-        if (r_csr_prmd() & PRMD_PPLV) cp->utime++;
-        else cp->stime++;
+        if (tick_from_kernel || !(r_csr_prmd() & PRMD_PPLV)) cp->stime++;
+        else cp->utime++;
     }
     if ((ticks % 10) == 0) {
         for (struct proc *pp = proc; pp < &proc[NPROC]; pp++) {
-            if (pp->state != RUNNABLE) continue;
-            if (strcmp(pp->name, "init") == 0 ||
-                strcmp(pp->name, "sh") == 0 ||
-                strcmp(pp->name, "ash") == 0 ||
-                strcmp(pp->name, "busybox") == 0) {
-                proc_fresh_set(pp, 1);
-                pp->fresh_ticks = 2;
-            }
+            /* v2254: is_shell is classified once at exec; checking it before
+             * the state and avoiding four strcmp()s per runnable task keeps
+             * this lock-held tick walk short under cyclictest stress loads. */
+            if (!pp->is_shell || pp->state != RUNNABLE) continue;
+            proc_fresh_set(pp, 1);
+            pp->fresh_ticks = 2;
         }
     }
     wakeup(&ticks);

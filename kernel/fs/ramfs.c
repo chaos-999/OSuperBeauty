@@ -178,19 +178,10 @@ ramfs_split(const char *path, const char **name, int *len, uint64 *hash) {
  * Interrupts are restored exactly to their previous state.
  */
 static inline int ramfs_lock_enter(void) {
-    int was_on;
-#ifdef RISCV
-    uint64 old;
-    __asm__ volatile("csrrc %0, sstatus, %1"
-                     : "=r"(old)
-                     : "r"((uint64)SSTATUS_SIE)
-                     : "memory");
-    was_on = (old & SSTATUS_SIE) != 0;
-#else
-    uint32 old = r_csr_crmd();
-    w_csr_crmd(old & ~CSR_CRMD_IE);
-    was_on = (old & CSR_CRMD_IE) != 0;
-#endif
+    /* v2260: route through the software interrupt mirror (intr_off/intr_on);
+     * in syscall context SIE/IE is already 0, so this costs no CSR at all. */
+    int was_on = intr_get();
+    intr_off();
     while (__sync_lock_test_and_set(&ramfs_lock.locked, 1) != 0) { }
     __sync_synchronize();
     return was_on;
@@ -199,12 +190,7 @@ static inline int ramfs_lock_enter(void) {
 static inline void ramfs_lock_exit(int was_on) {
     __sync_synchronize();
     __sync_lock_release(&ramfs_lock.locked);
-#ifdef RISCV
-    if (was_on)
-        __asm__ volatile("csrs sstatus, %0" : : "r"((uint64)SSTATUS_SIE) : "memory");
-#else
-    if (was_on) w_csr_crmd(r_csr_crmd() | CSR_CRMD_IE);
-#endif
+    if (was_on) intr_on();
 }
 
 /*

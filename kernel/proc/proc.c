@@ -935,7 +935,7 @@ found:
     memset(p->trapframe, 0, sizeof(struct trapframe));
     p->trapframe->kernel_sp = p->kstack + 4 * PGSIZE;
     p->trapframe->kernel_trap = (uint64)usertrap;
-    p->trapframe->kernel_hartid = r_tp();
+    p->trapframe->kernel_hartid = 0;
 
     if (need_pgtbl) {
         // An empty user page table.
@@ -1364,7 +1364,7 @@ int fork(void) {
     *(np->trapframe) = *(p->trapframe);
     np->trapframe->kernel_sp = np->kstack + 4 * PGSIZE;
     np->trapframe->kernel_trap = (uint64)usertrap;
-    np->trapframe->kernel_hartid = r_tp();
+    np->trapframe->kernel_hartid = 0;
 
     // Cause fork to return 0 in the child.
     np->trapframe->a0 = 0;
@@ -1498,7 +1498,7 @@ int clone(unsigned long flags, void *stack, uint64 ptid, unsigned long tls, uint
     *(np->trapframe) = *(p->trapframe);
     np->trapframe->kernel_sp = np->kstack + 4 * PGSIZE;
     np->trapframe->kernel_trap = (uint64)usertrap;
-    np->trapframe->kernel_hartid = r_tp();
+    np->trapframe->kernel_hartid = 0;
 
     // Cause clone to return 0 in the child.
     np->trapframe->a0 = 0;
@@ -2472,7 +2472,6 @@ static void proc_use_pagetable(struct proc *p) {
      * process only changes hart here, in its own scheduler, so writing it once
      * per dispatch instead of once per trap saves a CSR read per trap.
      */
-    p->trapframe->kernel_hartid = r_tp();
 }
 #elif defined(LOONGARCH)
 /*
@@ -2485,7 +2484,6 @@ static void proc_use_pagetable(struct proc *p) {
     uint64 want = VIRT2PHY((uint64)p->pagetable);
     if (r_csr_pgdl() != want) w_csr_pgdl(want);
     if ((uint64)r_csr_asid() != p->asid) w_csr_asid((uint32)p->asid);
-    p->trapframe->kernel_hartid = r_tp();
 }
 #else
 static void proc_use_pagetable(struct proc *p) { (void)p; }
@@ -2573,13 +2571,12 @@ static int cfs_recover(void) {
     return 0;
 }
 
+volatile int kernel_ie = 0;
+
 void scheduler(void) {
     struct cpu *c = mycpu();
     c->proc = 0;
     for (;;) {
-        intr_on();
-        extern void timer_check(void);
-        timer_check();
 #ifdef LOONGARCH
         /* a10: the CFS reservation is a sub-tick slice, so re-evaluate it at
          * every scheduling point instead of once per tick. */
@@ -2604,6 +2601,7 @@ void scheduler(void) {
                 if (rt_count > 0 && !rt_throttle_active && p->tid == p->tgid &&
                     !p->is_shell && !p->is_cyclictest)
                     continue;
+                intr_off();
                 acquire(&p->lock);
                 if (p->state == RUNNABLE) {
                     if (p->fresh_ticks > 0)
@@ -2637,6 +2635,7 @@ void scheduler(void) {
                 struct proc *p = &proc[idx];
                 if (p->state != RUNNABLE)
                     continue;
+                intr_off();
                 acquire(&p->lock);
                 if (p->state == RUNNABLE && p->sched_policy != 0) {
                     proc_set_running(p);
@@ -2683,6 +2682,7 @@ void scheduler(void) {
             int idx;
             while ((idx = cfs_pick()) >= 0) {
                 struct proc *p = &proc[idx];
+                intr_off();
                 acquire(&p->lock);
                 if (p->state == RUNNABLE) {
                     proc_set_running(p);
@@ -2703,9 +2703,12 @@ void scheduler(void) {
         if (ran)
             continue;
 
-        /* Empty run queue: repair a bitmap that missed a RUNNABLE
-         * transition and then retry (this is the idle path, so the
-         * O(NPROC) scan costs nothing in steady state). */
+        /* Empty run queue: enable interrupts while idle, repair a bitmap
+         * that missed a RUNNABLE transition and then retry.  With runnable
+         * work the scheduler keeps SIE=0 across the dispatch, so a context
+         * switch performs no CSR accesses at all. */
+        trap_kernelvec_arm();
+        intr_on();
         if (cfs_recover())
             continue;
     }

@@ -98,17 +98,13 @@ int pipewrite(struct pipe *pi, uint64 addr, int n, int nonblock) {
 
     if (n == 0) return 0;   /* Linux: zero-length write is a no-op */
 
-    /*
-     * B82/F2: copyin() below runs with pi->lock held.  A not-present user
-     * page (file-backed mmap) would demand-fault through the VFS readat
-     * path, which can take the B68 cache spinlock or sleep in ext4/virtio
-     * and panic with "sched locks".  Fault the buffer in first, without the
-     * lock; a buffer that cannot be faulted is EFAULT (Linux semantics).
-     */
-    if (n > 0 && user_prefault(pr->pagetable, addr, (uint64)n) != 0)
-        return -EFAULT;
-
+    /* B82/F2: copyin() below runs with pi->lock held; an unresident user
+     * page must be faulted in outside the lock.  v2256: the common resident
+     * case is copied in one leaf-table walk before any prefault call, and
+     * only the slow fallback releases the lock to run user_prefault(). */
+    int prefaulted = 0;
     acquire(&pi->lock);
+try_fast_write:
     /*
      * a13: one-shot fast path for the handover loops (lat_pipe / lat_ctx and
      * every shell pipeline).  When the whole write fits in the ring without
@@ -122,15 +118,34 @@ int pipewrite(struct pipe *pi, uint64 addr, int n, int nonblock) {
         (uint)(pi->nread + pi->cap - pi->nwrite) >= (uint)n) {
         uint off = pi->nwrite % PIPESIZE;
         if (off + (uint)n <= PIPESIZE) {
-            if (copyin_faulted(pr->pagetable, &pi->data[off], addr, (uint64)n) == 0) {
+            int cr = prefaulted
+                ? copyin_faulted(pr->pagetable, &pi->data[off], addr, (uint64)n)
+                : copyin_resident(pr->pagetable, (char *)&pi->data[off], addr, (uint)n);
+            if (cr == 0) {
                 pi->nwrite += (uint)n;
                 if (pi->rwait) pipe_wake_readers(pi);
                 release(&pi->lock);
                 return n;
             }
+            if (!prefaulted) {
+                release(&pi->lock);
+                if (user_prefault(pr->pagetable, addr, (uint64)n) != 0)
+                    return -EFAULT;
+                prefaulted = 1;
+                acquire(&pi->lock);
+                goto try_fast_write;
+            }
             /* Fall through to the historical path so a bad buffer keeps
              * exactly the old error/partial-write behaviour. */
         }
+    }
+    if (!prefaulted) {
+        release(&pi->lock);
+        if (user_prefault(pr->pagetable, addr, (uint64)n) != 0)
+            return -EFAULT;
+        prefaulted = 1;
+        acquire(&pi->lock);
+        goto try_fast_write;
     }
     while (i < n) {
         if (pi->readopen == 0) {
@@ -192,32 +207,51 @@ int piperead(struct pipe *pi, uint64 addr, int n, int nonblock) {
      * data to arrive (the blocking loop below would otherwise sleep here). */
     if (n == 0) return 0;
 
-    /* B82/F2: see pipewrite().  copyout() below runs with pi->lock held. */
-    if (n > 0 && user_prefault(pr->pagetable, addr, (uint64)n) != 0)
-        return -1;
-
+    /* B82/F2: see pipewrite().  copyout() below runs with pi->lock held.
+     * v2256: try the resident single-walk copy first; only fall back to
+     * user_prefault() (outside the lock) when that cannot handle the range. */
+    int prefaulted = 0;
     acquire(&pi->lock);
+try_fast_read:
     /*
      * a13: one-shot fast path.  Data is available and the whole chunk fits
      * without wrapping: one copyout, no blocking checks, no EOF path, and
-     * copyout_faulted() skips the duplicate page walk that copyout() does
-     * (user_prefault() above already faulted the destination in).  Signals
-     * only matter when the read would block, which is the slow path.
+     * copyout_faulted() skips the duplicate page walk that copyout() does.
+     * Signals only matter when the read would block, which is the slow path.
      */
     if (n > 0 && pi->nread != pi->nwrite) {
         uint off = pi->nread % PIPESIZE;
         uint avail = pi->nwrite - pi->nread;
         uint chunk = (uint)n < avail ? (uint)n : avail;
         if (off + chunk <= PIPESIZE) {
-            if (copyout_faulted(pr->pagetable, addr, &pi->data[off], (uint64)chunk) == 0) {
+            int cr = prefaulted
+                ? copyout_faulted(pr->pagetable, addr, &pi->data[off], (uint64)chunk)
+                : copyout_resident(pr->pagetable, addr, (const char *)&pi->data[off], chunk);
+            if (cr == 0) {
                 pi->nread += chunk;
                 if (pi->wwait) pipe_wake_writers(pi);
                 release(&pi->lock);
                 return (int)chunk;
             }
+            if (!prefaulted) {
+                release(&pi->lock);
+                if (user_prefault(pr->pagetable, addr, (uint64)n) != 0)
+                    return -1;
+                prefaulted = 1;
+                acquire(&pi->lock);
+                goto try_fast_read;
+            }
             /* copyout_faulted() copies nothing when it fails, so the slow
              * path below reproduces the historical result exactly. */
         }
+    }
+    if (!prefaulted) {
+        release(&pi->lock);
+        if (user_prefault(pr->pagetable, addr, (uint64)n) != 0)
+            return -1;
+        prefaulted = 1;
+        acquire(&pi->lock);
+        goto try_fast_read;
     }
     while (pi->nread == pi->nwrite && pi->writeopen) {
         if (killed_fast(pr)) {
