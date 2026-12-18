@@ -32,7 +32,7 @@
 
 #define RAMFS_NAMELEN 48
 #define RAMFS_MAX_NODES 131072
-#define RAMFS_BUCKETS 4096
+#define RAMFS_BUCKETS 16384
 #define RAMFS_DEV 0x5246
 #define RAMFS_PREFIX "/var/tmp/"
 #define RAMFS_PREFIX_LEN 9
@@ -503,12 +503,10 @@ static int ramfs_do_write(struct file *f, int is_user, uint64 addr, int n,
      * v2306: on RV the direct-map scanner also proves the range is resident,
      * so a resident user buffer skips the redundant user_prefault() walk.
      */
-#ifdef RISCV
     if (is_user && nd->data == 0 && n > 0 && n <= 65536) {
         allzero = user_all_zero_resident(myproc()->pagetable, addr, n);
         if (allzero >= 0) user_ready = 1;
     }
-#endif
     if (!user_ready && is_user &&
         user_prefault(myproc()->pagetable, addr, (uint64)n) != 0)
         return -EFAULT;

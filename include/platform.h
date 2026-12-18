@@ -456,7 +456,7 @@ static inline void w_csr_merrentry(uint64 x) { asm volatile("csrwr %0, 0x93" : :
 
 static inline void w_csr_stlbps(uint32 x) { asm volatile("csrwr %0, 0x1e" : : "r"(x)); }
 
-static inline void w_csr_asid(uint32 x) { asm volatile("csrwr %0, 0x18" : : "r"(x)); }
+static inline void w_csr_asid(uint32 x) { uint32 t = x; asm volatile("csrwr %0, 0x18" : "+r"(t) : : "memory"); }
 static inline uint32 r_csr_asid(void) { uint32 x; asm volatile("csrrd %0, 0x18" : "=r"(x)); return x; }
 
 #define CSR_TCFG_EN (1U << 0)
@@ -472,7 +472,7 @@ static inline uint64 r_csr_pgdl() {
     return x;
 }
 
-static inline void w_csr_pgdl(uint64 x) { asm volatile("csrwr %0, 0x19" : : "r"(x)); }
+static inline void w_csr_pgdl(uint64 x) { uint64 t = x; asm volatile("csrwr %0, 0x19" : "+r"(t) : : "memory"); }
 
 static inline void w_csr_pgdh(uint64 x) { asm volatile("csrwr %0, 0x1a" : : "r"(x)); }
 
@@ -543,8 +543,9 @@ static inline void iocsr_writeq(uint64 val, uint32 reg) { __iocsrwr_d(val, reg);
  * csrxchg updates the bit and returns the old CRMD in one CSR access. */
 extern volatile int kernel_ie;
 static inline int intr_get() { return kernel_ie != 0; }
+extern volatile uint64 cur_asid;
 static inline void invtlb_va(uint64 va) {
-    uint32 asid = (uint32)r_csr_asid();
+    uint32 asid = (uint32)cur_asid;
     va &= ~(uint64)4095;
     asm volatile("invtlb 0x5, %0, %1" : : "r"(asid), "r"(va) : "memory");
 }

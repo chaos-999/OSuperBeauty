@@ -652,6 +652,7 @@ restart:
      * new image's page table here.  It maps the kernel; the old table is
      * released below only after this switch. */
     w_satp(MAKE_SATP(p->pagetable));
+    cur_satp = MAKE_SATP(p->pagetable);
     /* v2269: QEMU flushes its TLB on satp writes; the old full sfence
      * here cost ~28 us per exec.  proc_use_pagetable() already relies on
      * this implicit flush for every context switch. */
@@ -665,6 +666,8 @@ restart:
     p->asid = proc_alloc_asid();
     w_csr_pgdl(VIRT2PHY((uint64)p->pagetable));
     w_csr_asid((uint32)p->asid);
+    cur_pgdl = VIRT2PHY((uint64)p->pagetable);
+    cur_asid = p->asid;
     if (!was_shared) {
         if (old_asid >= 1 && old_asid < 1024) invtlb_asid((uint32)old_asid);
         else asm volatile("invtlb 0x0,$zero,$zero");
@@ -1123,6 +1126,7 @@ restart:
     /* v21.14 non-KPTI: install the new image's table before the old one is
      * freed; traps no longer reload satp. */
     w_satp(MAKE_SATP(p->pagetable));
+    cur_satp = MAKE_SATP(p->pagetable);
     /* v2269: QEMU flushes its TLB on satp writes; the old full sfence
      * here cost ~28 us per exec.  proc_use_pagetable() already relies on
      * this implicit flush for every context switch. */
@@ -1136,6 +1140,8 @@ restart:
     p->asid = proc_alloc_asid();
     w_csr_pgdl(VIRT2PHY((uint64)p->pagetable));
     w_csr_asid((uint32)p->asid);
+    cur_pgdl = VIRT2PHY((uint64)p->pagetable);
+    cur_asid = p->asid;
     if (!was_shared) {
         if (old_asid >= 1 && old_asid < 1024) invtlb_asid((uint32)old_asid);
         else asm volatile("invtlb 0x0,$zero,$zero");

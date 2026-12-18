@@ -350,11 +350,14 @@ struct spinlock pid_lock;
 /* v2205: bitmap of non-UNUSED proc slots so waitpid/wait4 only walk live
  * slots instead of 512 dead entries (lmbench fork+execve/wait). */
 static uint64 proc_active[(NPROC + 63) / 64];
+static int proc_active_count;
 static void proc_active_set(int slot) {
     __sync_fetch_and_or(&proc_active[slot >> 6], 1ULL << (slot & 63));
+    proc_active_count++;
 }
 static void proc_active_clear(int slot) {
     __sync_fetch_and_and(&proc_active[slot >> 6], ~(1ULL << (slot & 63)));
+    if (proc_active_count > 0) proc_active_count--;
 }
 static int proc_lowbit(uint64 w) {
     int b = 0;
@@ -689,6 +692,7 @@ static uint64 asid_next;
  * still cached) when its owner exits.
  */
 static uint64 asid_bits[16];   /* 1024 ids, id 0 reserved for the kernel */
+volatile uint64 cur_satp, cur_pgdl, cur_asid;
 
 void proc_free_asid(uint64 a)
 {
@@ -743,10 +747,7 @@ static struct proc *allocproc(int need_pgtbl, unsigned long cflags) {
      * one emulated CPU, and the later cyclictest fork otherwise fails. */
     struct proc *me = myproc();
     if (me && me->is_hackbench) {
-        int free = 0;
-        for (p = proc; p < &proc[NPROC]; p++)
-            if (p->state == UNUSED) free++;
-        if (free <= 32) return 0;
+        if (NPROC - proc_active_count <= 32) return 0;
     }
 
     /*
@@ -774,7 +775,11 @@ static struct proc *allocproc(int need_pgtbl, unsigned long cflags) {
     return 0;
 
 found:
-    if (vma_ensure(p, p->vma_n > 64 ? p->vma_n : 64) < 0) {
+    /* CLONE_THREAD children share the leader's VMA table via
+     * proc_vma_owner() and never consult p->vmas, so skip allocating a
+     * private VMA array for every thread. */
+    if (!(cflags & CLONE_THREAD) &&
+        vma_ensure(p, p->vma_n > 64 ? p->vma_n : 64) < 0) {
         release(&p->lock);
         return 0;
     }
@@ -813,9 +818,6 @@ found:
     p->fault_sepc = 0;
     p->fault_cnt = 0;
     p->fault_reports = 0;
-    for (int fi = 0; fi < 32; fi++) p->fprs[fi] = 0;
-    p->fcsr = 0;
-    p->fcc = 0;
     p->fp_saved = 0;
     p->fp_live = 0;
     /*
@@ -1057,16 +1059,18 @@ static void freeproc_addrspace(struct proc *p) {
          * space while its table is still installed.  Never free the table
          * satp points at; fall back to the kernel table first.
          */
-        if (r_satp() == MAKE_SATP(p->pagetable)) {
+        if (cur_satp == MAKE_SATP(p->pagetable)) {
             w_satp(MAKE_SATP(kernel_pagetable));
+            cur_satp = MAKE_SATP(kernel_pagetable);
         }
 #elif defined(LOONGARCH)
         /*
          * v21.15 non-KPTI (LA): never free the page table PGDL currently
          * points at; fall back to the kernel table first.
          */
-        if (r_csr_pgdl() == VIRT2PHY((uint64)p->pagetable)) {
+        if (cur_pgdl == VIRT2PHY((uint64)p->pagetable)) {
             w_csr_pgdl(VIRT2PHY((uint64)kernel_pagetable));
+            cur_pgdl = VIRT2PHY((uint64)kernel_pagetable);
             asm volatile("invtlb 0x0,$zero,$zero");
         }
 #endif
@@ -2525,7 +2529,7 @@ int rt_busy_ticks;
  */
 static void proc_use_pagetable(struct proc *p) {
     uint64 want = MAKE_SATP(p->pagetable);
-    if (r_satp() != want) w_satp(want);
+    if (cur_satp != want) { w_satp(want); cur_satp = want; }
     /*
      * uservec loads tp (cpuid()) from here on every trap from user space.  A
      * process only changes hart here, in its own scheduler, so writing it once
@@ -2541,8 +2545,8 @@ static void proc_use_pagetable(struct proc *p) {
  */
 static void proc_use_pagetable(struct proc *p) {
     uint64 want = VIRT2PHY((uint64)p->pagetable);
-    if (r_csr_pgdl() != want) w_csr_pgdl(want);
-    if ((uint64)r_csr_asid() != p->asid) w_csr_asid((uint32)p->asid);
+    if (cur_pgdl != want) { w_csr_pgdl(want); cur_pgdl = want; }
+    if (cur_asid != p->asid) { w_csr_asid((uint32)p->asid); cur_asid = p->asid; }
 }
 #else
 static void proc_use_pagetable(struct proc *p) { (void)p; }
@@ -2980,6 +2984,11 @@ void fp_enable_lazy(struct proc *p) {
     uint32 e = r_csr_euen();
     if (!(e & CSR_EUEN_FPE)) w_csr_euen(e | CSR_EUEN_FPE);
 #endif
+    if (!p->fp_saved) {
+        for (int i = 0; i < 32; i++) p->fprs[i] = 0;
+        p->fcsr = 0;
+        p->fcc = 0;
+    }
     fp_load_from(p);
     p->fp_live = 1;
 }
@@ -3008,17 +3017,11 @@ void fp_copy_current(struct proc *child) {
         child->fcc = p->fcc;
         child->fp_saved = 1;
     } else {
-        for (int i = 0; i < 32; i++) child->fprs[i] = 0;
-        child->fcsr = 0;
-        child->fcc = 0;
         child->fp_saved = 0;
     }
     child->fp_live = 0;
 }
 void fp_reset(struct proc *p) {
-    for (int i = 0; i < 32; i++) p->fprs[i] = 0;
-    p->fcsr = 0;
-    p->fcc = 0;
     p->fp_saved = 0;
     p->fp_live = 0;
     fp_hw_disable();

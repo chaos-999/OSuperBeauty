@@ -401,3 +401,5 @@ void fp_restore(struct proc *);
 void fp_copy_current(struct proc *);
 void fp_reset(struct proc *);
 void fp_enable_lazy(struct proc *);
+
+extern volatile uint64 cur_satp, cur_pgdl, cur_asid;

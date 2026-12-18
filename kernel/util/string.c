@@ -77,7 +77,7 @@ void *memmove(void *dst, const void *src, uint n) {
      * LoongArch may trap on misaligned loads/stores (OpenSBI emulation is
      * very slow), so the fast path never performs an unaligned access.
      */
-    if (d < s) {
+    if (d < s || (uint64)d >= (uint64)s + (uint64)n) {
         if (((uint64)d & 7) != ((uint64)s & 7)) {
             /*
              * v21.73: dst and src do not share 8-byte alignment, so an

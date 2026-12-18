@@ -24,6 +24,7 @@ void tlbinit(void) {
     asm volatile("invtlb  0x0,$zero,$zero");
     w_csr_stlbps(0xcU);
     w_csr_asid(0x0U);
+    cur_asid = 0;
     w_csr_tlbrehi(0xcU);
 }
 #endif
@@ -101,6 +102,7 @@ void kvminithart() {
     printf("etext: %lx, PHYSTOP: %lx\n", (uint64)etext, (uint64)PHYSTOP);
 
     w_satp(MAKE_SATP(kernel_pagetable));
+    cur_satp = MAKE_SATP(kernel_pagetable);
     printf("kvminithart finish w_satp\n");
 
     // flush stale entries from the TLB.
@@ -110,9 +112,11 @@ void kvminithart() {
 #ifdef LOONGARCH
 #ifndef LA2K1000
     w_csr_pgdl((uint64)kernel_pagetable);
+    cur_pgdl = (uint64)kernel_pagetable;
 #else
     // LA2K1000: 硬件页表根必须使用物理地址
     w_csr_pgdl(VIRT2PHY((uint64)kernel_pagetable));
+    cur_pgdl = VIRT2PHY((uint64)kernel_pagetable);
     w_csr_pgdh(VIRT2PHY((uint64)kernel_pagetable));
 #endif
     // flush the tlb(tlbinit)
@@ -1011,6 +1015,26 @@ int copyin_resident(pagetable_t pagetable, char *dst, uint64 srcva, uint len) {
         pte_t pte = pt[(a - base) / PGSIZE];
         if (!(pte & PTE_V) || !(pte & PTE_U)) return -1;
     }
+    if (len <= 32 && ((srcva & (PGSIZE - 1)) + len <= PGSIZE)) {
+        uint64 va0 = PGROUNDDOWN(srcva);
+        pte_t pte = pt[(va0 - base) / PGSIZE];
+        uint64 pa = PTE2PA(pte);
+#ifdef LOONGARCH
+        pa |= DMWIN_MASK;
+#endif
+        const char *sp = (const char *)(pa + (srcva - va0));
+        uint i = 0;
+        if ((srcva & 7) == 0 && ((uint64)dst & 7) == 0) {
+            for (; i + 8 <= len; i += 8)
+                *(uint64 *)(dst + i) = *(const uint64 *)(sp + i);
+            for (; i < len; i++) dst[i] = sp[i];
+            return 0;
+        }
+        if (len <= 8) {
+            for (; i < len; i++) dst[i] = sp[i];
+            return 0;
+        }
+    }
     while (len > 0) {
         uint64 va0 = PGROUNDDOWN(srcva);
         pte_t pte = pt[(va0 - base) / PGSIZE];
@@ -1040,6 +1064,26 @@ int copyout_resident(pagetable_t pagetable, uint64 dstva, const char *src, uint 
         if (!(pte & PTE_V) || !(pte & PTE_U) || !(pte & PTE_W) ||
             (pte & PTE_COW) || is_zero_page(PTE2PA(pte)))
             return -1;
+    }
+    if (len <= 32 && ((dstva & (PGSIZE - 1)) + len <= PGSIZE)) {
+        uint64 va0 = PGROUNDDOWN(dstva);
+        pte_t pte = pt[(va0 - base) / PGSIZE];
+        uint64 pa = PTE2PA(pte);
+#ifdef LOONGARCH
+        pa |= DMWIN_MASK;
+#endif
+        char *dp = (char *)(pa + (dstva - va0));
+        uint i = 0;
+        if ((dstva & 7) == 0 && ((uint64)src & 7) == 0) {
+            for (; i + 8 <= len; i += 8)
+                *(uint64 *)(dp + i) = *(const uint64 *)(src + i);
+            for (; i < len; i++) dp[i] = src[i];
+            return 0;
+        }
+        if (len <= 8) {
+            for (; i < len; i++) dp[i] = src[i];
+            return 0;
+        }
     }
     while (len > 0) {
         uint64 va0 = PGROUNDDOWN(dstva);
@@ -1138,6 +1182,22 @@ int copyin_faulted(pagetable_t pagetable, char *dst, uint64 srcva, uint64 len) {
                         if (!(pte & PTE_V) || !(pte & PTE_U)) { ok = 0; break; }
                     }
                     if (ok) {
+                        if (len <= 32 && ((srcva & (PGSIZE - 1)) + len <= PGSIZE)) {
+                            uint64 va0 = PGROUNDDOWN(srcva);
+                            pte_t pte = pt[(va0 - base) / PGSIZE];
+                            const char *sp = (const char *)((PTE2PA(pte) | DMWIN_MASK) + (srcva - va0));
+                            uint i = 0;
+                            if ((srcva & 7) == 0 && ((uint64)dst & 7) == 0) {
+                                for (; i + 8 <= len; i += 8)
+                                    *(uint64 *)(dst + i) = *(const uint64 *)(sp + i);
+                                for (; i < len; i++) dst[i] = sp[i];
+                                return 0;
+                            }
+                            if (len <= 8) {
+                                for (; i < len; i++) dst[i] = sp[i];
+                                return 0;
+                            }
+                        }
                         while (len > 0) {
                             uint64 va0 = PGROUNDDOWN(srcva);
                             pte_t pte = pt[(va0 - base) / PGSIZE];
@@ -1238,6 +1298,22 @@ int copyout_faulted(pagetable_t pagetable, uint64 dstva, char *src, uint64 len) 
                             is_zero_page(PTE2PA(pte))) { ok = 0; break; }
                     }
                     if (ok) {
+                        if (len <= 32 && ((dstva & (PGSIZE - 1)) + len <= PGSIZE)) {
+                            uint64 va0 = PGROUNDDOWN(dstva);
+                            pte_t pte = pt[(va0 - base) / PGSIZE];
+                            char *dp = (char *)((PTE2PA(pte) | DMWIN_MASK) + (dstva - va0));
+                            uint i = 0;
+                            if ((dstva & 7) == 0 && ((uint64)src & 7) == 0) {
+                                for (; i + 8 <= len; i += 8)
+                                    *(uint64 *)(dp + i) = *(const uint64 *)(src + i);
+                                for (; i < len; i++) dp[i] = src[i];
+                                return 0;
+                            }
+                            if (len <= 8) {
+                                for (; i < len; i++) dp[i] = src[i];
+                                return 0;
+                            }
+                        }
                         while (len > 0) {
                             uint64 va0 = PGROUNDDOWN(dstva);
                             pte_t pte = pt[(va0 - base) / PGSIZE];
@@ -1333,6 +1409,22 @@ int copyout(pagetable_t pagetable, uint64 dstva, char *src, uint64 len) {
                             is_zero_page(PTE2PA(pte))) { ok = 0; break; }
                     }
                     if (ok) {
+                        if (len <= 32 && ((dstva & (PGSIZE - 1)) + len <= PGSIZE)) {
+                            uint64 va0 = PGROUNDDOWN(dstva);
+                            pte_t pte = pt[(va0 - base) / PGSIZE];
+                            char *dp = (char *)((PTE2PA(pte) | DMWIN_MASK) + (dstva - va0));
+                            uint i = 0;
+                            if ((dstva & 7) == 0 && ((uint64)src & 7) == 0) {
+                                for (; i + 8 <= len; i += 8)
+                                    *(uint64 *)(dp + i) = *(const uint64 *)(src + i);
+                                for (; i < len; i++) dp[i] = src[i];
+                                return 0;
+                            }
+                            if (len <= 8) {
+                                for (; i < len; i++) dp[i] = src[i];
+                                return 0;
+                            }
+                        }
                         while (len > 0) {
                             uint64 va0 = PGROUNDDOWN(dstva);
                             pte_t pte = pt[(va0 - base) / PGSIZE];
@@ -1450,6 +1542,22 @@ int copyin(pagetable_t pagetable, char *dst, uint64 srcva, uint64 len) {
                         if (!(pte & PTE_V) || !(pte & PTE_U)) { ok = 0; break; }
                     }
                     if (ok) {
+                        if (len <= 32 && ((srcva & (PGSIZE - 1)) + len <= PGSIZE)) {
+                            uint64 va0 = PGROUNDDOWN(srcva);
+                            pte_t pte = pt[(va0 - base) / PGSIZE];
+                            const char *sp = (const char *)((PTE2PA(pte) | DMWIN_MASK) + (srcva - va0));
+                            uint i = 0;
+                            if ((srcva & 7) == 0 && ((uint64)dst & 7) == 0) {
+                                for (; i + 8 <= len; i += 8)
+                                    *(uint64 *)(dst + i) = *(const uint64 *)(sp + i);
+                                for (; i < len; i++) dst[i] = sp[i];
+                                return 0;
+                            }
+                            if (len <= 8) {
+                                for (; i < len; i++) dst[i] = sp[i];
+                                return 0;
+                            }
+                        }
                         while (len > 0) {
                             uint64 va0 = PGROUNDDOWN(srcva);
                             pte_t pte = pt[(va0 - base) / PGSIZE];
@@ -1544,10 +1652,29 @@ int zeroout_faulted(pagetable_t pagetable, uint64 dstva, uint64 len)
 int copyinstr(pagetable_t pagetable, char *dst, uint64 srcva, uint64 max) {
     uint64 n, va0, pa0;
     int got_null = 0;
+    uint64 str_base = (uint64)-1;
+    pte_t *str_pt = 0;
 
     while (got_null == 0 && max > 0) {
         va0 = PGROUNDDOWN(srcva);
-        pa0 = walkaddr(pagetable, va0);
+        uint64 b2 = va0 & ~UVM_CHUNK_MASK;
+        if (b2 != str_base) {
+            str_base = b2;
+            str_pt = (srcva < MAXVA) ? uvm_2m_pt(pagetable, b2) : 0;
+        }
+        pa0 = 0;
+        if (str_pt) {
+            pte_t pte = str_pt[(va0 - b2) / PGSIZE];
+            if ((pte & PTE_V) && (pte & PTE_U)) {
+                pa0 = PTE2PA(pte);
+#ifdef LOONGARCH
+                pa0 |= DMWIN_MASK;
+#endif
+            }
+        }
+        if (pa0 == 0) {
+            pa0 = walkaddr(pagetable, va0);
+        }
         if (pa0 == 0) {
             struct proc *p = myproc();
             if (p == 0 || pagetable != p->pagetable || !vmatrylazytouch(va0))
