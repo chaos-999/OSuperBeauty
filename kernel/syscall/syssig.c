@@ -1,3 +1,4 @@
+extern int proc_active_next(int *cur);
 #include "types.h"
 #include "platform.h"
 #include "defs.h"
@@ -203,11 +204,15 @@ uint64 sys_rt_sigtimedwait(void) {
 
     for (;;) {
         // Check for zombie children (bypasses SIGCHLD delivery entirely)
-        for (struct proc *cp = proc; cp < &proc[NPROC]; cp++) {
-            if (cp->state == ZOMBIE && cp->parent == p
-                && sig_ismember(&set, SIGCHLD)) {
-                sig_fill_info(p, info_ptr, SIGCHLD, 1 /* CLD_EXITED */);
-                return SIGCHLD;
+        {
+            int _cur = 0, _sl;
+            while ((_sl = proc_active_next(&_cur)) >= 0) {
+                struct proc *cp = &proc[_sl];
+                if (cp->state == ZOMBIE && cp->parent == p
+                    && sig_ismember(&set, SIGCHLD)) {
+                    sig_fill_info(p, info_ptr, SIGCHLD, 1 /* CLD_EXITED */);
+                    return SIGCHLD;
+                }
             }
         }
 
@@ -231,12 +236,16 @@ uint64 sys_rt_sigtimedwait(void) {
         uint64 start = ticks;
         while (ticks == start && !p->killed) {
             // Re-check zombies before sleeping
-            for (struct proc *cp = proc; cp < &proc[NPROC]; cp++) {
-                if (cp->state == ZOMBIE && cp->parent == p
-                    && sig_ismember(&set, SIGCHLD)) {
-                    release(&tickslock);
-                    sig_fill_info(p, info_ptr, SIGCHLD, 1 /* CLD_EXITED */);
-                    return SIGCHLD;
+            {
+                int _cur = 0, _sl;
+                while ((_sl = proc_active_next(&_cur)) >= 0) {
+                    struct proc *cp = &proc[_sl];
+                    if (cp->state == ZOMBIE && cp->parent == p
+                        && sig_ismember(&set, SIGCHLD)) {
+                        release(&tickslock);
+                        sig_fill_info(p, info_ptr, SIGCHLD, 1 /* CLD_EXITED */);
+                        return SIGCHLD;
+                    }
                 }
             }
             if (p->killed) { release(&tickslock); return -EINTR; }

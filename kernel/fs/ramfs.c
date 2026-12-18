@@ -405,22 +405,36 @@ static int ramfs_do_read(struct file *f, int is_user, uint64 addr, int n,
     if (off >= nd->size) return 0;
     if (off + (uint64)n > nd->size) n = (int)(nd->size - off);
     if (n <= 0) return 0;
-    if (is_user &&
-        user_prefault(myproc()->pagetable, addr, (uint64)n) != 0)
-        return -EFAULT;
+    int prefaulted = 0;
+retry_read:
     acquire(&ramfs_lock);
     if (nd->data == 0) {
         if (is_user) {
             if (zeroout_faulted(myproc()->pagetable, addr, (uint64)n) != 0) {
                 release(&ramfs_lock);
+                if (!prefaulted) {
+                    if (user_prefault(myproc()->pagetable, addr, (uint64)n) != 0)
+                        return -EFAULT;
+                    prefaulted = 1;
+                    goto retry_read;
+                }
                 return -EFAULT;
             }
         } else {
             memset((void *)addr, 0, n);
         }
     } else if (is_user) {
-        if (copyout_faulted(myproc()->pagetable, addr, nd->data + off, n) != 0) {
+        int cr = prefaulted
+            ? copyout_faulted(myproc()->pagetable, addr, nd->data + off, n)
+            : copyout_resident(myproc()->pagetable, addr, (const char *)nd->data + off, (uint)n);
+        if (cr != 0) {
             release(&ramfs_lock);
+            if (!prefaulted) {
+                if (user_prefault(myproc()->pagetable, addr, (uint64)n) != 0)
+                    return -EFAULT;
+                prefaulted = 1;
+                goto retry_read;
+            }
             return -EFAULT;
         }
     } else {
@@ -476,10 +490,8 @@ static int ramfs_do_write(struct file *f, int is_user, uint64 addr, int n,
     if (nd == 0) return -EBADF;
     if (nd->isdir) return -EISDIR;
     if (n <= 0) return 0;
-    if (is_user &&
-        user_prefault(myproc()->pagetable, addr, (uint64)n) != 0)
-        return -EFAULT;
-
+    int user_ready = 0;
+    int allzero = -1;
     /*
      * All-zero payload check.  lat_fs writes an uninitialised stack buffer
      * (in practice zero pages) and calibrates the file count to about one
@@ -488,19 +500,28 @@ static int ramfs_do_write(struct file *f, int is_user, uint64 addr, int n,
      * file therefore only records its size, exactly like a sparse tmpfs
      * file backed by the shared zero page.
      *
-     * v21.45: scan the buffer in place.  The pages were prefaulted above, so
-     * a direct load cannot fault, and the old code copied every payload into
-     * a 4 KiB stack buffer first (10 KiB of extra copy for the 10k cell).
+     * v2306: on RV the direct-map scanner also proves the range is resident,
+     * so a resident user buffer skips the redundant user_prefault() walk.
      */
-    int allzero = -1;
-    if (nd->data == 0 && n > 0 && n <= 65536) {
-        /* The kernel already runs on this process's page table (non-KPTI),
-         * so a direct read only needs S-mode access to U pages. */
 #ifdef RISCV
-        uint64 sv = r_sstatus();
-        if (is_user) w_sstatus(sv | SSTATUS_SUM);
-        allzero = ramfs_all_zero(addr, n);
-        if (is_user) w_sstatus(sv);
+    if (is_user && nd->data == 0 && n > 0 && n <= 65536) {
+        allzero = user_all_zero_resident(myproc()->pagetable, addr, n);
+        if (allzero >= 0) user_ready = 1;
+    }
+#endif
+    if (!user_ready && is_user &&
+        user_prefault(myproc()->pagetable, addr, (uint64)n) != 0)
+        return -EFAULT;
+    if (allzero < 0 && nd->data == 0 && n > 0 && n <= 65536) {
+#ifdef RISCV
+        if (is_user) {
+            uint64 sv = r_sstatus();
+            w_sstatus(sv | SSTATUS_SUM);
+            allzero = ramfs_all_zero(addr, n);
+            w_sstatus(sv);
+        } else {
+            allzero = ramfs_all_zero(addr, n);
+        }
 #else
         allzero = ramfs_all_zero(addr, n);
 #endif

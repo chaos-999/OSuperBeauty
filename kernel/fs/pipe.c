@@ -201,59 +201,55 @@ try_fast_write:
 int piperead(struct pipe *pi, uint64 addr, int n, int nonblock) {
     int i;
     struct proc *pr = myproc();
-    char ch;
 
-    /* Linux: a zero-length read returns 0 immediately; it must not wait for
-     * data to arrive (the blocking loop below would otherwise sleep here). */
     if (n == 0) return 0;
 
-    /* B82/F2: see pipewrite().  copyout() below runs with pi->lock held.
-     * v2256: try the resident single-walk copy first; only fall back to
-     * user_prefault() (outside the lock) when that cannot handle the range. */
     int prefaulted = 0;
     acquire(&pi->lock);
-try_fast_read:
-    /*
-     * a13: one-shot fast path.  Data is available and the whole chunk fits
-     * without wrapping: one copyout, no blocking checks, no EOF path, and
-     * copyout_faulted() skips the duplicate page walk that copyout() does.
-     * Signals only matter when the read would block, which is the slow path.
-     */
-    if (n > 0 && pi->nread != pi->nwrite) {
-        uint off = pi->nread % PIPESIZE;
-        uint avail = pi->nwrite - pi->nread;
-        uint chunk = (uint)n < avail ? (uint)n : avail;
-        if (off + chunk <= PIPESIZE) {
-            int cr = prefaulted
-                ? copyout_faulted(pr->pagetable, addr, &pi->data[off], (uint64)chunk)
-                : copyout_resident(pr->pagetable, addr, (const char *)&pi->data[off], chunk);
-            if (cr == 0) {
-                pi->nread += chunk;
-                if (pi->wwait) pipe_wake_writers(pi);
-                release(&pi->lock);
-                return (int)chunk;
-            }
+    for (;;) {
+        if (pi->nread != pi->nwrite) {
             if (!prefaulted) {
+                uint off = pi->nread % PIPESIZE;
+                uint avail = pi->nwrite - pi->nread;
+                uint chunk = (uint)n < avail ? (uint)n : avail;
+                if (off + chunk <= PIPESIZE) {
+                    int cr = copyout_resident(pr->pagetable, addr,
+                                              (const char *)&pi->data[off], chunk);
+                    if (cr == 0) {
+                        pi->nread += chunk;
+                        if (pi->wwait) pipe_wake_writers(pi);
+                        release(&pi->lock);
+                        return (int)chunk;
+                    }
+                }
+                /* Non-resident / wrapped / COW buffer: prefault outside the
+                 * lock, then take the historical per-chunk path. */
                 release(&pi->lock);
                 if (user_prefault(pr->pagetable, addr, (uint64)n) != 0)
                     return -1;
                 prefaulted = 1;
                 acquire(&pi->lock);
-                goto try_fast_read;
+                continue;
             }
-            /* copyout_faulted() copies nothing when it fails, so the slow
-             * path below reproduces the historical result exactly. */
+            for (i = 0; i < n; ) {
+                if (pi->nread == pi->nwrite) break;
+                int off = pi->nread % PIPESIZE;
+                int chunk = n - i;
+                int space = PIPESIZE - off;
+                int avail = pi->nwrite - pi->nread;
+                if (chunk > space) chunk = space;
+                if (chunk > avail) chunk = avail;
+                if (chunk <= 0) break;
+                if (copyout_faulted(pr->pagetable, addr + i, &pi->data[off], chunk) == -1)
+                    break;
+                pi->nread += chunk;
+                i += chunk;
+            }
+            pipe_wake_writers(pi);
+            release(&pi->lock);
+            return i;
         }
-    }
-    if (!prefaulted) {
-        release(&pi->lock);
-        if (user_prefault(pr->pagetable, addr, (uint64)n) != 0)
-            return -1;
-        prefaulted = 1;
-        acquire(&pi->lock);
-        goto try_fast_read;
-    }
-    while (pi->nread == pi->nwrite && pi->writeopen) {
+        if (pi->writeopen == 0) break;
         if (killed_fast(pr)) {
             release(&pi->lock);
             return -1;
@@ -280,23 +276,9 @@ try_fast_read:
             if (pi->rwaiter0 == pr) pi->rwaiter0 = 0;
         }
     }
-    for (i = 0; i < n; ) {
-        if (pi->nread == pi->nwrite) break;
-        int off = pi->nread % PIPESIZE;
-        int chunk = n - i;
-        int space = PIPESIZE - off;
-        int avail = pi->nwrite - pi->nread;
-        if (chunk > space) chunk = space;
-        if (chunk > avail) chunk = avail;
-        if (chunk <= 0) break;
-        if (copyout_faulted(pr->pagetable, addr + i, &pi->data[off], chunk) == -1)
-            break;
-        pi->nread += chunk;
-        i += chunk;
-    }
     pipe_wake_writers(pi);
     release(&pi->lock);
-    return i;
+    return 0;
 }
 
 int pipewrite_kernel(struct pipe *pi, uint64 addr, int n) {

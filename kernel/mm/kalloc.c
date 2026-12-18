@@ -32,6 +32,15 @@ void page_ref_inc(uint64 pa) {
     page_ref[pref_idx(pa)]++;
     release(&page_ref_lock);
 }
+void page_ref_inc_many(uint64 *pas, int n) {
+    if (n <= 0) return;
+    acquire(&page_ref_lock);
+    for (int i = 0; i < n; i++) {
+        uint64 pa = pas[i];
+        if (!is_zero_page(pa)) page_ref[pref_idx(pa)]++;
+    }
+    release(&page_ref_lock);
+}
 int page_ref_dec(uint64 pa) {
     /* The shared zero page is never released; report it as still referenced. */
     if (is_zero_page(pa)) return 1;

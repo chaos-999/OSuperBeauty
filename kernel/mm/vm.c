@@ -739,44 +739,78 @@ static inline void cow_flush_tlb(void) {
 #endif
 }
 
-static int cow_child_map(pagetable_t new, uint64 va, pte_t *pte, int shared, int *defer) {
-    uint64 pa = PTE2PA(*pte);
-    uint64 flags = PTE_FLAGS(*pte);
-    pte_t *dst = walk(new, va, 0);
-    if (dst && (*dst & PTE_V)) {
-#ifdef LA2K1000
-        if (!shared) {
-            uint64 src = pa | DMWIN_MASK;
-            uint64 dpa = PTE2PA(*dst) | DMWIN_MASK;
-            memmove((void *)dpa, (void *)src, PGSIZE);
-        }
+/* v2267: single-page invalidation for COW/zero-page PTE updates on the
+ * current address space; full flush for shared/forked tables. */
+static inline void cow_flush_tlb_va(pagetable_t pt, uint64 va) {
+    if (myproc() != 0 && pt == myproc()->pagetable) {
+#ifdef RISCV
+        sfence_vma_va(va);
+#else
+        invtlb_va(va);
 #endif
-        return 0;
+    } else {
+        cow_flush_tlb();
     }
-    if (shared) {
-        if (mappages(new, va, PGSIZE, pa, flags) != 0)
-            return -1;
-        page_ref_inc(pa);
-        return 0;
-    }
-    if (flags & (COW_WRITE_BITS | PTE_COW)) {
-        if (flags & COW_WRITE_BITS) {
-            *pte = (*pte & ~COW_WRITE_BITS) | PTE_COW;
-            *defer = 1;
-        }
-        flags = (flags & ~COW_WRITE_BITS) | PTE_COW;
-    }
-    if (mappages(new, va, PGSIZE, pa, flags) != 0)
-        return -1;
-    page_ref_inc(pa);
-    return 0;
 }
 
-static int cow_map_va(pagetable_t old, pagetable_t new, uint64 va, int shared, int *defer) {
-    pte_t *pte = walk(old, va, 0);
-    if (pte == 0 || (*pte & PTE_V) == 0)
-        return 0;
-    return cow_child_map(new, va, pte, shared, defer);
+/* v2292: copy a whole 2MB leaf table at a time instead of walking the
+ * old and new page tables three times per resident page.  fork() of a
+ * process with a few thousand resident pages used to dominate lmbench's
+ * fork+exit/fork+execve cells under TCG. */
+static int cow_map_range(pagetable_t old, pagetable_t new, uint64 start, uint64 end,
+                         int shared, int *defer) {
+    uint64 a = PGROUNDDOWN(start);
+    uint64 e = PGROUNDUP(end);
+    if (e <= a) return 0;
+    uint64 incbuf[32];
+    int incn = 0;
+    while (a < e) {
+        uint64 chunk = a & ~((uint64)UVM_CHUNK_MASK);
+        uint64 chunk_end = chunk + (1UL << 21);
+        uint64 seg_end = e < chunk_end ? e : chunk_end;
+        pte_t *oldpt = uvm_2m_pt(old, chunk);
+        if (oldpt == 0) {
+            a = seg_end;
+            continue;
+        }
+        pte_t *newpt = uvm_2m_pt(new, chunk);
+        int i0 = (int)((a - chunk) / PGSIZE);
+        int i1 = (int)((seg_end - chunk) / PGSIZE);
+        for (int i = i0; i < i1; i++) {
+            pte_t p = oldpt[i];
+            if ((p & PTE_V) == 0) continue;
+            if (newpt == 0) {
+                pte_t *leaf = walk(new, chunk, 1);
+                if (leaf == 0) {
+                    if (incn) page_ref_inc_many(incbuf, incn);
+                    return -1;
+                }
+                newpt = leaf;
+            }
+            if (newpt[i] & PTE_V) continue;
+            uint64 pa = PTE2PA(p);
+            uint64 flags = PTE_FLAGS(p);
+            if (shared) {
+                newpt[i] = PA2PTE(pa) | (flags | PTE_V);
+                incbuf[incn++] = pa;
+                if (incn == 32) { page_ref_inc_many(incbuf, incn); incn = 0; }
+                continue;
+            }
+            if (flags & (COW_WRITE_BITS | PTE_COW)) {
+                if (flags & COW_WRITE_BITS) {
+                    oldpt[i] = (p & ~COW_WRITE_BITS) | PTE_COW;
+                    *defer = 1;
+                }
+                flags = (flags & ~COW_WRITE_BITS) | PTE_COW;
+            }
+            newpt[i] = PA2PTE(pa) | (flags | PTE_V);
+            incbuf[incn++] = pa;
+            if (incn == 32) { page_ref_inc_many(incbuf, incn); incn = 0; }
+        }
+        a = seg_end;
+    }
+    if (incn) page_ref_inc_many(incbuf, incn);
+    return 0;
 }
 
 /* MAP the child's page as a fresh zero page (MADV_WIPEONFORK). */
@@ -790,22 +824,6 @@ static int wipe_map_va(pagetable_t old, pagetable_t new, uint64 va) {
     if (mappages(new, va, PGSIZE, (uint64)mem, PTE_W | PTE_R | PTE_U) != 0) {
         kfree(mem);
         return -1;
-    }
-    return 0;
-}
-
-static int cow_map_range(pagetable_t old, pagetable_t new, uint64 start, uint64 end,
-                         int shared, int *defer) {
-    for (uint64 i = start; i < end; i += PGSIZE) {
-        if ((i & UVM_CHUNK_MASK) == 0) {
-            uint64 he = uvm_hole_end(old, i);
-            if (he > i) {
-                i = he - PGSIZE;
-                continue;
-            }
-        }
-        if (cow_map_va(old, new, i, shared, defer) != 0)
-            return -1;
     }
     return 0;
 }
@@ -935,7 +953,7 @@ int zero_page_unshare(pagetable_t pagetable, uint64 va) {
     if (mem == NULL) return -1;
     uint64 flags = PTE_FLAGS(*pte);
     *pte = PA2PTE((uint64)mem) | flags;
-    cow_flush_tlb();
+    cow_flush_tlb_va(pagetable, va);
     return 0;
 }
 
@@ -952,7 +970,7 @@ int cow_break(pagetable_t pagetable, uint64 va) {
     uint64 flags = PTE_FLAGS(*pte);
     if (page_ref_get(pa) == 1) {
         *pte = (*pte | COW_WRITE_BITS) & ~PTE_COW;
-        cow_flush_tlb();
+        cow_flush_tlb_va(pagetable, va);
         return 0;
     }
 
@@ -964,7 +982,7 @@ int cow_break(pagetable_t pagetable, uint64 va) {
 #endif
     memmove(mem, (char *)oldva, PGSIZE);
     *pte = PA2PTE((uint64)mem) | ((flags | COW_WRITE_BITS) & ~PTE_COW);
-    cow_flush_tlb();
+    cow_flush_tlb_va(pagetable, va);
     if (page_ref_dec(pa) == 0)
         kfree((void *)oldva);
     return 0;
@@ -1038,10 +1056,65 @@ int copyout_resident(pagetable_t pagetable, uint64 dstva, const char *src, uint 
     return 0;
 }
 
+/* v2265: check whether a resident user range is all zero through the direct
+ * map; returns 1 all-zero, 0 nonzero, -1 if not resident/fallback. */
+int user_all_zero_resident(pagetable_t pagetable, uint64 addr, int n) {
+    if (n <= 0) return 1;
+    uint64 end = addr + (uint64)n;
+    if (addr >= MAXVA || end > MAXVA || end < addr || uva_shadowed(addr, (uint64)n))
+        return -1;
+    uint64 base = addr & ~((1UL << 21) - 1);
+    if (end > base + (1UL << 21)) return -1;
+    pte_t *pt = uvm_2m_pt(pagetable, base);
+    if (!pt) return -1;
+    for (uint64 a = PGROUNDDOWN(addr); a < end; a += PGSIZE) {
+        pte_t pte = pt[(a - base) / PGSIZE];
+        if (!(pte & PTE_V) || !(pte & PTE_U)) return -1;
+    }
+    uint64 cur = addr;
+    int left = n;
+    while (left > 0) {
+        uint64 va0 = PGROUNDDOWN(cur);
+        pte_t pte = pt[(va0 - base) / PGSIZE];
+        uint64 pa = PTE2PA(pte);
+#ifdef LOONGARCH
+        pa |= DMWIN_MASK;
+#endif
+        uint64 off = cur - va0;
+        uint64 chunk = PGSIZE - off;
+        if (chunk > (uint64)left) chunk = (uint64)left;
+        const uint8 *p = (const uint8 *)(pa + off);
+        uint64 i = 0;
+        for (; i + 64 <= chunk; i += 64) {
+            uint64 a, b, c, d, e, f, g, h;
+            __builtin_memcpy(&a, p + i, 8);
+            __builtin_memcpy(&b, p + i + 8, 8);
+            __builtin_memcpy(&c, p + i + 16, 8);
+            __builtin_memcpy(&d, p + i + 24, 8);
+            __builtin_memcpy(&e, p + i + 32, 8);
+            __builtin_memcpy(&f, p + i + 40, 8);
+            __builtin_memcpy(&g, p + i + 48, 8);
+            __builtin_memcpy(&h, p + i + 56, 8);
+            if ((a | b | c | d | e | f | g | h) != 0) return 0;
+        }
+        for (; i + 8 <= chunk; i += 8) {
+            uint64 v;
+            __builtin_memcpy(&v, p + i, 8);
+            if (v != 0) return 0;
+        }
+        for (; i < chunk; i++) if (p[i]) return 0;
+        cur += chunk;
+        left -= (int)chunk;
+    }
+    return 1;
+}
+
 int copyin_faulted(pagetable_t pagetable, char *dst, uint64 srcva, uint64 len) {
     if (len == 0) return 0;
 #ifdef RISCV
-    (void)pagetable;
+    if (len <= 0xffffffffULL &&
+        copyin_resident(pagetable, dst, srcva, (uint)len) == 0)
+        return 0;
     uint64 sv = r_sstatus();
     w_sstatus(sv | SSTATUS_SUM);
     memmove(dst, (void *)srcva, len);
@@ -1098,7 +1171,9 @@ int copyin_faulted(pagetable_t pagetable, char *dst, uint64 srcva, uint64 len) {
 int copyout_faulted(pagetable_t pagetable, uint64 dstva, char *src, uint64 len) {
     if (len == 0) return 0;
 #ifdef RISCV
-    (void)pagetable;
+    if (len <= 0xffffffffULL &&
+        copyout_resident(pagetable, dstva, src, (uint)len) == 0)
+        return 0;
     /* v2220: single 2MB leaf-table lookup replaces per-page walk(). */
     {
         uint64 end = dstva + len;
@@ -1573,7 +1648,7 @@ uint64 kwalkaddr(uint64 va) {
 // }
 
 /* Unmap one leaf PTE; returns 1 when a present mapping was removed. */
-static int vmaunmap_pte(uint64 a, pte_t *pte, struct vma *v) {
+static int vmaunmap_pte(uint64 a, pte_t *pte, struct vma *v, int inv) {
     if (PTE_FLAGS(*pte) == PTE_V) panic("sys_munmap: not a leaf");
     if (!(*pte & PTE_V)) return 0;
 #ifdef RISCV
@@ -1603,6 +1678,15 @@ static int vmaunmap_pte(uint64 a, pte_t *pte, struct vma *v) {
             kfree((void *)pa);
     }
     *pte = 0;
+    if (inv) {
+#ifdef RISCV
+        sfence_vma_va(a);
+#else
+        invtlb_va(a);
+#endif
+    } else {
+        (void)inv;
+    }
     return 1;
 }
 
@@ -1611,9 +1695,22 @@ static int vmaunmap_pte(uint64 a, pte_t *pte, struct vma *v) {
  * this is non-zero; unmapping a lazily mapped pthread stack usually removes
  * nothing. */
 int vmaunmap(pagetable_t pagetable, uint64 va, uint64 nbytes, struct vma *v) {
+    if (v != 0 && !v->mapped) return 0;
     uint64 end = va + nbytes;
     uint64 a = va;
     int removed = 0;
+#if defined(LOONGARCH) || defined(RISCV)
+    int cur = (myproc() != 0 && pagetable == myproc()->pagetable);
+#else
+    int cur = 0;
+#endif
+    /* v2280: QEMU implements sfence.vma as a full TLB flush, so per-page
+     * invalidation multiplies flushes on RV.  LA invtlb_va is targeted. */
+#ifdef RISCV
+    int inv = 0;
+#else
+    int inv = cur && nbytes <= 64 * PGSIZE;
+#endif
 
     while (a < end) {
         /* Whole 2MB chunk: skip empty subtrees and scan a present PTE page
@@ -1628,7 +1725,7 @@ int vmaunmap(pagetable_t pagetable, uint64 va, uint64 nbytes, struct vma *v) {
             pte_t *pt = uvm_2m_pt(pagetable, a);
             if (pt) {
                 for (uint64 i = 0; i < (1UL << 21) / PGSIZE; i++)
-                    removed += vmaunmap_pte(a + i * PGSIZE, &pt[i], v);
+                    removed += vmaunmap_pte(a + i * PGSIZE, &pt[i], v, inv);
                 a += (1UL << 21);
                 continue;
             }
@@ -1636,8 +1733,17 @@ int vmaunmap(pagetable_t pagetable, uint64 va, uint64 nbytes, struct vma *v) {
              * walk below must resolve: fall through one page at a time. */
         }
         pte_t *pte = walk(pagetable, a, 0);
-        if (pte) removed += vmaunmap_pte(a, pte, v);
+        if (pte) removed += vmaunmap_pte(a, pte, v, inv);
         a += PGSIZE;
     }
+#if defined(LOONGARCH) || defined(RISCV)
+    if (cur && removed > 0 && !inv) {
+#ifdef RISCV
+        sfence_vma();
+#else
+        asm volatile("invtlb 0x0,$zero,$zero");
+#endif
+    }
+#endif
     return removed;
 }

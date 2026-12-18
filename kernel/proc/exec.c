@@ -377,11 +377,14 @@ restart:
     /* Linux exec permission: at least one execute bit is required, even
      * for root (execve03's 0444 file expects EACCES).  The VFS inode's
      * i_mode field is not populated, so ask the filesystem by path. */
-    {
+    if (ip->i_mode != 0) {
+        if ((ip->i_mode & 0111) == 0) {
+            ret = -EACCES;
+            goto bad;
+        }
+    } else {
         struct kstat eks;
         if (vfs_ext_stat(path, &eks, 0) == 0 && (eks.st_mode & 0111) == 0) {
-            /* ip is already allocated+locked-in-namei form here; returning
-             * directly leaked one inode-table entry per EACCES exec. */
             ret = -EACCES;
             goto bad;
         }
@@ -649,7 +652,9 @@ restart:
      * new image's page table here.  It maps the kernel; the old table is
      * released below only after this switch. */
     w_satp(MAKE_SATP(p->pagetable));
-    sfence_vma();
+    /* v2269: QEMU flushes its TLB on satp writes; the old full sfence
+     * here cost ~28 us per exec.  proc_use_pagetable() already relies on
+     * this implicit flush for every context switch. */
 #elif defined(LOONGARCH)
     /* v21.15 non-KPTI (LA): trap return no longer writes PGDL, so exec must
      * install the new image's page table here (DMW maps the kernel). */
@@ -660,8 +665,11 @@ restart:
     p->asid = proc_alloc_asid();
     w_csr_pgdl(VIRT2PHY((uint64)p->pagetable));
     w_csr_asid((uint32)p->asid);
-    asm volatile("invtlb 0x0,$zero,$zero");
-    proc_drop_asid(old_asid);
+    if (!was_shared) {
+        if (old_asid >= 1 && old_asid < 1024) invtlb_asid((uint32)old_asid);
+        else asm volatile("invtlb 0x0,$zero,$zero");
+        proc_drop_asid(old_asid);
+    }
 #endif
     p->sz = sz;
     p->heap_start = sz;                     // Process size only includes program segments, not stack
@@ -732,6 +740,7 @@ restart:
      * bury it; fork() children (the hackbench workers) deliberately do not
      * get this boost, otherwise the fork loop starves its own parent. */
     sig_reset_on_exec(p);
+    fp_reset(p);
     proc_fresh_set(p, 1);
     /* PTRACE_TRACEME: report a SIGTRAP stop after a successful exec,
      * before the new image gets to run (Linux post-exec ptrace stop). */
@@ -842,11 +851,14 @@ restart:
     /* Linux exec permission: at least one execute bit is required, even
      * for root (execve03's 0444 file expects EACCES).  The VFS inode's
      * i_mode field is not populated, so ask the filesystem by path. */
-    {
+    if (ip->i_mode != 0) {
+        if ((ip->i_mode & 0111) == 0) {
+            ret = -EACCES;
+            goto bad;
+        }
+    } else {
         struct kstat eks;
         if (vfs_ext_stat(path, &eks, 0) == 0 && (eks.st_mode & 0111) == 0) {
-            /* ip is already allocated+locked-in-namei form here; returning
-             * directly leaked one inode-table entry per EACCES exec. */
             ret = -EACCES;
             goto bad;
         }
@@ -1111,7 +1123,9 @@ restart:
     /* v21.14 non-KPTI: install the new image's table before the old one is
      * freed; traps no longer reload satp. */
     w_satp(MAKE_SATP(p->pagetable));
-    sfence_vma();
+    /* v2269: QEMU flushes its TLB on satp writes; the old full sfence
+     * here cost ~28 us per exec.  proc_use_pagetable() already relies on
+     * this implicit flush for every context switch. */
 #elif defined(LOONGARCH)
     /* v21.15 non-KPTI (LA): install the new image's table before the old one
      * is freed; traps no longer reload PGDL. */
@@ -1122,8 +1136,11 @@ restart:
     p->asid = proc_alloc_asid();
     w_csr_pgdl(VIRT2PHY((uint64)p->pagetable));
     w_csr_asid((uint32)p->asid);
-    asm volatile("invtlb 0x0,$zero,$zero");
-    proc_drop_asid(old_asid);
+    if (!was_shared) {
+        if (old_asid >= 1 && old_asid < 1024) invtlb_asid((uint32)old_asid);
+        else asm volatile("invtlb 0x0,$zero,$zero");
+        proc_drop_asid(old_asid);
+    }
 #endif
     p->sz = sz;
     p->heap_start = sz;
@@ -1200,6 +1217,7 @@ restart:
      * bury it; fork() children (the hackbench workers) deliberately do not
      * get this boost, otherwise the fork loop starves its own parent. */
     sig_reset_on_exec(p);
+    fp_reset(p);
     proc_fresh_set(p, 1);
     /* PTRACE_TRACEME: report a SIGTRAP stop after a successful exec,
      * before the new image gets to run (Linux post-exec ptrace stop). */

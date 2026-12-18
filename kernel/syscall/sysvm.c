@@ -170,8 +170,13 @@ static int pvm_lazy_touch(struct proc *p, uint64 va) {
     mr = mappages_try(p->pagetable, a, PGSIZE, (uint64)pa, perm);
     if (mr != 0) {
         kfree(pa);
-        return mr == -2 ? 1 : 0;
+        if (mr == -2) {
+            if (v) v->mapped = 1;
+            return 1;
+        }
+        return 0;
     }
+    if (v) v->mapped = 1;
     return 1;
 }
 

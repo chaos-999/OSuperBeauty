@@ -222,6 +222,7 @@ static inline void intr_off() {
 }
 static inline int intr_get() { return kernel_ie != 0; }
 
+
 static inline uint64 r_sp() {
     uint64 x;
     asm volatile("mv %0, sp" : "=r"(x));
@@ -542,6 +543,16 @@ static inline void iocsr_writeq(uint64 val, uint32 reg) { __iocsrwr_d(val, reg);
  * csrxchg updates the bit and returns the old CRMD in one CSR access. */
 extern volatile int kernel_ie;
 static inline int intr_get() { return kernel_ie != 0; }
+static inline void invtlb_va(uint64 va) {
+    uint32 asid = (uint32)r_csr_asid();
+    va &= ~(uint64)4095;
+    asm volatile("invtlb 0x5, %0, %1" : : "r"(asid), "r"(va) : "memory");
+}
+static inline void invtlb_asid(uint32 asid) {
+    asm volatile("invtlb 0x4, %0, $zero" : : "r"(asid) : "memory");
+}
+
+
 
 static inline uint64 r_time() { return rdtime(); }
 
