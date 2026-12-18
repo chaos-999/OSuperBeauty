@@ -32,6 +32,33 @@ void page_ref_inc(uint64 pa) {
     page_ref[pref_idx(pa)]++;
     release(&page_ref_lock);
 }
+void page_ref_inc_many(uint64 *pas, int n) {
+    if (n <= 0) return;
+    acquire(&page_ref_lock);
+    for (int i = 0; i < n; i++) {
+        uint64 pa = pas[i];
+        if (!is_zero_page(pa)) page_ref[pref_idx(pa)]++;
+    }
+    release(&page_ref_lock);
+}
+#ifdef LOONGARCH
+void page_ref_set_block(void *base, int npages) {
+    uint64 pa = (uint64)base;
+    acquire(&page_ref_lock);
+    for (int i = 0; i < npages; i++) {
+        page_ref[pref_idx(pa + (uint64)i * PGSIZE)] = 0x4000;
+    }
+    release(&page_ref_lock);
+}
+void page_ref_clear_block(void *base, int npages) {
+    uint64 pa = (uint64)base;
+    acquire(&page_ref_lock);
+    for (int i = 0; i < npages; i++) {
+        page_ref[pref_idx(pa + (uint64)i * PGSIZE)] = 0;
+    }
+    release(&page_ref_lock);
+}
+#endif
 int page_ref_dec(uint64 pa) {
     /* The shared zero page is never released; report it as still referenced. */
     if (is_zero_page(pa)) return 1;

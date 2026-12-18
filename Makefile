@@ -445,6 +445,9 @@ O3_C = kernel/mm/vm.c kernel/mm/kalloc.c kernel/mm/buddy.c \
        kernel/net/socket.c kernel/fs/ramfs.c kernel/util/string.c \
        kernel/util/futex.c
 $(patsubst %.c,%-rv.o,$(O3_C)): CFLAGS_RV += -O3
+# v2280: LA O3 subset (string/socket/ramfs only)
+O3_LA = kernel/util/string.c kernel/net/socket.c kernel/fs/ramfs.c
+$(patsubst %.c,%-la.o,$(O3_LA)): CFLAGS_LA += -O3
 
 # RISC-V object file compilation rules
 %-rv.o: %.c

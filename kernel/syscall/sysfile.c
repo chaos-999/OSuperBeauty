@@ -415,17 +415,23 @@ uint64 sys_write(void) {
 uint64 sys_close(void) {
     int fd;
     struct file *f;
+    struct proc *p = myproc();
 
-    if (argfd(0, &fd, &f) < 0) return -EBADF;
-    int fano_evfd = myproc()->files->eventfd[fd];
-    myproc()->ofile[fd] = 0;
-    myproc()->files->cloexec[fd] = 0;
-    myproc()->files->eventfd[fd] = 0;
+    fd = (int)p->trapframe->a0;
+    if (fd < 0 || fd >= NOFILE || (f = p->ofile[fd]) == 0) return -EBADF;
+    int fano_evfd = p->files->eventfd[fd];
+    p->ofile[fd] = 0;
+    p->files->cloexec[fd] = 0;
+    p->files->eventfd[fd] = 0;
+    if (f->f_type == FD_RAMFS && !fano_evfd && !inotify_watching()) {
+        fileclose(f);
+        return 0;
+    }
     if (!fano_evfd) fanotify_close_event(f);
     inotify_hook_close(f);
     /* POSIX record locks are per (process, inode): closing any fd for the
      * file drops them all, even if other descriptors remain open. */
-    posix_lock_release(f, myproc()->pid);
+    posix_lock_release(f, p->pid);
     get_fops()->close(f);
     return 0;
 }

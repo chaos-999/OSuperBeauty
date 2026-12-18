@@ -30,6 +30,7 @@ static void sleepq_init(void);
 void timer_check(void) {}
 
 void trapinit(void) {
+    w_sstatus(r_sstatus() & ~(3ULL << 13)); /* start with FS=Off */
     sleepq_init();
     initlock(&tickslock, "time");
     initlock(&interrupt, "interrupt");
@@ -79,6 +80,7 @@ int vmatrylazytouch(uint64 va) {
     struct vma *v = findvma(p, va);
     if (v && (v->prot & (PROT_READ | PROT_WRITE | PROT_EXEC)) == 0)
         return 0;   /* PROT_NONE: genuine fault, never map it */
+    if (v) v->mapped = 1;
     // printf("here1\n");
     if (v == 0) {
         /* v21.43: the exec stack is no longer mapped eagerly.  A fault
@@ -121,27 +123,28 @@ int vmatrylazytouch(uint64 va) {
      * permission bits are stale (a fixed/overlapping mapping or a partial
      * mprotect).  Upgrade the PTE from the current VMA instead of remapping.
      */
-    {
-        uint64 va_aligned = PGROUNDDOWN(va);
-        pte_t *pte = walk(p->pagetable, va_aligned, 0);
-        if (pte && (*pte & PTE_V)) {
-            if ((v->prot & (PROT_READ | PROT_WRITE | PROT_EXEC)) == 0)
-                return 0;  /* PROT_NONE: genuine fault, do not loop */
-            if ((v->prot & PROT_WRITE) && is_zero_page(PTE2PA(*pte))) {
-                /* The shared zero page is read-only everywhere: give this
-                 * mapping a private page before granting write access. */
-                if (zero_page_unshare(p->pagetable, va_aligned) != 0)
-                    return 0;
-                pte = walk(p->pagetable, va_aligned, 0);
-                if (pte == 0 || (*pte & PTE_V) == 0) return 0;
-            }
-            if (v->prot & PROT_READ) *pte |= PTE_R;
-            if (v->prot & PROT_WRITE) *pte |= PTE_W;
-            if (v->prot & PROT_EXEC) *pte |= PTE_X | PTE_R;
-            *pte |= PTE_U;
-            sfence_vma();
-            return 1;
+    /* v2291: walk once with allocation and reuse the leaf PTE pointer for
+     * the install below; the old code walked twice on every lazy fault. */
+    uint64 va_aligned = PGROUNDDOWN(va);
+    pte_t *pte = walk(p->pagetable, va_aligned, 1);
+    if (pte == 0) return 0;
+    if (*pte & PTE_V) {
+        if ((v->prot & (PROT_READ | PROT_WRITE | PROT_EXEC)) == 0)
+            return 0;  /* PROT_NONE: genuine fault, do not loop */
+        if ((v->prot & PROT_WRITE) && is_zero_page(PTE2PA(*pte))) {
+            /* The shared zero page is read-only everywhere: give this
+             * mapping a private page before granting write access. */
+            if (zero_page_unshare(p->pagetable, va_aligned) != 0)
+                return 0;
+            pte = walk(p->pagetable, va_aligned, 0);
+            if (pte == 0 || (*pte & PTE_V) == 0) return 0;
         }
+        if (v->prot & PROT_READ) *pte |= PTE_R;
+        if (v->prot & PROT_WRITE) *pte |= PTE_W;
+        if (v->prot & PROT_EXEC) *pte |= PTE_X | PTE_R;
+        *pte |= PTE_U;
+        sfence_vma_va(va_aligned);
+        return 1;
     }
 
     /*
@@ -150,13 +153,12 @@ int vmatrylazytouch(uint64 va) {
      * one -- lat_pagefault maps a 645 MiB zero file -- otherwise allocates a
      * page per page and dies of OOM in the 1 GiB guest.
      */
-    uint64 va_aligned = PGROUNDDOWN(va);
     if (v->f != NULL && vma_zero_backed(v)) {
         int zperm = PTE_U | PTE_R;
         if (!(v->prot & PROT_EXEC)) zperm |= 0;
-        if (mappages_try(p->pagetable, va_aligned, PGSIZE, zero_page_pa(),
-                         zperm) != 0)
+        if (*pte & PTE_V)
             return 1;
+        *pte = PA2PTE(zero_page_pa()) | zperm | PTE_V;
         uint64 w0 = va_aligned & ~((uint64)16 * PGSIZE - 1);
         uint64 w1 = w0 + (uint64)16 * PGSIZE;
         if (w0 < v->addr) w0 = v->addr;
@@ -166,7 +168,7 @@ int vmatrylazytouch(uint64 va) {
             if (zt && (*zt & PTE_V)) continue;
             mappages_try(p->pagetable, za, PGSIZE, zero_page_pa(), zperm);
         }
-        sfence_vma();
+        sfence_vma_va(va_aligned);
         return 1;
     }
 
@@ -221,10 +223,11 @@ int vmatrylazytouch(uint64 va) {
         p->last_fault_va = va_aligned + (uint64)(batch - 1) * PGSIZE;
         if (batch > 1) {
             /* keep the freshly filled page, batch the rest */
-            if (mappages_try(p->pagetable, va_aligned, PGSIZE, (uint64)pa, perm) != 0) {
+            if (*pte & PTE_V) {
                 kfree(pa);
                 return 1;
             }
+            *pte = PA2PTE((uint64)pa) | perm | PTE_V;
             map_anon_batch(p->pagetable, va_aligned + PGSIZE, batch - 1, perm);
             return 1;
         }
@@ -233,13 +236,12 @@ int vmatrylazytouch(uint64 va) {
         p->anon_batch = 1;
     }
 
-    int mr = mappages_try(p->pagetable, va_aligned, PGSIZE, (uint64)pa, perm);
-    if (mr != 0) {
+    if (*pte & PTE_V) {
         kfree(pa);
-        /* -2: another thread of this process installed the page while we
-         * were filling it; the mapping is now valid, so treat as success. */
-        return mr == -2 ? 1 : 0;
+        /* Another thread installed the page while we were filling it. */
+        return 1;
     }
+    *pte = PA2PTE((uint64)pa) | perm | PTE_V;
 
     /* fault-around: a sequential reader will touch the rest of this
      * 16-page (64 KiB) window immediately.  Map it in one go, and read the
@@ -394,7 +396,14 @@ void usertrap_other(struct proc *p, uint64 scause, uint64 sepc) {
 #endif
 
     if (scause == 2) {
-        setkilled(p);
+        if (((r_sstatus() >> 13) & 3) == 0) {
+            /* Lazy FP: FS=Off traps the first FP instruction.  Load the
+             * saved state and retry; a truly illegal instruction traps a
+             * second time with FS=Dirty and is killed then. */
+            fp_enable_lazy(p);
+        } else {
+            setkilled(p);
+        }
     } else if (scause == 12 || scause == 13 || scause == 15) {
         // Page fault: Instruction (12), Load (13) or Store/AMO (15)
         // scause 12 matters for mmap(PROT_EXEC): glibc's loader maps libc
@@ -772,10 +781,6 @@ void clockintr() {
 
     if (ticked)
         check_alarms();
-
-    w_stimecmp(next);
-    timer_armed = next;
-
 }
 
 // check if it's an external interrupt or software interrupt,

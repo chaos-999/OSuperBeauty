@@ -3208,16 +3208,22 @@ struct inode *vfs_ext_namei(const char *name) {
     struct ext4_sblock *sb = NULL;
 
     inode = get_inode();
-    if (inode == NULL) {
-        return NULL;
-    }
+    if (inode == NULL) return NULL;
 
     ext4_i = (struct ext4_inode *)(&(inode->i_info));
     int r = dc_lookup_meta(name, &ino, ext4_i, &sb);
     if (r == EOK && ext4_inode_type(sb, ext4_i) != EXT4_INODE_MODE_SOFTLINK) {
+        uint16_t m = ext4_i->mode;
+        uint32_t u = ext4_inode_get_uid(ext4_i);
+        uint32_t g = ext4_inode_get_gid(ext4_i);
+        uint64 sz = ext4_inode_get_size(sb, ext4_i);
         strncpy(inode->i_info.fname, name, EXT4_PATH_LONG_MAX - 1);
         inode->i_ino = ino;
         inode->i_op = &ext4_inode_op;
+        inode->i_mode = m;
+        inode->i_uid = u;
+        inode->i_gid = g;
+        inode->i_size = sz;
         return inode;
     }
 
@@ -3226,14 +3232,41 @@ struct inode *vfs_ext_namei(const char *name) {
         free_inode(inode);
         return NULL;
     }
+    uint16_t m = ext4_i->mode;
+    uint32_t u = ext4_inode_get_uid(ext4_i);
+    uint32_t g = ext4_inode_get_gid(ext4_i);
+    uint64 sz = 0;
+    {
+        struct ext4_mountpoint *mp = ext4_get_mountpoint(name);
+        if (mp) sz = ext4_inode_get_size(&mp->fs.sb, ext4_i);
+    }
     strncpy(inode->i_info.fname, name, EXT4_PATH_LONG_MAX - 1);
     inode->i_ino = ino;
     inode->i_op = &ext4_inode_op;
+    inode->i_mode = m;
+    inode->i_uid = u;
+    inode->i_gid = g;
+    inode->i_size = sz;
 
     return inode;
 }
 
 ssize_t vfs_ext_readi(struct inode *self, int user_addr, uint64 addr, uint off, uint n) {
+    if (self->i_ino != 0 && user_addr == 0 && n > 0) {
+        struct ext4_mountpoint *mp = ext4_get_mountpoint(self->i_info.fname);
+        if (mp) {
+            struct ext4_file tmp;
+            memset(&tmp, 0, sizeof(tmp));
+            tmp.mp = mp;
+            tmp.inode = self->i_ino;
+            tmp.flags = O_RDONLY;
+            tmp.fsize = self->i_size;
+            tmp.fpos = off;
+            uint64_t got = 0;
+            int cr = b68_read(&tmp, 0, addr, (int)n, off, &got);
+            if (cr == 1) return (ssize_t)got;
+        }
+    }
     struct ext4_file *file = (struct ext4_file *)kmalloc(sizeof(struct ext4_file));
     int r;
     size_t bytesread = 0;

@@ -1077,6 +1077,12 @@ static int udp_enqueue_v(struct socket *dst, struct udp_pkt *pkt, int n,
         release(&dst->lock);
         return -1;
     }
+    if (pkt->len < 0 || pkt->len > UDPQ_DATA) {
+        release(&dst->lock);
+        ns.udp_drop_pool++;
+        udp_free(pkt);
+        return n;
+    }
     if (dst->qlen >= UDPQ_MAX) {
         release(&dst->lock);
         ns.udp_drop_qfull++;
@@ -1247,9 +1253,12 @@ static int udp_recv_ex(struct socket *s, uint64 uaddr, int n, int nonblock,
     }
     release(&s->lock);
 
-    int copy = pkt->len < n ? pkt->len : n;
+    int plen = pkt->len;
+    if (plen < 0) plen = 0;
+    if (plen > UDPQ_DATA) plen = UDPQ_DATA;
+    int copy = plen < n ? plen : n;
     ns.udp_recv++;
-    int trunc = (n < pkt->len) ? MSG_TRUNC : 0;
+    int trunc = (n < plen) ? MSG_TRUNC : 0;
     if (copy > 0 && copyout(p->pagetable, uaddr, pkt->data, copy) < 0) {
         if (!peek) udp_free_owned(s, pkt);
         return -EFAULT;
@@ -1312,7 +1321,7 @@ static int udp_recv_ex(struct socket *s, uint64 uaddr, int n, int nonblock,
             return -EFAULT;
         }
     }
-    int len = pkt->len;
+    int len = plen;
     if (!peek) udp_free_owned(s, pkt);
     return copy < len ? copy : len + (trunc ? 0 : 0);
 }

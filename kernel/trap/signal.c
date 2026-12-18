@@ -1,3 +1,4 @@
+extern int proc_active_next(int *cur);
 #include "proc/proc.h"
 #include "signal.h"
 #include "memlayout.h"
@@ -757,7 +758,9 @@ int send_signal_all(int sig) {
     struct proc *p;
     int n = 0;
 
-    for (p = proc; p < &proc[NPROC]; p++) {
+    int cur = 0, sl;
+    while ((sl = proc_active_next(&cur)) >= 0) {
+        p = &proc[sl];
         acquire(&p->lock);
         if (p->state != UNUSED && p->state != ZOMBIE &&
             p != self && p->pid != 1) {

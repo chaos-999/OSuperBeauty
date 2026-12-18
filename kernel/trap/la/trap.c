@@ -1,3 +1,4 @@
+extern int proc_active_next(int *cur);
 #include <dev/pci/pci.h>
 
 #include "types.h"
@@ -64,9 +65,9 @@ void trap_kernelvec_arm(void) {
 
 void trapinit(void) {
     initlock(&tickslock, "time");
-    /* v21.45: FPU enable is a hart property, not a per-trap one.  Setting
-     * EUEN.FPE on every trap return cost two CSR accesses per trap. */
-    w_csr_euen(r_csr_euen() | CSR_EUEN_FPE);
+    /* Lazy FP: keep EUEN.FPE off until a user process actually executes
+     * an FP instruction (FPD trap 0xF). */
+    w_csr_euen(r_csr_euen() & ~CSR_EUEN_FPE);
     uint32 ecfg = (0U << CSR_ECFG_VS_SHIFT) | HWI_VEC | TI_VEC;
     uint64 tcfg = TIMER_TICK_CYCLES | CSR_TCFG_EN | CSR_TCFG_PER;
     w_csr_ecfg(ecfg);
@@ -117,6 +118,7 @@ int vmatrylazytouch(uint64 va) {
     struct vma *v = findvma(p, va);
     if (v && (v->prot & (PROT_READ | PROT_WRITE | PROT_EXEC)) == 0)
         return 0;   /* PROT_NONE: genuine fault, never map it */
+    if (v) v->mapped = 1;
     // printf("before judge vma\n");
     if (v == 0) {
         /* v21.43: lazy exec stack (see the RISC-V path). */
@@ -131,6 +133,13 @@ int vmatrylazytouch(uint64 va) {
         /* Defensive demand-zero page for a hole in the brk heap. */
         struct proc *owner = proc_vma_owner(p);
         if (owner->heap_start == 0 || va < owner->heap_start || va >= owner->sz) return 0;
+#ifdef LOONGARCH
+        {
+            int hr = la_dblock_ensure(owner, PGROUNDDOWN(va));
+            if (hr > 0) { la_mm_sync(p); return 1; }
+            if (hr < 0) return 0;
+        }
+#endif
     #if defined(LOONGARCH) && defined(LA2K1000)
         int perm = PTE_P | PTE_PLV | PTE_W | PTE_MAT | PTE_D;
 #else
@@ -163,38 +172,38 @@ int vmatrylazytouch(uint64 va) {
      * mappages(), which panics on an existing mapping.  This is what glibc's
      * loader hits when it mprotects relocated text to RX and then fetches it.
      */
-    {
-        uint64 va_aligned = PGROUNDDOWN(va);
-        pte_t *pte = walk(p->pagetable, va_aligned, 0);
-        if (pte && (*pte & PTE_V)) {
-            if ((v->prot & (PROT_READ | PROT_WRITE | PROT_EXEC)) == 0)
-                return 0;  /* PROT_NONE: genuine fault */
-            if (*pte & PTE_COW) {
-                if (cow_break(p->pagetable, va) < 0)
-                    return 0;
-                pte = walk(p->pagetable, va_aligned, 0);
-                if (pte == 0 || (*pte & PTE_V) == 0)
-                    return 0;
-            }
-            if ((v->prot & PROT_WRITE) && is_zero_page(PTE2PA(*pte))) {
-                /* Never hand out the shared zero page as writable. */
-                if (zero_page_unshare(p->pagetable, va_aligned) != 0)
-                    return 0;
-                pte = walk(p->pagetable, va_aligned, 0);
-                if (pte == 0 || (*pte & PTE_V) == 0) return 0;
-            }
-            if (v->prot & PROT_READ) *pte &= ~PTE_NR; else *pte |= PTE_NR;
-#ifdef LOONGARCH
-            if (v->prot & PROT_WRITE) *pte |= (PTE_W | PTE_D);
-            else *pte &= ~(PTE_W | PTE_D);
-#else
-            if (v->prot & PROT_WRITE) *pte |= PTE_W; else *pte &= ~PTE_W;
-#endif
-            if (v->prot & PROT_EXEC) *pte &= ~PTE_NX; else *pte |= PTE_NX;
-            *pte |= PTE_U;
-            asm volatile("invtlb 0x0,$zero,$zero");
-            return 1;
+    /* v2291: single page-table walk per lazy fault (reuse leaf pointer). */
+    uint64 va_aligned = PGROUNDDOWN(va);
+    pte_t *pte = walk(p->pagetable, va_aligned, 1);
+    if (pte == 0) return 0;
+    if (*pte & PTE_V) {
+        if ((v->prot & (PROT_READ | PROT_WRITE | PROT_EXEC)) == 0)
+            return 0;  /* PROT_NONE: genuine fault */
+        if (*pte & PTE_COW) {
+            if (cow_break(p->pagetable, va) < 0)
+                return 0;
+            pte = walk(p->pagetable, va_aligned, 0);
+            if (pte == 0 || (*pte & PTE_V) == 0)
+                return 0;
         }
+        if ((v->prot & PROT_WRITE) && is_zero_page(PTE2PA(*pte))) {
+            /* Never hand out the shared zero page as writable. */
+            if (zero_page_unshare(p->pagetable, va_aligned) != 0)
+                return 0;
+            pte = walk(p->pagetable, va_aligned, 0);
+            if (pte == 0 || (*pte & PTE_V) == 0) return 0;
+        }
+        if (v->prot & PROT_READ) *pte &= ~PTE_NR; else *pte |= PTE_NR;
+#ifdef LOONGARCH
+        if (v->prot & PROT_WRITE) *pte |= (PTE_W | PTE_D);
+        else *pte &= ~(PTE_W | PTE_D);
+#else
+        if (v->prot & PROT_WRITE) *pte |= PTE_W; else *pte &= ~PTE_W;
+#endif
+        if (v->prot & PROT_EXEC) *pte &= ~PTE_NX; else *pte |= PTE_NX;
+        *pte |= PTE_U;
+        invtlb_va(va_aligned);
+        return 1;
     }
 
     /*
@@ -202,13 +211,12 @@ int vmatrylazytouch(uint64 va) {
      * shared zero page (see zero_page_init()).  This is what makes
      * lat_pagefault's 645 MiB read-only zero file work in a 1 GiB guest.
      */
-    uint64 va_aligned = PGROUNDDOWN(va);
     if (v->f != NULL && vma_zero_backed(v)) {
         int zperm = PTE_P | PTE_PLV | PTE_MAT;
         if (!(v->prot & PROT_EXEC)) zperm |= PTE_NX;
-        if (mappages_try(p->pagetable, va_aligned, PGSIZE, zero_page_pa(),
-                         zperm) != 0)
+        if (*pte & PTE_V)
             return 1;
+        *pte = PA2PTE(zero_page_pa()) | zperm | PTE_V;
         uint64 w0 = va_aligned & ~((uint64)16 * PGSIZE - 1);
         uint64 w1 = w0 + (uint64)16 * PGSIZE;
         if (w0 < v->addr) w0 = v->addr;
@@ -218,7 +226,7 @@ int vmatrylazytouch(uint64 va) {
             if (zt && (*zt & PTE_V)) continue;
             mappages_try(p->pagetable, za, PGSIZE, zero_page_pa(), zperm);
         }
-        asm volatile("invtlb 0x0,$zero,$zero");
+        invtlb_va(va_aligned);
         return 1;
     }
 
@@ -271,10 +279,11 @@ int vmatrylazytouch(uint64 va) {
         if (va_aligned + (uint64)batch * PGSIZE > lim) batch = 1;
         p->last_fault_va = va_aligned + (uint64)(batch - 1) * PGSIZE;
         if (batch > 1) {
-            if (mappages_try(p->pagetable, va_aligned, PGSIZE, (uint64)pa, perm) != 0) {
+            if (*pte & PTE_V) {
                 kfree(pa);
                 return 1;
             }
+            *pte = PA2PTE((uint64)pa) | perm | PTE_V;
             map_anon_batch(p->pagetable, va_aligned + PGSIZE, batch - 1, perm);
             return 1;
         }
@@ -282,12 +291,12 @@ int vmatrylazytouch(uint64 va) {
         p->last_fault_va = va_aligned;
     }
 
-    int mr = mappages_try(p->pagetable, va_aligned, PGSIZE, (uint64)pa, perm);
-    if (mr != 0) {
+    if (*pte & PTE_V) {
         kfree(pa);
-        /* -2: another thread installed the page first (same address space). */
-        return mr == -2 ? 1 : 0;
+        /* Another thread installed the page first (same address space). */
+        return 1;
     }
+    *pte = PA2PTE((uint64)pa) | perm | PTE_V;
 
     /* fault-around: a sequential reader will touch the rest of this
      * 16-page (64 KiB) window immediately.  Map it in one go, and read the
@@ -398,6 +407,9 @@ void usertrap(void) {
         // scheduler enables interrupts when idling or blocking.
         syscall(p);
 
+    } else if (ecode_val == 0xF) {
+        /* FPD: first FP instruction after lazy restore. */
+        fp_enable_lazy(p);
     }
 #ifdef LA2K1000
     else if (ecode_val == 0x1 || ecode_val == 0x2 || ecode_val == 0x3 ||
@@ -413,7 +425,7 @@ void usertrap(void) {
             }
             if (ecode_val == 0x4 && cpte && (*cpte & PTE_V) && (*cpte & PTE_W)) {
                 *cpte |= PTE_D;
-                asm volatile("invtlb 0x0,$zero,$zero");
+                invtlb_va(va);
                 goto page_fault_done;
             }
         }
@@ -545,6 +557,14 @@ void usertrap(void) {
         uint64 va = r_csr_badv();
         {
             uint64 ecode = ecode_val;
+#ifdef LOONGARCH
+            if (p->lamm && p->lamm->img && p->lamm->img->code_ok &&
+                va >= p->lamm->img->code_va &&
+                va < p->lamm->img->code_va + p->lamm->img->code_span) {
+                la_code_disable(p);
+                goto page_fault_done;
+            }
+#endif
             pte_t *cpte = walk(p->pagetable, PGROUNDDOWN(va), 0);
             /*
              * A store into a mapping without PROT_WRITE is a real SIGSEGV
@@ -569,7 +589,7 @@ void usertrap(void) {
             if (ecode == 0x4 && cpte && (*cpte & PTE_V) && (*cpte & PTE_W)) {
                 /* Hardware dirty-tracking fault: mark dirty and retry. */
                 *cpte |= PTE_D;
-                asm volatile("invtlb 0x0,$zero,$zero");
+                invtlb_va(va);
                 goto page_fault_done;
             }
         }
@@ -588,13 +608,10 @@ void usertrap(void) {
             goto page_fault_done;
         }
         /*
-         * v21.29c: the TLB refill handler caches an *invalid* entry when an
-         * intermediate level is missing (tlbr_invalid).  Without dropping
-         * that entry the retried access keeps raising PIS/PIL and the page
-         * we just mapped is never seen -- lazy brk pages looped forever in
-         * busybox-musl.  A full invalidate is the cheap, safe form here.
+         * v2266: drop only this VA's (ASID-tagged) invalid/stale entry; the
+         * rest of the TLB is still valid.
          */
-        asm volatile("invtlb 0x0,$zero,$zero");
+        invtlb_va(va);
     }
 #endif
     else {
@@ -668,6 +685,8 @@ void trapframedump(void) {
     printf("trapframe dump: kernel_pgdl=%ld\n", p->trapframe->kernel_pgdl);
     return;
 }
+volatile int prmd_dirty = 1;
+
 //
 // return to user space
 //
@@ -694,9 +713,13 @@ void usertrapret(struct proc *p) {
     // set up the registers that uservec.S's ertn will use
     // to get to user space.
 
-    // v2260: PRMD is not otherwise live across the return; a constant write
-    // (PPLV=3, PIE=1) replaces r_csr_prmd + w_csr_prmd (saves 1 CSR).
-    w_csr_prmd(PRMD_PPLV | PRMD_PIE);
+    // v2290: after a trap from user mode the hardware already set PRMD to
+    // PPLV=3/PIE=1; only a kernel trap (or the very first return) needs the
+    // constant rewrite.
+    if (prmd_dirty) {
+        w_csr_prmd(PRMD_PPLV | PRMD_PIE);
+        prmd_dirty = 0;
+    }
 
 #ifdef LA2K1000
     // 2K1000: 保持 CRMD 不变，避免引入页表模式切换等副作用
@@ -722,6 +745,7 @@ void usertrapret(struct proc *p) {
 // on whatever the current kernel stack is.
 void kerneltrap() {
     int which_dev = 0;
+    prmd_dirty = 1;
     kernel_ie = 0;   /* hardware cleared CRMD.IE on trap entry */
     uint64 era = r_csr_era();
     uint64 prmd = r_csr_prmd();
@@ -769,7 +793,9 @@ void clockintr() {
         else cp->utime++;
     }
     if ((ticks % 10) == 0) {
-        for (struct proc *pp = proc; pp < &proc[NPROC]; pp++) {
+        int _cur = 0, _sl;
+        while ((_sl = proc_active_next(&_cur)) >= 0) {
+            struct proc *pp = &proc[_sl];
             /* v2254: is_shell is classified once at exec; checking it before
              * the state and avoiding four strcmp()s per runnable task keeps
              * this lock-held tick walk short under cyclictest stress loads. */

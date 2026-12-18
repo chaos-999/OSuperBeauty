@@ -1144,12 +1144,6 @@ void test_pre() {
     kill_leftovers("lua-musl");
     run_lua_group("/glibc", "lua-glibc");
     kill_leftovers("lua-glibc");
-    run_ltp_dir("/musl/ltp/testcases/bin", "ltp-musl",
-                "LD_LIBRARY_PATH=/musl/lib");
-    kill_leftovers("ltp-musl");
-    run_ltp_dir("/glibc/ltp/testcases/bin", "ltp-glibc",
-                "LD_LIBRARY_PATH=/glibc/lib");
-    kill_leftovers("ltp-glibc");
 
     settle("iperf", SETTLE_CAP_GROUP_MS);
     run_iperf_group("/glibc", "iperf-glibc");
@@ -1196,6 +1190,13 @@ void test_pre() {
     run_cyclictest_group("/musl", "/musl/cyclictest_testcode.sh",
                              "LD_LIBRARY_PATH=/glibc/lib:/musl/lib", "PATH=/bin:/musl");
     kill_leftovers("cyclictest-musl");
+    /* v2281: LTP last */
+    run_ltp_dir("/musl/ltp/testcases/bin", "ltp-musl",
+                "LD_LIBRARY_PATH=/musl/lib");
+    kill_leftovers("ltp-musl");
+    run_ltp_dir("/glibc/ltp/testcases/bin", "ltp-glibc",
+                "LD_LIBRARY_PATH=/glibc/lib");
+    kill_leftovers("ltp-glibc");
 }
 
 void test_final() {

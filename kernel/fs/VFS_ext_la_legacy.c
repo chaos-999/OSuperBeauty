@@ -1839,9 +1839,7 @@ struct inode *vfs_ext_namei(const char *name) {
     uint32_t ino;
 
     inode = get_inode();
-    if (inode == NULL) {
-        return NULL;
-    }
+    if (inode == NULL) return NULL;
 
     ext4_i = (struct ext4_inode *)(&(inode->i_info));
     int r = ext4_raw_inode_fill(name, &ino, ext4_i);
@@ -1849,9 +1847,21 @@ struct inode *vfs_ext_namei(const char *name) {
         free_inode(inode);
         return NULL;
     }
+    uint16_t m = ext4_i->mode;
+    uint32_t u = ext4_inode_get_uid(ext4_i);
+    uint32_t g = ext4_inode_get_gid(ext4_i);
+    uint64 sz = 0;
+    {
+        struct ext4_mountpoint *mp = ext4_get_mountpoint(name);
+        if (mp) sz = ext4_inode_get_size(&mp->fs.sb, ext4_i);
+    }
     strncpy(inode->i_info.fname, name, EXT4_PATH_LONG_MAX - 1);
     inode->i_ino = ino;
     inode->i_op = &ext4_inode_op;
+    inode->i_mode = m;
+    inode->i_uid = u;
+    inode->i_gid = g;
+    inode->i_size = sz;
 
     return inode;
 }
@@ -1867,7 +1877,19 @@ ssize_t vfs_ext_readi(struct inode *self, int user_addr, uint64 addr, uint off, 
         panic("vfs_ext_readi: kmalloc ext4_file failed\n");
     }
     memset(file, 0, sizeof(*file));
-    r = ext4_fopen2(file, self->i_info.fname, O_RDONLY);
+    {
+        struct ext4_mountpoint *mp = self->i_ino != 0 ? ext4_get_mountpoint(self->i_info.fname) : 0;
+        if (mp) {
+            file->mp = mp;
+            file->inode = self->i_ino;
+            file->flags = O_RDONLY;
+            file->fsize = self->i_size;
+            file->fpos = off;
+            r = EOK;
+        } else {
+            r = ext4_fopen2(file, self->i_info.fname, O_RDONLY);
+        }
+    }
     if (r != EOK) {
         kfree(file);
         return -r;

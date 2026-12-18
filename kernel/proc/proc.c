@@ -124,6 +124,7 @@ static int mask_next(const uint64 *m, int from) {
 #define WQ_BUCKETS 64
 static struct proc *wq_bucket[WQ_BUCKETS];
 static struct spinlock wq_lock;
+static volatile int wq_count;
 
 static int wq_bucket_of(void *chan) {
     uint64 h = (uint64)chan >> 3;   /* chans are aligned words/pointers */
@@ -141,6 +142,7 @@ static void wq_insert(struct proc *p, void *chan) {
     p->wq_next = wq_bucket[b];
     wq_bucket[b] = p;
     p->wq_linked = 1;
+    wq_count++;
     release(&wq_lock);
 }
 
@@ -157,6 +159,7 @@ static void wq_remove(struct proc *p) {
     }
     p->wq_next = 0;
     p->wq_linked = 0;
+    if (wq_count > 0) wq_count--;
     release(&wq_lock);
 }
 
@@ -379,7 +382,7 @@ static int proc_free_next(int *cur) {
     return -1;
 }
 
-static int proc_active_next(int *cur) {
+int proc_active_next(int *cur) {
     int i = *cur;
     while (i < NPROC) {
         int base = (i >> 6) << 6;
@@ -428,7 +431,9 @@ struct proc *proc_lookup_id(int id, int want_tid) {
     /* Slow path: the index was stale (a thread-group leader exiting while a
      * sibling still owns the pid, or a slot recycled under us). */
     struct proc *p;
-    for (p = proc; p < &proc[NPROC]; p++) {
+    int cur = 0, sl;
+    while ((sl = proc_active_next(&cur)) >= 0) {
+        p = &proc[sl];
         if (p->pid != id && p->tid != id) continue;
         acquire(&p->lock);
         if (p->state != UNUSED && (want_tid ? p->tid : p->pid) == id) return p;
@@ -438,6 +443,29 @@ struct proc *proc_lookup_id(int id, int want_tid) {
 }
 
 extern void forkret(void);
+/* v2283: per-process VMA table is dynamic.  Keeping 6144 VMAs in every
+ * struct proc made proc[] 177 MB (each slot ~338 KB) and every NPROC scan
+ * touch 512 separate pages. */
+int vma_ensure(struct proc *p, int need) {
+    if (need <= p->vma_cap) return 0;
+    if (need > NVMA) need = NVMA;
+    int cap = p->vma_cap ? p->vma_cap : 64;
+    while (cap < need) {
+        if (cap >= NVMA) { cap = NVMA; break; }
+        cap <<= 1;
+    }
+    if (cap > NVMA) cap = NVMA;
+    if (cap < need) return -1;
+    struct vma *nv = (struct vma *)kmalloc((uint64)cap * sizeof(struct vma));
+    if (nv == 0) return -1;
+    if (p->vmas && p->vma_n > 0)
+        memmove(nv, p->vmas, (uint64)p->vma_n * sizeof(struct vma));
+    if (p->vmas) kfree(p->vmas);
+    p->vmas = nv;
+    p->vma_cap = cap;
+    return 0;
+}
+
 static void freeproc(struct proc *p);
 
 extern char trampoline[];  // trampoline.S
@@ -667,9 +695,8 @@ void proc_free_asid(uint64 a)
 #ifdef LOONGARCH
     if (a < 1 || a >= 1024) return;
     asid_bits[a / 64] &= ~(1ULL << (a % 64));
-    /* The id's translations are still in the TLB and its page table is about
-     * to be freed; drop everything so a future owner cannot match them. */
-    asm volatile("invtlb 0x0,$zero,$zero" : : : "memory");
+    /* Drop only this ASID's entries (G=0 user translations). */
+    invtlb_asid((uint32)a);
 #else
     (void)a;
 #endif
@@ -747,6 +774,10 @@ static struct proc *allocproc(int need_pgtbl, unsigned long cflags) {
     return 0;
 
 found:
+    if (vma_ensure(p, p->vma_n > 64 ? p->vma_n : 64) < 0) {
+        release(&p->lock);
+        return 0;
+    }
     p->pid = allocpid();
     pid_slot_bind(p->pid, (int)(p - proc));
     /* v21.71: only a process that owns a page table owns an id; a CLONE_VM
@@ -756,6 +787,9 @@ found:
      * then died in `panic: kerneltrap` after several "vma lazy touch failed".
      */
     p->asid = need_pgtbl ? proc_alloc_asid() : 0;
+#ifdef LOONGARCH
+    p->lamm = 0;
+#endif
     p->tgid = p->pid; // Default: tgid == pid (single-threaded process)
     p->tid = p->pid;  // Default: tid == pid
     p->pgrp = p->pid; // Default: new process is its own group leader
@@ -782,6 +816,11 @@ found:
     p->fault_sepc = 0;
     p->fault_cnt = 0;
     p->fault_reports = 0;
+    for (int fi = 0; fi < 32; fi++) p->fprs[fi] = 0;
+    p->fcsr = 0;
+    p->fcc = 0;
+    p->fp_saved = 0;
+    p->fp_live = 0;
     /*
      * Initialize the VMA array and the SysV shm attachment counts now, before
      * any allocation that can fail: freeproc() on those failure paths must not
@@ -988,6 +1027,7 @@ static void freeproc_addrspace(struct proc *p) {
                 vmaunmap(p->pagetable, v->addr, v->length, v);
                 if (v->f) {
                     get_fops()->close(v->f);
+                    v->f = 0;
                 }
                 v->valid = 0;
             }
@@ -998,6 +1038,12 @@ static void freeproc_addrspace(struct proc *p) {
         sysvshm_release_proc(p);
         p->vma_n = 0;
     }
+    if (p->vmas) {
+        kfree(p->vmas);
+        p->vmas = 0;
+        p->vma_cap = 0;
+    }
+    p->vma_n = 0;
 
     if (p->sig_handlers) sig_cleanup(p);
 
@@ -1016,7 +1062,6 @@ static void freeproc_addrspace(struct proc *p) {
          */
         if (r_satp() == MAKE_SATP(p->pagetable)) {
             w_satp(MAKE_SATP(kernel_pagetable));
-            sfence_vma();
         }
 #elif defined(LOONGARCH)
         /*
@@ -1032,6 +1077,12 @@ static void freeproc_addrspace(struct proc *p) {
     }
     p->pagetable = 0;
     p->sz = 0;
+#ifdef LOONGARCH
+    if (p->lamm) {
+        la_mm_put(p->lamm);
+        p->lamm = 0;
+    }
+#endif
 }
 
 /* Slot half of freeproc(): clear the fields and hand the slot back. */
@@ -1291,9 +1342,14 @@ int growproc(int n) {
         sz = sz + n;
         owner->sz = sz;
         p->sz = sz;
+        la_mm_after_sz(owner);
+        if (p != owner) la_mm_after_sz(p);
         return 0;
 #endif
     } else if (n < 0) {
+#ifdef LOONGARCH
+        la_dblock_zero_range(owner, sz + n, sz);
+#endif
         sz = uvmdealloc(p->pagetable, sz, sz + n);
 #ifdef RISCV
         /* Shrinking freed PTEs while the user satp is installed. */
@@ -1304,6 +1360,10 @@ int growproc(int n) {
     }
     owner->sz = sz;
     p->sz = sz;
+#ifdef LOONGARCH
+    la_mm_after_sz(owner);
+    if (p != owner) la_mm_after_sz(p);
+#endif
     return 0;
 }
 
@@ -1318,6 +1378,7 @@ int fork(void) {
     if ((np = allocproc(1, 0)) == 0) {
         return -1;
     }
+    fp_copy_current(np);
 
     /*
      * Copy the VMA table and the SysV shm attachment counts before uvmcopy().
@@ -1327,6 +1388,11 @@ int fork(void) {
      */
     {
         struct proc *vo = proc_vma_owner(p);
+        if (vma_ensure(np, vo->vma_n) < 0) {
+            freeproc(np);
+            release(&np->lock);
+            return -1;
+        }
         for (i = 0; i < vo->vma_n; i++) {
             if (vo->vmas[i].valid) {
                 np->vmas[i] = vo->vmas[i];
@@ -1359,6 +1425,17 @@ int fork(void) {
     np->interp_end = p->interp_end;
     np->rlim_nofile_cur = p->rlim_nofile_cur;
     np->rlim_nofile_max = p->rlim_nofile_max;
+#ifdef LOONGARCH
+    if (p->lamm) {
+        np->lamm = la_mm_fork(p->lamm);
+        if (!np->lamm) {
+            freeproc(np);
+            release(&np->lock);
+            return -1;
+        }
+        la_fork_heap_fixup(p, np);
+    }
+#endif
 
     // copy saved user registers.
     *(np->trapframe) = *(p->trapframe);
@@ -1441,6 +1518,7 @@ int clone(unsigned long flags, void *stack, uint64 ptid, unsigned long tls, uint
     if ((np = allocproc(!(flags & CLONE_VM), flags)) == 0) {
         return -1;
     }
+    fp_copy_current(np);
 
     // Copy user memory from parent to child.
     if (flags & CLONE_VM) {
@@ -1453,6 +1531,10 @@ int clone(unsigned long flags, void *stack, uint64 ptid, unsigned long tls, uint
         np->rlim_nofile_cur = p->rlim_nofile_cur;
         np->rlim_nofile_max = p->rlim_nofile_max;
         np->pt_shared = 1;
+#ifdef LOONGARCH
+        np->lamm = p->lamm;
+        if (np->lamm) np->lamm->refcnt++;
+#endif
         /*
          * CLONE_VM shares the page table, so the shared TRAPFRAME slot must
          * be re-pointed at whichever proc returns next (both the child and
@@ -1472,6 +1554,17 @@ int clone(unsigned long flags, void *stack, uint64 ptid, unsigned long tls, uint
         np->heap_start = p->heap_start;
         np->interp_start = p->interp_start;
         np->interp_end = p->interp_end;
+#ifdef LOONGARCH
+        if (p->lamm) {
+            np->lamm = la_mm_fork(p->lamm);
+            if (!np->lamm) {
+                freeproc(np);
+                release(&np->lock);
+                return -1;
+            }
+            la_fork_heap_fixup(p, np);
+        }
+#endif
     }
 
     /*
@@ -1482,6 +1575,11 @@ int clone(unsigned long flags, void *stack, uint64 ptid, unsigned long tls, uint
      */
     if (!(flags & CLONE_THREAD)) {
         struct proc *vo = proc_vma_owner(p);
+        if (vma_ensure(np, vo->vma_n) < 0) {
+            freeproc(np);
+            release(&np->lock);
+            return -1;
+        }
         for (i = 0; i < vo->vma_n; ++i) {
             if (vo->vmas[i].valid) {
                 np->vmas[i] = vo->vmas[i];
@@ -1697,7 +1795,9 @@ void reparent(struct proc *p) {
         if (a->child_subreaper) { reaper = a; break; }
     }
 
-    for (pp = proc; pp < &proc[NPROC]; pp++) {
+    int cur = 0, sl;
+    while ((sl = proc_active_next(&cur)) >= 0) {
+        pp = &proc[sl];
         /* Threads have no wait4() parent; never hand them to init. */
         if (pp->tid != pp->tgid) continue;
         if (pp->parent == p) {
@@ -1879,6 +1979,7 @@ void exit(int status) {
                     vmaunmap(p->pagetable, v->addr, v->length, v);
                     if (v->f) {
                         get_fops()->close(v->f);
+                        v->f = 0;
                     }
                     v->valid = 0;
                 }
@@ -2266,7 +2367,9 @@ int waitid(int idtype, int id, uint64 infop, int options) {
     for (;;) {
         int havekids = 0;
 
-        for (pp = proc; pp < &proc[NPROC]; pp++) {
+        int cur = 0, sl;
+        while ((sl = proc_active_next(&cur)) >= 0) {
+            pp = &proc[sl];
             if (!waitid_match(pp, p, idtype, id)) continue;
 
             acquire(&pp->lock);
@@ -2484,6 +2587,7 @@ static void proc_use_pagetable(struct proc *p) {
     uint64 want = VIRT2PHY((uint64)p->pagetable);
     if (r_csr_pgdl() != want) w_csr_pgdl(want);
     if ((uint64)r_csr_asid() != p->asid) w_csr_asid((uint32)p->asid);
+    la_mm_sync(p);
 }
 #else
 static void proc_use_pagetable(struct proc *p) { (void)p; }
@@ -2591,34 +2695,35 @@ void scheduler(void) {
          * tick-driven CFS window at the old 6 Hz timer).  Only threads
          * bypass RT; freshly exec'd processes keep normal RT priority. */
         if (fresh_count > 0) {
-            for (int n = 0; n < NPROC; n++) {
-                int idx = (fresh_last + 1 + n) % NPROC;
-                if ((fresh_mask[idx / 64] & (1ULL << (idx % 64))) == 0)
-                    continue;
+            int idx = mask_next(fresh_mask, fresh_last + 1);
+            for (int guard = 0; idx >= 0 && guard <= fresh_count; guard++) {
                 struct proc *p = &proc[idx];
-                if (p->state != RUNNABLE)
-                    continue;
-                if (rt_count > 0 && !rt_throttle_active && p->tid == p->tgid &&
-                    !p->is_shell && !p->is_cyclictest)
-                    continue;
-                intr_off();
-                acquire(&p->lock);
-                if (p->state == RUNNABLE) {
-                    if (p->fresh_ticks > 0)
-                        p->fresh_ticks--;
-                    if (p->fresh_ticks <= 0)
-                        proc_fresh_set(p, 0);
-                    fresh_last = idx;
-                    proc_set_running(p);
-                    c->proc = p;
-                    proc_use_pagetable(p);
-                    swtch(&c->context, &p->context);
-                    c->proc = 0;
+                if (p->state == RUNNABLE &&
+                    !(rt_count > 0 && !rt_throttle_active && p->tid == p->tgid &&
+                      !p->is_shell && !p->is_cyclictest)) {
+                    intr_off();
+                    acquire(&p->lock);
+                    if (p->state == RUNNABLE) {
+                        if (p->fresh_ticks > 0)
+                            p->fresh_ticks--;
+                        if (p->fresh_ticks <= 0)
+                            proc_fresh_set(p, 0);
+                        fresh_last = idx;
+                        proc_set_running(p);
+                        c->proc = p;
+                        proc_use_pagetable(p);
+                        fp_restore(p);
+                        swtch(&c->context, &p->context);
+                        c->proc = 0;
+                        release(&p->lock);
+                        ran = 1;
+                        break;
+                    }
                     release(&p->lock);
-                    ran = 1;
-                    break;
                 }
-                release(&p->lock);
+                int from = idx + 1;
+                if (from >= NPROC) from = 0;
+                idx = mask_next(fresh_mask, from);
             }
         }
         if (ran)
@@ -2628,27 +2733,29 @@ void scheduler(void) {
          * 20 is reserved for CFS so a busy RT thread cannot lock the shell
          * or a loader out of the CPU forever. */
         if (rt_count > 0 && !rt_throttle_active) {
-            for (int n = 0; n < NPROC; n++) {
-                int idx = (rt_last + 1 + n) % NPROC;
-                if ((rt_mask[idx / 64] & (1ULL << (idx % 64))) == 0)
-                    continue;
+            int idx = mask_next(rt_mask, rt_last + 1);
+            for (int guard = 0; idx >= 0 && guard <= rt_count; guard++) {
                 struct proc *p = &proc[idx];
-                if (p->state != RUNNABLE)
-                    continue;
-                intr_off();
-                acquire(&p->lock);
-                if (p->state == RUNNABLE && p->sched_policy != 0) {
-                    proc_set_running(p);
-                    c->proc = p;
-                    rt_last = idx;
-                    proc_use_pagetable(p);
-                    swtch(&c->context, &p->context);
-                    c->proc = 0;
+                if (p->state == RUNNABLE) {
+                    intr_off();
+                    acquire(&p->lock);
+                    if (p->state == RUNNABLE && p->sched_policy != 0) {
+                        proc_set_running(p);
+                        c->proc = p;
+                        rt_last = idx;
+                        proc_use_pagetable(p);
+                        fp_restore(p);
+                        swtch(&c->context, &p->context);
+                        c->proc = 0;
+                        release(&p->lock);
+                        ran = 1;
+                        break;
+                    }
                     release(&p->lock);
-                    ran = 1;
-                    break;
                 }
-                release(&p->lock);
+                int from = idx + 1;
+                if (from >= NPROC) from = 0;
+                idx = mask_next(rt_mask, from);
             }
         }
         if (ran)
@@ -2689,6 +2796,7 @@ void scheduler(void) {
                     c->proc = p;
                     cfs_last = idx;
                     proc_use_pagetable(p);
+                    fp_restore(p);
                     swtch(&c->context, &p->context);
                     c->proc = 0;
                     release(&p->lock);
@@ -2721,6 +2829,246 @@ void scheduler(void) {
 // be proc->intena and proc->noff, but that would
 // break in the few places where a lock is held but
 // there's no process.
+
+
+/* FPU context switch support.  The kernel never executes floating point;
+ * save/restore the live FP state across user context switches. */
+static void fp_save_to(struct proc *p) {
+#ifdef RISCV
+    asm volatile(
+      "fsd f0, 0(%0)\n\t"
+      "fsd f1, 8(%0)\n\t"
+      "fsd f2, 16(%0)\n\t"
+      "fsd f3, 24(%0)\n\t"
+      "fsd f4, 32(%0)\n\t"
+      "fsd f5, 40(%0)\n\t"
+      "fsd f6, 48(%0)\n\t"
+      "fsd f7, 56(%0)\n\t"
+      "fsd f8, 64(%0)\n\t"
+      "fsd f9, 72(%0)\n\t"
+      "fsd f10, 80(%0)\n\t"
+      "fsd f11, 88(%0)\n\t"
+      "fsd f12, 96(%0)\n\t"
+      "fsd f13, 104(%0)\n\t"
+      "fsd f14, 112(%0)\n\t"
+      "fsd f15, 120(%0)\n\t"
+      "fsd f16, 128(%0)\n\t"
+      "fsd f17, 136(%0)\n\t"
+      "fsd f18, 144(%0)\n\t"
+      "fsd f19, 152(%0)\n\t"
+      "fsd f20, 160(%0)\n\t"
+      "fsd f21, 168(%0)\n\t"
+      "fsd f22, 176(%0)\n\t"
+      "fsd f23, 184(%0)\n\t"
+      "fsd f24, 192(%0)\n\t"
+      "fsd f25, 200(%0)\n\t"
+      "fsd f26, 208(%0)\n\t"
+      "fsd f27, 216(%0)\n\t"
+      "fsd f28, 224(%0)\n\t"
+      "fsd f29, 232(%0)\n\t"
+      "fsd f30, 240(%0)\n\t"
+      "fsd f31, 248(%0)\n\t"
+      : : "r"(p->fprs) : "memory");
+    uint64 c;
+    asm volatile("csrr %0, fcsr" : "=r"(c));
+    p->fcsr = c;
+#else
+    asm volatile(
+      "fst.d $f0, %0, 0\n\t"
+      "fst.d $f1, %0, 8\n\t"
+      "fst.d $f2, %0, 16\n\t"
+      "fst.d $f3, %0, 24\n\t"
+      "fst.d $f4, %0, 32\n\t"
+      "fst.d $f5, %0, 40\n\t"
+      "fst.d $f6, %0, 48\n\t"
+      "fst.d $f7, %0, 56\n\t"
+      "fst.d $f8, %0, 64\n\t"
+      "fst.d $f9, %0, 72\n\t"
+      "fst.d $f10, %0, 80\n\t"
+      "fst.d $f11, %0, 88\n\t"
+      "fst.d $f12, %0, 96\n\t"
+      "fst.d $f13, %0, 104\n\t"
+      "fst.d $f14, %0, 112\n\t"
+      "fst.d $f15, %0, 120\n\t"
+      "fst.d $f16, %0, 128\n\t"
+      "fst.d $f17, %0, 136\n\t"
+      "fst.d $f18, %0, 144\n\t"
+      "fst.d $f19, %0, 152\n\t"
+      "fst.d $f20, %0, 160\n\t"
+      "fst.d $f21, %0, 168\n\t"
+      "fst.d $f22, %0, 176\n\t"
+      "fst.d $f23, %0, 184\n\t"
+      "fst.d $f24, %0, 192\n\t"
+      "fst.d $f25, %0, 200\n\t"
+      "fst.d $f26, %0, 208\n\t"
+      "fst.d $f27, %0, 216\n\t"
+      "fst.d $f28, %0, 224\n\t"
+      "fst.d $f29, %0, 232\n\t"
+      "fst.d $f30, %0, 240\n\t"
+      "fst.d $f31, %0, 248\n\t"
+      : : "r"(p->fprs) : "memory");
+    uint64 c;
+    asm volatile("movfcsr2gr %0, $fcsr0" : "=r"(c));
+    p->fcsr = c;
+    p->fcc = 0;
+    { uint64 t; asm volatile("movcf2gr %0, $fcc0" : "=r"(t)); if (t & 1) c |= (1ULL << 0); }
+    { uint64 t; asm volatile("movcf2gr %0, $fcc1" : "=r"(t)); if (t & 1) c |= (1ULL << 1); }
+    { uint64 t; asm volatile("movcf2gr %0, $fcc2" : "=r"(t)); if (t & 1) c |= (1ULL << 2); }
+    { uint64 t; asm volatile("movcf2gr %0, $fcc3" : "=r"(t)); if (t & 1) c |= (1ULL << 3); }
+    { uint64 t; asm volatile("movcf2gr %0, $fcc4" : "=r"(t)); if (t & 1) c |= (1ULL << 4); }
+    { uint64 t; asm volatile("movcf2gr %0, $fcc5" : "=r"(t)); if (t & 1) c |= (1ULL << 5); }
+    { uint64 t; asm volatile("movcf2gr %0, $fcc6" : "=r"(t)); if (t & 1) c |= (1ULL << 6); }
+    { uint64 t; asm volatile("movcf2gr %0, $fcc7" : "=r"(t)); if (t & 1) c |= (1ULL << 7); }
+#endif
+}
+static void fp_load_from(struct proc *p) {
+#ifdef RISCV
+    asm volatile("csrw fcsr, %0" :: "r"(p->fcsr) : "memory");
+    asm volatile(
+      "fld f0, 0(%0)\n\t"
+      "fld f1, 8(%0)\n\t"
+      "fld f2, 16(%0)\n\t"
+      "fld f3, 24(%0)\n\t"
+      "fld f4, 32(%0)\n\t"
+      "fld f5, 40(%0)\n\t"
+      "fld f6, 48(%0)\n\t"
+      "fld f7, 56(%0)\n\t"
+      "fld f8, 64(%0)\n\t"
+      "fld f9, 72(%0)\n\t"
+      "fld f10, 80(%0)\n\t"
+      "fld f11, 88(%0)\n\t"
+      "fld f12, 96(%0)\n\t"
+      "fld f13, 104(%0)\n\t"
+      "fld f14, 112(%0)\n\t"
+      "fld f15, 120(%0)\n\t"
+      "fld f16, 128(%0)\n\t"
+      "fld f17, 136(%0)\n\t"
+      "fld f18, 144(%0)\n\t"
+      "fld f19, 152(%0)\n\t"
+      "fld f20, 160(%0)\n\t"
+      "fld f21, 168(%0)\n\t"
+      "fld f22, 176(%0)\n\t"
+      "fld f23, 184(%0)\n\t"
+      "fld f24, 192(%0)\n\t"
+      "fld f25, 200(%0)\n\t"
+      "fld f26, 208(%0)\n\t"
+      "fld f27, 216(%0)\n\t"
+      "fld f28, 224(%0)\n\t"
+      "fld f29, 232(%0)\n\t"
+      "fld f30, 240(%0)\n\t"
+      "fld f31, 248(%0)\n\t"
+      : : "r"(p->fprs) : "memory");
+#else
+    asm volatile("movgr2fcsr $fcsr0, %0" :: "r"(p->fcsr) : "memory");
+    { uint64 t = (p->fcc >> 0) & 1; asm volatile("movgr2cf $fcc0, %0" :: "r"(t)); }
+    { uint64 t = (p->fcc >> 1) & 1; asm volatile("movgr2cf $fcc1, %0" :: "r"(t)); }
+    { uint64 t = (p->fcc >> 2) & 1; asm volatile("movgr2cf $fcc2, %0" :: "r"(t)); }
+    { uint64 t = (p->fcc >> 3) & 1; asm volatile("movgr2cf $fcc3, %0" :: "r"(t)); }
+    { uint64 t = (p->fcc >> 4) & 1; asm volatile("movgr2cf $fcc4, %0" :: "r"(t)); }
+    { uint64 t = (p->fcc >> 5) & 1; asm volatile("movgr2cf $fcc5, %0" :: "r"(t)); }
+    { uint64 t = (p->fcc >> 6) & 1; asm volatile("movgr2cf $fcc6, %0" :: "r"(t)); }
+    { uint64 t = (p->fcc >> 7) & 1; asm volatile("movgr2cf $fcc7, %0" :: "r"(t)); }
+    asm volatile(
+      "fld.d $f0, %0, 0\n\t"
+      "fld.d $f1, %0, 8\n\t"
+      "fld.d $f2, %0, 16\n\t"
+      "fld.d $f3, %0, 24\n\t"
+      "fld.d $f4, %0, 32\n\t"
+      "fld.d $f5, %0, 40\n\t"
+      "fld.d $f6, %0, 48\n\t"
+      "fld.d $f7, %0, 56\n\t"
+      "fld.d $f8, %0, 64\n\t"
+      "fld.d $f9, %0, 72\n\t"
+      "fld.d $f10, %0, 80\n\t"
+      "fld.d $f11, %0, 88\n\t"
+      "fld.d $f12, %0, 96\n\t"
+      "fld.d $f13, %0, 104\n\t"
+      "fld.d $f14, %0, 112\n\t"
+      "fld.d $f15, %0, 120\n\t"
+      "fld.d $f16, %0, 128\n\t"
+      "fld.d $f17, %0, 136\n\t"
+      "fld.d $f18, %0, 144\n\t"
+      "fld.d $f19, %0, 152\n\t"
+      "fld.d $f20, %0, 160\n\t"
+      "fld.d $f21, %0, 168\n\t"
+      "fld.d $f22, %0, 176\n\t"
+      "fld.d $f23, %0, 184\n\t"
+      "fld.d $f24, %0, 192\n\t"
+      "fld.d $f25, %0, 200\n\t"
+      "fld.d $f26, %0, 208\n\t"
+      "fld.d $f27, %0, 216\n\t"
+      "fld.d $f28, %0, 224\n\t"
+      "fld.d $f29, %0, 232\n\t"
+      "fld.d $f30, %0, 240\n\t"
+      "fld.d $f31, %0, 248\n\t"
+      : : "r"(p->fprs) : "memory");
+#endif
+}
+/* True lazy FP: hardware FP is disabled on every return to user space,
+ * and the first FP instruction traps here, loads this process's saved
+ * state, and re-executes.  Processes that never touch FP pay nothing on
+ * context switches. */
+static void fp_hw_disable(void) {
+#ifdef RISCV
+    uint64 s = r_sstatus();
+    if ((s >> 13) & 3) w_sstatus(s & ~(3ULL << 13));
+#else
+    uint32 e = r_csr_euen();
+    if (e & CSR_EUEN_FPE) w_csr_euen(e & ~CSR_EUEN_FPE);
+#endif
+}
+void fp_enable_lazy(struct proc *p) {
+#ifdef RISCV
+    uint64 s = r_sstatus();
+    w_sstatus((s & ~(3ULL << 13)) | (3ULL << 13)); /* FS = Dirty */
+#else
+    uint32 e = r_csr_euen();
+    if (!(e & CSR_EUEN_FPE)) w_csr_euen(e | CSR_EUEN_FPE);
+#endif
+    fp_load_from(p);
+    p->fp_live = 1;
+}
+void fp_save(struct proc *p) {
+    if (!p->fp_live) return;
+    fp_save_to(p);
+    fp_hw_disable();
+    p->fp_saved = 1;
+    p->fp_live = 0;
+}
+void fp_restore(struct proc *p) {
+    /* Hardware FP is always disabled while a user process is scheduled in;
+     * its registers are loaded on the first FP instruction trap. */
+    p->fp_live = 0;
+}
+void fp_copy_current(struct proc *child) {
+    struct proc *p = myproc();
+    if (p && p->fp_live) {
+        /* Parent's live regs are in hardware; refresh its saved copy. */
+        fp_save_to(p);
+        p->fp_saved = 1;
+    }
+    if (p && p->fp_saved) {
+        for (int i = 0; i < 32; i++) child->fprs[i] = p->fprs[i];
+        child->fcsr = p->fcsr;
+        child->fcc = p->fcc;
+        child->fp_saved = 1;
+    } else {
+        for (int i = 0; i < 32; i++) child->fprs[i] = 0;
+        child->fcsr = 0;
+        child->fcc = 0;
+        child->fp_saved = 0;
+    }
+    child->fp_live = 0;
+}
+void fp_reset(struct proc *p) {
+    for (int i = 0; i < 32; i++) p->fprs[i] = 0;
+    p->fcsr = 0;
+    p->fcc = 0;
+    p->fp_saved = 0;
+    p->fp_live = 0;
+    fp_hw_disable();
+}
+
 void sched(void) {
     int intena;
     struct proc *p = myproc();
@@ -2733,6 +3081,7 @@ void sched(void) {
     if (intr_get()) panic("sched interruptible");
 
     intena = mycpu()->intena;
+    fp_save(p);
     swtch(&p->context, &mycpu()->context);
     mycpu()->intena = intena;
 }
@@ -2777,6 +3126,12 @@ void forkret(void) {
 
 #ifdef LA2K1000
     // Quiet 2K1000: avoid stray UART chars before usertrapret
+#endif
+#ifdef LOONGARCH
+    {
+        extern volatile int prmd_dirty;
+        prmd_dirty = 1;
+    }
 #endif
     usertrapret(myproc());
 }
@@ -2892,6 +3247,7 @@ void poll_notify(void)
 }
 
 void wakeup(void *chan) {
+    if (wq_count == 0) return;
     int b = wq_bucket_of(chan);
 
     acquire(&wq_lock);
@@ -3020,13 +3376,13 @@ void check_alarms(void) {
 // to user space (see usertrap() in trap.c).
 int kill(int pid) {
     struct proc *p;
-
-    for (p = proc; p < &proc[NPROC]; p++) {
+    int cur = 0, sl;
+    while ((sl = proc_active_next(&cur)) >= 0) {
+        p = &proc[sl];
         acquire(&p->lock);
         if (p->pid == pid) {
             p->killed = 1;
             if (p->state == SLEEPING) {
-                // Wake process from sleep().
                 proc_set_runnable(p);
             }
             release(&p->lock);

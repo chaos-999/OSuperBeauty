@@ -253,6 +253,7 @@ int copyout(pagetable_t, uint64, char *, uint64);
 int copyin_faulted(pagetable_t, char *, uint64, uint64);
 int copyin_resident(pagetable_t, char *, uint64, uint);
 int copyout_resident(pagetable_t, uint64, const char *, uint);
+int user_all_zero_resident(pagetable_t, uint64, int);
 int copyout_faulted(pagetable_t, uint64, char *, uint64);
 int zeroout_faulted(pagetable_t, uint64, uint64);
 int copyin(pagetable_t, char *, uint64, uint64);
@@ -285,6 +286,24 @@ void qsort(void *, size_t, size_t, int (*)(const void *, const void *));
 void buddy_init(void);
 void *buddy_kalloc(uint64 size);
 void *buddy_kalloc_nz(uint64 size);
+#ifdef LOONGARCH
+struct la_mm; struct la_image; struct la_dblock; struct proc;
+void page_ref_set_block(void *base, int npages);
+void page_ref_clear_block(void *base, int npages);
+struct la_mm *la_mm_alloc(void);
+void la_mm_put(struct la_mm *m);
+struct la_mm *la_mm_fork(struct la_mm *old);
+void la_mm_sync(struct proc *p);
+int la_dblock_make_private(struct proc *p);
+int la_dblock_ensure(struct proc *p, uint64 va);
+void la_huge_touch_range(struct proc *p, uint64 va, uint64 len);
+void la_mm_after_sz(struct proc *p);
+void la_dblock_zero_range(struct proc *p, uint64 lo, uint64 hi);
+void la_code_disable(struct proc *p);
+void la_fork_heap_fixup(struct proc *p, struct proc *np);
+struct la_image *la_image_alloc(void);
+void la_image_put(struct la_image *img);
+#endif
 void *kmalloc_nz(uint64);
 void buddy_kfree(void *ptr);
 uint64 buddy_get_size(void *ptr);
@@ -375,6 +394,7 @@ void timer_arm(uint64);
 
 int cow_break(pagetable_t, uint64);
 void page_ref_inc(uint64);
+void page_ref_inc_many(uint64 *, int);
 void zero_page_init(void);
 uint64 zero_page_pa(void);
 int is_zero_page(uint64 pa);
@@ -391,3 +411,11 @@ int mq_sysctl_text(const char *path, char *buf, int cap);
 int mq_sysctl_write(const char *path, const char *val);
 
 void mq_exit_cleanup(int tgid);
+
+int vma_ensure(struct proc *p, int need);
+
+void fp_save(struct proc *);
+void fp_restore(struct proc *);
+void fp_copy_current(struct proc *);
+void fp_reset(struct proc *);
+void fp_enable_lazy(struct proc *);

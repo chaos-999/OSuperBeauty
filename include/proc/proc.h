@@ -223,9 +223,41 @@ struct vma {
     int valid;       // 1 if this VMA is valid, 0 if free
     int shm;         // SysV shm slot+1 for a shmat() mapping, 0 otherwise
     int wipe_on_fork; // MADV_WIPEONFORK: child sees zero pages
+    int mapped;       // v2287: at least one page fault installed for this VMA
 };
 
 // Per-process state
+#ifdef LOONGARCH
+#define LA_DBLOCK_SIZE (128UL * 1024UL)
+#define LA_DBLOCK_SHIFT 17
+#define LA_MAX_CODE_WIN 3
+struct la_image {
+    uint64 gen;
+    int refcnt;
+    int code_ok;
+    int code_n;
+    uint64 code_va;
+    uint64 code_span;
+    uint64 code_size[LA_MAX_CODE_WIN];
+    uint64 code_mem[LA_MAX_CODE_WIN];
+    uint64 code_elo0[LA_MAX_CODE_WIN];
+    uint64 code_elo1[LA_MAX_CODE_WIN];
+    uint64 code_ps[LA_MAX_CODE_WIN];
+};
+struct la_dblock {
+    uint64 mem;
+    uint64 va;
+    int refcnt;
+};
+struct la_mm {
+    int refcnt;
+    struct la_image *img;
+    struct la_dblock *dblock;
+    uint64 dheap_va;      /* 128K-aligned candidate window, 0 if none */
+    int dheap_disabled;
+};
+#endif
+
 struct proc {
     struct spinlock lock;
 
@@ -293,7 +325,15 @@ struct proc {
     uint64 interp_end;
     pagetable_t pagetable;        // User page table
     uint64 asid;                  // v21.71: TLB address-space id (shared by CLONE_VM)
+#ifdef LOONGARCH
+    struct la_mm *lamm;           // LA huge-TLB address-space metadata
+#endif
     struct trapframe *trapframe;  // data page for trampoline.S
+    uint64 fprs[32];              // saved floating-point registers
+    uint64 fcsr;                  // saved floating-point control/status
+    uint64 fcc;                   // saved LA floating-point condition bits
+    int fp_saved;                 // 1 if fprs/fcsr hold valid state
+    int fp_live;                  // 1 if FP regs currently belong to this proc
     struct context context;       // swtch() here to run process
     struct fdtable *files;        // Shared fd table (CLONE_FILES), refcounted
     struct file **ofile;          // -> files->fd (compat array view)
@@ -328,7 +368,8 @@ struct proc {
                                    * all VMAs (0 = unknown).  findvma() skips
                                    * the whole table when va is outside. */
     uint64 vma_max;
-    struct vma vmas[NVMA];        // Virtual Memory Areas for mmap
+    struct vma *vmas;             // v2283: dynamically grown VMA table
+    int vma_cap;                  // allocated slots in vmas
     int shm_attach[SHM_MAX_SEGS]; // SysV shm attachments held by this address space
     uint64 clear_child_tid;       // Clear child tid
     uint64 robust_list_head;      // Robust futex list head

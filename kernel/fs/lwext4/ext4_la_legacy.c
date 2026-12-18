@@ -497,6 +497,10 @@ static struct ext4_mountpoint *ext4_get_mount(const char *path) {
     return best;
 }
 
+struct ext4_mountpoint *ext4_get_mountpoint(const char *path) {
+    return ext4_get_mount(path);
+}
+
 /*
  * MS_REMOUNT support: Linux keeps a single superblock and only flips the
  * read-only state when the remount changes MS_RDONLY.  mount03 mounts the

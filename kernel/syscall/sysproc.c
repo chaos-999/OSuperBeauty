@@ -494,12 +494,13 @@ static void vma_mprotect_one(struct proc *vo, int idx, uint64 addr, uint64 len,
 
     int want_head = s > vs;
     int want_tail = e < ve;
-    if (vo->vma_n + want_head + want_tail > NVMA) {
+    if (vo->vma_n + want_head + want_tail > NVMA ||
+        vma_ensure(vo, vo->vma_n + want_head + want_tail) < 0) {
         /* Cannot represent the split; keep the old whole-VMA behaviour. */
         v->prot = prot;
         return;
     }
-
+    v = &vo->vmas[idx];
     struct vma save = *v;
     int new0 = -1, new1 = -1;
     if (want_head) {
@@ -561,6 +562,8 @@ static void vma_mprotect_range(struct proc *vo, uint64 addr, uint64 len, int pro
 static int mmap_replace_range(struct proc *vo, pagetable_t pt, uint64 addr, uint64 sz) {
     uint64 end = addr + sz;
     int removed = 0;
+    int can_split = (vo->vma_n < NVMA &&
+                     vma_ensure(vo, vo->vma_n + 64 < NVMA ? vo->vma_n + 64 : NVMA) == 0);
     /* a22: a slot may be freed and the lowest window VMA may move up. */
     vo->vma_holes = 1;
     vo->vma_lo = 0;
@@ -621,7 +624,7 @@ static int mmap_replace_range(struct proc *vo, pagetable_t pt, uint64 addr, uint
         } else {
             free_bad = 1;
             /* hole in the middle: keep the head and copy the tail */
-            if (vo->vma_n < NVMA) {
+            if (can_split && vo->vma_n < vo->vma_cap) {
                 struct vma *nv = &vo->vmas[vo->vma_n++];
                 *nv = *v;
                 nv->addr = e;
@@ -843,6 +846,7 @@ uint64 sys_shmat(void) {
         if (!vo->vmas[i].valid) { v = &vo->vmas[i]; break; }
     if (!v) {
         if (vo->vma_n >= NVMA) return -ENOMEM;
+        if (vma_ensure(vo, vo->vma_n + 1) < 0) return -ENOMEM;
         v = &vo->vmas[vo->vma_n++];
     }
 
@@ -873,6 +877,7 @@ uint64 sys_shmat(void) {
     v->offset = 0;
     v->shm = 0;
     v->wipe_on_fork = 0;
+    v->mapped = 1;
     vo->vma_hint = (int)(v - vo->vmas);
     vma_note_range(vo, v->addr, v->length);
 
@@ -896,7 +901,7 @@ uint64 sys_shmat(void) {
     /* v21.14: trap return no longer switches satp; publish the new PTEs. */
     sfence_vma();
 #elif defined(LOONGARCH)
-    /* v21.15: trap return no longer switches PGDL; publish the new PTEs. */
+    /* v21.15/v2267: shm attach publishes freshly mapped pages. */
     asm volatile("invtlb 0x0,$zero,$zero");
 #endif
     /* The mapping is installed: account the attachment in this address
@@ -922,13 +927,7 @@ uint64 sys_shmdt(void) {
             int sid = v->shm;
             uint64 len = v->length;
             vmaunmap(p->pagetable, v->addr, v->length, v);
-#ifdef RISCV
-            /* v21.14: publish the detached mapping before returning to user. */
-            sfence_vma();
-#elif defined(LOONGARCH)
-            /* v21.15: publish the detached mapping before returning to user. */
-            asm volatile("invtlb 0x0,$zero,$zero");
-#endif
+            /* v2267: vmaunmap invalidated each removed present VA. */
             v->valid = 0;
             if (sid > 0) {
                 int slot = sid - 1;
@@ -1208,6 +1207,9 @@ uint64 sys_mmap(void) {
      * code silently allocated for length 0. */
     if (sz == 0)
         return -EINVAL;
+#ifdef LOONGARCH
+    if (addr != 0) la_huge_touch_range(myproc(), addr, sz);
+#endif
     sz_zero = 0;
     {
         int sharing = flags & (MAP_SHARED | MAP_PRIVATE);
@@ -1255,15 +1257,7 @@ uint64 sys_mmap(void) {
         }
         mmap_replace_range(vo, p->pagetable, addr, sz);
         vo->vma_free_len = 0;
-#ifdef RISCV
-        /* v21.14: MAP_FIXED may have unmapped old PTEs; the trap return no
-         * longer writes satp, so publish the unmapping here. */
-        sfence_vma();
-#elif defined(LOONGARCH)
-        /* v21.15: MAP_FIXED may have unmapped old PTEs; trap return no
-         * longer writes PGDL, so publish the unmapping here. */
-        asm volatile("invtlb 0x0,$zero,$zero");
-#endif
+        /* v2267: vmaunmap invalidated each removed present VA. */
     }
 
     /*
@@ -1280,6 +1274,7 @@ uint64 sys_mmap(void) {
     }
     if (!v) {
         if (vo->vma_n >= NVMA) return -ENOMEM;
+        if (vma_ensure(vo, vo->vma_n + 1) < 0) return -ENOMEM;
         v = &vo->vmas[vo->vma_n];
         vo->vma_n++;
     }
@@ -1366,22 +1361,18 @@ mmap_addr_done:;
     v->offset = offset;
     v->shm = 0;
     v->wipe_on_fork = 0;
+    v->mapped = 0;
     /* a22: remember the slot for the O(1) mprotect fast path. */
     vo->vma_hint = (int)(v - vo->vmas);
     vo->vma_hint2 = -1;
     vma_note_range(vo, v->addr, v->length);
 
 #ifdef LOONGARCH
-    /*
-     * LoongArch walks the page table in the TLB-refill exception handler.
-     * If an intermediate level is missing the handler cannot turn the miss
-     * into a normal page fault and the guest spins in the refill path.
-     * Pre-create the page-table levels (not the data pages) for the mapping
-     * so lazily touched pages fault into usertrap() as intended.
-     */
-    for (uint64 a = v->addr; a < v->addr + sz; a += 2 * 1024 * 1024)
-        walk(p->pagetable, a, 1);
-    walk(p->pagetable, v->addr + sz - PGSIZE, 1);
+    /* v2296: tlbrefill.S fills an invalid entry when an intermediate level
+     * is missing, so the retried access raises a normal Page Invalid fault
+     * and vmatrylazytouch() allocates the levels on demand.  Pre-creating
+     * them on every mmap made untouched pthread stacks and lat_pagefault's
+     * mmap-only loop walk/zero up to 8 MiB of page tables for nothing. */
 #endif
 
     if (f != NULL) {
@@ -1435,6 +1426,9 @@ uint64 sys_munmap(void) {
     uint64 start = PGROUNDDOWN(addr);
     uint64 end = PGROUNDUP(addr + sz);
     if (end <= start) return -EINVAL;
+#ifdef LOONGARCH
+    la_huge_touch_range(p, start, end - start);
+#endif
 
     /*
      * munmap() may span several VMAs and may punch a hole in the middle of
@@ -1493,19 +1487,8 @@ uint64 sys_munmap(void) {
     }
     if (removed < 0)
         removed = mmap_replace_range(vo, p->pagetable, start, end - start);
-    if (removed) {
-#ifdef RISCV
-        /* v21.14: the unmapped pages were freed; flush before returning to
-         * user or a stale TLB entry could still write the released memory.
-         * A lazily mapped range with no present PTE needs no flush: an
-         * sfence.vma costs ~28us under QEMU TCG, and the pthread tests call
-         * munmap thousands of times on untouched stacks. */
-        sfence_vma();
-#elif defined(LOONGARCH)
-        /* v21.15: same on LA; trap return no longer writes PGDL. */
-        asm volatile("invtlb 0x0,$zero,$zero");
-#endif
-    }
+    /* v2267: vmaunmap already invalidated each removed present VA (targeted
+     * for small ranges, full automatically above 64 present pages). */
     return 0;
 }
 
@@ -3502,6 +3485,9 @@ uint64 sys_mprotect(void) {
      * user page table, otherwise mprotect(0x80000000, ...) would expose
      * kernel RAM to user mode. */
     if (uva_shadowed(addr, len)) return -ENOMEM;
+#ifdef LOONGARCH
+    la_huge_touch_range(p, addr, len);
+#endif
 
     /*
      * a22: pthread_create mprotects the thread stack it just mmap()ed, and
@@ -3512,6 +3498,7 @@ uint64 sys_mprotect(void) {
      * have run on it and skip the scan.  Anything else (a partial range, a
      * split, addr == 0) still takes the exact path.
      */
+    int hint_unmapped = 0;
     {
         struct proc *vo = proc_vma_owner(p);
         struct vma *hv = 0;
@@ -3520,6 +3507,8 @@ uint64 sys_mprotect(void) {
             if (v->valid && v->addr <= addr && v->addr + v->length >= addr + len)
                 hv = v;
         }
+        if (hv && !hv->mapped && hv->addr >= VMA_WINDOW_LO)
+            hint_unmapped = 1;
         if (hv) {
             if (hv->f && (hv->flags & MAP_SHARED) && (prot & PROT_WRITE)) {
                 /* mprotect01 case 3: a MAP_SHARED read-only file mapping
@@ -3562,6 +3551,12 @@ uint64 sys_mprotect(void) {
      */
     int changed = 0;
     uint64 va = addr;
+    /* v2290: a mprotect whose whole range lies inside one hint VMA that has
+     * never faulted (the pthread_create stack case, inside the mmap window)
+     * cannot have any present PTE to update.  Skip the page-table walk; the
+     * kernel-loaded ELF image and interpreter live below VMA_WINDOW_LO. */
+    if (hint_unmapped)
+        goto mprot_walk_done;
     /*
      * a22: a present PTE always has a level-0 page table above it, so when no
      * 2MB chunk of the range has one there is nothing to update.  The loop
@@ -3639,13 +3634,18 @@ mprot_walk_done:
     /* Flush the TLB only when a present PTE actually changed: a protection
      * update on an untouched lazy range needs no flush (same TCG cost as
      * munmap: ~28us per sfence.vma). */
+    if (changed) {
 #ifdef RISCV
-    if (changed) sfence_vma();
+        sfence_vma();
 #else
-    /* LoongArch keeps the old writable TLB entry otherwise: mprotect03's
-     * child kept writing through a protection that was already removed. */
-    if (changed) asm volatile("invtlb 0x0,$zero,$zero");
+        if (len <= 8 * PGSIZE) {
+            for (uint64 a = addr; a < addr + len; a += PGSIZE)
+                invtlb_va(a);
+        } else {
+            asm volatile("invtlb 0x0,$zero,$zero");
+        }
 #endif
+    }
     // #ifdef LOONGARCH
     //     asm volatile("invtlb 0x0,$zero,$zero");
     // #endif

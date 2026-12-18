@@ -24,6 +24,12 @@
 
 #define LOONGARCH_CSR_SAVE0 0x30 /* Kscratch registers */
 #define LOONGARCH_CSR_SAVE1 0x31
+#define LOONGARCH_CSR_SAVE2 0x32
+#define LOONGARCH_CSR_SAVE3 0x33
+#define LOONGARCH_CSR_TLBRBADV 0x89
+#define LOONGARCH_CSR_ASID 0x18
+#define LOONGARCH_CSR_TLBIDX 0x10
+#define LOONGARCH_CSR_TLBREHI 0x8e
 #define LOONGARCH_CSR_TLBRELO0 0x8c /* TLB refill entry low  (even page) */
 #define LOONGARCH_CSR_TLBRELO1 0x8d /* TLB refill entry low  (odd page) */
 

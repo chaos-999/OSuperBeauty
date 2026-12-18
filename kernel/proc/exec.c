@@ -377,11 +377,14 @@ restart:
     /* Linux exec permission: at least one execute bit is required, even
      * for root (execve03's 0444 file expects EACCES).  The VFS inode's
      * i_mode field is not populated, so ask the filesystem by path. */
-    {
+    if (ip->i_mode != 0) {
+        if ((ip->i_mode & 0111) == 0) {
+            ret = -EACCES;
+            goto bad;
+        }
+    } else {
         struct kstat eks;
         if (vfs_ext_stat(path, &eks, 0) == 0 && (eks.st_mode & 0111) == 0) {
-            /* ip is already allocated+locked-in-namei form here; returning
-             * directly leaked one inode-table entry per EACCES exec. */
             ret = -EACCES;
             goto bad;
         }
@@ -649,7 +652,9 @@ restart:
      * new image's page table here.  It maps the kernel; the old table is
      * released below only after this switch. */
     w_satp(MAKE_SATP(p->pagetable));
-    sfence_vma();
+    /* v2269: QEMU flushes its TLB on satp writes; the old full sfence
+     * here cost ~28 us per exec.  proc_use_pagetable() already relies on
+     * this implicit flush for every context switch. */
 #elif defined(LOONGARCH)
     /* v21.15 non-KPTI (LA): trap return no longer writes PGDL, so exec must
      * install the new image's page table here (DMW maps the kernel). */
@@ -660,8 +665,11 @@ restart:
     p->asid = proc_alloc_asid();
     w_csr_pgdl(VIRT2PHY((uint64)p->pagetable));
     w_csr_asid((uint32)p->asid);
-    asm volatile("invtlb 0x0,$zero,$zero");
-    proc_drop_asid(old_asid);
+    if (!was_shared) {
+        if (old_asid >= 1 && old_asid < 1024) invtlb_asid((uint32)old_asid);
+        else asm volatile("invtlb 0x0,$zero,$zero");
+        proc_drop_asid(old_asid);
+    }
 #endif
     p->sz = sz;
     p->heap_start = sz;                     // Process size only includes program segments, not stack
@@ -732,6 +740,7 @@ restart:
      * bury it; fork() children (the hackbench workers) deliberately do not
      * get this boost, otherwise the fork loop starves its own parent. */
     sig_reset_on_exec(p);
+    fp_reset(p);
     proc_fresh_set(p, 1);
     /* PTRACE_TRACEME: report a SIGTRAP stop after a successful exec,
      * before the new image gets to run (Linux post-exec ptrace stop). */
@@ -820,6 +829,10 @@ int execve(char *path, char **argv, char **envp) {
     char *sb_path;
     char **sb_argv;
     int hdr_n;
+#ifdef LOONGARCH
+    struct la_mm *newmm = 0;
+    struct la_mm *old_lamm = 0;
+#endif
 
 restart:
     /* v21.45: detect a "#!" script from the ELF header read below instead
@@ -842,11 +855,14 @@ restart:
     /* Linux exec permission: at least one execute bit is required, even
      * for root (execve03's 0444 file expects EACCES).  The VFS inode's
      * i_mode field is not populated, so ask the filesystem by path. */
-    {
+    if (ip->i_mode != 0) {
+        if ((ip->i_mode & 0111) == 0) {
+            ret = -EACCES;
+            goto bad;
+        }
+    } else {
         struct kstat eks;
         if (vfs_ext_stat(path, &eks, 0) == 0 && (eks.st_mode & 0111) == 0) {
-            /* ip is already allocated+locked-in-namei form here; returning
-             * directly leaked one inode-table entry per EACCES exec. */
             ret = -EACCES;
             goto bad;
         }
@@ -890,6 +906,70 @@ restart:
     uint64 start_vaddr = 0;
     int first_load_set = 0;
     int start_set = 0;
+    /* v2315: allocate LA address-space metadata and a contiguous code block
+     * for the largest aligned R-X prefix of a non-PIE image. */
+    newmm = la_mm_alloc();
+    if (newmm == 0) goto bad;
+    {
+        struct la_image *im = la_image_alloc();
+        if (im == 0) goto bad;
+        newmm->img = im;
+#ifndef LA2K1000
+        if (load_bias == 0) {
+            uint64 img_end = 0;
+            for (int pi = 0; pi < (int)elf.phnum; pi++) {
+                struct proghdr pph;
+                uint64 poff = elf.phoff + (uint64)pi * sizeof(pph);
+                if (ip->i_op->read(ip, 0, (uint64)&pph, poff, sizeof(pph)) != sizeof(pph))
+                    goto bad;
+                if (pph.type != ELF_PROG_LOAD) continue;
+                uint64 e = pph.vaddr + pph.memsz;
+                if (e > img_end) img_end = e;
+            }
+            uint64 dheap_est = PGROUNDUP(img_end) & ~(LA_DBLOCK_SIZE - 1);
+            for (int pi = 0; pi < (int)elf.phnum && im->code_n == 0; pi++) {
+                struct proghdr pph;
+                uint64 poff = elf.phoff + (uint64)pi * sizeof(pph);
+                if (ip->i_op->read(ip, 0, (uint64)&pph, poff, sizeof(pph)) != sizeof(pph))
+                    goto bad;
+                if (pph.type != ELF_PROG_LOAD) continue;
+                if (!(pph.flags & ELF_PROG_FLAG_EXEC) || (pph.flags & ELF_PROG_FLAG_WRITE)) continue;
+                if (pph.filesz < 65536) continue;
+                uint64 cur = pph.vaddr;
+                uint64 end = pph.vaddr + pph.filesz;
+                if (end > dheap_est) end = dheap_est;
+                uint64 base = cur;
+                while (im->code_n < LA_MAX_CODE_WIN) {
+                    uint64 cs = 1048576;
+                    while (cs >= 65536) {
+                        if ((cur & (cs - 1)) == 0 && cur + cs <= end) break;
+                        cs >>= 1;
+                    }
+                    if (cs < 65536) break;
+                    uint64 mem = (uint64)kmalloc_nz(cs);
+                    if (mem == 0) goto bad;
+                    page_ref_set_block((void *)mem, (int)(cs / PGSIZE));
+                    int wi = im->code_n;
+                    im->code_size[wi] = cs;
+                    im->code_mem[wi] = mem;
+                    uint64 psz = cs / 2;
+                    im->code_ps[wi] = (psz == 524288) ? 19 : (psz == 262144) ? 18 :
+                                      (psz == 131072) ? 17 : (psz == 65536) ? 16 :
+                                      (psz == 32768) ? 15 : 14;
+                    im->code_elo0[wi] = PA2PTE(mem) | PTE_V | PTE_PLV | PTE_MAT | PTE_G;
+                    im->code_elo1[wi] = PA2PTE(mem + psz) | PTE_V | PTE_PLV | PTE_MAT | PTE_G;
+                    im->code_n++;
+                    cur += cs;
+                }
+                if (im->code_n > 0) {
+                    im->code_ok = 1;
+                    im->code_va = base;
+                    im->code_span = cur - base;
+                }
+            }
+        }
+#endif
+    }
     for (i = 0, off = elf.phoff; i < elf.phnum; i++, off += sizeof(ph)) {
         if (ip->i_op->read(ip, 0, (uint64)&ph, off, sizeof(ph)) != sizeof(ph)) goto bad;
         if (ph.type == ELF_PROG_INTERP) {
@@ -915,16 +995,46 @@ restart:
             uint64 sz1;
             uint64 alloc_lo = PGROUNDDOWN(start_vaddr);
             uint64 alloc_hi = PGROUNDUP(seg_va + ph.memsz);
-#ifdef LA2K1000
-            if ((sz1 = uvmalloc_nz(pagetable, alloc_lo, alloc_hi,
-                                   PTE_P | PTE_W | PTE_PLV | PTE_MAT | PTE_D | PTE_U)) == 0)
-#else
-            if ((sz1 = uvmalloc_nz(pagetable, alloc_lo, alloc_hi,
-                                   PTE_P | PTE_W | PTE_PLV | PTE_MAT | PTE_D)) == 0)
+            struct la_image *cim = newmm->img;
+            int code_window = cim && cim->code_ok && cim->code_n > 0 &&
+                              cim->code_va == seg_va &&
+                              cim->code_span <= ph.filesz;
+            if (code_window) {
+                uint64 win_end = seg_va;
+#ifndef LA2K1000
+                uint64 cperm = PTE_P | PTE_W | PTE_PLV | PTE_MAT | PTE_D;
+                for (int wi = 0; wi < cim->code_n; wi++) {
+                    uint64 wa = cim->code_va;
+                    for (int wj = 0; wj < wi; wj++) wa += cim->code_size[wj];
+                    uint64 wend = wa + cim->code_size[wi];
+                    for (uint64 ca = wa; ca < wend; ca += PGSIZE) {
+                        if (mappages(pagetable, ca, PGSIZE,
+                                     cim->code_mem[wi] + (ca - wa), cperm) < 0)
+                            goto bad;
+                    }
+                    win_end = wend;
+                }
 #endif
-                goto bad;
+                if (win_end < alloc_hi) {
+                    if ((sz1 = uvmalloc_nz(pagetable, win_end, alloc_hi,
+                                           PTE_P | PTE_W | PTE_PLV | PTE_MAT | PTE_D)) == 0)
+                        goto bad;
+                    sz = sz1;
+                } else {
+                    sz = alloc_hi;
+                }
+            } else {
+#ifdef LA2K1000
+                if ((sz1 = uvmalloc_nz(pagetable, alloc_lo, alloc_hi,
+                                       PTE_P | PTE_W | PTE_PLV | PTE_MAT | PTE_D | PTE_U)) == 0)
+#else
+                if ((sz1 = uvmalloc_nz(pagetable, alloc_lo, alloc_hi,
+                                       PTE_P | PTE_W | PTE_PLV | PTE_MAT | PTE_D)) == 0)
+#endif
+                    goto bad;
+                sz = sz1;
+            }
             start_vaddr = alloc_hi;
-            sz = sz1;
 
             uint margin_size = 0;
             if ((seg_va % PGSIZE) != 0) margin_size = seg_va % PGSIZE;
@@ -970,6 +1080,15 @@ restart:
     p = myproc();
     uint64 oldsz = p->sz;
     sz = PGROUNDUP(sz);
+    newmm->dheap_va = sz & ~(LA_DBLOCK_SIZE - 1);
+    if (newmm->img && newmm->img->code_ok) {
+        uint64 c0 = newmm->img->code_va;
+        uint64 c1 = c0 + newmm->img->code_span;
+        uint64 h0 = newmm->dheap_va;
+        uint64 h1 = h0 + LA_DBLOCK_SIZE;
+        if (c0 < h1 && c1 > h0)
+            newmm->img->code_ok = 0;
+    }
 
     sp = USTACK_TOP;
     stackbase = USTACK;
@@ -1111,7 +1230,9 @@ restart:
     /* v21.14 non-KPTI: install the new image's table before the old one is
      * freed; traps no longer reload satp. */
     w_satp(MAKE_SATP(p->pagetable));
-    sfence_vma();
+    /* v2269: QEMU flushes its TLB on satp writes; the old full sfence
+     * here cost ~28 us per exec.  proc_use_pagetable() already relies on
+     * this implicit flush for every context switch. */
 #elif defined(LOONGARCH)
     /* v21.15 non-KPTI (LA): install the new image's table before the old one
      * is freed; traps no longer reload PGDL. */
@@ -1122,11 +1243,20 @@ restart:
     p->asid = proc_alloc_asid();
     w_csr_pgdl(VIRT2PHY((uint64)p->pagetable));
     w_csr_asid((uint32)p->asid);
-    asm volatile("invtlb 0x0,$zero,$zero");
-    proc_drop_asid(old_asid);
+    if (!was_shared) {
+        if (old_asid >= 1 && old_asid < 1024) invtlb_asid((uint32)old_asid);
+        else asm volatile("invtlb 0x0,$zero,$zero");
+        proc_drop_asid(old_asid);
+    }
+    old_lamm = p->lamm;
+    p->lamm = newmm;
+    newmm = 0;
 #endif
     p->sz = sz;
     p->heap_start = sz;
+#ifdef LOONGARCH
+    la_mm_sync(p);
+#endif
     p->interp_start = has_interp ? interp_base : 0;
     p->interp_end = has_interp ? interp_end : 0;
 
@@ -1173,6 +1303,9 @@ restart:
                      (old_interp_end - old_interp_start + PGSIZE - 1) / PGSIZE, 1);
         proc_freepagetable(oldpagetable, oldsz);
     }
+#ifdef LOONGARCH
+    if (old_lamm) la_mm_put(old_lamm);
+#endif
     /* The new image is private now: reset the CLONE_VM/VMA/TID state. */
     p->pt_shared = 0;
     p->tg_shared = 0;
@@ -1200,6 +1333,7 @@ restart:
      * bury it; fork() children (the hackbench workers) deliberately do not
      * get this boost, otherwise the fork loop starves its own parent. */
     sig_reset_on_exec(p);
+    fp_reset(p);
     proc_fresh_set(p, 1);
     /* PTRACE_TRACEME: report a SIGTRAP stop after a successful exec,
      * before the new image gets to run (Linux post-exec ptrace stop). */
@@ -1210,6 +1344,9 @@ restart:
 bad:
     if (ret != -ENOEXEC)
         printf("execve: Failed for path %s ret=%d\n", path, ret);
+#ifdef LOONGARCH
+    if (newmm) la_mm_put(newmm);
+#endif
     if (pagetable) proc_freepagetable(pagetable, sz);
     if (ip) ip->i_op->unlock(ip);
     return ret;
