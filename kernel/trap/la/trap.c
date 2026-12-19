@@ -123,6 +123,14 @@ int vmatrylazytouch(uint64 va) {
     if (v == 0) {
         /* v21.43: lazy exec stack (see the RISC-V path). */
         if (va >= USTACK && va < USTACK_TOP) {
+            {
+                pte_t *zpt = walk(p->pagetable, PGROUNDDOWN(va), 0);
+                if (zpt && (*zpt & PTE_V) && is_zero_page(PTE2PA(*zpt))) {
+                    if (zero_page_break_writable(p->pagetable, PGROUNDDOWN(va)) != 0)
+                        return 0;
+                    return 1;
+                }
+            }
             void *spa = kalloc();
             if (spa == NULL) return 0;
             int shr = mappages_try(p->pagetable, PGROUNDDOWN(va), PGSIZE, (uint64)spa,
@@ -133,6 +141,14 @@ int vmatrylazytouch(uint64 va) {
         /* Defensive demand-zero page for a hole in the brk heap. */
         struct proc *owner = proc_vma_owner(p);
         if (owner->heap_start == 0 || va < owner->heap_start || va >= owner->sz) return 0;
+        {
+            pte_t *zpt = walk(p->pagetable, PGROUNDDOWN(va), 0);
+            if (zpt && (*zpt & PTE_V) && is_zero_page(PTE2PA(*zpt))) {
+                if (zero_page_break_writable(p->pagetable, PGROUNDDOWN(va)) != 0)
+                    return 0;
+                return 1;
+            }
+        }
 #ifdef LOONGARCH
         {
             int hr = la_dblock_ensure(owner, PGROUNDDOWN(va));

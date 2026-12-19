@@ -1279,9 +1279,97 @@ int zero_page_unshare(pagetable_t pagetable, uint64 va) {
     if (!is_zero_page(PTE2PA(*pte))) return 0;
     char *mem = kalloc();
     if (mem == NULL) return -1;
-    uint64 flags = PTE_FLAGS(*pte);
+    uint64 flags = PTE_FLAGS(*pte) & ~PTE_COW;
     *pte = PA2PTE((uint64)mem) | flags;
     cow_flush_tlb_va(pagetable, va);
+    return 0;
+}
+
+/* Break a shared zero-page mapping for a heap/stack write fault: allocate a
+ * private zeroed page and grant write access in one shot. */
+int zero_page_break_writable(pagetable_t pagetable, uint64 va) {
+    va = PGROUNDDOWN(va);
+    pte_t *pte = walk(pagetable, va, 0);
+    if (pte == 0 || (*pte & PTE_V) == 0) return -1;
+    if (!is_zero_page(PTE2PA(*pte))) return -1;
+    char *mem = kalloc();
+    if (mem == NULL) return -1;
+    uint64 flags = PTE_FLAGS(*pte) & ~PTE_COW;
+#ifdef RISCV
+    flags |= PTE_R | PTE_W | PTE_U;
+#else
+    flags |= PTE_W | PTE_D | PTE_U;
+#endif
+    *pte = PA2PTE((uint64)mem) | flags;
+    cow_flush_tlb_va(pagetable, va);
+    return 0;
+}
+
+#ifdef LOONGARCH
+static int la_pa_in_data_block(struct proc *p, uint64 pa) {
+    if (!p || !p->lamm) return 0;
+    struct la_dblock *db = p->lamm->dblock;
+    if (db && db->mem && pa >= db->mem && pa < db->mem + LA_DBLOCK_SIZE) return 1;
+    return 0;
+}
+#endif
+
+/* Fast path for read() of an all-zero ramfs file into a private anonymous
+ * user buffer: replace each page with the shared zero page (read-only; a
+ * later write faults and gets a private zeroed page).  Semantically identical
+ * to zeroing the bytes but avoids touching every byte. */
+int zero_map_anon_read(pagetable_t pagetable, uint64 addr, uint64 len) {
+    struct proc *p = myproc();
+    if (!p || pagetable != p->pagetable || len == 0) return -1;
+    if ((addr & (PGSIZE - 1)) || (len & (PGSIZE - 1))) return -1;
+    uint64 end = addr + len;
+    if (end < addr || end > MAXVA) return -1;
+    struct proc *owner = proc_vma_owner(p);
+    for (uint64 a = addr; a < end; a += PGSIZE) {
+        struct vma *v = findvma(p, a);
+        if (v) {
+            if (v->f != 0 || v->shm != 0 || (v->flags & MAP_SHARED) ||
+                !(v->prot & PROT_WRITE))
+                return -1;
+        } else {
+            if (!owner || owner->heap_start == 0 ||
+                a < owner->heap_start || a >= owner->sz)
+                return -1;
+        }
+        pte_t *pte = walk(pagetable, a, 0);
+        if (pte == 0 || (*pte & PTE_V) == 0 || (*pte & PTE_U) == 0)
+            return -1;
+    }
+#ifdef LOONGARCH
+    la_dblock_zero_range(p, addr, end - addr);
+#endif
+    int changed = 0;
+    for (uint64 a = addr; a < end; a += PGSIZE) {
+        pte_t *pte = walk(pagetable, a, 0);
+        if (pte == 0 || (*pte & PTE_V) == 0) return -1;
+        uint64 pa = PTE2PA(*pte);
+        if (is_zero_page(pa) && !(*pte & PTE_W)) continue;
+        if (!is_zero_page(pa)) {
+            int keep = 0;
+#ifdef LOONGARCH
+            keep = la_pa_in_data_block(p, pa);
+#endif
+            if (!keep && page_ref_dec(pa) == 0) {
+#ifdef LOONGARCH
+                kfree((void *)(pa | DMWIN_MASK));
+#else
+                kfree((void *)pa);
+#endif
+            }
+        }
+#ifdef RISCV
+        *pte = PA2PTE(zero_page_pa()) | PTE_V | PTE_R | PTE_U | PTE_COW;
+#else
+        *pte = PA2PTE(zero_page_pa()) | PTE_V | PTE_P | PTE_PLV | PTE_MAT | PTE_COW;
+#endif
+        changed = 1;
+    }
+    if (changed) cow_flush_tlb();
     return 0;
 }
 
@@ -1296,6 +1384,13 @@ int cow_break(pagetable_t pagetable, uint64 va) {
 
     uint64 pa = PTE2PA(*pte);
     uint64 flags = PTE_FLAGS(*pte);
+    if (is_zero_page(pa)) {
+        char *mem = kalloc();
+        if (!mem) return -1;
+        *pte = PA2PTE((uint64)mem) | ((flags | COW_WRITE_BITS) & ~PTE_COW);
+        cow_flush_tlb_va(pagetable, va);
+        return 0;
+    }
     if (page_ref_get(pa) == 1) {
         *pte = (*pte | COW_WRITE_BITS) & ~PTE_COW;
         cow_flush_tlb_va(pagetable, va);
@@ -1949,7 +2044,15 @@ int zeroout_faulted(pagetable_t pagetable, uint64 dstva, uint64 len)
             if (cur_pt) {
                 pte_t pte = cur_pt[(va0 - base) / PGSIZE];
                 if ((pte & PTE_V) && (pte & PTE_U)) {
-                    pa0 = PTE2PA(pte);
+                    uint64 zpa = PTE2PA(pte);
+                    if (is_zero_page(zpa)) {
+                        uint64 n = PGSIZE - (dstva - va0);
+                        if (n > len) n = len;
+                        dstva += n;
+                        len -= n;
+                        continue;
+                    }
+                    pa0 = zpa;
 #ifdef LOONGARCH
                     pa0 |= DMWIN_MASK;
 #endif

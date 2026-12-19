@@ -410,7 +410,8 @@ retry_read:
     acquire(&ramfs_lock);
     if (nd->data == 0) {
         if (is_user) {
-            if (zeroout_faulted(myproc()->pagetable, addr, (uint64)n) != 0) {
+            if (zero_map_anon_read(myproc()->pagetable, addr, (uint64)n) != 0 &&
+                zeroout_faulted(myproc()->pagetable, addr, (uint64)n) != 0) {
                 release(&ramfs_lock);
                 if (!prefaulted) {
                     if (user_prefault(myproc()->pagetable, addr, (uint64)n) != 0)
