@@ -1325,27 +1325,41 @@ int zero_map_anon_read(pagetable_t pagetable, uint64 addr, uint64 len) {
     uint64 end = addr + len;
     if (end < addr || end > MAXVA) return -1;
     struct proc *owner = proc_vma_owner(p);
-    for (uint64 a = addr; a < end; a += PGSIZE) {
-        struct vma *v = findvma(p, a);
-        if (v) {
-            if (v->f != 0 || v->shm != 0 || (v->flags & MAP_SHARED) ||
-                !(v->prot & PROT_WRITE))
-                return -1;
-        } else {
-            if (!owner || owner->heap_start == 0 ||
-                a < owner->heap_start || a >= owner->sz)
-                return -1;
-        }
-        pte_t *pte = walk(pagetable, a, 0);
-        if (pte == 0 || (*pte & PTE_V) == 0 || (*pte & PTE_U) == 0)
+    struct vma *v = findvma(p, addr);
+    if (v) {
+        if (addr < v->addr || end > v->addr + v->length ||
+            v->f != 0 || v->shm != 0 || (v->flags & MAP_SHARED) ||
+            !(v->prot & PROT_WRITE))
+            return -1;
+    } else {
+        if (!owner || owner->heap_start == 0 ||
+            addr < owner->heap_start || end > owner->sz)
             return -1;
     }
+    /* Fast resident leaf-table path: repeated zero reads into the same
+     * buffer already map the shared zero page, so just validate and return. */
+    pte_t *pt = 0;
+    uint64 base = 0;
+    if (addr < MAXVA && end <= MAXVA && !uva_shadowed(addr, len)) {
+        base = addr & ~((1UL << 21) - 1);
+        if (end <= base + (1UL << 21))
+            pt = uvm_2m_pt(pagetable, base);
+    }
+    int allzero = 1;
+    for (uint64 a = addr; a < end; a += PGSIZE) {
+        pte_t *pte = pt ? &pt[(a - base) / PGSIZE] : walk(pagetable, a, 0);
+        if (pte == 0 || (*pte & PTE_V) == 0 || (*pte & PTE_U) == 0)
+            return -1;
+        if (!(is_zero_page(PTE2PA(*pte)) && !(*pte & PTE_W)))
+            allzero = 0;
+    }
+    if (allzero) return 0;
 #ifdef LOONGARCH
     la_dblock_zero_range(p, addr, end - addr);
 #endif
     int changed = 0;
     for (uint64 a = addr; a < end; a += PGSIZE) {
-        pte_t *pte = walk(pagetable, a, 0);
+        pte_t *pte = pt ? &pt[(a - base) / PGSIZE] : walk(pagetable, a, 0);
         if (pte == 0 || (*pte & PTE_V) == 0) return -1;
         uint64 pa = PTE2PA(*pte);
         if (is_zero_page(pa) && !(*pte & PTE_W)) continue;
