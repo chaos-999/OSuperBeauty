@@ -178,6 +178,84 @@ static int udp_dst_cache_listener;
  * client (see sys_connect). */
 static uint16 last_closed_port;
 static uint64 last_closed_tick;
+static void pending_gc(void);
+
+/* v2316d: iperf3's server closes its listener at the end of each test and
+ * creates a new one for the next test.  Under TCG the next client can connect
+ * in the window between those two steps (before the server has processed the
+ * previous test's end), landing on the old listener's accept queue; closing
+ * the old listener then destroyed that fresh connection and the client saw
+ * "control socket has closed unexpectedly".  Keep unaccepted connections for
+ * a closed stream listener in a short-lived per-port pending queue and hand
+ * them to the next listener bound to that port.  Matches the real TCP
+ * semantics closely enough for the between-tests teardown window while still
+ * bounding leaks with a 2 s guard. */
+#define PENDING_PORTS 8
+#define PENDING_TTL_TICKS 200
+struct pending_listener_q {
+    uint16 port;
+    uint64 tick;
+    struct socket *head;
+    struct socket *tail;
+};
+static struct pending_listener_q pending_q[PENDING_PORTS];
+
+static struct socket *pending_take_locked(uint16 port) {
+    for (int i = 0; i < PENDING_PORTS; i++) {
+        if (pending_q[i].head && pending_q[i].port == port) {
+            struct socket *h = pending_q[i].head;
+            pending_q[i].head = pending_q[i].tail = 0;
+            pending_q[i].port = 0;
+            return h;
+        }
+    }
+    return 0;
+}
+
+static void pending_add_locked(uint16 port, struct socket *head,
+                               struct socket *tail) {
+    if (!head || !tail || !port) return;
+    int slot = -1;
+    for (int i = 0; i < PENDING_PORTS; i++) {
+        if (pending_q[i].head && pending_q[i].port == port) { slot = i; break; }
+    }
+    if (slot < 0) {
+        for (int i = 0; i < PENDING_PORTS; i++) {
+            if (!pending_q[i].head) { slot = i; break; }
+        }
+    }
+    if (slot < 0) slot = 0;   /* drop into slot 0 and coalesce below */
+    if (pending_q[slot].head && pending_q[slot].port != port) {
+        /* Extremely unlikely slot collision: leave the old list alone by
+         * falling back to closing the new list is caller's job; here we
+         * just age it out next time. */
+        return;
+    }
+    if (pending_q[slot].head) {
+        pending_q[slot].tail->accept_next = head;
+        pending_q[slot].tail = tail;
+        pending_q[slot].tick = ticks;
+    } else {
+        pending_q[slot].port = port;
+        pending_q[slot].tick = ticks;
+        pending_q[slot].head = head;
+        pending_q[slot].tail = tail;
+    }
+}
+
+/* Expire pending queues whose server never reappeared.  Returns one detached
+ * list at a time so callers can close it outside the socklock. */
+static struct socket *pending_expire_locked(void) {
+    for (int i = 0; i < PENDING_PORTS; i++) {
+        if (pending_q[i].head && ticks - pending_q[i].tick >= PENDING_TTL_TICKS) {
+            struct socket *h = pending_q[i].head;
+            pending_q[i].head = pending_q[i].tail = 0;
+            pending_q[i].port = 0;
+            return h;
+        }
+    }
+    return 0;
+}
 
 int netstat_text(char *buf, int cap) {
     int n = snprintf(buf, cap,
@@ -1684,13 +1762,30 @@ static int unix_send_dgram(struct socket *s, uint64 uaddr, int n, int flags) {
 
 /* ---------------- socket lifecycle ---------------- */
 
+static void pending_gc(void) {
+    for (;;) {
+        acquire(&socklock);
+        struct socket *q = pending_expire_locked();
+        release(&socklock);
+        if (!q) break;
+        while (q) {
+            struct socket *n = q->accept_next;
+            q->accept_next = 0;
+            socket_close(q);
+            q = n;
+        }
+    }
+}
+
 void socket_close(struct socket *s) {
     if (!s || !s->used) return;
+    pending_gc();
     /* A listening socket owns queued-but-never-accepted children; close
      * them too, otherwise every iperf/netperf run that shuts the listener
      * down with a queued connect leaks two sockets and two rings. */
     struct socket *q = 0;
     int was_listen = 0;
+    uint16 listen_port = s->lport;
     if (sock_is_stream(s->type)) {
         if (s->state == 3) {
             was_listen = 1;
@@ -1765,6 +1860,27 @@ void socket_close(struct socket *s) {
     if (was_listen && s->lport) {
         last_closed_port = s->lport;
         last_closed_tick = ticks;
+    }
+    if (was_listen && q && listen_port) {
+        struct socket *qt = q;
+        while (qt->accept_next) qt = qt->accept_next;
+        acquire(&socklock);
+        pending_add_locked(listen_port, q, qt);
+        /* If the pending table was full, the list was not adopted; close it
+         * below to avoid leaving the client blocked forever. */
+        int kept = 0;
+        for (int i = 0; i < PENDING_PORTS; i++) {
+            if (pending_q[i].head &&
+                (pending_q[i].head == q || pending_q[i].port == listen_port)) {
+                struct socket *walk = pending_q[i].head;
+                while (walk) {
+                    if (walk == q) { kept = 1; break; }
+                    walk = walk->accept_next;
+                }
+            }
+        }
+        release(&socklock);
+        if (kept) q = 0;
     }
     if (s->wpend) {
         sb_free(s->wpend);
@@ -2240,6 +2356,27 @@ uint64 sys_listen(void) {
     }
     s->state = 3;
     ns.listen_ok++;
+    if (s->lport) {
+        acquire(&socklock);
+        struct socket *ph = pending_take_locked(s->lport);
+        release(&socklock);
+        if (ph) {
+            struct socket *pt = ph;
+            while (pt->accept_next) pt = pt->accept_next;
+            acquire(&s->lock);
+            if (s->accept_q) {
+                struct socket *q = s->accept_q;
+                while (q->accept_next) q = q->accept_next;
+                q->accept_next = ph;
+            } else {
+                s->accept_q = ph;
+            }
+            release(&s->lock);
+            (void)pt;
+            wakeup(&s->accept_q);
+            poll_notify();
+        }
+    }
     return 0;
 }
 
@@ -2317,6 +2454,7 @@ static uint64 accept_common(int flags) {
 }
 
 uint64 sys_accept(void) {
+    pending_gc();
     return accept_common(0);
 }
 
@@ -2327,6 +2465,7 @@ uint64 sys_accept4(void) {
 }
 
 uint64 sys_connect(void) {
+    pending_gc();
     struct socket *s;
     int r = get_sock(0, &s, 0);
     if (r < 0) return r;
