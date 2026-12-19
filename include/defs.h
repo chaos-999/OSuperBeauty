@@ -286,6 +286,24 @@ void qsort(void *, size_t, size_t, int (*)(const void *, const void *));
 void buddy_init(void);
 void *buddy_kalloc(uint64 size);
 void *buddy_kalloc_nz(uint64 size);
+#ifdef LOONGARCH
+struct la_mm; struct la_image; struct la_dblock; struct proc;
+void page_ref_set_block(void *base, int npages);
+void page_ref_clear_block(void *base, int npages);
+struct la_mm *la_mm_alloc(void);
+void la_mm_put(struct la_mm *m);
+struct la_mm *la_mm_fork(struct la_mm *old);
+void la_mm_sync(struct proc *p);
+int la_dblock_make_private(struct proc *p);
+int la_dblock_ensure(struct proc *p, uint64 va);
+void la_huge_touch_range(struct proc *p, uint64 va, uint64 len);
+void la_mm_after_sz(struct proc *p);
+void la_dblock_zero_range(struct proc *p, uint64 lo, uint64 hi);
+void la_code_disable(struct proc *p);
+void la_fork_heap_fixup(struct proc *p, struct proc *np);
+struct la_image *la_image_alloc(void);
+void la_image_put(struct la_image *img);
+#endif
 void *kmalloc_nz(uint64);
 void buddy_kfree(void *ptr);
 uint64 buddy_get_size(void *ptr);
@@ -403,3 +421,7 @@ void fp_reset(struct proc *);
 void fp_enable_lazy(struct proc *);
 
 extern volatile uint64 cur_satp, cur_pgdl, cur_asid;
+
+void la_tlb_update_pair(uint64 pair, uint64 pte0, uint64 pte1);
+void la_tlb_inv_va(uint64 va);
+void la_tlb_reload_va(pagetable_t pt, uint64 va);

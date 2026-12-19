@@ -1,6 +1,10 @@
 #include "types.h"
 #include "platform.h"
 #include "defs.h"
+
+#ifdef LOONGARCH
+#define LA_PAD (128UL * 1024UL)
+#endif
 #include "net/socket.h"
 #include "param.h"
 #include "memlayout.h"
@@ -273,8 +277,34 @@ static inline void vma_note_range(struct proc *vo, uint64 addr, uint64 len) {
 uint64 sys_brk(void) {
     uint64 addr;
     uint64 n = myproc()->trapframe->a0;
+    struct proc *mp = myproc();
+#ifdef LOONGARCH
+    struct proc *owner = (mp->leader && mp->leader->state != UNUSED) ? mp->leader : mp;
+    addr = owner->brk_user ? owner->brk_user : owner->sz;
+    if (n == 0) return addr;
+    if (n < addr) {
+        if (growproc((int64)n - (int64)owner->sz) < 0) return (uint64)-ENOMEM;
+        owner->brk_user = n;
+        if (mp != owner) mp->brk_user = n;
+        return n;
+    }
+    if (n == addr) return n;
     {
-        struct proc *mp = myproc();
+        /* LA lazy brk: keep the internal break padded to the next 128 KiB
+         * window so 16-page fault batches and the 128 KiB heap huge-TLB
+         * window remain usable for libcs that grow brk in single pages
+         * (musl).  The user-visible break (brk(0) / return value) stays
+         * exactly what the caller requested. */
+        uint64 target = (n + LA_PAD - 1) & ~(LA_PAD - 1);
+        if (target > owner->sz) {
+            if (growproc((int64)target - (int64)owner->sz) < 0) return (uint64)-ENOMEM;
+        }
+    }
+    owner->brk_user = n;
+    if (mp != owner) mp->brk_user = n;
+    return n;
+#else
+    {
         struct proc *owner = (mp->leader && mp->leader->state != UNUSED) ? mp->leader : mp;
         addr = owner->sz;
     }
@@ -288,6 +318,7 @@ uint64 sys_brk(void) {
     }
     // printf("ret:%p\n", myproc()->sz);
     return n;
+#endif
 }
 
 /*
@@ -1207,6 +1238,9 @@ uint64 sys_mmap(void) {
      * code silently allocated for length 0. */
     if (sz == 0)
         return -EINVAL;
+#ifdef LOONGARCH
+    if (addr != 0) la_huge_touch_range(myproc(), addr, sz);
+#endif
     sz_zero = 0;
     {
         int sharing = flags & (MAP_SHARED | MAP_PRIVATE);
@@ -1423,6 +1457,9 @@ uint64 sys_munmap(void) {
     uint64 start = PGROUNDDOWN(addr);
     uint64 end = PGROUNDUP(addr + sz);
     if (end <= start) return -EINVAL;
+#ifdef LOONGARCH
+    la_huge_touch_range(p, start, end - start);
+#endif
 
     /*
      * munmap() may span several VMAs and may punch a hole in the middle of
@@ -3479,6 +3516,9 @@ uint64 sys_mprotect(void) {
      * user page table, otherwise mprotect(0x80000000, ...) would expose
      * kernel RAM to user mode. */
     if (uva_shadowed(addr, len)) return -ENOMEM;
+#ifdef LOONGARCH
+    la_huge_touch_range(p, addr, len);
+#endif
 
     /*
      * a22: pthread_create mprotects the thread stack it just mmap()ed, and
@@ -3629,12 +3669,7 @@ mprot_walk_done:
 #ifdef RISCV
         sfence_vma();
 #else
-        if (len <= 8 * PGSIZE) {
-            for (uint64 a = addr; a < addr + len; a += PGSIZE)
-                invtlb_va(a);
-        } else {
-            asm volatile("invtlb 0x0,$zero,$zero");
-        }
+        asm volatile("invtlb 0x0,$zero,$zero");
 #endif
     }
     // #ifdef LOONGARCH

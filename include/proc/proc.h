@@ -227,6 +227,37 @@ struct vma {
 };
 
 // Per-process state
+#ifdef LOONGARCH
+#define LA_DBLOCK_SIZE (128UL * 1024UL)
+#define LA_DBLOCK_SHIFT 17
+#define LA_MAX_CODE_WIN 4
+struct la_image {
+    uint64 gen;
+    int refcnt;
+    int code_ok;
+    int code_n;
+    uint64 code_va;
+    uint64 code_span;
+    uint64 code_size[LA_MAX_CODE_WIN];
+    uint64 code_mem[LA_MAX_CODE_WIN];
+    uint64 code_elo0[LA_MAX_CODE_WIN];
+    uint64 code_elo1[LA_MAX_CODE_WIN];
+    uint64 code_ps[LA_MAX_CODE_WIN];
+};
+struct la_dblock {
+    uint64 mem;
+    uint64 va;
+    int refcnt;
+};
+struct la_mm {
+    int refcnt;
+    struct la_image *img;
+    struct la_dblock *dblock;
+    uint64 dheap_va;      /* 128K-aligned candidate window, 0 if none */
+    int dheap_disabled;
+};
+#endif
+
 struct proc {
     struct spinlock lock;
 
@@ -288,12 +319,16 @@ struct proc {
     uint64 kstack_pa;             // Physical (identity) address of kernel stack
     uint64 sz;                    // Size of process memory (bytes)
     uint64 heap_start;            // First address of the lazily grown brk heap
+    uint64 brk_user;              // Logical break reported by brk(2) (LA pads internally)
     uint64 last_fault_va;         // v21.48: last anonymous page fault address
     uint64 anon_batch;            // v21.48: pages mapped by that fault
     uint64 interp_start;           // Dynamic interpreter (ld.so) load range, if any
     uint64 interp_end;
     pagetable_t pagetable;        // User page table
     uint64 asid;                  // v21.71: TLB address-space id (shared by CLONE_VM)
+#ifdef LOONGARCH
+    struct la_mm *lamm;           // LA huge-TLB address-space metadata
+#endif
     struct trapframe *trapframe;  // data page for trampoline.S
     uint64 fprs[32];              // saved floating-point registers
     uint64 fcsr;                  // saved floating-point control/status
@@ -328,6 +363,8 @@ struct proc {
     uint64 vma_free_len;
     int vma_holes;
     int vma_hint;
+    int vma_munmap_hint;          /* last exact-match munmap slot (stride fast path) */
+    int vma_munmap_step;          /* previous stride between exact frees */
     int vma_hint2;                /* a29: sibling slot created by a split of
                                    * the hinted VMA, -1 = none */
     uint64 vma_min;               /* v2205: conservative lower/upper bounds of

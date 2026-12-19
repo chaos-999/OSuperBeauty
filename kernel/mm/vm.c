@@ -19,6 +19,318 @@ extern char etext[];  // kernel.ld sets this to end of kernel code.
 
 extern char trampoline[];  // trampoline.S
 
+
+#ifdef LOONGARCH
+/* LA huge-TLB metadata shared with kernel/trap/la/tlbrefill.S. */
+volatile uint64 la_h_code_va;
+volatile uint64 la_h_code_span;
+volatile uint64 la_h_code_limit;
+volatile uint64 la_h_code_n;
+volatile uint64 la_h_code_end[4];
+volatile uint64 la_h_code_elo0[4];
+volatile uint64 la_h_code_elo1[4];
+volatile uint64 la_h_code_ps[4];
+volatile uint64 la_h_data_va;
+volatile uint64 la_h_data_limit;
+volatile uint64 la_h_data_elo;
+volatile int la_h_cur_gen;
+
+static uint64 la_gen_next = 1;
+
+static inline void la_inv_g_all(void) {
+    asm volatile("invtlb 0x2,$zero,$zero" : : : "memory");
+}
+static inline void la_inv_asid(uint32 asid) {
+    asm volatile("invtlb 0x4,%0,$zero" : : "r"(asid) : "memory");
+}
+
+struct la_mm *la_mm_alloc(void) {
+    struct la_mm *m = (struct la_mm *)kmalloc(sizeof(struct la_mm));
+    if (!m) return 0;
+    m->refcnt = 1;
+    m->img = 0;
+    m->dblock = 0;
+    m->dheap_va = 0;
+    m->dheap_disabled = 0;
+    return m;
+}
+
+struct la_image *la_image_alloc(void) {
+    struct la_image *im = (struct la_image *)kmalloc(sizeof(struct la_image));
+    if (!im) return 0;
+    im->gen = la_gen_next++;
+    im->refcnt = 1;
+    im->code_ok = 0;
+    im->code_n = 0;
+    im->code_va = 0;
+    im->code_span = 0;
+    for (int i = 0; i < LA_MAX_CODE_WIN; i++) {
+        im->code_size[i] = 0; im->code_mem[i] = 0;
+        im->code_elo0[i] = 0; im->code_elo1[i] = 0; im->code_ps[i] = 0;
+    }
+    return im;
+}
+
+void la_image_put(struct la_image *im) {
+    if (!im) return;
+    if (--im->refcnt > 0) return;
+    for (int i = 0; i < LA_MAX_CODE_WIN; i++) {
+        if (im->code_mem[i]) {
+            page_ref_clear_block((void *)im->code_mem[i], (int)(im->code_size[i] / PGSIZE));
+            kfree((void *)im->code_mem[i]);
+        }
+    }
+    kfree(im);
+}
+
+static void la_dblock_free(struct la_dblock *db) {
+    if (!db) return;
+    if (db->mem) {
+        page_ref_clear_block((void *)db->mem, (int)(LA_DBLOCK_SIZE / PGSIZE));
+        kfree((void *)db->mem);
+    }
+    kfree(db);
+}
+
+static struct la_dblock *la_dblock_alloc(uint64 va) {
+    struct la_dblock *db = (struct la_dblock *)kmalloc(sizeof(struct la_dblock));
+    if (!db) return 0;
+    db->mem = (uint64)kmalloc(LA_DBLOCK_SIZE);
+    if (!db->mem) { kfree(db); return 0; }
+    db->va = va;
+    page_ref_set_block((void *)db->mem, (int)(LA_DBLOCK_SIZE / PGSIZE));
+    return db;
+}
+
+void la_mm_put(struct la_mm *m) {
+    if (!m) return;
+    if (--m->refcnt > 0) return;
+    if (m->img) la_image_put(m->img);
+    if (m->dblock) la_dblock_free(m->dblock);
+    kfree(m);
+}
+
+/* Called for non-CLONE_VM fork: new address space sharing code image,
+ * private copy of the heap huge block (if any). */
+struct la_mm *la_mm_fork(struct la_mm *old) {
+    struct la_mm *m = la_mm_alloc();
+    if (!m) return 0;
+    if (!old) return m;
+    m->img = old->img;
+    if (m->img) m->img->refcnt++;
+    m->dheap_va = old->dheap_va;
+    m->dheap_disabled = old->dheap_disabled;
+    if (old->dblock) {
+        struct la_dblock *db = la_dblock_alloc(old->dblock->va);
+        if (!db) { la_mm_put(m); return 0; }
+        memmove((void *)db->mem, (void *)old->dblock->mem, LA_DBLOCK_SIZE);
+        m->dblock = db;
+    }
+    return m;
+}
+
+/* Update the handler-visible globals for the process about to run. */
+void la_mm_sync(struct proc *p) {
+    struct la_mm *m = (p && p->lamm) ? p->lamm : 0;
+    struct la_image *im = m ? m->img : 0;
+    int gen = im ? (int)im->gen : 0;
+    if (gen != la_h_cur_gen) {
+        la_inv_g_all();
+        la_h_cur_gen = gen;
+    }
+    if (im && im->code_ok && im->code_n > 0) {
+        la_h_code_va = im->code_va;
+        la_h_code_span = im->code_span;
+        la_h_code_limit = im->code_va + im->code_span;
+        la_h_code_n = (uint64)im->code_n;
+        uint64 end = im->code_va;
+        for (int i = 0; i < LA_MAX_CODE_WIN; i++) {
+            if (i < im->code_n) end += im->code_size[i];
+            la_h_code_end[i] = end;
+            la_h_code_elo0[i] = im->code_elo0[i];
+            la_h_code_elo1[i] = im->code_elo1[i];
+            la_h_code_ps[i] = im->code_ps[i];
+        }
+    } else {
+        la_h_code_va = 0;
+        la_h_code_span = 0;
+        la_h_code_limit = 0;
+        la_h_code_n = 0;
+    }
+    if (m && m->dblock && !m->dheap_disabled &&
+        p->sz >= m->dblock->va + LA_DBLOCK_SIZE) {
+        la_h_data_va = m->dblock->va;
+        la_h_data_limit = m->dblock->va + LA_DBLOCK_SIZE;
+        la_h_data_elo = PA2PTE(m->dblock->mem) | PTE_V | PTE_PLV | PTE_MAT | PTE_D;
+    } else {
+        la_h_data_va = 0;
+        la_h_data_limit = 0;
+        la_h_data_elo = 0;
+    }
+}
+
+static int la_vm_perm_wr(void) {
+    return PTE_U | PTE_MAT | PTE_P | PTE_D | PTE_W;
+}
+
+/* Convert a PAGE in the heap huge window to the block (first use).  Any
+ * existing pages in the window are copied into the block so walkaddr and
+ * user mappings stay coherent. */
+static int la_dblock_create(struct proc *p, struct la_mm *m, uint64 va) {
+    uint64 base = m->dheap_va;
+    struct la_dblock *db = la_dblock_alloc(base);
+    if (!db) return -1;
+    for (uint64 a = base; a < base + LA_DBLOCK_SIZE; a += PGSIZE) {
+        pte_t *pte = walk(p->pagetable, a, 0);
+        if (!pte || (*pte & PTE_V) == 0) continue;
+        if (PTE_FLAGS(*pte) == PTE_V) continue; /* not a leaf */
+        uint64 opa = PTE2PA(*pte);
+        uint64 off = a - base;
+        if (!is_zero_page(opa)) {
+            uint64 oldva = opa | DMWIN_MASK;
+            memmove((void *)(db->mem + off), (void *)oldva, PGSIZE);
+            if (page_ref_dec(opa) == 0) kfree((void *)oldva);
+        }
+        uint64 flags = PTE_FLAGS(*pte);
+        if (flags & PTE_COW) {
+            flags = (flags & ~PTE_COW) | PTE_W | PTE_D;
+        }
+        *pte = PA2PTE(db->mem + off) | flags;
+    }
+    m->dblock = db;
+    (void)va;
+    la_inv_asid((uint32)p->asid);
+    return 0;
+}
+
+static void la_dblock_map_all(struct proc *p, struct la_mm *m) {
+    struct la_dblock *db = m->dblock;
+    if (!db) return;
+    for (uint64 a = db->va; a < db->va + LA_DBLOCK_SIZE; a += PGSIZE) {
+        pte_t *pte = walk(p->pagetable, a, 1);
+        if (!pte) continue;
+        if (*pte & PTE_V) continue;
+        uint64 off = a - db->va;
+        *pte = PA2PTE(db->mem + off) | la_vm_perm_wr() | PTE_V;
+    }
+}
+
+/* Called after p->sz grows/shrinks or on fault to enable data huge. */
+void la_mm_after_sz(struct proc *p) {
+    if (!p || !p->lamm) return;
+    struct la_mm *m = p->lamm;
+    if (m->dblock && !m->dheap_disabled &&
+        p->sz >= m->dblock->va + LA_DBLOCK_SIZE) {
+        la_dblock_map_all(p, m);
+    }
+    if (myproc() == p) la_mm_sync(p);
+}
+
+/* Called from the heap fault path.  Returns 1 if handled/mapped, 0 if the
+ * address is outside the heap huge window or huge is disabled, -1 on OOM. */
+int la_dblock_ensure(struct proc *p, uint64 va) {
+    if (!p || !p->lamm) return 0;
+    struct la_mm *m = p->lamm;
+    if (!m->dheap_va || m->dheap_disabled) return 0;
+    va = PGROUNDDOWN(va);
+    if (va < m->dheap_va || va >= m->dheap_va + LA_DBLOCK_SIZE) return 0;
+    if (!m->dblock) {
+        if (la_dblock_create(p, m, va) < 0) return -1;
+    }
+    struct la_dblock *db = m->dblock;
+    uint64 off = va - db->va;
+    pte_t *pte = walk(p->pagetable, va, 1);
+    if (!pte) return -1;
+    if (!(*pte & PTE_V)) {
+        *pte = PA2PTE(db->mem + off) | la_vm_perm_wr() | PTE_V;
+    }
+    if (p->sz >= db->va + LA_DBLOCK_SIZE) {
+        la_dblock_map_all(p, m);
+    }
+    if (myproc() == p) la_mm_sync(p);
+    return 1;
+}
+
+void la_dblock_zero_range(struct proc *p, uint64 lo, uint64 hi) {
+    if (!p || !p->lamm || !p->lamm->dblock) return;
+    struct la_dblock *db = p->lamm->dblock;
+    uint64 w0 = db->va, w1 = db->va + LA_DBLOCK_SIZE;
+    if (lo < w1 && hi > w0) {
+        p->lamm->dheap_disabled = 1;
+        if (myproc() == p) {
+            la_inv_asid((uint32)p->asid);
+            la_mm_sync(p);
+        }
+    }
+}
+
+void la_huge_touch_range(struct proc *p, uint64 va, uint64 len) {
+    if (!p || !p->lamm || len == 0) return;
+    struct la_mm *m = p->lamm;
+    uint64 end = va + len;
+    if (end < va) end = ~0ULL;
+    if (m->dheap_va) {
+        uint64 w0 = m->dheap_va, w1 = m->dheap_va + LA_DBLOCK_SIZE;
+        if (va < w1 && end > w0) {
+            m->dheap_disabled = 1;
+            if (myproc() == p) {
+                la_inv_asid((uint32)p->asid);
+                la_mm_sync(p);
+            }
+        }
+    }
+    if (m->img && m->img->code_ok) {
+        uint64 c0 = m->img->code_va, c1 = c0 + m->img->code_span;
+        if (va < c1 && end > c0) {
+            m->img->code_ok = 0;
+            la_inv_g_all();
+            if (myproc() == p) la_mm_sync(p);
+        }
+    }
+}
+
+
+void la_fork_heap_fixup(struct proc *p, struct proc *np) {
+    if (!np || !np->lamm || !np->lamm->dblock) return;
+    struct la_dblock *cdb = np->lamm->dblock;
+    /* Remap child window pages to its private copy (writable). */
+    for (uint64 a = cdb->va; a < cdb->va + LA_DBLOCK_SIZE; a += PGSIZE) {
+        pte_t *cpte = walk(np->pagetable, a, 0);
+        if (!cpte || (*cpte & PTE_V) == 0) continue;
+        if (PTE_FLAGS(*cpte) == PTE_V) continue;
+        uint64 flags = PTE_FLAGS(*cpte);
+        if (flags & PTE_COW) {
+            flags = (flags & ~PTE_COW) | PTE_W | PTE_D;
+        }
+        uint64 off = a - cdb->va;
+        *cpte = PA2PTE(cdb->mem + off) | flags;
+    }
+    /* Parent no longer shares: restore its window PTEs to writable. */
+    struct la_dblock *pdb = (p && p->lamm) ? p->lamm->dblock : 0;
+    if (pdb && pdb->va == cdb->va) {
+        for (uint64 a = pdb->va; a < pdb->va + LA_DBLOCK_SIZE; a += PGSIZE) {
+            pte_t *ppte = walk(p->pagetable, a, 0);
+            if (!ppte || (*ppte & PTE_V) == 0) continue;
+            if (PTE_FLAGS(*ppte) == PTE_V) continue;
+            uint64 flags = PTE_FLAGS(*ppte);
+            if (flags & PTE_COW) {
+                flags = (flags & ~PTE_COW) | PTE_W | PTE_D;
+                *ppte = (*ppte & PAMASK) | flags;
+            }
+        }
+    }
+}
+
+void la_code_disable(struct proc *p) {
+    if (!p || !p->lamm || !p->lamm->img) return;
+    if (p->lamm->img->code_ok) {
+        p->lamm->img->code_ok = 0;
+        la_inv_g_all();
+        if (myproc() == p) la_mm_sync(p);
+    }
+}
+#endif
+
 #ifdef LOONGARCH
 void tlbinit(void) {
     asm volatile("invtlb  0x0,$zero,$zero");
@@ -742,6 +1054,18 @@ static inline void cow_flush_tlb(void) {
     asm volatile("invtlb 0x0,$zero,$zero");
 #endif
 }
+
+#ifdef LOONGARCH
+void la_tlb_reload_va(pagetable_t pt, uint64 va) {
+    uint64 pair = va & ~0x1fffull;
+    pte_t *p = walk(pt, pair, 0);
+    if (!p) {
+        invtlb_va(va);
+        return;
+    }
+    la_tlb_update_pair(pair, p[0], p[1]);
+}
+#endif
 
 /* v2267: single-page invalidation for COW/zero-page PTE updates on the
  * current address space; full flush for shared/forked tables. */
@@ -1833,11 +2157,7 @@ int vmaunmap(pagetable_t pagetable, uint64 va, uint64 nbytes, struct vma *v) {
 #endif
     /* v2280: QEMU implements sfence.vma as a full TLB flush, so per-page
      * invalidation multiplies flushes on RV.  LA invtlb_va is targeted. */
-#ifdef RISCV
     int inv = 0;
-#else
-    int inv = cur && nbytes <= 64 * PGSIZE;
-#endif
 
     while (a < end) {
         /* Whole 2MB chunk: skip empty subtrees and scan a present PTE page

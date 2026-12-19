@@ -792,6 +792,9 @@ found:
      * then died in `panic: kerneltrap` after several "vma lazy touch failed".
      */
     p->asid = need_pgtbl ? proc_alloc_asid() : 0;
+#ifdef LOONGARCH
+    p->lamm = 0;
+#endif
     p->tgid = p->pid; // Default: tgid == pid (single-threaded process)
     p->tid = p->pid;  // Default: tid == pid
     p->pgrp = p->pid; // Default: new process is its own group leader
@@ -837,12 +840,15 @@ found:
     p->vma_holes = 0;
     p->vma_hint = -1;
     p->vma_hint2 = -1;
+    p->vma_munmap_hint = 0;
+    p->vma_munmap_step = 0;
     p->vma_min = 0;
     p->vma_max = 0;
     memset(p->shm_attach, 0, sizeof(p->shm_attach));
     p->clear_child_tid = 0;
     p->robust_list_head = 0;
     p->heap_start = 0;
+    p->brk_user = 0;
     p->interp_start = 0;
     p->interp_end = 0;
     p->pt_shared = 0;
@@ -1078,6 +1084,12 @@ static void freeproc_addrspace(struct proc *p) {
     }
     p->pagetable = 0;
     p->sz = 0;
+#ifdef LOONGARCH
+    if (p->lamm) {
+        la_mm_put(p->lamm);
+        p->lamm = 0;
+    }
+#endif
 }
 
 /* Slot half of freeproc(): clear the fields and hand the slot back. */
@@ -1259,6 +1271,7 @@ void userinit(void) {
     uvmfirst(p->pagetable, initcode_start, initcode_end - initcode_start);
     p->sz = INIT_STACK_TOP;
     p->heap_start = p->sz;
+    p->brk_user = p->sz;
 
     // prepare for the very first "return" from kernel to user.
     p->trapframe->epc = 0;          // user program counter
@@ -1282,6 +1295,7 @@ void userinit(void) {
     uvmfirst(p->pagetable, initcode_start, initcode_end - initcode_start);
     p->sz = INIT_STACK_TOP;
     p->heap_start = p->sz;
+    p->brk_user = p->sz;
 
     // prepare for the very first "return" from kernel to user.
 #ifndef LA2K1000
@@ -1337,9 +1351,14 @@ int growproc(int n) {
         sz = sz + n;
         owner->sz = sz;
         p->sz = sz;
+        la_mm_after_sz(owner);
+        if (p != owner) la_mm_after_sz(p);
         return 0;
 #endif
     } else if (n < 0) {
+#ifdef LOONGARCH
+        la_dblock_zero_range(owner, sz + n, sz);
+#endif
         sz = uvmdealloc(p->pagetable, sz, sz + n);
 #ifdef RISCV
         /* Shrinking freed PTEs while the user satp is installed. */
@@ -1350,6 +1369,10 @@ int growproc(int n) {
     }
     owner->sz = sz;
     p->sz = sz;
+#ifdef LOONGARCH
+    la_mm_after_sz(owner);
+    if (p != owner) la_mm_after_sz(p);
+#endif
     return 0;
 }
 
@@ -1394,6 +1417,8 @@ int fork(void) {
         np->vma_holes = vo->vma_holes;
         np->vma_hint = vo->vma_hint;
         np->vma_hint2 = vo->vma_hint2;
+        np->vma_munmap_hint = vo->vma_munmap_hint;
+        np->vma_munmap_step = vo->vma_munmap_step;
         np->vma_min = vo->vma_min;
         np->vma_max = vo->vma_max;
         sysvshm_fork(np, vo, 0);
@@ -1407,10 +1432,22 @@ int fork(void) {
     }
     np->sz = p->sz;
     np->heap_start = p->heap_start;
+    np->brk_user = p->brk_user;
     np->interp_start = p->interp_start;
     np->interp_end = p->interp_end;
     np->rlim_nofile_cur = p->rlim_nofile_cur;
     np->rlim_nofile_max = p->rlim_nofile_max;
+#ifdef LOONGARCH
+    if (p->lamm) {
+        np->lamm = la_mm_fork(p->lamm);
+        if (!np->lamm) {
+            freeproc(np);
+            release(&np->lock);
+            return -1;
+        }
+        la_fork_heap_fixup(p, np);
+    }
+#endif
 
     // copy saved user registers.
     *(np->trapframe) = *(p->trapframe);
@@ -1501,11 +1538,16 @@ int clone(unsigned long flags, void *stack, uint64 ptid, unsigned long tls, uint
         np->asid = p->asid;
         np->sz = p->sz;
         np->heap_start = p->heap_start;
+    np->brk_user = p->brk_user;
         np->interp_start = p->interp_start;
         np->interp_end = p->interp_end;
         np->rlim_nofile_cur = p->rlim_nofile_cur;
         np->rlim_nofile_max = p->rlim_nofile_max;
         np->pt_shared = 1;
+#ifdef LOONGARCH
+        np->lamm = p->lamm;
+        if (np->lamm) np->lamm->refcnt++;
+#endif
         /*
          * CLONE_VM shares the page table, so the shared TRAPFRAME slot must
          * be re-pointed at whichever proc returns next (both the child and
@@ -1523,8 +1565,20 @@ int clone(unsigned long flags, void *stack, uint64 ptid, unsigned long tls, uint
         }
         np->sz = p->sz;
         np->heap_start = p->heap_start;
+    np->brk_user = p->brk_user;
         np->interp_start = p->interp_start;
         np->interp_end = p->interp_end;
+#ifdef LOONGARCH
+        if (p->lamm) {
+            np->lamm = la_mm_fork(p->lamm);
+            if (!np->lamm) {
+                freeproc(np);
+                release(&np->lock);
+                return -1;
+            }
+            la_fork_heap_fixup(p, np);
+        }
+#endif
     }
 
     /*
@@ -2547,6 +2601,7 @@ static void proc_use_pagetable(struct proc *p) {
     uint64 want = VIRT2PHY((uint64)p->pagetable);
     if (cur_pgdl != want) { w_csr_pgdl(want); cur_pgdl = want; }
     if (cur_asid != p->asid) { w_csr_asid((uint32)p->asid); cur_asid = p->asid; }
+    la_mm_sync(p);
 }
 #else
 static void proc_use_pagetable(struct proc *p) { (void)p; }

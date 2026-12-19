@@ -592,6 +592,7 @@ static inline void intr_off() {
 #define PTE_NR (1L << 61)     // non readable
 #define PTE_RPLV (1UL << 63)  // restricted privilege level enable
 #define PTE_COW (1L << 9)    // software copy-on-write
+#define PTE_G (1L << 6)      // TLB global bit in hardware entry (LA)
 #define PTE_R 0
 #define PTE_X 0
 

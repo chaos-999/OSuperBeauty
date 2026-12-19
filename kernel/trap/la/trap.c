@@ -133,6 +133,13 @@ int vmatrylazytouch(uint64 va) {
         /* Defensive demand-zero page for a hole in the brk heap. */
         struct proc *owner = proc_vma_owner(p);
         if (owner->heap_start == 0 || va < owner->heap_start || va >= owner->sz) return 0;
+#ifdef LOONGARCH
+        {
+            int hr = la_dblock_ensure(owner, PGROUNDDOWN(va));
+            if (hr > 0) { la_mm_sync(p); return 1; }
+            if (hr < 0) return 0;
+        }
+#endif
     #if defined(LOONGARCH) && defined(LA2K1000)
         int perm = PTE_P | PTE_PLV | PTE_W | PTE_MAT | PTE_D;
 #else
@@ -548,9 +555,19 @@ void usertrap(void) {
         // PIF (instruction fetch) is required for mmap(PROT_EXEC): glibc's
         // loader maps libc lazily and the first fetch must populate the page.
         uint64 va = r_csr_badv();
+        int la_was_present = 0;
         {
             uint64 ecode = ecode_val;
+#ifdef LOONGARCH
+            if (p->lamm && p->lamm->img && p->lamm->img->code_ok &&
+                va >= p->lamm->img->code_va &&
+                va < p->lamm->img->code_va + p->lamm->img->code_span) {
+                la_code_disable(p);
+                goto page_fault_done;
+            }
+#endif
             pte_t *cpte = walk(p->pagetable, PGROUNDDOWN(va), 0);
+            la_was_present = (cpte && (*cpte & PTE_V));
             /*
              * A store into a mapping without PROT_WRITE is a real SIGSEGV
              * (Linux: mprotect02's child writes to a PROT_READ MAP_SHARED
@@ -593,10 +610,14 @@ void usertrap(void) {
             goto page_fault_done;
         }
         /*
-         * v2266: drop only this VA's (ASID-tagged) invalid/stale entry; the
-         * rest of the TLB is still valid.
-         */
-        invtlb_va(va);
+         * For a fresh PTE install the pair via TLBSRCH/TLBWR; QEMU's
+         * invtlb helper otherwise flushes its entire host TLB.  Permission
+         * updates/COW keep invtlb_va because QEMU's odd-page targeted flush
+         * has a bug (& pagesize instead of | pagesize). */
+        if (!la_was_present)
+            la_tlb_reload_va(p->pagetable, va);
+        else
+            invtlb_va(va);
     }
 #endif
     else {

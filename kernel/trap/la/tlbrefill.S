@@ -6,6 +6,103 @@
 handle_tlbr:
 	csrwr	$t0, LOONGARCH_CSR_TLBRSAVE
 	csrwr	$t1, LOONGARCH_CSR_SAVE1
+	csrrd	$t0, LOONGARCH_CSR_TLBRBADV
+	la.local $t1, la_h_code_limit
+	ld.d	$t1, $t1, 0
+	beqz	$t1, tlbr_check_data
+	la.local $t1, la_h_code_va
+	ld.d	$t1, $t1, 0
+	blt	$t0, $t1, tlbr_check_data
+	la.local $t1, la_h_code_limit
+	ld.d	$t1, $t1, 0
+	bge	$t0, $t1, tlbr_check_data
+	/* Huge code window: save t2/t3 only on this rare path. */
+	csrwr	$t2, LOONGARCH_CSR_SAVE2
+	csrwr	$t3, LOONGARCH_CSR_SAVE3
+	la.local $t2, la_h_code_end
+	ld.d	$t3, $t2, 0
+	blt	$t0, $t3, tlbr_code0
+	ld.d	$t3, $t2, 8
+	blt	$t0, $t3, tlbr_code1
+	ld.d	$t3, $t2, 16
+	blt	$t0, $t3, tlbr_code2
+	li.d	$t3, 3
+	b	tlbr_code_idx
+tlbr_code0:
+	li.d	$t3, 0
+	b	tlbr_code_idx
+tlbr_code1:
+	li.d	$t3, 1
+	b	tlbr_code_idx
+tlbr_code2:
+	li.d	$t3, 2
+tlbr_code_idx:
+	ori	$t0, $t3, 0x800
+	slli.d	$t2, $t3, 3
+	la.local $t1, la_h_code_elo0
+	add.d	$t1, $t1, $t2
+	ld.d	$t1, $t1, 0
+	csrwr	$t1, LOONGARCH_CSR_TLBRELO0
+	la.local $t1, la_h_code_elo1
+	add.d	$t1, $t1, $t2
+	ld.d	$t1, $t1, 0
+	csrwr	$t1, LOONGARCH_CSR_TLBRELO1
+	la.local $t1, la_h_code_ps
+	add.d	$t1, $t1, $t2
+	ld.d	$t1, $t1, 0
+	csrrd	$t3, LOONGARCH_CSR_TLBREHI
+	srli.d	$t3, $t3, 6
+	slli.d	$t3, $t3, 6
+	or	$t3, $t3, $t1
+	csrwr	$t3, LOONGARCH_CSR_TLBREHI
+	csrwr	$t0, LOONGARCH_CSR_TLBIDX
+	tlbwr
+	b	tlbr_huge_done
+
+tlbr_check_data:
+	/* ---- per-process 128K heap window (PS=16, writable) ---- */
+	la.local $t1, la_h_data_limit
+	ld.d	$t1, $t1, 0
+	beqz	$t1, tlbr_normal
+	la.local $t1, la_h_data_va
+	ld.d	$t1, $t1, 0
+	blt	$t0, $t1, tlbr_normal
+	la.local $t1, la_h_data_limit
+	ld.d	$t1, $t1, 0
+	bge	$t0, $t1, tlbr_normal
+	csrwr	$t2, LOONGARCH_CSR_SAVE2
+	csrwr	$t3, LOONGARCH_CSR_SAVE3
+	la.local $t2, la_h_data_elo
+	ld.d	$t2, $t2, 0
+	li.d	$t3, 0x10000
+	add.d	$t3, $t2, $t3
+	csrwr	$t2, LOONGARCH_CSR_TLBRELO0
+	csrwr	$t3, LOONGARCH_CSR_TLBRELO1
+	csrrd	$t3, LOONGARCH_CSR_TLBREHI
+	srli.d	$t3, $t3, 6
+	slli.d	$t3, $t3, 6
+	ori	$t3, $t3, 16
+	csrwr	$t3, LOONGARCH_CSR_TLBREHI
+	csrrd	$t1, LOONGARCH_CSR_ASID
+	li.d	$t2, 60
+	mod.d	$t1, $t1, $t2
+	addi.d	$t1, $t1, 4
+	ori	$t1, $t1, 0x800
+	csrwr	$t1, LOONGARCH_CSR_TLBIDX
+	tlbwr
+
+tlbr_huge_done:
+	/* Restore the reset PS for later normal refills. */
+	csrrd	$t3, LOONGARCH_CSR_TLBREHI
+	srli.d	$t3, $t3, 6
+	slli.d	$t3, $t3, 6
+	ori	$t3, $t3, 12
+	csrwr	$t3, LOONGARCH_CSR_TLBREHI
+	csrrd	$t3, LOONGARCH_CSR_SAVE3
+	csrrd	$t2, LOONGARCH_CSR_SAVE2
+	b	tlbr_restore
+
+tlbr_normal:
 	csrrd	$t0, LOONGARCH_CSR_PGD
 	lddir	$t0, $t0, 3
 	andi	$t1, $t0, 1
@@ -21,21 +118,67 @@ handle_tlbr:
 	addi.d  $t0, $t0, -1
 	ldpte	$t0, 0
 	ldpte	$t0, 1
-	b	tlbr_fill
+	tlbfill
+	b	tlbr_restore
 
 tlbr_invalid:
-	/*
-	 * An intermediate page-table level is missing (e.g. a wild user
-	 * pointer such as NULL).  Installing a bogus entry here used to make
-	 * the retried access refill forever.  Fill an *invalid* entry instead:
-	 * the retry then raises the normal Page Invalid Load/Store exception,
-	 * which usertrap() handles (lazy allocation or SIGSEGV).
-	 */
 	csrwr	$zero, LOONGARCH_CSR_TLBRELO0
 	csrwr	$zero, LOONGARCH_CSR_TLBRELO1
-
-tlbr_fill:
 	tlbfill
+
+tlbr_restore:
 	csrrd	$t0, LOONGARCH_CSR_TLBRSAVE
 	csrrd	$t1, LOONGARCH_CSR_SAVE1
 	ertn
+
+
+/* QEMU-TCG aware LA TLB maintenance helpers.
+ * QEMU helpers for invtlb all/asid/page call tlb_flush() globally; TLBWR
+ * only invalidates the targeted entry (tlb_flush_range_by_mmuidx). */
+	.section .text
+	.align 2
+	.globl la_tlb_update_pair
+/* void la_tlb_update_pair(uint64 pair_base, uint64 pte0, uint64 pte1) */
+la_tlb_update_pair:
+	csrwr	$a0, LOONGARCH_CSR_TLBEHI
+	tlbsrch
+	csrrd	$t0, LOONGARCH_CSR_TLBIDX
+	srli.d	$t1, $t0, 31
+	bnez	$t1, la_tlb_up_new
+	slli.d	$t0, $t0, 52
+	srli.d	$t0, $t0, 52
+	li.d	$t1, 0x0c000000
+	or	$t0, $t0, $t1
+	csrwr	$t0, LOONGARCH_CSR_TLBIDX
+	csrwr	$a1, LOONGARCH_CSR_TLBELO0
+	csrwr	$a2, LOONGARCH_CSR_TLBELO1
+	tlbwr
+	ret
+la_tlb_up_new:
+	li.d	$t0, 0x0c000000
+	csrwr	$t0, LOONGARCH_CSR_TLBIDX
+	csrwr	$a1, LOONGARCH_CSR_TLBELO0
+	csrwr	$a2, LOONGARCH_CSR_TLBELO1
+	tlbfill
+	ret
+
+	.align 2
+	.globl la_tlb_inv_va
+/* void la_tlb_inv_va(uint64 va) */
+la_tlb_inv_va:
+	srli.d	$a0, $a0, 13
+	slli.d	$a0, $a0, 13
+	csrwr	$a0, LOONGARCH_CSR_TLBEHI
+	tlbsrch
+	csrrd	$t0, LOONGARCH_CSR_TLBIDX
+	srli.d	$t1, $t0, 31
+	bnez	$t1, la_tlb_inv_done
+	slli.d	$t0, $t0, 52
+	srli.d	$t0, $t0, 52
+	li.d	$t1, 0x80000000
+	or	$t0, $t0, $t1
+	csrwr	$t0, LOONGARCH_CSR_TLBIDX
+	tlbwr
+la_tlb_inv_done:
+	ret
+

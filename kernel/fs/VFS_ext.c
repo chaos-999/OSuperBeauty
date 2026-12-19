@@ -407,7 +407,7 @@ static void vfs_ext_touch_atime(struct file *f, int isdir) {
  */
 #define B68_SLOTS 8
 #define B68_PAGE 65536
-#define B68_NPAGES 16 /* 1 MiB per inode */
+#define B68_NPAGES 128 /* 8 MiB per inode (covers libc-bench tmpfile) */
 struct b68_cache {
     int used;
     int busy;
@@ -472,6 +472,24 @@ static void b68_clear_pages(struct b68_cache *w) {
 static void b68_drop_pages(struct b68_cache *w) {
     b68_clear_pages(w);
     w->fsize = 0;
+}
+
+/* Drop an unlinked/orphan inode's cache without writing dirty pages to disk.
+ * Used when the last descriptor of an unlinked file (tmpfile) closes. */
+static int b68_discard_inode(uint32_t ino, struct ext4_mountpoint *mp) {
+    acquire(&b68_lock);
+    struct b68_cache *w = b68_find(ino, mp);
+    if (w && !w->busy) {
+        b68_drop_pages(w);
+        w->used = 0;
+        w->ino = 0;
+        w->mp = 0;
+        b68_recount_dirty();
+        release(&b68_lock);
+        return 1;
+    }
+    release(&b68_lock);
+    return 0;
 }
 
 /*
@@ -2241,8 +2259,11 @@ int vfs_ext_orphan_close(struct file *f) {
         return 0;
     ino = file->inode;
 
-    if (ext4_ptr_ok(file->mp))
-        b68_flush_inode(ino, file->mp);
+    if (ext4_ptr_ok(file->mp)) {
+        int last = (ext4_file_ino_open_count(ino) <= 1);
+        if (!last || !b68_discard_inode(ino, file->mp))
+            b68_flush_inode(ino, file->mp);
+    }
     acquiresleep(&ext4_mount_sleeplock);
     if (ext4_file_live(file)) {
         if (!ext4_ptr_ok(file->mp))

@@ -824,16 +824,16 @@ static int sb_write_user(struct sockbuf *sb, uint64 uaddr, int n, int nonblock) 
     struct proc *p = myproc();
     int total = 0;
     if (n <= 0) return 0;
-    if (n <= 256) {
+    if (n <= 1024) {
         /*
-         * Small-message fast path (netperf RR: 64-byte requests).  Copy the
+         * Small-message fast path (netperf RR: 64-byte requests; STREAM
+         * uses 1 KiB messages).  Copy the
          * payload out of user space *before* taking the ring lock, so the
          * locked region is one memmove and the user page is walked once
          * (user_prefault + copyin used to walk it twice).  Falls back to the
          * generic path when the ring is full or the socket is closed.
          */
-        char tmp[256];
-        if (copyin(p->pagetable, tmp, uaddr, n) < 0) return -EFAULT;
+        if (user_prefault(p->pagetable, uaddr, (uint64)n) != 0) return -EFAULT;
         acquire(&sb->lock);
         if (sb->closed) {
             release(&sb->lock);
@@ -844,13 +844,18 @@ static int sb_write_user(struct sockbuf *sb, uint64 uaddr, int n, int nonblock) 
             uint32 pos = sb->w & (sb->cap - 1);
             uint32 first = sb->cap - pos;
             if (first > (uint32)n) first = (uint32)n;
-            memmove(sb->data + pos, tmp, first);
-            if ((uint32)n > first) memmove(sb->data, tmp + first, n - first);
-            sb->w += (uint32)n;
-            if (was_empty) poll_notify();
-            sb_wake_readers(sb);   /* v21.46: direct O(1) wake */
-            release(&sb->lock);
-            return n;
+            int ok = copyin_resident(p->pagetable, (char *)sb->data + pos,
+                                     uaddr, first) == 0;
+            if (ok && (uint32)n > first)
+                ok = copyin_resident(p->pagetable, (char *)sb->data,
+                                     uaddr + first, (uint32)n - first) == 0;
+            if (ok) {
+                sb->w += (uint32)n;
+                if (was_empty) poll_notify();
+                sb_wake_readers(sb);   /* v21.46: direct O(1) wake */
+                release(&sb->lock);
+                return n;
+            }
         }
         release(&sb->lock);
     }
@@ -920,7 +925,7 @@ static int sb_read_user_flags(struct sockbuf *sb, uint64 uaddr, int n,
     struct proc *p = myproc();
     int total = 0;
     if (n <= 0) return 0;
-    if (n <= 256 && !peek && !waitall) {
+    if (n <= 1024 && !peek && !waitall) {
         /*
          * Small-message fast path: pull the bytes out of the ring into a
          * stack buffer under the lock, then copy to user space outside it.
@@ -936,7 +941,8 @@ static int sb_read_user_flags(struct sockbuf *sb, uint64 uaddr, int n,
          * there.  sleep() releases/reacquires sb->lock, so the flag checks
          * below are unchanged.
          */
-        char tmp[256];
+        char tmp[1024];
+        if (user_prefault(p->pagetable, uaddr, (uint64)n) != 0) return -EFAULT;
         acquire(&sb->lock);
         while (sb->r == sb->w) {
             if (sb->closed) {
@@ -967,6 +973,16 @@ static int sb_read_user_flags(struct sockbuf *sb, uint64 uaddr, int n,
             uint32 pos = sb->r & (sb->cap - 1);
             uint32 first = sb->cap - pos;
             if (first > chunk) first = chunk;
+            if (copyout_resident(p->pagetable, uaddr, sb->data + pos, first) == 0 &&
+                (chunk <= first ||
+                 copyout_resident(p->pagetable, uaddr + first, sb->data,
+                                  chunk - first) == 0)) {
+                sb->r += chunk;
+                if (was_full) poll_notify();
+                sb_wake_writers(sb);
+                release(&sb->lock);
+                return (int)chunk;
+            }
             memmove(tmp, sb->data + pos, first);
             if (chunk > first) memmove(tmp + first, sb->data, chunk - first);
             sb->r += chunk;

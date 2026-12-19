@@ -676,6 +676,7 @@ restart:
 #endif
     p->sz = sz;
     p->heap_start = sz;                     // Process size only includes program segments, not stack
+    p->brk_user = sz;
     p->interp_start = has_interp ? interp_base : 0;
     p->interp_end = has_interp ? interp_end : 0;
     p->trapframe->epc = has_interp ? interp_entry : elf_entry;  // dynamic ELF starts in interpreter
@@ -832,6 +833,10 @@ int execve(char *path, char **argv, char **envp) {
     char *sb_path;
     char **sb_argv;
     int hdr_n;
+#ifdef LOONGARCH
+    struct la_mm *newmm = 0;
+    struct la_mm *old_lamm = 0;
+#endif
 
 restart:
     /* v21.45: detect a "#!" script from the ELF header read below instead
@@ -905,6 +910,61 @@ restart:
     uint64 start_vaddr = 0;
     int first_load_set = 0;
     int start_set = 0;
+    /* v2315: allocate LA address-space metadata and a contiguous code block
+     * for the largest aligned R-X prefix of a non-PIE image. */
+    newmm = la_mm_alloc();
+    if (newmm == 0) goto bad;
+    {
+        struct la_image *im = la_image_alloc();
+        if (im == 0) goto bad;
+        newmm->img = im;
+#ifndef LA2K1000
+        if (load_bias == 0) {
+            (void)0;
+            for (int pi = 0; pi < (int)elf.phnum && im->code_n == 0; pi++) {
+                struct proghdr pph;
+                uint64 poff = elf.phoff + (uint64)pi * sizeof(pph);
+                if (ip->i_op->read(ip, 0, (uint64)&pph, poff, sizeof(pph)) != sizeof(pph))
+                    goto bad;
+                if (pph.type != ELF_PROG_LOAD) continue;
+                if (!(pph.flags & ELF_PROG_FLAG_EXEC) || (pph.flags & ELF_PROG_FLAG_WRITE)) continue;
+                if (pph.filesz < 65536) continue;
+                uint64 cur = pph.vaddr;
+                uint64 end = PGROUNDUP(pph.vaddr + pph.filesz);
+                if (end > pph.vaddr + pph.memsz) end = PGROUNDUP(pph.vaddr + pph.memsz);
+                uint64 base = cur;
+                while (im->code_n < LA_MAX_CODE_WIN) {
+                    uint64 cs = 1048576;
+                    while (cs >= 8192) {
+                        if ((cur & (cs - 1)) == 0 && cur + cs <= end) break;
+                        cs >>= 1;
+                    }
+                    if (cs < 8192) break;
+                    uint64 mem = (uint64)kmalloc_nz(cs);
+                    if (mem == 0) goto bad;
+                    page_ref_set_block((void *)mem, (int)(cs / PGSIZE));
+                    int wi = im->code_n;
+                    im->code_size[wi] = cs;
+                    im->code_mem[wi] = mem;
+                    uint64 psz = cs / 2;
+                    im->code_ps[wi] = (psz == 524288) ? 19 : (psz == 262144) ? 18 :
+                                      (psz == 131072) ? 17 : (psz == 65536) ? 16 :
+                                      (psz == 32768) ? 15 : (psz == 16384) ? 14 :
+                                      (psz == 8192) ? 13 : 12;
+                    im->code_elo0[wi] = PA2PTE(mem) | PTE_V | PTE_PLV | PTE_MAT | PTE_G;
+                    im->code_elo1[wi] = PA2PTE(mem + psz) | PTE_V | PTE_PLV | PTE_MAT | PTE_G;
+                    im->code_n++;
+                    cur += cs;
+                }
+                if (im->code_n > 0) {
+                    im->code_ok = 1;
+                    im->code_va = base;
+                    im->code_span = cur - base;
+                }
+            }
+        }
+#endif
+    }
     for (i = 0, off = elf.phoff; i < elf.phnum; i++, off += sizeof(ph)) {
         if (ip->i_op->read(ip, 0, (uint64)&ph, off, sizeof(ph)) != sizeof(ph)) goto bad;
         if (ph.type == ELF_PROG_INTERP) {
@@ -930,16 +990,46 @@ restart:
             uint64 sz1;
             uint64 alloc_lo = PGROUNDDOWN(start_vaddr);
             uint64 alloc_hi = PGROUNDUP(seg_va + ph.memsz);
-#ifdef LA2K1000
-            if ((sz1 = uvmalloc_nz(pagetable, alloc_lo, alloc_hi,
-                                   PTE_P | PTE_W | PTE_PLV | PTE_MAT | PTE_D | PTE_U)) == 0)
-#else
-            if ((sz1 = uvmalloc_nz(pagetable, alloc_lo, alloc_hi,
-                                   PTE_P | PTE_W | PTE_PLV | PTE_MAT | PTE_D)) == 0)
+            struct la_image *cim = newmm->img;
+            int code_window = cim && cim->code_ok && cim->code_n > 0 &&
+                              cim->code_va == seg_va &&
+                              cim->code_span <= alloc_hi - seg_va;
+            if (code_window) {
+                uint64 win_end = seg_va;
+#ifndef LA2K1000
+                uint64 cperm = PTE_P | PTE_W | PTE_PLV | PTE_MAT | PTE_D;
+                for (int wi = 0; wi < cim->code_n; wi++) {
+                    uint64 wa = cim->code_va;
+                    for (int wj = 0; wj < wi; wj++) wa += cim->code_size[wj];
+                    uint64 wend = wa + cim->code_size[wi];
+                    for (uint64 ca = wa; ca < wend; ca += PGSIZE) {
+                        if (mappages(pagetable, ca, PGSIZE,
+                                     cim->code_mem[wi] + (ca - wa), cperm) < 0)
+                            goto bad;
+                    }
+                    win_end = wend;
+                }
 #endif
-                goto bad;
+                if (win_end < alloc_hi) {
+                    if ((sz1 = uvmalloc_nz(pagetable, win_end, alloc_hi,
+                                           PTE_P | PTE_W | PTE_PLV | PTE_MAT | PTE_D)) == 0)
+                        goto bad;
+                    sz = sz1;
+                } else {
+                    sz = alloc_hi;
+                }
+            } else {
+#ifdef LA2K1000
+                if ((sz1 = uvmalloc_nz(pagetable, alloc_lo, alloc_hi,
+                                       PTE_P | PTE_W | PTE_PLV | PTE_MAT | PTE_D | PTE_U)) == 0)
+#else
+                if ((sz1 = uvmalloc_nz(pagetable, alloc_lo, alloc_hi,
+                                       PTE_P | PTE_W | PTE_PLV | PTE_MAT | PTE_D)) == 0)
+#endif
+                    goto bad;
+                sz = sz1;
+            }
             start_vaddr = alloc_hi;
-            sz = sz1;
 
             uint margin_size = 0;
             if ((seg_va % PGSIZE) != 0) margin_size = seg_va % PGSIZE;
@@ -985,6 +1075,11 @@ restart:
     p = myproc();
     uint64 oldsz = p->sz;
     sz = PGROUNDUP(sz);
+    newmm->dheap_va = sz & ~(LA_DBLOCK_SIZE - 1);
+    /* v2315e: the code huge window may overlap the 128K heap window (e.g.
+     * musl's 136K text crosses the 128K alignment boundary).  The TLB
+     * refill handler checks the code window first, so both huge entries can
+     * coexist; disabling code_ok here left musl with no huge code at all. */
 
     sp = USTACK_TOP;
     stackbase = USTACK;
@@ -1147,9 +1242,16 @@ restart:
         else asm volatile("invtlb 0x0,$zero,$zero");
         proc_drop_asid(old_asid);
     }
+    old_lamm = p->lamm;
+    p->lamm = newmm;
+    newmm = 0;
 #endif
     p->sz = sz;
     p->heap_start = sz;
+    p->brk_user = sz;
+#ifdef LOONGARCH
+    la_mm_sync(p);
+#endif
     p->interp_start = has_interp ? interp_base : 0;
     p->interp_end = has_interp ? interp_end : 0;
 
@@ -1196,6 +1298,9 @@ restart:
                      (old_interp_end - old_interp_start + PGSIZE - 1) / PGSIZE, 1);
         proc_freepagetable(oldpagetable, oldsz);
     }
+#ifdef LOONGARCH
+    if (old_lamm) la_mm_put(old_lamm);
+#endif
     /* The new image is private now: reset the CLONE_VM/VMA/TID state. */
     p->pt_shared = 0;
     p->tg_shared = 0;
@@ -1234,6 +1339,9 @@ restart:
 bad:
     if (ret != -ENOEXEC)
         printf("execve: Failed for path %s ret=%d\n", path, ret);
+#ifdef LOONGARCH
+    if (newmm) la_mm_put(newmm);
+#endif
     if (pagetable) proc_freepagetable(pagetable, sz);
     if (ip) ip->i_op->unlock(ip);
     return ret;
