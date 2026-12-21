@@ -1,5 +1,7 @@
 /*
  * Minimal IPv4 loopback socket layer.
+ * Structurally inspired by network-for-xv6-riscv; see README.md and NOTICE.md
+ * for provenance and license details.
  *
  * iperf3 and netperf both use a TCP control connection even for their UDP
  * tests, so this implements a real (but loopback-only) TCP byte stream and

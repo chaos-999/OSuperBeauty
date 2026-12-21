@@ -1,134 +1,144 @@
 # OSuperBeauty
 
-> **初赛答辩 PPT**：[`pre.pptx`](pre.pptx) | **开发总结报告**：[`OSuperBeauty_开发总结报告.md`](OSuperBeauty_开发总结报告.md)
->
-> PPT 中的评测得分记录来自提交 [`aeda0ff`](https://gitlab.eduxiji.net/T2026900029911083/OSuperBeauty/-/commit/aeda0ff13839b373c58676814855cb21b06f1df1)，后续提交对评测表现有进一步改进。
+**队伍名称**：超级美少女队  
+**学校名称**：中国人民解放军国防科技大学  
+**队伍成员**：陈浩男、张朔瑜、张佳安琪  
+**指导教师**：文艳军
 
-队伍名称：超级美少女队
-学校名称：中国人民解放军国防科大学
-队伍成员：陈浩男 张朔瑜 张佳安琪
-指导教师：文艳军
+OSuperBeauty 是一个面向 **RISC-V 64** 与 **LoongArch 64** 双架构的宏内核操作系统，参加 2026 年全国大学生计算机系统能力大赛操作系统设计赛（中西部与华南区域赛-内核实现赛道）。项目以 xv6 / SpringOS 生态的开源工作为基础，针对真实 Linux 用户态程序（glibc、musl、busybox、LTP、lmbench、iozone、iperf、netperf、cyclictest、libc-bench）完成了系统调用兼容、内存管理、进程/线程、文件系统、回环网络与 QEMU TCG 性能优化。
+
+当前代码版本：**v2318**（main `1508012`）。
+
+## 正式交付材料
+
+| 材料 | 文件 |
+|---|---|
+| 设计文档（20%） | [`docs/OSuperBeauty_设计文档_v2318.pdf`](docs/OSuperBeauty_设计文档_v2318.pdf) / [`.docx`](docs/OSuperBeauty_设计文档_v2318.docx) / [`.md`](docs/OSuperBeauty_设计文档_v2318.md) |
+| 软件工程规范与代码注释说明（20%） | [`docs/OSuperBeauty_软件工程规范与代码注释说明.pdf`](docs/OSuperBeauty_软件工程规范与代码注释说明.pdf) / [`.docx`](docs/OSuperBeauty_软件工程规范与代码注释说明.docx) / [`.md`](docs/02_软件工程规范与代码注释说明.md) |
+| AI 工具使用说明（10%） | [`docs/OSuperBeauty_AI工具使用说明.pdf`](docs/OSuperBeauty_AI工具使用说明.pdf) / [`.docx`](docs/OSuperBeauty_AI工具使用说明.docx) / [`.md`](docs/03_AI工具使用说明.md) |
+| 评测记录 | [`docs/评测记录.md`](docs/评测记录.md) |
+
+## 演示视频
+
+> 演示视频已按区域赛技术方案要求上传至百度网盘，分享链接：**【提交前请在此填写百度网盘分享链接】**
+
+历史材料（初赛阶段）：[`pre.pptx`](pre.pptx)、[`OSuperBeauty_开发总结报告.md`](OSuperBeauty_开发总结报告.md)。
 
 ## 项目简介
 
-OSuperBeauty 是一个基于 [SpringOS](https://gitlab.eduxiji.net/educg-group-36002-2710490/T202510558995330-264)（2025 优秀参赛作品，中山大学「静春山」队）二次开发的 **RISC-V / LoongArch 双架构操作系统内核**。项目以通过 OS 内核竞赛评测为目标，在 SpringOS 的模块化内核架构之上，系统性地修复了 10+ 项评测阻塞性 bug，扩展系统调用至约 90 个，实现了 musl libc-test 的全量支持（96 PASS），并完成了 ext4 LRU use-after-free 等非确定性内核 bug 的根因定位。
+- **双架构支持**：RISC-V 64（Sv39 分页）与 LoongArch 64（QEMU virt 平台）；通用子系统单份源码，架构差异集中在启动、陷入、页表位定义、中断控制器与设备驱动边界。
+- **Linux ABI 兼容**：241 个系统调用编号分派，负 errno、`*at` 家族、statx、prlimit、SysV IPC、信号/futex/线程组、共享 fd 表、ptrace 与作业控制。
+- **内存管理**：伙伴分配器、COW fork、懒分配、fault-around、动态 VMA 表、共享零页读、用户指针检查、按架构区分的 TLB/ASID 策略与 LoongArch huge-TLB。
+- **进程、线程与调度**：512 项进程表、fork/clone/execve/exit/wait 全家族、线程组、O(1) 位图调度器、RT/CFS 调度、按需保存的 FP/FCC 上下文、信号帧与 futex。
+- **文件系统与 IPC**：薄 VFS、ext4（lwext4）、ramfs、procfs/devfs、pipe、eventfd/timerfd/signalfd、epoll、memfd、loop 设备、bind 挂载；64 KiB 管道与 1 MiB socket 环。
+- **网络与设备**：回环 TCP/UDP/AF_UNIX 与 poll 边沿唤醒；UART、virtio-blk（MMIO 与 PCI）、PLIC/EXTIOI/APIC 中断控制器。
+- **稳定性与性能**：非 KPTI 单页表、CSR 访问削减与中断镜像、Sstc 定时器、LA ASID/huge-TLB、写穿透与 orphan 丢弃、QEMU TCG 成本模型驱动的批量拷贝/页表/调度优化。
 
-**核心特性**：
-- **双架构支持**：RISC-V 64 位（Sv39 分页）和 LoongArch 64 位，支持 QEMU virt 平台
-- **EXT4 文件系统**：基于 lwext4 库，支持 VFS 抽象层、符号链接、动态链接器加载
-- **Linux ABI 兼容**：约 90 个系统调用，完整 errno 语义，glibc/musl 双 C 库兼容
-- **内存管理**：伙伴分配器、VMA 懒分配、mmap/munmap/mprotect、CoW fork
-- **进程管理**：六状态模型、fork/exec/wait/clone、信号递送、futex 同步
-- **设备驱动**：UART、VirtIO 块设备/网络、PLIC 中断控制器
+## 评测结果
 
-## 快速开始
+- 官方自动评测平台（中西部与华南区域赛-内核实现赛道）：
+  - 历史最佳：**2740.0622**（2026-12-20 02:25:01 提交，Accpted）
+  - 最近有效成绩：**2689.2060**（2026-12-21 08:17:46 提交，Accpted）
+- 本地官方 harness（v2318）：**2771.08**，23/23 组通过，panic=0、kerneltrap=0、deadline=0，LTP 折算 1000，墙钟 3051 s；同代码 111 Docker 环境 2806.76、WSL 2806.24、i9 裸机 2800.03。
+- 固定通过型 2094 分（basic 408、busybox 216、libctest 434、lua 36、LTP 1000）不随宿主变化；详见 [`docs/评测记录.md`](docs/评测记录.md)。
 
-### 编译
+## 构建与运行
+
+### Docker 编译环境（与官方评测一致）
+
+仓库根目录的 [`Dockerfile`](Dockerfile) 使用官方评测镜像 `zhouzhouyi/os-contest:20260510`（RISC-V `riscv64-linux-gnu-gcc` 13.3.0、LoongArch `loongarch64-linux-gnu-gcc` 13.2.0、QEMU 10.0.2）：
 
 ```bash
-# RISC-V 内核
-make kernel-rv -j$(nproc)
+docker build -t osuperbeauty-build .
+docker run --rm osuperbeauty-build
+```
 
-# LoongArch 内核
+或直接挂载源码编译：
+
+```bash
+docker run --rm -v "$(pwd)":/w -w /w --entrypoint sh \
+  zhouzhouyi/os-contest:20260510 -c 'make all -j12'
+```
+
+### 本地编译
+
+```bash
+# 使用官方镜像中的交叉工具链（推荐）
+docker run --rm -v "$(pwd)":/w -w /w zhouzhouyi/os-contest:20260510 \
+  make all -j12
+
+# 若本机已安装 riscv64-linux-gnu-gcc 13.3 / loongarch64-linux-gnu-gcc 13.2
+make kernel-rv -j$(nproc)
 make kernel-la -j$(nproc)
 ```
 
-### 本地运行
+编译产物为 ELF 格式的 `kernel-rv` 与 `kernel-la`。提交评测时只提交源码，由官方 harness 在容器内执行 `make all`。
+
+### 运行（QEMU）
 
 ```bash
 # RISC-V
-make qemu
-
-# LoongArch（需要 Docker，因为 Ubuntu 22.04 的 QEMU 6.2 不支持 LoongArch）
-make qemu-la
-```
-
-等价原始 QEMU 命令：
-
-```bash
-# RISC-V
-qemu-system-riscv64 -machine virt -kernel kernel-rv -m 256M -nographic -smp 1 \
-  -bios default -drive file=sdcard-rv.img,if=none,format=raw,id=x0 \
+qemu-system-riscv64 -machine virt -bios default -kernel kernel-rv \
+  -m 1G -smp 1 -nographic \
+  -drive file=sdcard-rv.img,if=none,format=raw,id=x0 \
   -device virtio-blk-device,drive=x0,bus=virtio-mmio-bus.0 -no-reboot
 
-# LoongArch
-qemu-system-loongarch64 -machine virt -kernel kernel-la -m 1G -nographic -smp 1 \
+# LoongArch（使用官方镜像内 QEMU 10.0.2）
+qemu-system-loongarch64 -machine virt -kernel kernel-la \
+  -m 1G -smp 1 -nographic \
   -drive file=sdcard-la.img,if=none,format=raw,id=x0 \
   -device virtio-blk-pci,drive=x0 -no-reboot \
   -device virtio-net-pci,netdev=net0 -netdev user,id=net0 -rtc base=utc
 ```
 
-### 本地测评（模拟线上评分）
-
-```bash
-# RISC-V 完整测评
-make test
-
-# LoongArch 完整测评
-make test-la
-```
-
-等价 Docker 命令：
-
-```bash
-# 测评（编译 + 运行 + 评分）
-sudo docker run --rm \
-  -v $(pwd):/coursegrader/submit \
-  -v /path/to/oscomp-testdata:/coursegrader/testdata \
-  -v /path/to/autotest-for-oskernel:/cg \
-  -v /path/to/oscomp-testdata:/mnt/cghook/ \
-  zhouzhouyi/os-contest:20260510 python3 /cg/kernel.zip
-
-# 仅编译（使用 Docker 中的交叉编译器）
-sudo docker run --rm -v $(pwd):/src -w /src \
-  zhouzhouyi/os-contest:20260510 \
-  make kernel-la -j$(nproc)
-
-# 仅运行（使用 Docker 中的 QEMU）
-sudo docker run --rm --privileged -v $(pwd):/src -w /src \
-  zhouzhouyi/os-contest:20260510 \
-  qemu-system-loongarch64 -machine virt -kernel kernel-la -m 1G -nographic \
-    -drive file=sdcard-la.img,if=none,format=raw,id=x0 \
-    -device virtio-blk-pci,drive=x0 -no-reboot \
-    -device virtio-net-pci,netdev=net0 -netdev user,id=net0 -rtc base=utc
-```
-
 ### Makefile 目标速查
 
 | 目标 | 说明 |
-|------|------|
+|---|---|
+| `make all` | 编译 RISC-V 与 LoongArch 两个内核 |
 | `make kernel-rv` | 编译 RISC-V 内核 |
 | `make kernel-la` | 编译 LoongArch 内核 |
-| `make kernel-rv-sh` | 编译 RISC-V 内核（sh 变体） |
-| `make kernel-la-sh` | 编译 LoongArch 内核（sh 变体） |
-| `make qemu` / `qemu-la` | 编译 + 运行 QEMU |
-| `make qemu-gdb` / `qemu-gdb-la` | 编译 + GDB 调试 |
-| `make test` / `test-la` | 本地测评（Docker） |
-| `make clean` | 清理编译产物 |
-| `make clean-test` | 清理测评临时文件 |
-| `make tags` | 生成 etags 符号表 |
+| `make qemu` / `make qemu-la` | 编译并在 QEMU 中运行 |
+| `make qemu-gdb` / `make qemu-gdb-la` | 编译并启动 QEMU GDB 调试 |
+| `make test` / `make test-la` | 本地官方 harness 评测（需要测试数据与 autotest 路径） |
+| `make clean` | 清理对象文件、镜像与反汇编产物 |
+| `make clean-test` | 清理评测产生的 `sdcard-*.img` |
 
-## 参考项目
+## 目录结构
 
-本项目基于以下开源项目：
+| 路径 | 内容 |
+|---|---|
+| `boot/` | 双架构入口、`start()`、`main()` 与嵌入的 initcode |
+| `kernel/proc/` | 进程/线程、调度、信号、exec、FP 上下文 |
+| `kernel/mm/` | 伙伴分配、页表、COW、缺页、用户拷贝、LA huge-TLB |
+| `kernel/trap/` | 陷入/返回、时钟、中断、TLB refill |
+| `kernel/syscall/` | 系统调用分派与按域实现 |
+| `kernel/fs/` | VFS、ext4（lwext4）、ramfs、pipe、event、块/页缓存 |
+| `kernel/net/` | 回环 TCP/UDP/AF_UNIX socket |
+| `kernel/lock/`、`kernel/drive/`、`kernel/util/` | 锁、设备驱动、字符串/打印等基础设施 |
+| `include/` | 公共类型、结构体、函数原型与架构差异定义 |
+| `user/`、`tools/` | 评测初始化与辅助脚本 |
+| `docs/` | 区域赛正式交付文档与评测记录 |
+| `mydocs/` | 开发过程文档与历史实验记录 |
 
-- [xv6-riscv](https://github.com/mit-pdos/xv6-riscv) : MIT的教学操作系统，提供了基础的内核框架，OSuperbeauty以xv6-riscv为baseline进行重构开发，重构了项目结构，优化启动流程和底层驱动，重构了内存管理，新增信号机制和Futex
-- [xv6-loongarch-exp](https://github.com/SKT-CPUOS/xv6-loongarch-exp) : xv6的龙芯版本实现，OSuperbeauty参考了xv6-loongarch-exp龙芯架构的实现，重构底层驱动，重构龙芯版本执行流程，按照龙芯2K1000LA处理器文档增加上板启动脚本，重构地址映射
-- [cabbageOS](https://gitlab.eduxiji.net/T202410487992456/cabbageos)：2024优秀参赛作品，OSuperbeauty参考了VFS以及EXT4文件系统实现
-- [xv6-vf2](https://github.com/michaelengel/xv6-vf2)：xv6移植VisionFive2的实现，OSuperbeauty参考了xv6-vf2移植VisionFive2开发板的启动实现，重构了中断异常处理和启动逻辑
-- [network-for-xv6-riscv](https://github.com/wusskk/network-for-xv6-riscv?tab=readme-ov-file)：xv6增加网络模块的实现，OSuperbeauty参考了network-for-xv6-riscv关于网络部分的实现，新增发送和接收缓冲区功能，TCP发送和接收函数，DNS解析功能
-- [lwext4](https://github.com/gkostka/lwext4): 轻量级EXT4文件系统库，用于现代文件系统支持
-- [SpringOS](https://gitlab.eduxiji.net/educg-group-36002-2710490/T202510558995330-264)：2025优秀参赛作品，OSuperbeauty参考了部分内核实现，并在此基础上做了针对测试集的评测优化
+## 第三方组件与开源合规
 
-## 参考资料
+本项目参考/复用了以下开源项目和往届参赛作品，详细来源、许可证、代码位置与修改说明见 [`NOTICE.md`](NOTICE.md)、设计文档第 1.6 节及源文件头部注释：
 
-- [xv6 Book](https://pdos.csail.mit.edu/6.828/2021/xv6/book-riscv-rev2.pdf) - xv6操作系统教程
-- [RISC-V ISA Manual](https://riscv.org/specifications/) - RISC-V指令集架构规范
-- [SBI Specification](https://github.com/riscv-non-isa/riscv-sbi-doc) - RISC-V SBI接口规范
-- [Linux System Call Reference](https://man7.org/linux/man-pages/man2/syscalls.2.html) - Linux系统调用参考
-- [VisionFive2 Reference](https://doc.rvspace.org/VisionFive2/Datasheet/) - VisionFive2文档
-- [2k1000LA Reference](https://www.loongson.cn/uploads/images/2022090113542571398.%E9%BE%99%E8%8A%AF2K1000LA%E5%A4%84%E7%90%86%E5%99%A8%E7%94%A8%E6%88%B7%E6%89%8B%E5%86%8C.pdf) - 龙芯2K1000LA处理器文档
+- **xv6-riscv**（MIT）：进程表、sleep/wakeup、自旋锁、trapframe、trampoline 骨架
+- **xv6-loongarch-exp**：LoongArch 入口、DMW、页表与中断初始化参考
+- **SpringOS**（2025 参赛作品）：模块化内核架构与部分实现基础
+- **cabbageOS**（2024 参赛作品）：VFS 抽象与 ext4 集成思路参考
+- **xv6-vf2**：VisionFive2 启动与 PLIC 布局参考
+- **network-for-xv6-riscv**：socket 结构与缓冲区思路参考
+- **lwext4**：ext4 读写、目录索引与块缓存实现（文件头保留原始声明）
 
-## 许可证
+### 许可证
 
-/kernel/fs/lwext4 和 /include/fs/ext4 目录下的文件采用 GPL-2.0 许可证，这使得整个 OSuperbeauty 也采用 [GPL-2.0](https://opensource.org/license/gpl-2-0) 许可证
+- 本仓库整体按 **GPL-2.0** 分发，完整文本见 [`LICENSE-GPL-2.0`](LICENSE-GPL-2.0)。
+- [`LICENSE`](LICENSE) 保留 xv6-riscv 的 MIT 许可文本，用于 xv6 衍生部分。
+- 各第三方文件头中的版权与许可证声明继续有效。
+
+## AI 工具使用
+
+AI 工具仅用于研发辅助（代码走读、故障定位、实验数据整理、文档审校与交付检查），**不参与内核运行时**。实际使用的工具名称与版本（OpenAI Codex CLI v0.169.0、Aider v0.86.2、OpenCode v2.2.7 等）、使用环节、主要提示词及人工验证流程见 [`docs/03_AI工具使用说明.md`](docs/03_AI工具使用说明.md)。

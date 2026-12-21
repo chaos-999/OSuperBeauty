@@ -1,3 +1,8 @@
+/*
+ * OSuperBeauty VFS/ext4 integration layer.
+ * Derived in part from xv6-riscv, cabbageOS and SpringOS; see README.md and
+ * NOTICE.md for provenance, licenses and a summary of our modifications.
+ */
 #include "types.h"
 #include "platform.h"
 #include "memlayout.h"

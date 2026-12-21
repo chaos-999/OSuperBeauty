@@ -1,3 +1,8 @@
+/*
+ * Process table, lifecycle, scheduler and FP context handling.
+ * Based on the xv6-riscv skeleton (MIT, see LICENSE) and SpringOS/OSuperBeauty
+ * modifications; see README.md and NOTICE.md for provenance and licenses.
+ */
 #include "types.h"
 extern void usertrap(void);
 #include "param.h"
