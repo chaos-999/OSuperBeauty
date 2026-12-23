@@ -1279,6 +1279,83 @@ static int sb_write_user(struct sockbuf *sb, uint64 uaddr, int n, int nonblock) 
     return total;
 }
 
+/* A150: receiver-side zero-copy stream read.  Full page-aligned zero-copy
+ * segments are remapped into the receiver's private anonymous pages with a
+ * COW PTE (the zc reference moves into the PTE); any partial/misaligned
+ * prefix, tail or inline ring bytes are copied.  Validation runs over the
+ * entire destination first, so a failure falls back to the ordinary copy
+ * path with the socket state untouched.  Requires sb->lock held. */
+static int sb_zc_remap_read_locked(struct sockbuf *sb, pagetable_t pt,
+                                   uint64 uaddr, uint32 n) {
+    uint32 ztot = sb->zbytes < n ? sb->zbytes : n;
+    uint32 itot = n - ztot;
+    uint32 done = 0, zleft = ztot;
+    if (zleft > 0) {
+        uint32 zi = sb->zh;
+        while (zleft > 0) {
+            struct zc_seg *sg = &sb->zq[zi];
+            uint32 take = sg->len < zleft ? sg->len : zleft;
+            uint64 dva = uaddr + done;
+            if (sg->off == 0 && take == PGSIZE &&
+                (dva & (PGSIZE - 1)) == 0) {
+                if (!user_zc_check_replace(pt, dva)) return 1;
+            } else if (user_copyout_check(pt, dva, take) != 0) {
+                return 1;
+            }
+            done += take;
+            zleft -= take;
+            if (zleft) {
+                zi++;
+                if (zi == ZC_Q) zi = 0;
+            }
+        }
+    }
+    if (itot && user_copyout_check(pt, uaddr + done, itot) != 0)
+        return 1;
+
+    uint64 pas[32];
+    int pn = 0;
+    done = 0;
+    zleft = ztot;
+    while (zleft > 0) {
+        struct zc_seg *sg = &sb->zq[sb->zh];
+        uint32 take = sg->len < zleft ? sg->len : zleft;
+        uint64 dva = uaddr + done;
+        if (sg->off == 0 && take == PGSIZE &&
+            (dva & (PGSIZE - 1)) == 0) {
+            user_zc_do_replace(pt, dva, sg->pa);
+            /* This segment's page reference now belongs to the PTE. */
+        } else {
+            (void)copyout_resident(pt, dva, (const char *)zc_kva(sg), take);
+            pas[pn++] = sg->pa;
+            if (pn == 32) { kfree_phys_many(pas, pn); pn = 0; }
+        }
+        if (take == sg->len) {
+            sb->zh++;
+            if (sb->zh == ZC_Q) sb->zh = 0;
+            sb->zn--;
+        } else {
+            sg->off += take;
+            sg->len -= take;
+        }
+        done += take;
+        zleft -= take;
+    }
+    if (pn) kfree_phys_many(pas, pn);
+    sb->zbytes -= ztot;
+    if (itot) {
+        uint32 pos = sb->r & (sb->cap - 1);
+        uint32 first = sb->cap - pos;
+        if (first > itot) first = itot;
+        (void)copyout_resident(pt, uaddr + done, sb->data + pos, first);
+        if (itot > first)
+            (void)copyout_resident(pt, uaddr + done + first, sb->data,
+                                   itot - first);
+        sb->r += itot;
+    }
+    return 0;
+}
+
 static int sb_read_user_flags(struct sockbuf *sb, uint64 uaddr, int n,
                               int nonblock, int peek, int waitall) {
     struct proc *p = myproc();
@@ -1397,6 +1474,19 @@ static int sb_read_user_flags(struct sockbuf *sb, uint64 uaddr, int n,
                 int was_full = (sb_used_locked(sb) == sb->cap);
                 uint32 avail = sb_used_locked(sb);
                 uint32 chunk = (uint32)n < avail ? (uint32)n : avail;
+                if (!peek && sb->zbytes > 0 &&
+                    sb_zc_remap_read_locked(sb, p->pagetable,
+                                            uaddr + (uint64)total,
+                                            chunk) == 0) {
+                    if (was_full) sb_poll_notify();
+                    int drained = (sb_used_locked(sb) == 0);
+                    sb_wake_writers(sb);
+                    release(&sb->lock);
+                    total += (int)chunk;
+                    n -= (int)chunk;
+                    if (!waitall || drained) break;
+                    continue;
+                }
                 if (sb_copyout_stream_resident(sb, p->pagetable,
                                                uaddr + (uint64)total,
                                                chunk) == 0) {
@@ -1678,6 +1768,61 @@ static int recv_addr_check(uint64 addr, uint64 addrlen_ptr) {
     return 0;
 }
 
+/* A150: receiver-side zero-copy for large UDP datagrams.  Pinned full
+ * page-aligned segments are remapped into the receiver's private pages
+ * (COW), the inline first page and tail are copied.  Returns 0 on success
+ * (pkt zc refs all consumed/released), 1 to use the ordinary copy path. */
+static int udp_copyout_pkt_remap(pagetable_t pt, uint64 uaddr,
+                                 struct udp_pkt *pkt, uint32 copy) {
+    if (!pkt->zc) return 1;
+    uint32 n0 = (uint32)pkt->inl < copy ? (uint32)pkt->inl : copy;
+    if (n0 && user_copyout_check(pt, uaddr, n0) != 0) return 1;
+    uint32 roff = n0, rrem = copy - n0;
+    for (int i = 0; i < pkt->znseg && rrem > 0; i++) {
+        struct zc_seg *sg = &pkt->zseg[i];
+        uint32 take = sg->len < rrem ? sg->len : rrem;
+        uint64 dva = uaddr + roff;
+        if (sg->off == 0 && take == PGSIZE &&
+            (dva & (PGSIZE - 1)) == 0) {
+            if (!user_zc_check_replace(pt, dva)) return 1;
+        } else if (user_copyout_check(pt, dva, take) != 0) {
+            return 1;
+        }
+        roff += take;
+        rrem -= take;
+    }
+    int remapped[ZC_MAX_SEGS];
+    for (int i = 0; i < ZC_MAX_SEGS; i++) remapped[i] = 0;
+    uint32 off = 0;
+    if (n0) {
+        (void)copyout_resident(pt, uaddr, pkt->data, n0);
+        off += n0;
+    }
+    uint32 rem = copy - off;
+    for (int i = 0; i < pkt->znseg && rem > 0; i++) {
+        struct zc_seg *sg = &pkt->zseg[i];
+        uint32 take = sg->len < rem ? sg->len : rem;
+        uint64 dva = uaddr + off;
+        if (sg->off == 0 && take == PGSIZE &&
+            (dva & (PGSIZE - 1)) == 0) {
+            user_zc_do_replace(pt, dva, sg->pa);
+            remapped[i] = 1;
+        } else {
+            (void)copyout_resident(pt, dva, (const char *)zc_kva(sg), take);
+        }
+        off += take;
+        rem -= take;
+    }
+    struct zc_seg tmp[ZC_MAX_SEGS];
+    int k = 0;
+    for (int i = 0; i < pkt->znseg; i++)
+        if (!remapped[i]) tmp[k++] = pkt->zseg[i];
+    if (k) zc_release_pages(tmp, k);
+    pkt->zc = 0;
+    pkt->znseg = 0;
+    return 0;
+}
+
 static int udp_copyout_pkt(pagetable_t pt, uint64 uaddr,
                            struct udp_pkt *pkt, uint32 copy) {
     if (!pkt->zc) {
@@ -1793,6 +1938,9 @@ static int udp_recv_ex(struct socket *s, uint64 uaddr, int n, int nonblock,
     ns.udp_recv++;
     int trunc = (n < plen) ? MSG_TRUNC : 0;
     if (copy > 0 &&
+        !(!peek && pkt->zc &&
+          udp_copyout_pkt_remap(p->pagetable, uaddr, pkt,
+                                (uint32)copy) == 0) &&
         udp_copyout_pkt(p->pagetable, uaddr, pkt, (uint32)copy) < 0) {
         if (!peek) udp_free_owned(s, pkt);
         return -EFAULT;

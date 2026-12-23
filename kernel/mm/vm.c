@@ -2258,6 +2258,104 @@ void zc_release_pages(struct zc_seg *segs, int n) {
     if (k) kfree_phys_many(pas, k);
 }
 
+/* Receiver-side zero-copy support.  The destination page must be a private
+ * writable anonymous mapping of the current process, resident and non-zero.
+ * check validates; replace swaps in the sender's pinned physical page and
+ * transfers the caller's zc_seg reference to the new PTE (no inc/dec on the
+ * new page), dropping the old page's reference.  The PTE is left read-only
+ * + COW so a later user write on either side breaks COW and preserves the
+ * POSIX snapshot isolation.  The caller may only call replace after check
+ * succeeded (replace does not allocate and cannot fail). */
+int user_zc_check_replace(pagetable_t pt, uint64 va) {
+    if ((va & (PGSIZE - 1)) != 0) return 0;
+    if (va >= MAXVA || va + PGSIZE < va || uva_shadowed(va, PGSIZE))
+        return 0;
+    struct proc *cp = myproc();
+    if (!cp || pt != cp->pagetable) return 0;
+    struct vma *v = findvma(cp, va);
+    int anon = 0;
+    /* MAP_PRIVATE mappings (anonymous mmap or private file-backed, which is
+     * how the allocator's large buffers appear here) own private physical
+     * pages once faulted, so replacing the page preserves snapshot
+     * semantics; MAP_SHARED/shm/exec mappings are excluded. */
+    if (v && v->shm == 0 && !(v->flags & MAP_SHARED) &&
+        (v->prot & PROT_WRITE) && !(v->prot & PROT_EXEC) &&
+        va >= v->addr && va + PGSIZE <= v->addr + v->length)
+        anon = 1;
+    if (!anon && v == 0) {
+        if (va >= USTACK && va + PGSIZE <= USTACK_TOP) {
+            anon = 1;
+        } else {
+            struct proc *owner = proc_vma_owner(cp);
+            if (owner->heap_start != 0 && va >= owner->heap_start &&
+                va + PGSIZE <= owner->sz)
+                anon = 1;
+        }
+    }
+    if (!anon) return 0;
+#ifdef LOONGARCH
+    if (cp->lamm && cp->lamm->dblock) {
+        struct la_dblock *db = cp->lamm->dblock;
+        if (va < db->va + LA_DBLOCK_SIZE && va + PGSIZE > db->va)
+            return 0;
+    }
+#endif
+    pte_t *tbl = vm_leaf_pt_inl(pt, va);
+    if (!tbl) return 0;
+    pte_t p = tbl[PX(0, va)];
+    if (!(p & PTE_V) || !(p & PTE_U)) return 0;
+#ifdef LOONGARCH
+    if (!(p & PTE_P)) return 0;
+#endif
+    if (!(p & PTE_W) && !(p & PTE_COW)) return 0;
+    if (is_zero_page(PTE2PA(p))) return 0;
+    return 1;
+}
+
+int user_zc_do_replace(pagetable_t pt, uint64 va, uint64 pa) {
+    pte_t *tbl = vm_leaf_pt_inl(pt, va);
+    if (!tbl) return -1;
+    pte_t old = tbl[PX(0, va)];
+    uint64 flags = (PTE_FLAGS(old) & ~COW_WRITE_BITS) | PTE_COW | PTE_V;
+#ifdef LOONGARCH
+    flags |= PTE_P;
+#endif
+    tbl[PX(0, va)] = PA2PTE(pa) | flags;
+    cow_flush_tlb_va(pt, va);
+    uint64 oldpa = PTE2PA(old);
+    if (!is_zero_page(oldpa)) {
+#ifdef LOONGARCH
+        uint64 oldva = oldpa | DMWIN_MASK;
+#else
+        uint64 oldva = oldpa;
+#endif
+        if (page_ref_dec(oldpa) == 0) kfree((void *)oldva);
+    }
+    return 0;
+}
+
+/* Validate that [va, va+len) is entirely covered by resident writable
+ * non-COW user pages so that copyout_resident() cannot fail midway. */
+int user_copyout_check(pagetable_t pt, uint64 va, uint32 len) {
+    if (len == 0) return 0;
+    uint64 end = va + len;
+    if (end < va || va >= MAXVA || end > MAXVA || uva_shadowed(va, len))
+        return -1;
+    for (uint64 a = PGROUNDDOWN(va); a < end; a += PGSIZE) {
+        pte_t *tbl = vm_leaf_pt_inl(pt, a);
+        if (!tbl) return -1;
+        pte_t p = tbl[PX(0, a)];
+        if (!(p & PTE_V) || !(p & PTE_U) || !(p & PTE_W) ||
+            (p & PTE_COW) || is_zero_page(PTE2PA(p))
+#ifdef LOONGARCH
+            || !(p & PTE_P)
+#endif
+            )
+            return -1;
+    }
+    return 0;
+}
+
 /* v2265: check whether a resident user range is all zero through the direct
  * map; returns 1 all-zero, 0 nonzero, -1 if not resident/fallback. */
 int user_all_zero_resident(pagetable_t pagetable, uint64 addr, int n) {
