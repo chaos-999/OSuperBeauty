@@ -198,7 +198,7 @@ $U/initcode-rv: $U/initcode.S $U/init-rv.c $(ULIB_C_SOURCES) $(ULIB_S_SOURCES_RV
 	$(CC_RV) $(CFLAGS_RV) -c -o $U/printf-rv.o $U/printf.c
 	$(CC_RV) $(CFLAGS_RV) -c -o $U/umalloc-rv.o $U/umalloc.c
 	# Step 2: Generate and compile usys.S
-	perl $U/usys-rv.pl > $U/usys-rv.S
+	[ -s $U/usys-rv.S ] || perl $U/usys-rv.pl > $U/usys-rv.S
 	$(CC_RV) $(CFLAGS_RV) -c -o $U/usys-rv.o $U/usys-rv.S
 	# Step 3: Link everything together
 	@echo "--- Linking RISC-V initcode ---"
@@ -217,7 +217,7 @@ $U/initcode-la: $U/initcode-la.S $U/init-la.c $(ULIB_C_SOURCES) $(ULIB_S_SOURCES
 	$(CC_LA) $(CFLAGS_LA) -c -o $U/printf-la.o $U/printf.c
 	$(CC_LA) $(CFLAGS_LA) -c -o $U/umalloc-la.o $U/umalloc.c
 	# Step 2: Generate and compile usys.S
-	perl $U/usys-la.pl > $U/usys-la.S
+	[ -s $U/usys-la.S ] || perl $U/usys-la.pl > $U/usys-la.S
 	$(CC_LA) $(CFLAGS_LA) -c -o $U/usys-la.o $U/usys-la.S
 	# Step 3: Link everything together
 	@echo "--- Linking LoongArch initcode ---"
@@ -281,13 +281,13 @@ _%-la: %-la.o $(ULIB_LA)
 	$(OBJDUMP_LA) -t $@ | sed '1,/SYMBOL TABLE/d; s/ .* / /; /^$$/d' > $*-la.sym
 
 $U/usys-rv.S : $U/usys-rv.pl
-	perl $U/usys-rv.pl > $U/usys-rv.S
+	[ -s $U/usys-rv.S ] || perl $U/usys-rv.pl > $U/usys-rv.S
 
 $U/usys-rv.o : $U/usys-rv.S
 	$(CC_RV) $(CFLAGS_RV) -c -o $U/usys-rv.o $U/usys-rv.S
 
 $U/usys-la.S : $U/usys-la.pl
-	perl $U/usys-la.pl > $U/usys-la.S
+	[ -s $U/usys-la.S ] || perl $U/usys-la.pl > $U/usys-la.S
 
 $U/usys-la.o : $U/usys-la.S
 	$(CC_LA) $(CFLAGS_LA) -c -o $U/usys-la.o $U/usys-la.S
