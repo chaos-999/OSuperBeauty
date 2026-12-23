@@ -576,6 +576,31 @@ b68_quick_userptr(pagetable_t pagetable, uint64 va, uint64 len, int write) {
     return (void *)(pa + (va - va0));
 }
 
+/* a151b: resolve a <=PGSIZE user span into 1-2 direct-map segments.  Used
+ * only when the original single-page quick path misses because the buffer
+ * crosses a 4 KiB boundary, so the normal single-page path pays nothing. */
+struct b68_useg { char *p; uint32 len; };
+static inline __attribute__((always_inline)) int
+b68_user_segs(pagetable_t pt, uint64 va, uint32 len, int write,
+              struct b68_useg *seg, int *nseg) {
+    if (len == 0) { *nseg = 0; return 1; }
+    uint64 end = va + len;
+    if (len > PGSIZE || end < va || va >= MAXVA || end > MAXVA) return 0;
+    uint64 va0 = va & ~(uint64)(PGSIZE - 1);
+    uint64 va1 = (end - 1) & ~(uint64)(PGSIZE - 1);
+    if (va0 == va1) {
+        char *p = (char *)b68_quick_userptr(pt, va, (uint64)len, write);
+        if (!p) return 0;
+        seg[0].p = p; seg[0].len = len; *nseg = 1; return 1;
+    }
+    uint32 l0 = (uint32)(PGSIZE - (va & (uint64)(PGSIZE - 1)));
+    char *p0 = (char *)b68_quick_userptr(pt, va, (uint64)l0, write);
+    char *p1 = (char *)b68_quick_userptr(pt, va + l0, (uint64)(len - l0), write);
+    if (!p0 || !p1) return 0;
+    seg[0].p = p0; seg[0].len = l0; seg[1].p = p1; seg[1].len = len - l0;
+    *nseg = 2; return 1;
+}
+
 /* a134: fast per-process slot hint lookup used by the warm read/write paths
  * (no b68_alloc call, no global hint write).  Caller holds b68_lock. */
 static inline __attribute__((always_inline)) struct b68_cache *
@@ -1231,6 +1256,50 @@ b68_try_warm_write(struct ext4_file *file, const char *src, int n,
     return 0;
 }
 
+/* a151b: crossing-page variant of b68_try_warm_write. */
+static inline __attribute__((always_inline)) int
+b68_try_warm_write_segs(struct ext4_file *file, const struct b68_useg *us,
+                        int nseg, int n, uint64_t pos, struct proc *wp,
+                        uint64_t *written, int advance) {
+    if (!us[0].p || n <= 0 || n > PGSIZE ||
+        ((pos & 1023) != 0) || (((uint64_t)n & 1023) != 0))
+        return 0;
+    int _ie = fastspin_enter(&b68_lock);
+    struct b68_cache *w = b68_hint_get(wp, file->inode, file->mp);
+    const uint64_t wnd = (uint64_t)B68_NPAGES * B68_PAGE;
+    if (w && !w->busy && pos >= w->base && pos - w->base <= wnd - (uint64_t)n) {
+        uint64_t ppos = pos - w->base;
+        int idx = (int)(ppos / B68_PAGE);
+        uint32_t intra = (uint32_t)(ppos % B68_PAGE);
+        if (w->valid[idx] && (uint64_t)intra + (uint64_t)n <= B68_PAGE) {
+            uint32 l0 = us[0].len;
+            memmove(w->page[idx] + intra, us[0].p, (size_t)l0);
+            if (nseg > 1)
+                memmove(w->page[idx] + intra + l0, us[1].p, (size_t)(n - l0));
+            uint64_t touched;
+            if (n == 1024)
+                touched = 1ULL << (intra >> 10);
+            else {
+                unsigned nsec = (unsigned)n >> 10;
+                uint64_t secmask = (nsec >= 64) ? ~0ULL : ((1ULL << nsec) - 1);
+                touched = secmask << (intra >> 10);
+            }
+            w->dirty_map[idx] |= touched;
+            w->present[idx] |= touched;
+            uint64_t newpos = pos + (uint64_t)n;
+            if (advance) file->fpos = newpos;
+            if (newpos > file->fsize) file->fsize = newpos;
+            if (w->fsize < file->fsize) w->fsize = file->fsize;
+            b68_dirty_slots = 1;
+            fastspin_exit(&b68_lock, _ie);
+            *written = (uint64_t)n;
+            return 1;
+        }
+    }
+    fastspin_exit(&b68_lock, _ie);
+    return 0;
+}
+
 /* Returns 1 when handled, 0 to fall back to ext4, or a negative errno. */
 static __attribute__((noinline)) int
 b68_write_core(struct ext4_file *file, int user_addr, uint64_t addr,
@@ -1323,14 +1392,21 @@ b68_write(struct ext4_file *file, int user_addr, uint64_t addr,
     struct proc *wp = myproc();
     pagetable_t wpt = wp->pagetable;
     void *usrc = 0;
+    struct b68_useg us[2]; int uns = 0; int segok = 0;
     if (user_addr) {
         if (n <= PGSIZE)
             usrc = b68_quick_userptr(wpt, addr, (uint64_t)n, 0);
-        if (!usrc && user_prefault(wpt, addr, (uint64_t)n) != 0)
-            return 0;
+        if (!usrc) {
+            if (n <= PGSIZE && b68_user_segs(wpt, addr, (uint32)n, 0, us, &uns))
+                segok = 1;
+            else if (user_prefault(wpt, addr, (uint64_t)n) != 0)
+                return 0;
+        }
     }
     const char *src = usrc ? (const char *)usrc : (user_addr ? 0 : kbuf);
     if (src && b68_try_warm_write(file, src, n, file->fpos, wp, written, 1))
+        return 1;
+    if (segok && b68_try_warm_write_segs(file, us, uns, n, file->fpos, wp, written, 1))
         return 1;
     return b68_write_core(file, user_addr, addr, kbuf, n, written, wp, wpt, usrc);
 }
@@ -1543,12 +1619,17 @@ b68_read(struct ext4_file *file, int user_addr, uint64_t addr,
     struct proc *rp = myproc();
     pagetable_t rpt = rp->pagetable;
     void *udst = 0;
+    struct b68_useg ds[2]; int dns = 0; int segok = 0;
     uint64_t pf0 = IOZ_RT();
     if (user_addr) {
         if (n <= PGSIZE)
             udst = b68_quick_userptr(rpt, addr, (uint64_t)n, 1);
-        if (!udst && user_prefault(rpt, addr, (uint64_t)n) != 0)
-            return 0;
+        if (!udst) {
+            if (n <= PGSIZE && b68_user_segs(rpt, addr, (uint32)n, 1, ds, &dns))
+                segok = 1;
+            else if (user_prefault(rpt, addr, (uint64_t)n) != 0)
+                return 0;
+        }
     }
     IOZ_ADD(read_pf_ticks, IOZ_RT() - pf0);
 
@@ -1575,6 +1656,40 @@ b68_read(struct ext4_file *file, int user_addr, uint64_t addr,
                 }
                 if ((w->present[idx] & smask) == smask) {
                     memmove(udst, (char *)w->page[idx] + intra, (size_t)n);
+                    fastspin_exit(&b68_lock, _ie);
+                    *got = (uint64_t)n;
+                    return 1;
+                }
+            }
+        }
+        fastspin_exit(&b68_lock, _ie);
+    }
+    /* a151b: crossing-page aligned warm read (only when single-page missed). */
+    if (!udst && segok && n > 0 && n <= PGSIZE &&
+        ((off & 1023) == 0) && (((uint64_t)n & 1023) == 0)) {
+        int _ie = fastspin_enter(&b68_lock);
+        struct b68_cache *w = b68_hint_get(rp, file->inode, file->mp);
+        const uint64_t wnd = (uint64_t)B68_NPAGES * B68_PAGE;
+        if (w && !w->busy && w->fsize >= file->fsize &&
+            off >= w->base && off - w->base <= wnd - (uint64_t)n &&
+            off <= w->fsize && w->fsize - off >= (uint64_t)n) {
+            uint64_t ppos = off - w->base;
+            int idx = (int)(ppos / B68_PAGE);
+            uint32_t intra = (uint32_t)(ppos % B68_PAGE);
+            if (w->valid[idx] && (uint64_t)intra + (uint64_t)n <= B68_PAGE) {
+                uint64_t smask;
+                if (n == 1024)
+                    smask = 1ULL << (intra >> 10);
+                else {
+                    unsigned nsec = (unsigned)n >> 10;
+                    uint64_t secmask = (nsec >= 64) ? ~0ULL : ((1ULL << nsec) - 1);
+                    smask = secmask << (intra >> 10);
+                }
+                if ((w->present[idx] & smask) == smask) {
+                    char *src = (char *)w->page[idx] + intra;
+                    memmove(ds[0].p, src, (size_t)ds[0].len);
+                    if (dns > 1)
+                        memmove(ds[1].p, src + ds[0].len, (size_t)ds[1].len);
                     fastspin_exit(&b68_lock, _ie);
                     *got = (uint64_t)n;
                     return 1;
@@ -1627,17 +1742,33 @@ int vfs_ext_readv_fast(struct file *f, struct proc *rp, struct iovec *iovp,
 
     pagetable_t rpt = rp->pagetable;
     void *udst[4];
-    int allres = 1;
+    struct b68_useg dseg[8];
+    int dseg_off[4], dseg_cnt[4], dseg_n = 0;
+    int allres = 1, segall = 1;
     for (int i = 0; i < iovcnt; i++) {
         int l = (int)(uint32_t)kw[2 * i + 1];
-        udst[i] = 0;
+        udst[i] = 0; dseg_off[i] = 0; dseg_cnt[i] = 0;
         if (l <= 0) continue;
         uint64_t a = kw[2 * i];
         if ((uint64_t)l <= PGSIZE)
             udst[i] = b68_quick_userptr(rpt, a, (uint64_t)l, 1);
         if (!udst[i]) {
             allres = 0;
-            if (user_prefault(rpt, a, (uint64_t)l) != 0)
+            int cnt = 0;
+            if (segall && (uint64_t)l <= PGSIZE &&
+                b68_user_segs(rpt, a, (uint32)l, 1, &dseg[dseg_n], &cnt) &&
+                dseg_n + cnt <= 8) {
+                dseg_off[i] = dseg_n; dseg_cnt[i] = cnt; dseg_n += cnt;
+            } else {
+                segall = 0;
+            }
+        }
+    }
+    if (!allres && !segall) {
+        for (int i = 0; i < iovcnt; i++) {
+            int l = (int)(uint32_t)kw[2 * i + 1];
+            if (l <= 0 || udst[i] || dseg_cnt[i]) continue;
+            if (user_prefault(rpt, kw[2 * i], (uint64_t)l) != 0)
                 return 0;
         }
     }
@@ -1689,6 +1820,56 @@ int vfs_ext_readv_fast(struct file *f, struct proc *rp, struct iovec *iovp,
         }
         fastspin_exit(&b68_lock, _ie);
     }
+    /* a151b: crossing-page iovs aligned warm path. */
+    if (!allres && segall && total > 0 && total <= PGSIZE &&
+        ((off & 1023) == 0) && ((total & 1023) == 0)) {
+        int _ie = fastspin_enter(&b68_lock);
+        struct b68_cache *w = b68_hint_get(rp, file->inode, file->mp);
+        const uint64_t wnd = (uint64_t)B68_NPAGES * B68_PAGE;
+        if (w && !w->busy && w->fsize >= file->fsize &&
+            off >= w->base && off - w->base <= wnd - total &&
+            off <= w->fsize && w->fsize - off >= total) {
+            uint64_t ppos = off - w->base;
+            int idx = (int)(ppos / B68_PAGE);
+            uint32_t intra = (uint32_t)(ppos % B68_PAGE);
+            if (w->valid[idx] && (uint64_t)intra + total <= B68_PAGE) {
+                uint64_t smask;
+                if (total == 1024)
+                    smask = 1ULL << (intra >> 10);
+                else {
+                    unsigned nsec = (unsigned)total >> 10;
+                    uint64_t secmask = (nsec >= 64) ? ~0ULL : ((1ULL << nsec) - 1);
+                    smask = secmask << (intra >> 10);
+                }
+                if ((w->present[idx] & smask) == smask) {
+                    int done = 0;
+                    uint64_t cur = 0;
+                    for (int i = 0; i < iovcnt; i++) {
+                        int l = (int)(uint32_t)kw[2 * i + 1];
+                        if (l <= 0) continue;
+                        char *src = (char *)w->page[idx] + intra + cur;
+                        if (udst[i]) {
+                            memmove(udst[i], src, (size_t)l);
+                        } else {
+                            int so = dseg_off[i], bo = 0;
+                            for (int k = 0; k < dseg_cnt[i]; k++) {
+                                uint32 sl = dseg[so + k].len;
+                                memmove(dseg[so + k].p, src + bo, (size_t)sl);
+                                bo += (int)sl;
+                            }
+                        }
+                        done += l; cur += (uint64_t)l;
+                    }
+                    fastspin_exit(&b68_lock, _ie);
+                    file->fpos = off + total;
+                    f->f_pos = file->fpos;
+                    *served = done;
+                    return 1;
+                }
+            }
+        }
+        fastspin_exit(&b68_lock, _ie);
+    }
 
     acquire(&b68_lock);
     struct b68_cache *w = b68_alloc(file->inode, file->mp, rp);
@@ -1727,6 +1908,14 @@ int vfs_ext_readv_fast(struct file *f, struct proc *rp, struct iovec *iovp,
         char *src = (char *)w->page[idx] + intra + cur;
         if (udst[i]) {
             memmove(udst[i], src, (size_t)l);
+            done += l;
+        } else if (dseg_cnt[i]) {
+            int so = dseg_off[i], bo = 0;
+            for (int k = 0; k < dseg_cnt[i]; k++) {
+                uint32 sl = dseg[so + k].len;
+                memmove(dseg[so + k].p, src + bo, (size_t)sl);
+                bo += (int)sl;
+            }
             done += l;
         } else {
             if (copyout_faulted(rpt, kw[2 * i], src, (uint64_t)l) != 0) {
@@ -1775,20 +1964,29 @@ int vfs_ext_writev_fast(struct file *f, struct proc *wp, void *iovp,
 
     pagetable_t wpt = wp->pagetable;
     void *usrc[4];
+    struct b68_useg sseg[8];
+    int sseg_off[4], sseg_cnt[4], sseg_n = 0, allusrc = 1;
     for (int i = 0; i < iovcnt; i++) {
         int l = (int)(uint32_t)kw[2 * i + 1];
-        usrc[i] = 0;
+        usrc[i] = 0; sseg_off[i] = 0; sseg_cnt[i] = 0;
         if (l <= 0) continue;
         uint64_t a = kw[2 * i];
         if (a == 0) return 0; /* generic writev rejects NULL base EFAULT */
         if ((uint64_t)l <= PGSIZE)
             usrc[i] = b68_quick_userptr(wpt, a, (uint64_t)l, 0);
-        if (!usrc[i])
-            return 0; /* generic per-iovec loop prefaults/handles it */
+        if (!usrc[i]) {
+            int cnt = 0;
+            if ((uint64_t)l <= PGSIZE &&
+                b68_user_segs(wpt, a, (uint32)l, 0, &sseg[sseg_n], &cnt) &&
+                sseg_n + cnt <= 8) {
+                sseg_off[i] = sseg_n; sseg_cnt[i] = cnt; sseg_n += cnt;
+                allusrc = 0;
+            } else return 0;
+        }
     }
 
     /* a134: aligned-multiple-of-1KiB warm writev fast path. */
-    if (total > 0 && total <= PGSIZE &&
+    if (allusrc && total > 0 && total <= PGSIZE &&
         ((off & 1023) == 0) && ((total & 1023) == 0)) {
         int _ie = fastspin_enter(&b68_lock);
         struct b68_cache *w = b68_hint_get(wp, file->inode, file->mp);
@@ -1826,6 +2024,58 @@ int vfs_ext_writev_fast(struct file *f, struct proc *wp, void *iovp,
                     file->fsize = newpos;
                 if (w->fsize < file->fsize)
                     w->fsize = file->fsize;
+                b68_dirty_slots = 1;
+                fastspin_exit(&b68_lock, _ie);
+                f->f_pos = file->fpos;
+                *served = (int)total;
+                return 1;
+            }
+        }
+        fastspin_exit(&b68_lock, _ie);
+    }
+    /* a151b: crossing-page iovs aligned warm writev. */
+    if (!allusrc && total > 0 && total <= PGSIZE &&
+        ((off & 1023) == 0) && ((total & 1023) == 0)) {
+        int _ie = fastspin_enter(&b68_lock);
+        struct b68_cache *w = b68_hint_get(wp, file->inode, file->mp);
+        const uint64_t wnd = (uint64_t)B68_NPAGES * B68_PAGE;
+        if (w && !w->busy && off >= w->base &&
+            off - w->base <= wnd - total) {
+            uint64_t ppos = off - w->base;
+            int idx = (int)(ppos / B68_PAGE);
+            uint32_t intra = (uint32_t)(ppos % B68_PAGE);
+            if (w->valid[idx] && (uint64_t)intra + total <= B68_PAGE) {
+                uint32_t cur = 0;
+                for (int i = 0; i < iovcnt; i++) {
+                    int l = (int)(uint32_t)kw[2 * i + 1];
+                    if (l <= 0) continue;
+                    char *dst = (char *)w->page[idx] + intra + cur;
+                    if (usrc[i]) {
+                        memmove(dst, usrc[i], (size_t)l);
+                    } else {
+                        int so = sseg_off[i], bo = 0;
+                        for (int k = 0; k < sseg_cnt[i]; k++) {
+                            uint32 sl = sseg[so + k].len;
+                            memmove(dst + bo, sseg[so + k].p, (size_t)sl);
+                            bo += (int)sl;
+                        }
+                    }
+                    cur += (uint32_t)l;
+                }
+                uint64_t touched;
+                if (total == 1024)
+                    touched = 1ULL << (intra >> 10);
+                else {
+                    unsigned nsec = (unsigned)total >> 10;
+                    uint64_t secmask = (nsec >= 64) ? ~0ULL : ((1ULL << nsec) - 1);
+                    touched = secmask << (intra >> 10);
+                }
+                w->dirty_map[idx] |= touched;
+                w->present[idx] |= touched;
+                uint64_t newpos = off + total;
+                file->fpos = newpos;
+                if (newpos > file->fsize) file->fsize = newpos;
+                if (w->fsize < file->fsize) w->fsize = file->fsize;
                 b68_dirty_slots = 1;
                 fastspin_exit(&b68_lock, _ie);
                 f->f_pos = file->fpos;
@@ -1874,7 +2124,17 @@ int vfs_ext_writev_fast(struct file *f, struct proc *wp, void *iovp,
     for (int i = 0; i < iovcnt; i++) {
         int l = (int)(uint32_t)kw[2 * i + 1];
         if (l <= 0) continue;
-        memmove((char *)w->page[idx] + intra + cur, usrc[i], (size_t)l);
+        char *dst = (char *)w->page[idx] + intra + cur;
+        if (usrc[i]) {
+            memmove(dst, usrc[i], (size_t)l);
+        } else {
+            int so = sseg_off[i], bo = 0;
+            for (int k = 0; k < sseg_cnt[i]; k++) {
+                uint32 sl = sseg[so + k].len;
+                memmove(dst + bo, sseg[so + k].p, (size_t)sl);
+                bo += (int)sl;
+            }
+        }
         cur += (uint32_t)l;
     }
     w->dirty_map[idx] |= touched;

@@ -249,27 +249,29 @@ static int open_permission_check(const char *absolute_path, int flags) {
 int fdalloc(struct file *f) {
     int fd;
     struct proc *p = myproc();
+    struct fdtable *ft = p->files;
+    struct file **of = ft->fd;
     uint64 limit = p->rlim_nofile_cur > NOFILE ? NOFILE : p->rlim_nofile_cur;
 
     /* Lowest-free-fd fast path: almost every process has 0/1/2 open and the
      * next open reuses fd 3.  Keep the same lowest-available-fd semantics
      * and fall back to the loop for higher descriptors or tiny limits. */
     if (limit >= 4) {
-        if (p->ofile[0] == 0) fd = 0;
-        else if (p->ofile[1] == 0) fd = 1;
-        else if (p->ofile[2] == 0) fd = 2;
-        else if (p->ofile[3] == 0) fd = 3;
+        if (of[0] == 0) fd = 0;
+        else if (of[1] == 0) fd = 1;
+        else if (of[2] == 0) fd = 2;
+        else if (of[3] == 0) fd = 3;
         else goto scan;
 done:
-        p->ofile[fd] = f;
-        fd_open_mark(p->files, fd);
-        p->files->cloexec[fd] = 0;
-        p->files->eventfd[fd] = 0;
+        of[fd] = f;
+        fd_open_mark(ft, fd);
+        ft->cloexec[fd] = 0;
+        ft->eventfd[fd] = 0;
         return fd;
     }
 scan:
     for (fd = (limit >= 4 ? 4 : 0); fd < limit; fd++) {
-        if (p->ofile[fd] == 0) goto done;
+        if (of[fd] == 0) goto done;
     }
     return -1;
 }
@@ -495,31 +497,46 @@ uint64 sys_write(void) {
     return get_fops()->write(f, p, n);
 }
 
-uint64 sys_close(void) {
-    int fd;
-    struct file *f;
-    struct proc *p = myproc();
-
-    fd = (int)p->trapframe->a0;
-    if (fd < 0 || fd >= NOFILE || (f = p->ofile[fd]) == 0) return -EBADF;
-    int fano_evfd = p->files->eventfd[fd];
-    p->ofile[fd] = 0;
-    fd_open_unmark(p->files, fd);
-    p->files->cloexec[fd] = 0;
-    p->files->eventfd[fd] = 0;
-    if (f->f_type == FD_RAMFS && !fano_evfd && !in_nwatch) {
-        fileclose(f);
-        return 0;
-    }
+static __attribute__((noinline)) void
+close_slow(struct file *f, struct proc *p, int fano_evfd) {
     if (!fano_evfd && fano_active) fanotify_close_event(f);
     if (in_nwatch) inotify_hook_close(f);
     /* POSIX record locks are per (process, inode): closing any fd for the
      * file drops them all, even if other descriptors remain open. */
     posix_lock_release(f, p->pid);
     get_fops()->close(f);
+}
+uint64 sys_close(void) {
+    int fd;
+    struct file *f;
+    struct proc *p = myproc();
+    struct fdtable *ft = p->files;
+
+    fd = (int)p->trapframe->a0;
+    if ((unsigned)fd >= NOFILE || (f = ft->fd[fd]) == 0) return -EBADF;
+    int fano_evfd = ft->eventfd[fd];
+    ft->fd[fd] = 0;
+    fd_open_unmark(ft, fd);
+    ft->cloexec[fd] = 0;
+    ft->eventfd[fd] = 0;
+    if (f->f_type == FD_RAMFS && !fano_evfd && !in_nwatch) {
+        if (__builtin_expect(f->f_count == 1, 1)) {
+            void *pd = f->private_data;
+            f->f_count = 0;
+            f->f_type = FD_NONE;
+            f->f_extfile = 0;
+            f->f_pipe = 0;
+            f->f_socket = 0;
+            f->private_data = 0;
+            ramfs_close_private(pd);
+            return 0;
+        }
+        fileclose(f);
+        return 0;
+    }
+    close_slow(f, p, fano_evfd);
     return 0;
 }
-
 uint64 sys_statfs(void) {
     uint64 path_addr, buf_addr;
     char path[MAXPATH];
@@ -1278,9 +1295,7 @@ uint64 sys_openat(void) {
     if (upath != 0) {
         const char *up = (const char *)uvm_user_str64_quick(p->pagetable, upath);
         if (up != 0 && ramfs_user_prefix_ok(up)) {
-            int flags = (int)p->trapframe->a2;
-            int omode = (int)p->trapframe->a3;
-            uint64 r = ramfs_open_at_user(p, up, flags, omode);
+            uint64 r = ramfs_open_at_user(p, up);
             if ((int64)r != RAMFS_NOTMINE) return r;
         }
     }

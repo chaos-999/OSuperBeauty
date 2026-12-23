@@ -36,29 +36,46 @@ struct linux_dirent64;
  * 64, 0) but inlined: no function call, no generic len/write checks, and a
  * single two-level walk to the 4 KiB leaf PTE table.
  */
-static inline const char *uvm_user_str64_quick(pagetable_t pt, uint64 va) {
+static inline __attribute__((always_inline)) const char *
+uvm_user_str64_quick(pagetable_t pt, uint64 va) {
     if (va > MAXVA - 64) return 0;
     if ((va & (PGSIZE - 1)) > PGSIZE - 64) return 0;
 #ifdef RISCV
-    /* Shadow windows form [KERNBASE, KDEV_TOP). */
-    if (va < KDEV_TOP && va + 64 > KERNBASE) return 0;
-    pte_t r = pt[PX(2, va)];
-    if ((r & PTE_V) == 0 || PTE_FLAGS(r) != PTE_V) return 0;
-    pagetable_t l1 = (pagetable_t)PTE2PA(r);
-    r = l1[PX(1, va)];
-    if ((r & PTE_V) == 0 || PTE_FLAGS(r) != PTE_V) return 0;
-    pte_t *leaf = (pte_t *)PTE2PA(r);
-#else
-    pte_t r = pt[PX(3, va)];
-    if ((r & PTE_V) == 0 || PTE_FLAGS(r) != PTE_V) return 0;
-    pagetable_t l2 = (pagetable_t)(PTE2PA(r) | DMWIN_MASK);
-    r = l2[PX(2, va)];
-    if ((r & PTE_V) == 0 || PTE_FLAGS(r) != PTE_V) return 0;
-    pagetable_t l1 = (pagetable_t)(PTE2PA(r) | DMWIN_MASK);
-    r = l1[PX(1, va)];
-    if ((r & PTE_V) == 0 || PTE_FLAGS(r) != PTE_V) return 0;
-    pte_t *leaf = (pte_t *)(PTE2PA(r) | DMWIN_MASK);
+    if ((va >> 32) == 0 &&
+        (uint32)va - 0x7FFFFFC1u < 0x6000003Fu) return 0;
 #endif
+    uint64 base = va & ~(uint64)UVM_CHUNK_MASK;
+    pte_t *leaf;
+    struct uvm_pt_cache_entry *e = uvm_pt_cache;
+    if (e[0].pg == pt && e[0].base == base)
+        leaf = e[0].pt;
+    else if (e[1].pg == pt && e[1].base == base)
+        leaf = e[1].pt;
+    else {
+#ifdef RISCV
+        pte_t r = pt[PX(2, va)];
+        if ((r & PTE_V) == 0 || PTE_FLAGS(r) != PTE_V) return 0;
+        pagetable_t l1 = (pagetable_t)PTE2PA(r);
+        r = l1[PX(1, va)];
+        if ((r & PTE_V) == 0 || PTE_FLAGS(r) != PTE_V) return 0;
+        leaf = (pte_t *)PTE2PA(r);
+#else
+        pte_t r = pt[PX(3, va)];
+        if ((r & PTE_V) == 0 || PTE_FLAGS(r) != PTE_V) return 0;
+        pagetable_t l2 = (pagetable_t)(PTE2PA(r) | DMWIN_MASK);
+        r = l2[PX(2, va)];
+        if ((r & PTE_V) == 0 || PTE_FLAGS(r) != PTE_V) return 0;
+        pagetable_t l1 = (pagetable_t)(PTE2PA(r) | DMWIN_MASK);
+        r = l1[PX(1, va)];
+        if ((r & PTE_V) == 0 || PTE_FLAGS(r) != PTE_V) return 0;
+        leaf = (pte_t *)(PTE2PA(r) | DMWIN_MASK);
+#endif
+        if (!leaf) return 0;
+        e[1] = e[0];
+        e[0].pg = pt;
+        e[0].base = base;
+        e[0].pt = leaf;
+    }
     pte_t lp = leaf[PX(0, va)];
     if ((lp & (PTE_V | PTE_U)) != (PTE_V | PTE_U)) return 0;
     uint64 pa = PTE2PA(lp);
@@ -138,7 +155,7 @@ int ramfs_split_user(const char *up, const char **name, int *len,
 /* A64/A88: parse a resident /var/tmp path and open/create the ramfs entry,
  * allocating the file descriptor inside.  Returns the fd, a negative errno,
  * or RAMFS_NOTMINE when the name needs the generic parser. */
-uint64 ramfs_open_at_user(struct proc *p, const char *up, int flags, int omode);
+uint64 ramfs_open_at_user(struct proc *p, const char *up);
 int ramfs_lstat_ino_path(const char *path, uint32_t *ino, int *isdir,
                          uint32_t *nlink);
 int ramfs_rename_path(const char *oldpath, const char *newpath);

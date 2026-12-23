@@ -139,8 +139,7 @@ static void ramfs_free_node(struct ramfs_node *n);
 #define RAMFS_HASH_PRIME 16777619u
 
 struct ramfs_prefix_cache {
-    volatile uint32 seq;
-    uint32 plen;
+    volatile uint32 plen;
     uint32 ph;
     uint32 pad;
     uint64 m0;
@@ -176,10 +175,7 @@ ramfs_hash_part(const char *s, int l) {
 
 static __attribute__((always_inline)) inline uint64
 ramfs_hash_finish(uint32 ph, uint32 th, int l) {
-    uint32 h = ph ^ th ^ (uint32)l;
-    h ^= h >> 16;
-    h *= RAMFS_HASH_PRIME;
-    h ^= h >> 13;
+    uint32 h = ph * RAMFS_HASH_PRIME ^ th ^ (uint32)l;
     return (uint64)h;
 }
 
@@ -264,6 +260,7 @@ ramfs_hash_slow(const char *n, const char **name, int *len, uint64 *hash) {
         char c = n[l];
         if (c == 0) break;
         if (c == '/') {
+            if (l == 0) return -1;
             char nx = n[l + 1];
             if (nx == 0 || nx == '/') return -1;
             last_slash = l + 1;
@@ -282,8 +279,6 @@ ramfs_hash_slow(const char *n, const char **name, int *len, uint64 *hash) {
     if (last_slash > 0) {
         ph = ramfs_hash_part(n, last_slash);
         volatile struct ramfs_prefix_cache *pc = &ramfs_pc;
-        uint32 s = pc->seq + 1u;
-        pc->seq = s;
         pc->plen = (uint32)last_slash;
         pc->ph = ph;
         pc->m0 = last_slash >= 8 ? ~0ULL
@@ -296,7 +291,6 @@ ramfs_hash_slow(const char *n, const char **name, int *len, uint64 *hash) {
                    : ((~0ULL) >> ((24 - last_slash) * 8)));
         for (int i = 0; i < last_slash; i++) pc->bytes[i] = n[i];
         __asm__ volatile("" ::: "memory");
-        pc->seq = s + 1u;
     }
     uint32 th = ramfs_hash_part(n + last_slash, l - last_slash);
     *name = n;
@@ -307,14 +301,14 @@ ramfs_hash_slow(const char *n, const char **name, int *len, uint64 *hash) {
 
 static __attribute__((always_inline)) inline int
 ramfs_try_parse_fast(const char *n, const char **name, int *len, uint64 *hash) {
-    char c0 = n[0];
-    if (c0 == 0 || c0 == '/') return -1;
+    /* No leading c0 check here: a cached prefix never starts with '/', so
+     * the word compare below already rejects an invalid first byte; the
+     * single-component fallback uses ramfs_small_word() which checks it. */
 
     /* Try the cached directory prefix (the common lat_fs multi-component
      * case) before touching the single-component SWAR path. */
     volatile struct ramfs_prefix_cache *pc = &ramfs_pc;
-    uint32 s1 = pc->seq;
-    if ((s1 & 1u) == 0 && s1 != 0) {
+    {
         uint32 plen = pc->plen;
         if (plen > 0 && plen < RAMFS_NAMELEN) {
             const char *cb = (const char *)pc->bytes;
@@ -349,20 +343,17 @@ ramfs_try_parse_fast(const char *n, const char **name, int *len, uint64 *hash) {
                 }
             }
             if (diff == 0) {
-                __asm__ volatile("" ::: "memory");
-                if (pc->seq == s1) {
-                    uint32 ph = pc->ph;
-                    uint64 tw;
-                    int tl;
-                    int r = ramfs_small_word(n + plen, &tw, &tl);
-                    if (r == 0) {
-                        int total = (int)plen + tl;
-                        if (total < RAMFS_NAMELEN) {
-                            *hash = ramfs_hash_finish(ph, (uint32)tw, total);
-                            *name = n;
-                            *len = total;
-                            return 0;
-                        }
+                uint32 ph = pc->ph;
+                uint64 tw;
+                int tl;
+                int r = ramfs_small_word(n + plen, &tw, &tl);
+                if (r == 0) {
+                    int total = (int)plen + tl;
+                    if (total < RAMFS_NAMELEN) {
+                        *hash = ramfs_hash_finish(ph, (uint32)tw, total);
+                        *name = n;
+                        *len = total;
+                        return 0;
                     }
                 }
             }
@@ -429,7 +420,7 @@ ramfs_free_data_later(char *d) {
 static __attribute__((always_inline)) inline int
 ramfs_unlink_prepared(const char *name, int len, uint64 h, int want_dir) {
     int was_on = ramfs_lock_enter();
-    uint32 b = (uint32)((h >> 32) ^ h) & (RAMFS_BUCKETS - 1);
+    uint32 b = (uint32)h & (RAMFS_BUCKETS - 1);
     struct ramfs_node **pp = &ramfs_buckets[b];
     struct ramfs_node *nd = *pp;
     while (nd != 0) {
@@ -448,7 +439,6 @@ ramfs_unlink_prepared(const char *name, int len, uint64 h, int want_dir) {
         return nd->isdir ? -EISDIR : -ENOTDIR;
     }
     *pp = nd->next; /* detach from the bucket in the same walk */
-    nd->unlinked = 1;
     if (nd->refs == 0) {
         char *d = nd->data;
         if (d != 0) {
@@ -463,6 +453,8 @@ ramfs_unlink_prepared(const char *name, int len, uint64 h, int want_dir) {
             ramfs_lock_exit(was_on);
             return ramfs_free_data_later(d);
         }
+    } else {
+        nd->unlinked = 1;
     }
     ramfs_lock_exit(was_on);
     return 0;
@@ -513,7 +505,7 @@ int ramfs_split_user(const char *up, const char **name, int *len,
 }
 
 static uint32 ramfs_bucket(uint64 h) {
-    return (uint32)((h >> 32) ^ h) & (RAMFS_BUCKETS - 1);
+    return (uint32)h & (RAMFS_BUCKETS - 1);
 }
 
 /* Bucket walk with a name hash the caller already computed.  Every hot
@@ -868,45 +860,49 @@ static int ramfs_do_write(struct file *f, int is_user, uint64 addr, int n,
  * ramfs_hash64() (alloc).  ramfs_open_prepared() takes the name/hash the
  * caller already has, leaving one walk in total.
  */
-static int ramfs_open_inner(struct file *f, const char *name, int len,
-                            uint64 hash) {
-    struct proc *p = myproc();
-    int flags = f->f_flags;
+static __attribute__((noinline)) int
+ramfs_open_existing(struct proc *p, struct file *f, struct ramfs_node *nd,
+                    int flags, int was_on) {
     int wr = (flags & (O_WRONLY | O_RDWR)) != 0;
     int rd = !(flags & O_WRONLY);
+    if ((flags & O_EXCL) && (flags & O_CREAT)) {
+        ramfs_lock_exit(was_on);
+        return -EEXIST;
+    }
+    if (nd->isdir) {
+        if (wr || (flags & (O_CREAT | O_TRUNC))) {
+            ramfs_lock_exit(was_on);
+            return -EISDIR;
+        }
+    } else if (!ramfs_perm_ok(nd, rd, wr)) {
+        ramfs_lock_exit(was_on);
+        return -EACCES;
+    } else if (flags & O_TRUNC) {
+        if (nd->data != 0) {
+            kfree(nd->data);
+            nd->data = 0;
+            nd->cap = 0;
+        }
+        nd->size = 0;
+        nd->mtime = nd->ctime = (uint64)ticks;
+    }
+    nd->refs++;
+    f->f_pos = ((flags & O_APPEND) && !nd->isdir) ? nd->size : 0;
+    f->f_type = FD_RAMFS;
+    f->f_extfile = 0;
+    f->private_data = nd;
+    ramfs_lock_exit(was_on);
+    return 0;
+}
+
+static int ramfs_open_inner(struct proc *p, struct file *f, const char *name,
+                            int len, uint64 hash) {
+    int flags = f->f_flags;
     int was_on = ramfs_lock_enter();
     uint32 hbucket = ramfs_bucket(hash);
     struct ramfs_node *nd = ramfs_find_bucket_h(name, len, hash, hbucket);
-    if (nd != 0) {
-        if ((flags & O_EXCL) && (flags & O_CREAT)) {
-            ramfs_lock_exit(was_on);
-            return -EEXIST;
-        }
-        if (nd->isdir) {
-            if (wr || (flags & (O_CREAT | O_TRUNC))) {
-                ramfs_lock_exit(was_on);
-                return -EISDIR;
-            }
-        } else if (!ramfs_perm_ok(nd, rd, wr)) {
-            ramfs_lock_exit(was_on);
-            return -EACCES;
-        } else if (flags & O_TRUNC) {
-            if (nd->data != 0) {
-                kfree(nd->data);
-                nd->data = 0;
-                nd->cap = 0;
-            }
-            nd->size = 0;
-            nd->mtime = nd->ctime = (uint64)ticks;
-        }
-        nd->refs++;
-        f->f_pos = ((flags & O_APPEND) && !nd->isdir) ? nd->size : 0;
-        f->f_type = FD_RAMFS;
-        f->f_extfile = 0;
-        f->private_data = nd;
-        ramfs_lock_exit(was_on);
-        return 0;
-    }
+    if (__builtin_expect(nd != 0, 0))
+        return ramfs_open_existing(p, f, nd, flags, was_on);
     if (!(flags & O_CREAT)) {
         ramfs_lock_exit(was_on);
         return -ENOENT;
@@ -940,12 +936,12 @@ int ramfs_open_file(struct file *f) {
     int len;
     uint64 hash;
     if (ramfs_split(f->f_path, &name, &len, &hash) != 0) return -ENOENT;
-    return ramfs_open_inner(f, name, len, hash);
+    return ramfs_open_inner(myproc(), f, name, len, hash);
 }
 
 int ramfs_open_prepared(struct file *f, const char *name, int len,
                         uint64 hash) {
-    return ramfs_open_inner(f, name, len, hash);
+    return ramfs_open_inner(myproc(), f, name, len, hash);
 }
 
 /* A88: consolidated fast /var/tmp openat for a resident user path.
@@ -953,12 +949,17 @@ int ramfs_open_prepared(struct file *f, const char *name, int len,
  * the node in one call (no stack out-params, no memmove call).  Returns
  * RAMFS_NOTMINE when the fast parser cannot classify the name, so the
  * caller falls back to the generic open path with unchanged semantics. */
-uint64 ramfs_open_at_user(struct proc *p, const char *up, int flags, int omode) {
-    const char *name;
-    int len;
-    uint64 hash;
-    if (ramfs_try_parse_fast(up + RAMFS_PREFIX_LEN, &name, &len, &hash) != 0)
-        return (uint64)RAMFS_NOTMINE;
+static __attribute__((noinline)) uint64
+ramfs_open_fail_ret(struct proc *p, struct file *rf, int rfd, uint64 ret) {
+    fileclose(rf);
+    p->ofile[rfd] = 0;
+    fd_open_unmark(p->files, rfd);
+    p->files->cloexec[rfd] = 0;
+    p->files->eventfd[rfd] = 0;
+    return ret;
+}
+
+uint64 ramfs_open_at_user(struct proc *p, const char *up) {
     struct file *rf = filealloc();
     if (rf == 0) return (uint64)-ENFILE;
     int rfd = fdalloc(rf);
@@ -966,27 +967,35 @@ uint64 ramfs_open_at_user(struct proc *p, const char *up, int flags, int omode) 
         fileclose(rf);
         return (uint64)-EMFILE;
     }
+    const char *name;
+    int len;
+    uint64 hash;
+    if (__builtin_expect(ramfs_try_parse_fast(up + RAMFS_PREFIX_LEN,
+                                              &name, &len, &hash) != 0, 0))
+        return ramfs_open_fail_ret(p, rf, rfd, (uint64)RAMFS_NOTMINE);
+    int flags = (int)p->trapframe->a2;
+    int omode = (int)p->trapframe->a3;
     rf->f_flags = flags;
     rf->f_mode = omode;
     const uint64 *src = (const uint64 *)(const void *)up;
     uint64 *dst = (uint64 *)(void *)rf->f_path;
-    /* The source is guaranteed 64-byte resident and len < RAMFS_NAMELEN;
-     * copy only the words covering "/var/tmp/" + name + NUL (2..8 words)
-     * instead of always touching all 8 words. */
-    int nq = (RAMFS_PREFIX_LEN + len + 8) >> 3;
-    for (int qi = 0; qi < nq; qi++) dst[qi] = src[qi];
-    int rr = ramfs_open_inner(rf, name, len, hash);
-    if (rr < 0) {
-        fileclose(rf);
-        p->ofile[rfd] = 0;
-        fd_open_unmark(p->files, rfd);
-        p->files->cloexec[rfd] = 0;
-        return (uint64)rr;
+    if (__builtin_expect(len <= 22, 1)) {
+        /* "/var/tmp/" + name + NUL fits in 4 words; source is guaranteed
+         * 64 bytes resident and f_path is 260 bytes. */
+        dst[0] = src[0];
+        dst[1] = src[1];
+        dst[2] = src[2];
+        dst[3] = src[3];
+    } else {
+        int nq = (RAMFS_PREFIX_LEN + len + 8) >> 3;
+        for (int qi = 0; qi < nq; qi++) dst[qi] = src[qi];
     }
-    if (flags & 0x80000) p->files->cloexec[rfd] = 1;
+    int rr = ramfs_open_inner(p, rf, name, len, hash);
+    if (rr < 0)
+        return ramfs_open_fail_ret(p, rf, rfd, (uint64)rr);
+    if (rf->f_flags & 0x80000) p->files->cloexec[rfd] = 1;
     return (uint64)rfd;
 }
-
 static void ramfs_close_node(void *private_data) {
     struct ramfs_node *nd = (struct ramfs_node *)private_data;
     if (nd == 0) return;

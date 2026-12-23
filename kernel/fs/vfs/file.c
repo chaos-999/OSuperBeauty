@@ -221,51 +221,47 @@ struct file *filealloc(void) {
 
     int was_on = fastspin_enter(&ftable.lock);
     {
-        int n;
+        int idx = file_alloc_hint;
         f = 0;
-        for (n = 0; n < NFILE; n++) {
-            int idx = file_alloc_hint + n;
-            if (idx >= NFILE) idx -= NFILE;
-            if (ftable.file[idx].f_count == 0) {
-                f = &ftable.file[idx];
-                file_alloc_hint = idx + 1;
-                if (file_alloc_hint >= NFILE) file_alloc_hint = 0;
-                break;
+        if (__builtin_expect(ftable.file[idx].f_count == 0, 1)) {
+            f = &ftable.file[idx];
+        } else {
+            for (int n = 1; n < NFILE; n++) {
+                idx++;
+                if (idx >= NFILE) idx = 0;
+                if (ftable.file[idx].f_count == 0) {
+                    f = &ftable.file[idx];
+                    break;
+                }
             }
+        }
+        if (f != 0) {
+            idx++;
+            if (idx >= NFILE) idx = 0;
+            file_alloc_hint = idx;
         }
     }
     if (f != 0) {
-        {
-            /*
-             * Reset every per-open field.  A closed slot used to keep the
-             * previous owner's f_type/f_extfile/f_pipe; if the next open
-             * failed before initialising them (e.g. ENOENT in sys_openat),
-             * fileclose() saw the stale type and closed *another* file's
-             * ext4 handle or pipe.  That corrupted unrelated live files
-             * (ext4_assert(file->mp), bogus f_type on later writev).
-             */
-            f->f_type = FD_NONE;
-            f->f_mode = 0;
-            f->f_flags = 0;
-            f->f_pos = 0;
-            f->f_major = 0;
-            f->f_pipe = 0;
-            f->f_socket = 0;
-            f->f_extfile = 0;
-            f->private_data = 0;
-            f->f_ip = 0;
-            f->f_owner = 0;
-            f->f_atime_checked = 0;
-            f->f_ext4_dir = 0;
-            f->f_count = 1;
-            fastspin_exit(&ftable.lock, was_on);
-            return f;
-        }
+        /* Reset every per-open field (everything before f_path).  The
+         * fields are contiguous and 8-byte aligned; ten qword stores cover
+         * all of them, with f_count = 1 in word 3. */
+        uint64 *z = (uint64 *)(void *)f;
+        z[0] = 0; /* f_type, f_mode, pad */
+        z[1] = 0; /* f_flags */
+        z[2] = 0; /* f_pos */
+        z[3] = 1; /* f_count, f_major, f_atime_checked, f_ext4_dir */
+        z[4] = 0; /* private_data */
+        z[5] = 0; /* f_owner */
+        z[6] = 0; /* f_ip */
+        z[7] = 0; /* f_pipe */
+        z[8] = 0; /* f_socket */
+        z[9] = 0; /* f_extfile */
+        fastspin_exit(&ftable.lock, was_on);
+        return f;
     }
     fastspin_exit(&ftable.lock, was_on);
     return 0;
 }
-
 /* True only for pointers into the kernel's static file table.  The file
  * table is a fixed array (not kalloc'd), so a stale ofile[] entry that
  * points at a reused proc slot must be rejected before f_count/f_path are
