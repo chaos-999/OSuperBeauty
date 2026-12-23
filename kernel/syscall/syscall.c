@@ -21,48 +21,17 @@ int fetchaddr(uint64 addr, uint64 *ip) {
 // Returns length of string, not including nul, or -1 for error.
 int fetchstr(uint64 addr, char *buf, int max) {
     struct proc *p = myproc();
-    if (copyinstr(p->pagetable, buf, addr, max) < 0) {
-        return -1;
-    }
-    return strlen(buf);
+    return copyinstr(p->pagetable, buf, addr, max);
 }
 
-static uint64 argraw(int n) {
-    struct proc *p = myproc();
-    switch (n) {
-        case 0:
-            return p->trapframe->a0;
-        case 1:
-            return p->trapframe->a1;
-        case 2:
-            return p->trapframe->a2;
-        case 3:
-            return p->trapframe->a3;
-        case 4:
-            return p->trapframe->a4;
-        case 5:
-            return p->trapframe->a5;
-    }
-    panic("argraw");
-    return -1;
-}
-
-// Fetch the nth 32-bit system call argument.
-void argint(int n, int *ip) { *ip = argraw(n); }
-
-// Retrieve an argument as a pointer.
-// Doesn't check for legality, since
-// copyin/copyout will do that.
-void argaddr(int n, uint64 *ip) { *ip = argraw(n); }
-
+// Fetch the nth word-sized system call argument as a null-terminated string.
 // Fetch the nth word-sized system call argument as a null-terminated string.
 // Copies into buf, at most max.
 // Returns string length if OK (including nul), -1 if error.
 int argstr(int n, char *buf, int max) {
-    uint64 addr;
-    argaddr(n, &addr);
-    int r = fetchstr(addr, buf, max);
-    return r;
+    uint64 addr = argraw(n);
+    struct proc *p = myproc();
+    return copyinstr(p->pagetable, buf, addr, max);
 }
 
 // Prototypes for the functions that handle system calls.
@@ -558,23 +527,17 @@ static uint64 (*syscalls[])(void) = {
 // `p` is supplied by the trap handler, which already called myproc(): asking
 // for it again costs a CSR read plus a dependent load on every syscall.
 void syscall(struct proc *p) {
-    int num = p->trapframe->a7;
-    if (num >= 0 && num < (int)NELEM(syscalls) && syscalls[num]) {
+    struct trapframe *tf = p->trapframe;
+    int num = tf->a7;
+    if ((unsigned)num < NELEM(syscalls) && syscalls[num]) {
         // Use num to lookup the system call function for num, call it,
-        // and store its return value in p->trapframe->a0
+        // and store its return value in p->trapframe->a0.
+        // sys_rt_sigreturn returns the restored user a0 from the signal
+        // frame, so the single store here is correct for it as well.
         uint64 ret = syscalls[num]();
-        /*
-         * rt_sigreturn restores the interrupted user context (including the
-         * syscall return value in a0) from the signal frame.  Writing the
-         * sigreturn syscall's own return value here would clobber it with 0:
-         * a wait() that was interrupted by SIGALRM then looked like it
-         * returned 0, which made LTP mmapstress01 abort with "unknown child
-         * pid 0".  Linux ignores rt_sigreturn's return value for this reason.
-         */
-        if (num != SYS_rt_sigreturn)
-            p->trapframe->a0 = ret;
+        tf->a0 = ret;
     } else {
         printf("%d %s: unknown sys call %d\n", p->pid, p->name, num);
-        p->trapframe->a0 = -ENOSYS;
+        tf->a0 = -ENOSYS;
     }
 }

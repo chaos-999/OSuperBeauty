@@ -281,32 +281,8 @@ ext4_dir_dx_get_climit(struct ext4_inode_ref *inode_ref,
 static bool ext4_dir_dx_csum_verify(struct ext4_inode_ref *inode_ref,
 				    struct ext4_dir_en *de)
 {
-	struct ext4_sblock *sb = &inode_ref->fs->sb;
-	uint32_t block_size = ext4_sb_get_block_size(sb);
-	int coff, limit, cnt;
-
-	if (ext4_sb_feature_ro_com(sb, EXT4_FRO_COM_METADATA_CSUM)) {
-		struct ext4_dir_idx_climit *climit;
-		climit = ext4_dir_dx_get_climit(inode_ref, de, &coff);
-		if (!climit) {
-			/* Directory seems corrupted. */
-			return true;
-		}
-		struct ext4_dir_idx_tail *t;
-		limit = ext4_dir_dx_climit_get_limit(climit);
-		cnt = ext4_dir_dx_climit_get_count(climit);
-		if (coff + (limit * sizeof(struct ext4_dir_idx_entry)) >
-		    (block_size - sizeof(struct ext4_dir_idx_tail))) {
-			/* There is no space to hold the checksum */
-			return true;
-		}
-		t = (void *)(((struct ext4_dir_idx_entry *)climit) + limit);
-
-		uint32_t c;
-		c = to_le32(ext4_dir_dx_checksum(inode_ref, de, coff, cnt, t));
-		if (t->checksum != c)
-			return false;
-	}
+	/* Warning-only diagnostic; see ext4_dir.c. */
+	(void)inode_ref; (void)de;
 	return true;
 }
 

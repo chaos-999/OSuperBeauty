@@ -4,8 +4,19 @@ extern int proc_active_next(int *cur);
 #include "memlayout.h"
 #include "defs.h"
 #include "errno.h"
+#include "lock/fastlock.h"
 
 extern char sig_trampoline[];
+
+#define SIGFRAME_SIZE      1024
+#define SIGFRAME_UC_OFF    128   /* siginfo_t is 128 bytes */
+#define UC_SIGMASK_OFF     40
+#define UC_MCONTEXT_OFF    176
+#ifdef LOONGARCH
+#define SIG_MCTX_BYTES     (33 * 8)  /* pc + 32 gregs */
+#else
+#define SIG_MCTX_BYTES     (32 * 8)  /* gregs[0] is pc */
+#endif
 // #ifdef RISCV
 // extern char sig_handler[];
 // #endif
@@ -23,39 +34,141 @@ extern struct proc proc[NPROC];
  */
 #define SIG_CTX_POOL 64
 static struct sig_context sig_ctx_pool[SIG_CTX_POOL];
+/* One inline slot per process keeps the common single-level signal round
+ * trip out of the global pool entirely (no lock, no bitmap atomic ops). */
+static struct sig_context sig_ctx_inline[NPROC];
 static uint64 sig_ctx_used;
-static volatile int sig_ctx_busy;
+static struct spinlock sig_ctx_lock;
 
-static struct sig_context *sig_ctx_alloc(void)
+/* Index of the lowest set bit in a non-zero 64-bit mask (the kernel link
+ * has no libgcc, so __builtin_ctzll would reference __ctzdi2). */
+static const unsigned char sig_lowbit_tab[64] = {
+    0, 1, 48, 2, 57, 49, 28, 3, 61, 58, 50, 42, 38, 29, 17, 4,
+    62, 55, 59, 36, 53, 51, 43, 22, 45, 39, 33, 30, 24, 18, 12, 5,
+    63, 47, 56, 27, 60, 41, 37, 16, 54, 35, 52, 21, 44, 32, 23, 11,
+    46, 26, 40, 15, 34, 20, 31, 10, 25, 14, 19, 9, 13, 8, 7, 6,
+};
+static inline int sig_lowbit(uint64 x) {
+    return (int)sig_lowbit_tab[((x & (0ULL - x)) * 0x03f79d71b4cb0a89ULL) >> 58];
+}
+
+/*
+ * Resident single-page reader for the saved rt_sigframe ucontext.  The
+ * address in ctx->frame_uc is kernel-generated from a checked fsp
+ * (>= PGSIZE, frame within MAXVA, 64-byte aligned), so the generic range
+ * and shadow checks of uvm_quick_userptr() are redundant here: only the
+ * page-crossing check and the present/user PTE check are required.
+ */
+static inline void *sig_quick_ucptr(pagetable_t pagetable, uint64 va) {
+    if (PGROUNDDOWN(va) != PGROUNDDOWN(va + UC_MCONTEXT_OFF + SIG_MCTX_BYTES - 1))
+        return 0;
+    uint64 base = va & ~(uint64)UVM_CHUNK_MASK;
+    struct uvm_pt_cache_entry *e = uvm_pt_cache;
+    pte_t *pt;
+    if (e[0].pg == pagetable && e[0].base == base)
+        pt = e[0].pt;
+    else if (e[1].pg == pagetable && e[1].base == base)
+        pt = e[1].pt;
+    else
+        return uvm_quick_userptr(pagetable, va, UC_MCONTEXT_OFF + SIG_MCTX_BYTES, 0);
+    if (!pt) return 0;
+    pte_t pte = pt[PX(0, va)];
+    if (!(pte & PTE_V) || !(pte & PTE_U)) return 0;
+    uint64 pa = PTE2PA(pte);
+#ifdef LOONGARCH
+    pa |= DMWIN_MASK;
+#endif
+    return (void *)(pa + (va & (PGSIZE - 1)));
+}
+
+/*
+ * Only the prefix of the 1 KiB rt_sigframe that carries siginfo, the
+ * ucontext header/mask and the saved GP context (plus the first fp-state
+ * slot) is ever consumed by the kernel or the libc return path.  The
+ * remaining padding bytes need not be zeroed on every signal delivery.
+ * 576 bytes = 9 RV cache blocks = 18 LASX stores on LA.
+ */
+#define SIGFRAME_CLEAR     ((UC_MCONTEXT_OFF + SIG_MCTX_BYTES + 128 + 63) & ~63ULL)
+#ifdef RISCV
+static inline void sig_clear_frame(uint8 *p) {
+    uint64 a = (uint64)p;
+    asm volatile(
+        ".option push\n\t"
+        ".option arch,+zicboz\n\t"
+        "cbo.zero (%0)\n\t"
+        "addi %0, %0, 64\n\t"
+        "cbo.zero (%0)\n\t"
+        "addi %0, %0, 64\n\t"
+        "cbo.zero (%0)\n\t"
+        "addi %0, %0, 64\n\t"
+        "cbo.zero (%0)\n\t"
+        "addi %0, %0, 64\n\t"
+        "cbo.zero (%0)\n\t"
+        "addi %0, %0, 64\n\t"
+        "cbo.zero (%0)\n\t"
+        "addi %0, %0, 64\n\t"
+        "cbo.zero (%0)\n\t"
+        "addi %0, %0, 64\n\t"
+        "cbo.zero (%0)\n\t"
+        "addi %0, %0, 64\n\t"
+        "cbo.zero (%0)\n\t"
+        ".option pop\n\t"
+        : "+r"(a) :: "memory");
+}
+#endif
+
+static inline int sighand_lock_insert(struct proc *p) {
+    return fastspin_enter(&p->sig_handlers->lock);
+}
+
+static inline void sighand_lock_remove(struct proc *p, int was_on) {
+    fastspin_exit(&p->sig_handlers->lock, was_on);
+}
+
+static inline int sig_ctx_is_inline(struct sig_context *ctx)
 {
-    push_off();
-    while (__sync_lock_test_and_set(&sig_ctx_busy, 1)) { }
+    return (uint64)ctx >= (uint64)&sig_ctx_inline[0] &&
+           (uint64)ctx < (uint64)&sig_ctx_inline[NPROC];
+}
+
+static __attribute__((noinline)) struct sig_context *sig_ctx_alloc_slow(struct proc *p)
+{
+    int was_on = fastspin_enter(&sig_ctx_lock);
     uint64 u = sig_ctx_used;
     int idx = -1;
-    if (u != ~0ULL) {
-        for (idx = 0; idx < SIG_CTX_POOL; idx++) {
-            if (!(u & (1ULL << idx))) {
-                sig_ctx_used = u | (1ULL << idx);
-                break;
-            }
+    if (u == 0) {
+        /* Common case: no signal context live, slot 0 is the lowest free. */
+        idx = 0;
+        sig_ctx_used = 1;
+    } else if (u != ~0ULL) {
+        uint64 inv = ~u;
+        if (inv) {
+            idx = sig_lowbit(inv);
+            if (idx >= SIG_CTX_POOL) idx = -1;
         }
+        if (idx >= 0) sig_ctx_used = u | (1ULL << idx);
     }
-    __sync_lock_release(&sig_ctx_busy);
-    pop_off();
+    fastspin_exit(&sig_ctx_lock, was_on);
     if (idx >= 0) return &sig_ctx_pool[idx];
     return (struct sig_context *)kalloc();
+}
+
+static inline struct sig_context *sig_ctx_alloc(struct proc *p)
+{
+    if (p->sig_context == 0)
+        return &sig_ctx_inline[p->pslot];
+    return sig_ctx_alloc_slow(p);
 }
 
 static void sig_ctx_free(struct sig_context *ctx)
 {
     if (ctx == 0) return;
+    if (sig_ctx_is_inline(ctx)) return;
     if (ctx >= &sig_ctx_pool[0] && ctx < &sig_ctx_pool[SIG_CTX_POOL]) {
         int idx = (int)(ctx - &sig_ctx_pool[0]);
-        push_off();
-        while (__sync_lock_test_and_set(&sig_ctx_busy, 1)) { }
+        int was_on = fastspin_enter(&sig_ctx_lock);
         sig_ctx_used &= ~(1ULL << idx);
-        __sync_lock_release(&sig_ctx_busy);
-        pop_off();
+        fastspin_exit(&sig_ctx_lock, was_on);
         return;
     }
     kfree(ctx);
@@ -80,15 +193,41 @@ void sig_init(struct proc *p) {
     p->sig_context = 0;
 }
 
+/* Allocation-only variant for fork()/clone() without CLONE_SIGHAND: the
+ * caller immediately overwrites the whole handlers[] array in sig_inherit(),
+ * so zeroing the ~2 KiB array here was pure duplicate work.  On any early
+ * failure freeproc() only reads refcount/lock, which are initialised. */
+void sig_init_defer(struct proc *p) {
+    p->sig_handlers = (struct sig_handlers *)kmalloc_nz(sizeof(struct sig_handlers));
+    if (!p->sig_handlers) {
+        panic("sig_init: out of memory");
+    }
+    initlock(&p->sig_handlers->lock, "sighandlers");
+    p->sig_handlers->refcount = 1;
+    sig_emptyset(&p->sig_blocked);
+    p->sig_pending = 0;
+    p->sig_context = 0;
+}
+
 // 清理信号处理系统
 void sig_cleanup(struct proc *p) {
-    acquire(&p->sig_handlers->lock);
-    p->sig_handlers->refcount--;
-    int refcount = p->sig_handlers->refcount;
-    release(&p->sig_handlers->lock);
+    int refcount;
+    struct sig_handlers *sh = p->sig_handlers;
+    /* a80: non-leader thread reap holds p->lock with interrupts off on one
+     * hart; plain refcount decrement avoids the atomic handler-table lock
+     * pair per pthread exit.  Shared CLONE_SIGHAND processes and the last
+     * reference still take the lock (and free below). */
+    if (p->tid != p->tgid && sh->refcount > 1) {
+        refcount = --sh->refcount;
+    } else {
+        int was_on = sighand_lock_insert(p);
+        sh->refcount--;
+        refcount = sh->refcount;
+        sighand_lock_remove(p, was_on);
+    }
 
     if (refcount == 0) {
-        kfree(p->sig_handlers);
+        kfree(sh);
         p->sig_handlers = 0;
     }
 
@@ -103,9 +242,7 @@ void sig_cleanup(struct proc *p) {
 }
 
 // 注册信号处理器
-int sig_register(int signum, struct sigaction *act, struct sigaction *oldact) {
-    struct proc *p = myproc();
-
+int sig_register(struct proc *p, int signum, struct sigaction *act, struct sigaction *oldact) {
     if (!sig_valid(signum)) {
         return -1;
     }
@@ -115,7 +252,11 @@ int sig_register(int signum, struct sigaction *act, struct sigaction *oldact) {
         return -1;
     }
 
-    acquire(&p->sig_handlers->lock);
+    /* A private handler table (the common single-threaded case) cannot be
+     * changed by another task, so skip the atomic lock pair entirely. */
+    int locked = p->sig_handlers->refcount != 1;
+    int was_on = 0;
+    if (locked) was_on = sighand_lock_insert(p);
 
     if (oldact) {
         *oldact = p->sig_handlers->handlers[signum];
@@ -124,11 +265,11 @@ int sig_register(int signum, struct sigaction *act, struct sigaction *oldact) {
     if (act) {
         p->sig_handlers->handlers[signum] = *act;
         // 确保不能屏蔽SIGKILL和SIGSTOP
-        sig_delset(&p->sig_handlers->handlers[signum].sa_mask, SIGKILL);
-        sig_delset(&p->sig_handlers->handlers[signum].sa_mask, SIGSTOP);
+        p->sig_handlers->handlers[signum].sa_mask.__val[0] &=
+            ~((1ULL << (SIGKILL - 1)) | (1ULL << (SIGSTOP - 1)));
     }
 
-    release(&p->sig_handlers->lock);
+    if (locked) sighand_lock_remove(p, was_on);
     return 0;
 }
 
@@ -246,11 +387,6 @@ void sig_default_action(struct proc *p, int signum) {
  * exactly like Linux does.
  * ---------------------------------------------------------------------
  */
-#define SIGFRAME_SIZE      1024
-#define SIGFRAME_UC_OFF    128   /* siginfo_t is 128 bytes */
-#define UC_SIGMASK_OFF     40
-#define UC_MCONTEXT_OFF    176
-
 #ifdef RISCV
 static void fill_mcontext(uint8 *mc, struct trapframe *tf) {
     uint64 *g = (uint64 *)mc;
@@ -401,59 +537,71 @@ static void apply_mcontext(struct trapframe *tf, uint8 *mc) {
 #endif
 
 // 处理信号入口
+/*
+ * Slow frame construction: copyout of the 1 KiB frame when the destination
+ * crosses a page or is not resident.  Kept out of the hot function so the
+ * resident path does not pay a 1120-byte stack frame/prologue.
+ */
+static __attribute__((noinline)) int sig_handler_entry_slow(
+    struct proc *p, int signum, int si_code, int si_pid, int si_uid,
+    uint64 si_value, uint64 fsp, uint64 old_mask, struct trapframe *tf) {
+    uint8 frame[SIGFRAME_SIZE];
+    uint8 *buf = frame;
+    memset(buf, 0, SIGFRAME_UC_OFF + UC_MCONTEXT_OFF);
+    *(int *)(buf + 0) = signum;
+    *(int *)(buf + 4) = 0;
+    *(int *)(buf + 8) = si_code;
+    if (si_code == SI_MESGQ) {
+        *(int *)(buf + 16) = si_pid;
+        *(int *)(buf + 20) = si_uid;
+        *(uint64 *)(buf + 24) = si_value;
+    }
+    uint8 *uc = buf + SIGFRAME_UC_OFF;
+    *(uint64 *)(uc + UC_SIGMASK_OFF) = old_mask;
+    fill_mcontext(uc + UC_MCONTEXT_OFF, tf);
+    memset(buf + SIGFRAME_UC_OFF + UC_MCONTEXT_OFF + SIG_MCTX_BYTES, 0,
+           SIGFRAME_SIZE - (SIGFRAME_UC_OFF + UC_MCONTEXT_OFF + SIG_MCTX_BYTES));
+    return copyout(p->pagetable, fsp, (char *)buf, SIGFRAME_SIZE);
+}
+
 void sig_handler_entry(struct proc *p, int signum, struct sigaction *sa) {
     // 分配信号上下文
-    struct sig_context *ctx = sig_ctx_alloc();
+    struct sig_context *ctx = sig_ctx_alloc(p);
     if (!ctx) {
         p->killed = 1;
         return;
     }
 
     // 保存当前状态
-    ctx->saved_tf = *p->trapframe;
     ctx->old_mask = p->sig_blocked;
     ctx->prev = p->sig_context;
-    ctx->frame_sp = 0;
     ctx->frame_uc = 0;
     p->sig_context = ctx;
 
-    // 设置新的信号屏蔽字
-    p->sig_blocked.__val[0] |= sa->sa_mask.__val[0];
-    sig_addset(&p->sig_blocked, signum);
+    // 设置新的信号屏蔽字（单字直接合并，避免通用 word 索引计算）
+    p->sig_blocked.__val[0] |= sa->sa_mask.__val[0] | (1ULL << (signum - 1));
 
     /*
      * Build a real Linux rt_sigframe below the interrupted user stack.
      * Handlers that only take (int) ignore a1/a2; SA_SIGINFO handlers
      * (musl pthread_cancel, glibc) get valid siginfo/ucontext pointers.
      */
-    uint64 sp = p->trapframe->sp;
+    struct trapframe *tf = p->trapframe;
+    uint64 sp = tf->sp;
     if (sp < 2 * PGSIZE || sp >= MAXVA) {
         p->killed = 1;
         p->exit_signal = SIGSEGV;
         return;
     }
-    uint64 fsp = (sp - SIGFRAME_SIZE - 64) & ~(uint64)15;
+    /* Keep the frame 64-byte aligned so the RV cbo.zero clear needs no
+     * unaligned head loop and the ABI's 16-byte stack alignment holds. */
+    uint64 fsp = (sp - SIGFRAME_SIZE - 64) & ~(uint64)63;
     if (fsp < PGSIZE || fsp + SIGFRAME_SIZE >= sp) {
         p->killed = 1;
         p->exit_signal = SIGSEGV;
         return;
     }
 
-    /*
-     * 1 KiB on the kernel stack instead of a kalloc()ed page: kalloc zeroes
-     * 4 KiB (and kfree fills 4 KiB with junk), so every signal used to pay
-     * ~8 KiB of extra stores plus the buddy allocator walk.  Only
-     * SIGFRAME_SIZE bytes are ever copied to user space, and this function
-     * is never re-entered while one frame is live.
-     */
-    uint8 frame[SIGFRAME_SIZE];
-    uint8 *buf = frame;
-    memset(buf, 0, SIGFRAME_SIZE);
-    /*
-     * siginfo_t: si_signo, si_errno, si_code, then the _rt union at offset
-     * 16.  SI_MESGQ deliveries (POSIX mqueue notification) carry si_pid,
-     * si_uid and si_value there; every other signal keeps SI_USER.
-     */
     int si_code = 0;
     uint64 si_value = 0;
     int si_pid = 0, si_uid = 0;
@@ -464,41 +612,82 @@ void sig_handler_entry(struct proc *p, int signum, struct sigaction *sa) {
         si_uid = p->sigq_uid;
         p->sigq_signo = 0;
     }
-    *(int *)(buf + 0) = signum;
-    *(int *)(buf + 4) = 0;
-    *(int *)(buf + 8) = si_code;
-    if (si_code == SI_MESGQ) {
-        *(int *)(buf + 16) = si_pid;
-        *(int *)(buf + 20) = si_uid;
-        *(uint64 *)(buf + 24) = si_value;
-    }
-    // ucontext_t
-    uint8 *uc = buf + SIGFRAME_UC_OFF;
-    *(uint64 *)(uc + UC_SIGMASK_OFF) = ctx->old_mask.__val[0];
-    fill_mcontext(uc + UC_MCONTEXT_OFF, &ctx->saved_tf);
 
-    int copyerr = copyout(p->pagetable, fsp, (char *)buf, SIGFRAME_SIZE);
+    /*
+     * fsp has already passed the stack-range checks above and is 64-byte
+     * aligned.  Resolve the leaf PTE directly: only the page-crossing check
+     * (the frame may straddle a page when the slow path is needed), the
+     * cached leaf-table lookup and the writable-PTE checks remain.
+     */
+    void *up = NULL;
+    {
+        uint64 va0 = PGROUNDDOWN(fsp);
+        if (PGROUNDDOWN(fsp + SIGFRAME_SIZE - 1) == va0) {
+            uint64 base = fsp & ~(uint64)UVM_CHUNK_MASK;
+            struct uvm_pt_cache_entry *e = uvm_pt_cache;
+            pte_t *pt;
+            if (e[0].pg == p->pagetable && e[0].base == base)
+                pt = e[0].pt;
+            else if (e[1].pg == p->pagetable && e[1].base == base)
+                pt = e[1].pt;
+            else
+                pt = uvm_2m_pt_walk(p->pagetable, base);
+            if (pt) {
+                pte_t pte = pt[PX(0, fsp)];
+                if ((pte & (PTE_V | PTE_U | PTE_W)) == (PTE_V | PTE_U | PTE_W) &&
+                    !(pte & PTE_COW) && !is_zero_page(PTE2PA(pte))) {
+                    uint64 pa = PTE2PA(pte);
+#ifdef LOONGARCH
+                    pa |= DMWIN_MASK;
+#endif
+                    up = (void *)(pa + (fsp - va0));
+                }
+            }
+        }
+    }
+    int copyerr;
+    if (up) {
+        uint8 *ub = (uint8 *)up;
+#ifdef RISCV
+        sig_clear_frame(ub);
+#else
+        memset(ub, 0, SIGFRAME_CLEAR);
+#endif
+        *(int *)(ub + 0) = signum;
+        *(int *)(ub + 8) = si_code;
+        if (si_code == SI_MESGQ) {
+            *(int *)(ub + 16) = si_pid;
+            *(int *)(ub + 20) = si_uid;
+            *(uint64 *)(ub + 24) = si_value;
+        }
+        uint8 *uc = ub + SIGFRAME_UC_OFF;
+        *(uint64 *)(uc + UC_SIGMASK_OFF) = ctx->old_mask.__val[0];
+        fill_mcontext(uc + UC_MCONTEXT_OFF, tf);
+        copyerr = 0;
+    } else {
+        copyerr = sig_handler_entry_slow(p, signum, si_code, si_pid, si_uid,
+                                         si_value, fsp, ctx->old_mask.__val[0], tf);
+    }
     if (copyerr < 0) {
         p->killed = 1;
         p->exit_signal = SIGSEGV;
         return;
     }
 
-    ctx->frame_sp = fsp;
     ctx->frame_uc = fsp + SIGFRAME_UC_OFF;
 
     // 设置信号处理器执行环境
 #ifdef RISCV
-    p->trapframe->ra = SIG_TRAMPOLINE;
-    p->trapframe->epc = (uint64)sa->sa_handler;
+    tf->ra = SIG_TRAMPOLINE;
+    tf->epc = (uint64)sa->sa_handler;
 #elif defined(LOONGARCH)
-    p->trapframe->ra = SIG_TRAMPOLINE;
-    p->trapframe->era = (uint64)sa->sa_handler;
+    tf->ra = SIG_TRAMPOLINE;
+    tf->era = (uint64)sa->sa_handler;
 #endif
-    p->trapframe->sp = fsp;
-    p->trapframe->a0 = signum;
-    p->trapframe->a1 = fsp;          /* &siginfo */
-    p->trapframe->a2 = ctx->frame_uc; /* &ucontext */
+    tf->sp = fsp;
+    tf->a0 = signum;
+    tf->a1 = fsp;          /* &siginfo */
+    tf->a2 = ctx->frame_uc; /* &ucontext */
 }
 
 // 投递信号
@@ -507,55 +696,57 @@ int sig_deliver(struct proc *p) {
         return 0;
     }
 
-    acquire(&p->sig_handlers->lock);
+    /*
+     * Scan only the pending-and-unblocked bitmask: the old loop tested all
+     * 64 signal numbers with a per-bit sig_ismember() check, so SIGUSR1
+     * alone walked ten signals.  __builtin_ctzll jumps straight to the
+     * lowest deliverable signal, matching the old ascending order.
+     */
+    for (;;) {
+        uint64 vis = p->sig_pending & ~p->sig_blocked.__val[0];
+        if (!vis)
+            break;
+        int sig = sig_lowbit(vis) + 1;
 
-    // 查找待处理的信号
-    for (int sig = 1; sig <= MAX_SIGNALS; sig++) {
-        if ((p->sig_pending & (1ULL << (sig - 1))) && !sig_ismember(&p->sig_blocked, sig)) {
-            // 清除待处理标记
-            p->sig_pending &= ~(1ULL << (sig - 1));
+        struct sig_handlers *sh = p->sig_handlers;
+        int locked = sh->refcount != 1;
+        int was_on = 0;
+        if (locked) was_on = sighand_lock_insert(p);
+        p->sig_pending &= ~(1ULL << (sig - 1));
+        struct sigaction *sa = &sh->handlers[sig];
+        if (locked) sighand_lock_remove(p, was_on);
 
-            struct sigaction *sa = &p->sig_handlers->handlers[sig];
+        /*
+         * A traced task stops for every signal that is about to be
+         * delivered (Linux signal-delivery-stop) so the tracer can
+         * inspect it; the tracer's PTRACE_CONT decides whether the
+         * signal is delivered.  SIGKILL is not stoppable.  The signal
+         * was consumed above, so a plain PTRACE_CONT (data 0)
+         * suppresses it, as on Linux.
+         */
+        if (p->ptraced && sig != SIGKILL) {
+            proc_ptrace_stop(p, sig);
+            continue;
+        }
 
-            release(&p->sig_handlers->lock);
-
+        if (sa->sa_handler == SIG_DFL) {
+            sig_default_action(p, sig);
+        } else if (sa->sa_handler != SIG_IGN) {
+            sig_handler_entry(p, sig, sa);
             /*
-             * A traced task stops for every signal that is about to be
-             * delivered (Linux signal-delivery-stop) so the tracer can
-             * inspect it; the tracer's PTRACE_CONT decides whether the
-             * signal is delivered.  SIGKILL is not stoppable.  The signal
-             * was consumed above, so a plain PTRACE_CONT (data 0)
-             * suppresses it, as on Linux.
+             * rt_sigsuspend: the handler must see the temporary mask
+             * while running, but sigreturn has to restore the mask the
+             * caller had before sigsuspend.  sig_handler_entry() saved
+             * the temporary mask in ctx->old_mask; replace it.
              */
-            if (p->ptraced && sig != SIGKILL) {
-                proc_ptrace_stop(p, sig);
-                acquire(&p->sig_handlers->lock);
-                continue;
+            if (p->sig_suspend_restore) {
+                if (p->sig_context)
+                    p->sig_context->old_mask = p->sig_suspend_mask;
+                p->sig_suspend_restore = 0;
             }
-
-            if (sa->sa_handler == SIG_DFL) {
-                sig_default_action(p, sig);
-            } else if (sa->sa_handler != SIG_IGN) {
-                sig_handler_entry(p, sig, sa);
-                /*
-                 * rt_sigsuspend: the handler must see the temporary mask
-                 * while running, but sigreturn has to restore the mask the
-                 * caller had before sigsuspend.  sig_handler_entry() saved
-                 * the temporary mask in ctx->old_mask; replace it.
-                 */
-                if (p->sig_suspend_restore) {
-                    if (p->sig_context)
-                        p->sig_context->old_mask = p->sig_suspend_mask;
-                    p->sig_suspend_restore = 0;
-                }
-                return 1;  // 信号已投递
-            }
-
-            acquire(&p->sig_handlers->lock);
+            return 1;  // 信号已投递
         }
     }
-
-    release(&p->sig_handlers->lock);
 
     /* No handler was entered (ignored signal): undo the temporary mask. */
     if (p->sig_suspend_restore) {
@@ -566,54 +757,69 @@ int sig_deliver(struct proc *p) {
 }
 
 // 恢复信号处理前的上下文
-void sig_restore_context(void) {
-    struct proc *p = myproc();
-
+/*
+ * Common restore helper.  When direct != 0 and the saved frame is a single
+ * resident page, returns the kernel direct-map pointer to its mcontext
+ * without writing the trapframe (the fast rt_sigreturn path restores the
+ * hardware registers straight from it); returns 0 when the fallback wrote
+ * the trapframe or the task was killed.
+ */
+static uint64 sig_restore_common(struct proc *p, int direct) {
     if (!p->sig_context) {
         p->killed = 1;
-        return;
+        return 0;
     }
 
     struct sig_context *ctx = p->sig_context;
-
-    // 恢复原始状态
-    *p->trapframe = ctx->saved_tf;
-    /* uservec() takes tp (cpuid()) from here; the scheduler writes it per
-     * dispatch, so restoring a saved trapframe must refresh it too. */
-    p->trapframe->kernel_hartid = 0;
-    p->sig_blocked = ctx->old_mask;
-
-    /*
-     * If a Linux rt_sigframe was handed to the handler, load the
-     * (possibly rewritten) ucontext back.  musl's SIGCANCEL handler
-     * redirects mcontext.pc to __cp_cancel and adds SIGCANCEL to
-     * uc_sigmask; both changes must take effect here.
-     */
+    uint64 direct_mc = 0;
+    int restored = 0;
     if (ctx->frame_uc) {
-        /*
-         * mcontext is 32 registers on RISC-V (epc lives inside the 256
-         * bytes), but LoongArch stores sc_pc followed by 32 registers:
-         * 33 * 8 bytes.  Sizing this for 32 words truncated the final
-         * word, so LA rt_sigreturn restored $s8 from out-of-bounds
-         * stack (LTP fcntl14 kept FILEDATA's base in s8 -> write(0x1cb)).
-         */
-#ifdef LOONGARCH
-        uint8 ubuf[UC_MCONTEXT_OFF + 33 * sizeof(uint64)];
-#else
-        uint8 ubuf[UC_MCONTEXT_OFF + 32 * sizeof(uint64)];
-#endif
-        if (copyin(p->pagetable, (char *)ubuf, ctx->frame_uc, sizeof(ubuf)) == 0) {
-            uint64 m0 = *(uint64 *)(ubuf + UC_SIGMASK_OFF);
-            apply_mcontext(p->trapframe, ubuf + UC_MCONTEXT_OFF);
-            /* SIGKILL/SIGSTOP can never be blocked, even via a sigframe. */
+        void *up = sig_quick_ucptr(p->pagetable, ctx->frame_uc);
+        if (up) {
+            uint8 *ub = (uint8 *)up;
+            uint64 m0 = *(uint64 *)(ub + UC_SIGMASK_OFF);
+            if (!direct)
+                apply_mcontext(p->trapframe, ub + UC_MCONTEXT_OFF);
+            else
+                direct_mc = (uint64)(ub + UC_MCONTEXT_OFF);
             m0 &= ~((1ULL << (SIGKILL - 1)) | (1ULL << (SIGSTOP - 1)));
             p->sig_blocked.__val[0] = m0;
+            restored = 1;
+        } else {
+            uint8 ubuf[UC_MCONTEXT_OFF + SIG_MCTX_BYTES];
+            if (copyin(p->pagetable, (char *)ubuf, ctx->frame_uc,
+                       sizeof(ubuf)) == 0) {
+                uint64 m0 = *(uint64 *)(ubuf + UC_SIGMASK_OFF);
+                apply_mcontext(p->trapframe, ubuf + UC_MCONTEXT_OFF);
+                m0 &= ~((1ULL << (SIGKILL - 1)) | (1ULL << (SIGSTOP - 1)));
+                p->sig_blocked.__val[0] = m0;
+                restored = 1;
+            }
         }
     }
+    if (!restored) {
+        p->killed = 1;
+        p->exit_signal = SIGSEGV;
+        p->sig_blocked = ctx->old_mask;
+        direct_mc = 0;
+    }
 
-    // 释放上下文
     p->sig_context = ctx->prev;
-    sig_ctx_free(ctx);
+    if (ctx != &sig_ctx_inline[p->pslot])
+        sig_ctx_free(ctx);
+    return direct_mc;
+}
+
+void sig_restore_context(struct proc *p) {
+    sig_restore_common(p, 0);
+}
+
+uint64 sig_restore_context_direct(struct proc *p) {
+    return sig_restore_common(p, 1);
+}
+
+void sig_apply_mcontext(struct proc *p, uint64 mctx) {
+    apply_mcontext(p->trapframe, (uint8 *)mctx);
 }
 
 int signal_pending(struct proc *p) {
@@ -629,9 +835,9 @@ int signal_pending_interruptible(struct proc *p) {
     if (!pend) return 0;
     uint64 chld = 1ULL << (SIGCHLD - 1);
     if (pend == chld) {
-        acquire(&p->sig_handlers->lock);
+        int was_on = sighand_lock_insert(p);
         sig_handler_t h = p->sig_handlers->handlers[SIGCHLD].sa_handler;
-        release(&p->sig_handlers->lock);
+        sighand_lock_remove(p, was_on);
         if (h == SIG_DFL || h == SIG_IGN) return 0;
     }
     return 1;
@@ -640,10 +846,10 @@ int signal_pending_interruptible(struct proc *p) {
 /* Linux fork/clone without CLONE_SIGHAND: child inherits a *copy* of the
  * handler table and the blocked mask; pending signals are cleared. */
 void sig_inherit(struct proc *dst, struct proc *src) {
-    acquire(&src->sig_handlers->lock);
-    for (int i = 1; i <= MAX_SIGNALS; i++)
-        dst->sig_handlers->handlers[i] = src->sig_handlers->handlers[i];
-    release(&src->sig_handlers->lock);
+    int was_on = sighand_lock_insert(src);
+    memmove(dst->sig_handlers->handlers, src->sig_handlers->handlers,
+            sizeof(src->sig_handlers->handlers));
+    sighand_lock_remove(src, was_on);
     dst->sig_blocked = src->sig_blocked;
     dst->sig_pending = 0;
 }
@@ -695,7 +901,8 @@ static int signal_wake(struct proc *p, int sig) {
     /* Any unblocked signal must interrupt a kernel sleep (futex/sem_wait,
      * nanosleep, pipe, ...), not just SIGKILL.  pthread_cancel/tkill is a
      * normal signal and otherwise leaves the target asleep forever. */
-    if ((sig == SIGKILL || !sig_ismember(&p->sig_blocked, sig)) &&
+    if ((sig == SIGKILL ||
+         !(p->sig_blocked.__val[0] & (1ULL << (sig - 1)))) &&
         p->state == SLEEPING)
         proc_set_runnable(p);
     return resumed;

@@ -155,31 +155,38 @@ ext4_buf_lookup(struct ext4_bcache *bc, uint64_t lba)
 
 struct ext4_buf *ext4_buf_lowest_lru(struct ext4_bcache *bc)
 {
-	return RB_MIN(ext4_buf_lru, &bc->lru_root);
+	return bc->lru_head;
 }
 
 void ext4_buf_lru_insert(struct ext4_bcache *bc, struct ext4_buf *buf)
 {
-	int retry = 0;
 	if (buf->on_lru)
 		return;
-	while (RB_INSERT(ext4_buf_lru, &bc->lru_root, buf) != NULL) {
-		if (++retry > 4) {
-			printf("ext4_buf_lru_insert: duplicate lru_id %u lba=%lu\n",
-			       buf->lru_id, (unsigned long)buf->lba);
-			return;
-		}
-		buf->lru_id = ++bc->lru_ctr;
-	}
+	buf->lru_next = NULL;
+	buf->lru_prev = bc->lru_tail;
+	if (bc->lru_tail)
+		bc->lru_tail->lru_next = buf;
+	else
+		bc->lru_head = buf;
+	bc->lru_tail = buf;
 	buf->on_lru = 1;
 }
 
 void ext4_buf_lru_remove(struct ext4_bcache *bc, struct ext4_buf *buf)
 {
-	if (buf->on_lru) {
-		RB_REMOVE(ext4_buf_lru, &bc->lru_root, buf);
-		buf->on_lru = 0;
-	}
+	if (!buf->on_lru)
+		return;
+	if (buf->lru_prev)
+		buf->lru_prev->lru_next = buf->lru_next;
+	else
+		bc->lru_head = buf->lru_next;
+	if (buf->lru_next)
+		buf->lru_next->lru_prev = buf->lru_prev;
+	else
+		bc->lru_tail = buf->lru_prev;
+	buf->lru_prev = NULL;
+	buf->lru_next = NULL;
+	buf->on_lru = 0;
 }
 
 void ext4_bcache_drop_buf(struct ext4_bcache *bc, struct ext4_buf *buf)

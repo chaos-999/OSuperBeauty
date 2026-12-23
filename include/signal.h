@@ -86,13 +86,13 @@ struct sig_context {
      */
     uint64 frame_sp;   // user sp = &siginfo
     uint64 frame_uc;   // user address of ucontext_t
-};
+} __attribute__((aligned(512))); /* a45: power-of-two stride so ctx - pool is a shift */
 
 // 进程的信号处理器表
 struct sig_handlers {
-    struct sigaction handlers[MAX_SIGNALS + 1];
-    struct spinlock lock;  // 添加锁保护
     int refcount;         // 引用计数，支持共享
+    struct spinlock lock;  // 添加锁保护
+    struct sigaction handlers[MAX_SIGNALS + 1];
 };
 
 // 信号操作宏 - 修改以使用新的成员名
@@ -111,12 +111,15 @@ struct proc;
 
 // 函数声明
 void sig_init(struct proc *p);
+void sig_init_defer(struct proc *p);
 void sig_cleanup(struct proc *p);
 int sig_deliver(struct proc *p);
 void sig_handler_entry(struct proc *p, int signum, struct sigaction *sa);
 void sig_default_action(struct proc *p, int signum);
-void sig_restore_context(void);
-int sig_register(int signum, struct sigaction *act, struct sigaction *oldact);
+void sig_restore_context(struct proc *p);
+uint64 sig_restore_context_direct(struct proc *p);
+void sig_apply_mcontext(struct proc *p, uint64 mctx);
+int sig_register(struct proc *p, int signum, struct sigaction *act, struct sigaction *oldact);
 int sig_mask_change(struct proc *p, int how, sigset_t *set, sigset_t *oldset);
 struct proc *proc_lookup_id(int id, int want_tid);
 int send_signal(int pid, int sig);

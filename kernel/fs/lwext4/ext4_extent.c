@@ -500,6 +500,26 @@ static ext4_fsblk_t ext4_new_meta_blocks(struct ext4_inode_ref *inode_ref,
 {
 	ext4_fsblk_t block = 0;
 
+	/* Data-block growth passes count > 1: allocate a contiguous run so a
+	 * 64 KiB write costs one bitmap lookup + checksum instead of 16. */
+	if (count && *count > 1) {
+		uint32_t want = *count;
+		uint32_t got = 0;
+		ext4_fsblk_t first = 0;
+		if (want > 64)
+			want = 64;
+		int r = ext4_balloc_alloc_blocks(inode_ref, goal, want,
+						 &first, &got);
+		if (r == EOK && got > 0 && first != 0) {
+			*errp = EOK;
+			*count = got;
+			return first;
+		}
+		*errp = r != EOK ? r : ENOSPC;
+		*count = 0;
+		return 0;
+	}
+
 	*errp = ext4_allocate_single_block(inode_ref, goal, &block);
 	if (count)
 		*count = 1;

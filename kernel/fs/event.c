@@ -219,15 +219,11 @@ static int socket_poll_events(struct file *f, uint32 events) {
     if (!s) return EPOLLERR;
 
     uint32 req = events & (EPOLLIN | EPOLLOUT | EPOLLPRI);
-    int rev = socket_poll(s, (short)req);
+    int closed = 0;
+    int rev = socket_poll_ex(s, (short)req, &closed);
 
-    if (s->type == SOCK_STREAM && s->rx) {
-        int closed;
-        acquire(&s->rx->lock);
-        closed = s->rx->closed;
-        release(&s->rx->lock);
-        if (closed) rev |= EPOLLIN | EPOLLRDHUP;
-    }
+    if (s->type == SOCK_STREAM && closed)
+        rev |= EPOLLIN | EPOLLRDHUP;
     if (s->type == SOCK_STREAM && s->state == 4 && !s->peer)
         rev |= EPOLLHUP;
     return rev;
@@ -259,6 +255,13 @@ static int epoll_poll(struct file *f, uint32 events) {
 
 int event_poll(struct file *f, uint32 events) {
     if (!f) return EPOLLERR;
+
+    if (f->f_type == FD_RAMFS || f->f_type == 8 || f->f_type == 9) {
+        int rev = 0;
+        if (events & EPOLLIN) rev |= EPOLLIN;
+        if (events & EPOLLOUT) rev |= EPOLLOUT;
+        return rev;
+    }
 
     switch (f->f_type) {
         case FD_EVENTFD:

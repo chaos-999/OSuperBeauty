@@ -35,6 +35,8 @@ static filesystem_t fs_mounts[VFS_MAX_MOUNTS];
 static char fs_mount_paths[VFS_MAX_MOUNTS][MAXPATH];
 static int fs_mount_live[VFS_MAX_MOUNTS];
 static int fs_mount_inited;
+volatile int fs_mount_nlive;
+volatile int fs_bind_nlive;
 
 /*
  * Directory bind aliases (MS_BIND of a directory).  A bind mount does not
@@ -64,6 +66,8 @@ static void fs_mounts_init(void) {
         fs_bind_src[i][0] = 0;
         fs_bind_dst[i][0] = 0;
     }
+    fs_mount_nlive = 0;
+    fs_bind_nlive = 0;
     fs_mount_inited = 1;
 }
 
@@ -110,6 +114,7 @@ filesystem_t *fs_mount_alloc(int dev, fs_t type, const char *path, unsigned long
         fs_mounts[i].fs_data = 0;
         fs_mounts[i].mnt_flags = flags;
         fs_mount_live[i] = 1;
+        fs_mount_nlive++;
         ret = &fs_mounts[i];
         break;
     }
@@ -123,6 +128,7 @@ void fs_mount_free(filesystem_t *fs) {
     for (int i = 0; i < VFS_MAX_MOUNTS; i++) {
         if (fs_mount_live[i] && &fs_mounts[i] == fs) {
             fs_mount_live[i] = 0;
+            if (fs_mount_nlive > 0) fs_mount_nlive--;
             fs->path = 0;
             break;
         }
@@ -193,6 +199,7 @@ int fs_bind_add(const char *src, const char *dst, unsigned long flags) {
         fs_bind_type[i] = type;
         fs_bind_flags[i] = flags & ~(MS_BIND | MS_REC | MS_SILENT);
         fs_bind_live[i] = 1;
+        fs_bind_nlive++;
         ret = 0;
         break;
     }
@@ -210,6 +217,7 @@ int fs_bind_remove(const char *dst) {
     for (int i = 0; i < VFS_MAX_BINDS; i++) {
         if (fs_bind_live[i] && !strcmp(fs_bind_dst[i], dst)) {
             fs_bind_live[i] = 0;
+            if (fs_bind_nlive > 0) fs_bind_nlive--;
             fs_bind_src[i][0] = 0;
             fs_bind_dst[i][0] = 0;
             removed = 1;
@@ -223,6 +231,7 @@ int fs_bind_remove(const char *dst) {
 /* Longest-prefix rewrite of an absolute path through the bind table.
  * Returns 1 and fills `out` when the path is below a live bind target. */
 int fs_bind_translate(const char *path, char *out, int n) {
+    if (fs_bind_nlive == 0) return 0;
     if (path == NULL || out == NULL || n <= 1 || path[0] != '/') return 0;
     int best = -1, best_len = 0;
     fs_mounts_init();
@@ -312,6 +321,10 @@ filesystem_t *get_fs_by_mount_point(const char *mp) {
 
 /* Longest matching mount point for an absolute path. */
 struct filesystem *get_fs_from_path(const char *path) {
+    /* No secondary mounts: every path resolves to the root ext4 filesystem,
+     * so skip the path normalization and the table lock entirely. */
+    if (fs_mount_nlive == 0)
+        return fs_table[EXT4] ? fs_table[EXT4] : &ext4_fs;
     char abs_path[MAXPATH] = {0};
     get_absolute_path(path, "/", abs_path);
     if (abs_path[0] == 0) strcpy(abs_path, "/");

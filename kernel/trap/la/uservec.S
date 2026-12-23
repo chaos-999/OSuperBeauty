@@ -15,14 +15,113 @@ uservec:
         # in privilege0, but with a
         # user page table.
         #
-        # CSR.SAVE points to where the process's p->trapframe is
+        # CSR.SAVE0 points to where the process's p->trapframe is
         # mapped into user space, at TRAPFRAME.
         #
         
         # swap a0 and SAVE0 so that a0 is TRAPFRAME
         csrwr  $a0, LOONGARCH_CSR_SAVE0
 
-        # save the user registers in TRAPFRAME
+        # A60 fast syscall entry: save t0 first (scratch), then check whether
+        # this is a syscall exception (ECODE == 0xB, bits 21..16 of ESTAT).
+        # Any other exception/interrupt takes the full-save path below.
+        st.d   $t0, $a0, 88
+        csrrd  $t0, LOONGARCH_CSR_ESTAT
+        bstrpick.d $t0, $t0, 0x15, 0x10
+        addi.w $t0, $t0, -11
+        bnez   $t0, uservec_full
+
+        # Fast path: save user a0 (held in SAVE0), the caller-saved
+        # registers and sp only.  Callee-saved fp/s0-s8 are preserved by
+        # the C ABI across usertrap_fast(); tp/r21 are preserved by swtch().
+        csrrd  $t0, LOONGARCH_CSR_SAVE0
+        st.d   $t0, $a0, 24
+        st.d   $ra, $a0, 0
+        st.d   $sp, $a0, 16
+        st.d   $a1, $a0, 32
+        st.d   $a2, $a0, 40
+        st.d   $a3, $a0, 48
+        st.d   $a4, $a0, 56
+        st.d   $a5, $a0, 64
+        st.d   $a6, $a0, 72
+        st.d   $a7, $a0, 80
+        st.d   $t1, $a0, 96
+        st.d   $t2, $a0, 104
+        st.d   $t3, $a0, 112
+        st.d   $t4, $a0, 120
+        st.d   $t5, $a0, 128
+        st.d   $t6, $a0, 136
+        st.d   $t7, $a0, 144
+        st.d   $t8, $a0, 152
+
+        # restore kernel stack pointer from p->trapframe->kernel_sp
+        ld.d   $sp, $a0, 248
+
+        # kernel_pgdl (unused in non-KPTI) caches usertrap_fast's address.
+        # jirl leaves $ra pointing at the next instruction; the C helper
+        # returns here with $a0 = trapframe, $a1 = next target.
+        ld.d   $t0, $a0, 280
+        jirl   $ra, $t0, 0
+        bnez   $a1, fast_slow
+
+userret_fast:
+        # Restore only what the fast path saved.  fp/s0-s8 still hold the
+        # user values restored by usertrap_fast()'s epilogue; tp/r21 were
+        # preserved by swtch().
+        ld.d   $t0, $a0, 24
+        csrwr  $t0, LOONGARCH_CSR_SAVE0
+        ld.d   $ra, $a0, 0
+        ld.d   $sp, $a0, 16
+        ld.d   $a1, $a0, 32
+        ld.d   $a2, $a0, 40
+        ld.d   $a3, $a0, 48
+        ld.d   $a4, $a0, 56
+        ld.d   $a5, $a0, 64
+        ld.d   $a6, $a0, 72
+        ld.d   $a7, $a0, 80
+        ld.d   $t0, $a0, 88
+        ld.d   $t1, $a0, 96
+        ld.d   $t2, $a0, 104
+        ld.d   $t3, $a0, 112
+        ld.d   $t4, $a0, 120
+        ld.d   $t5, $a0, 128
+        ld.d   $t6, $a0, 136
+        ld.d   $t7, $a0, 144
+        ld.d   $t8, $a0, 152
+
+        # restore user a0, and save TRAPFRAME in SAVE0
+        csrwr  $a0, LOONGARCH_CSR_SAVE0
+
+        # return to user mode and user pc.
+        # usertrap_fast()/usertrapret() set up prmd and era.
+        ertn
+
+fast_slow:
+        # $a1 = kernel entry to jump to (old usertrap or finish helper),
+        # $a0 = trapframe.  Complete the trapframe with the registers not
+        # saved on the fast path; they still hold the user's values here.
+        st.d   $tp, $a0, 8
+        st.d   $r21, $a0, 160
+        st.d   $fp, $a0, 168
+        st.d   $s0, $a0, 176
+        st.d   $s1, $a0, 184
+        st.d   $s2, $a0, 192
+        st.d   $s3, $a0, 200
+        st.d   $s4, $a0, 208
+        st.d   $s5, $a0, 216
+        st.d   $s6, $a0, 224
+        st.d   $s7, $a0, 232
+        st.d   $s8, $a0, 240
+        # Call target; usertrap never returns, usertrap_fast_finish returns
+        # next == 0 with $a0 = trapframe so we continue in userret_fast.
+        jirl   $ra, $a1, 0
+        b      userret_fast
+
+uservec_full:
+        # Exceptions and device interrupts: save all user registers as before.
+        # t0 was already saved at 88(a0) by the ECODE check above.
+        csrrd  $t0, LOONGARCH_CSR_SAVE0
+        st.d   $t0, $a0, 24
         st.d   $ra, $a0, 0
         st.d   $tp, $a0, 8
         st.d   $sp, $a0, 16
@@ -33,7 +132,6 @@ uservec:
         st.d   $a5, $a0, 64
         st.d   $a6, $a0, 72
         st.d   $a7, $a0, 80
-        st.d   $t0, $a0, 88
         st.d   $t1, $a0, 96
         st.d   $t2, $a0, 104
         st.d   $t3, $a0, 112
@@ -42,7 +140,7 @@ uservec:
         st.d   $t6, $a0, 136
         st.d   $t7, $a0, 144
         st.d   $t8, $a0, 152
-        st.d   $r21, $a0,160
+        st.d   $r21, $a0, 160
         st.d   $fp, $a0, 168
         st.d   $s0, $a0, 176
         st.d   $s1, $a0, 184
@@ -54,35 +152,19 @@ uservec:
         st.d   $s7, $a0, 232
         st.d   $s8, $a0, 240
 
-        # save the user a0 in p->trapframe->a0
-        csrrd  $t0, LOONGARCH_CSR_SAVE0
-        st.d   $t0, $a0, 24
-
         # restore kernel stack pointer from p->trapframe->kernel_sp
         ld.d   $sp, $a0, 248
 
-        # v2258: cpuid() is constant 0 on the single contest hart, so the
-        # kernel no longer needs $tp to hold the hartid on trap entry.
-
         # load the address of usertrap(), p->trapframe->kernel_trap
         ld.d   $t0, $a0, 256
-
-        # v21.15 non-KPTI (LA): uservec runs from the kernel DMW (0x9000...),
-        # the kernel stack is a DMW address and the kernel text/data/MMIO are
-        # DMW-mapped, so trap entry no longer switches PGDL and no longer
-        # invalidates the whole TLB.  PGDL changes only on context switch /
-        # execve.  The remaining non-DMW accesses here (TRAPFRAME) are mapped
-        # by this process's user page table.
-
-        # jump to usertrap(), which does not return
-        jirl   $zero ,$t0, 0
+        jr     $t0
 
 .globl userret
 userret:
         # userret(TRAPFRAME)
         # switch from kernel to user.
         # usertrapret() calls here.
-        # a0: TRAPFRAME, in user page table.
+        # a0: TRAPFRAME, in user page table.  Full restore path.
 
         # v21.15: PGDL already points at this process's user page table
         # (installed by the scheduler on context switch or by execve).
@@ -111,7 +193,7 @@ userret:
         ld.d   $t6, $a0, 136
         ld.d   $t7, $a0, 144
         ld.d   $t8, $a0, 152
-        ld.d   $r21, $a0,160
+        ld.d   $r21, $a0, 160
         ld.d   $fp, $a0, 168
         ld.d   $s0, $a0, 176
         ld.d   $s1, $a0, 184
@@ -128,4 +210,47 @@ userret:
 
         # return to user mode and user pc.
         # usertrapret() set up prmd and era.
+        ertn
+
+.globl sig_userret
+sig_userret:
+        # a0 = kernel pointer to ucontext mcontext (m[0]=era, m[1]=r0=0,
+        # m[2..32] = ra,tp,sp,a0..a7,t0..t8,r21,fp,s0..s8).
+        # a1 = trapframe pointer to leave in CSR.SAVE0 for the next trap.
+        # Restore every user register directly; era has been set by caller.
+        # $t0 is the walk base and is loaded last; the csrwr also clobbers
+        # a1 (old SAVE0) before a1 is reloaded from the frame.
+        move   $t0, $a0
+        csrwr  $a1, LOONGARCH_CSR_SAVE0
+        ld.d   $ra, $t0, 16
+        ld.d   $tp, $t0, 24
+        ld.d   $sp, $t0, 32
+        ld.d   $a0, $t0, 40
+        ld.d   $a1, $t0, 48
+        ld.d   $a2, $t0, 56
+        ld.d   $a3, $t0, 64
+        ld.d   $a4, $t0, 72
+        ld.d   $a5, $t0, 80
+        ld.d   $a6, $t0, 88
+        ld.d   $a7, $t0, 96
+        ld.d   $t1, $t0, 112
+        ld.d   $t2, $t0, 120
+        ld.d   $t3, $t0, 128
+        ld.d   $t4, $t0, 136
+        ld.d   $t5, $t0, 144
+        ld.d   $t6, $t0, 152
+        ld.d   $t7, $t0, 160
+        ld.d   $t8, $t0, 168
+        ld.d   $r21, $t0, 176
+        ld.d   $fp, $t0, 184
+        ld.d   $s0, $t0, 192
+        ld.d   $s1, $t0, 200
+        ld.d   $s2, $t0, 208
+        ld.d   $s3, $t0, 216
+        ld.d   $s4, $t0, 224
+        ld.d   $s5, $t0, 232
+        ld.d   $s6, $t0, 240
+        ld.d   $s7, $t0, 248
+        ld.d   $s8, $t0, 256
+        ld.d   $t0, $t0, 104
         ertn

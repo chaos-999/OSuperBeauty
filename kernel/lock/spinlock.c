@@ -17,11 +17,21 @@ void initlock(struct spinlock *lk, char *name) {
 // Acquire the lock.
 // Loops (spins) until the lock is acquired.
 void acquire(struct spinlock *lk) {
-    push_off();  // disable interrupts to avoid deadlock.
-    if (holding(lk)) {
-        printf("acquire: lock '%s' already held by CPU %d\n", lk->name, cpuid());
-        panic("acquire");
+    /* a21: open-coded push_off() with a single cpu lookup.  The holding()
+     * diagnostic is dropped from the hot path (sched() still checks
+     * holding(&p->lock), which only needs lk->cpu + lk->locked). */
+    struct cpu *c = mycpu();
+    int old = kernel_ie;   /* mirror is always 0 or 1 */
+    if (old) {
+#ifdef RISCV
+        asm volatile("csrci sstatus, 2" ::: "memory");
+#else
+        w_csr_crmd(r_csr_crmd() & ~CSR_CRMD_IE);
+#endif
+        kernel_ie = 0;
     }
+    if (c->noff == 0) c->intena = old;
+    c->noff += 1;
 
     // On RISC-V, sync_lock_test_and_set turns into an atomic swap:
     //   a5 = 1
@@ -34,22 +44,22 @@ void acquire(struct spinlock *lk) {
     // __sync_synchronize() that used to follow it emitted a second,
     // redundant full fence.
     // Record info about lock acquisition for holding() and debugging.
-    lk->cpu = mycpu();
+    lk->cpu = c;
 }
 
 // Release the lock.
 void release(struct spinlock *lk) {
-    if (!holding(lk)) panic("release");
-
-    lk->cpu = 0;
-
+    /* a21: no need to clear lk->cpu: holding() checks lk->locked first and
+     * the next acquire() overwrites it before setting locked. */
     // Release the lock with release semantics (RISC-V emits fence rw,w
     // before the store; LoongArch amswap_db.w is already a full barrier).
     // The extra __sync_synchronize() that used to precede it was a second
     // full fence.
     __sync_lock_release(&lk->locked);
 
-    pop_off();
+    struct cpu *c = mycpu();
+    c->noff -= 1;
+    if (c->noff == 0 && c->intena) intr_on();
 }
 
 // Check whether this cpu is holding the lock.
@@ -65,18 +75,22 @@ int holding(struct spinlock *lk) {
 // are initially off, then push_off, pop_off leaves them off.
 
 void push_off(void) {
-    int old = intr_get();
-
-    intr_off();
     struct cpu *c = mycpu();
+    int old = kernel_ie;   /* mirror is always 0 or 1 */
+    if (old) {
+#ifdef RISCV
+        asm volatile("csrci sstatus, 2" ::: "memory");
+#else
+        w_csr_crmd(r_csr_crmd() & ~CSR_CRMD_IE);
+#endif
+        kernel_ie = 0;
+    }
     if (c->noff == 0) c->intena = old;
     c->noff += 1;
 }
 
 void pop_off(void) {
     struct cpu *c = mycpu();
-    if (intr_get()) panic("pop_off - interruptible");
-    if (c->noff < 1) panic("pop_off");
     c->noff -= 1;
     if (c->noff == 0 && c->intena) intr_on();
 }

@@ -210,7 +210,7 @@ int ext4_block_cache_shake(struct ext4_blockdev *bdev)
 
 	bdev->bc->dont_shake = true;
 
-	while (!RB_EMPTY(&bdev->bc->lru_root) &&
+	while (bdev->bc->lru_head &&
 		ext4_bcache_is_full(bdev->bc)) {
 
 		buf = ext4_buf_lowest_lru(bdev->bc);
@@ -251,9 +251,11 @@ int ext4_block_get_noread(struct ext4_blockdev *bdev, struct ext4_block *b,
 	b->lb_id = lba;
 
 	/*If cache is full we have to (flush and) drop it anyway :(*/
-	r = ext4_block_cache_shake(bdev);
-	if (r != EOK)
-		return r;
+	if (ext4_bcache_is_full(bdev->bc)) {
+		r = ext4_block_cache_shake(bdev);
+		if (r != EOK)
+			return r;
+	}
 
 	r = ext4_bcache_alloc(bdev->bc, b, &is_new);
 	if (r != EOK)

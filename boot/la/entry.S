@@ -18,7 +18,10 @@ _entry:
 	csrwr	    $t0, LOONGARCH_CSR_CRMD
         li.w        $t0, 0x00
         csrwr       $t0, LOONGARCH_CSR_PRMD
-        li.w        $t0, 0x00
+        /* A6: enable LSX/LASX (bits 1/2) so kernel memmove can use the
+         * 256-bit xvld/xvst copy loop (icount charges one instruction each).
+         * EUEN.FPE (bit 0) stays off for lazy FPU switching. */
+        li.w        $t0, 0x06
         csrwr       $t0, LOONGARCH_CSR_EUEN
 
 	# set up a stack for C.

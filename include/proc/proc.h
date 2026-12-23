@@ -27,6 +27,12 @@ struct context {
     uint64 s9;
     uint64 s10;
     uint64 s11;
+    /* vA60: user gp/tp are carried in the thread context across a context
+     * switch, so the fast syscall path does not need to spill them in the
+     * user trapframe.  The kernel never uses gp (-mno-relax) or tp
+     * (cpuid() is constant 0). */
+    uint64 gp;
+    uint64 tp;
 };
 #elif defined(LOONGARCH)
 struct context {
@@ -44,6 +50,9 @@ struct context {
     uint64 s7;
     uint64 s8;
     uint64 fp;
+    /* vA60: see the RISC-V struct context comment above (user tp/r21). */
+    uint64 tp;
+    uint64 r21;
 };
 #endif
 
@@ -82,6 +91,39 @@ static inline struct cpu *mycpu(void) {
  */
 static inline struct proc *myproc(void) {
     return cpus[cpuid()].proc;
+}
+
+/*
+ * Inline fast path of acquire()/release() for hot call sites (pipe, scheduler,
+ * sleep/wake, poll).  Semantics are identical to kernel/lock/spinlock.c:
+ * interrupts are tracked with the software mirror (kernel_ie is only ever
+ * 0/1), a single read of kernel_ie replaces intr_get()+intr_off()'s double
+ * volatile load, and the lock word still uses the atomic test-and-set so
+ * multi-hart safety is unchanged.  The out-of-line functions stay for other
+ * callers and for holding().
+ */
+static inline void fastlock_acquire(struct spinlock *lk) {
+    struct cpu *c = mycpu();
+    int old = kernel_ie;
+    if (old) {
+#ifdef RISCV
+        asm volatile("csrci sstatus, 2" ::: "memory");
+#else
+        w_csr_crmd(r_csr_crmd() & ~CSR_CRMD_IE);
+#endif
+        kernel_ie = 0;
+    }
+    if (c->noff == 0) c->intena = old;
+    c->noff += 1;
+    while (__sync_lock_test_and_set(&lk->locked, 1) != 0) {}
+    lk->cpu = c;
+}
+
+static inline void fastlock_release(struct spinlock *lk) {
+    __sync_lock_release(&lk->locked);
+    struct cpu *c = mycpu();
+    c->noff -= 1;
+    if (c->noff == 0 && c->intena) intr_on();
 }
 
 // per-process data for the trap handling code in trampoline.S.
@@ -210,7 +252,27 @@ struct fdtable {
     /* Descriptors installed by fanotify_read(); closing one must not emit a
      * FAN_CLOSE event for the object it refers to. */
     uint8 eventfd[NOFILE];
+    /* Bitmap of currently open descriptors (bit i <-> fd[i] != NULL).
+     * Fork/clone/exec-cloexec/exit used to scan all NOFILE (256) slots on
+     * every call; the bitmap lets them visit only the live descriptors. */
+    uint64 open_bits[(NOFILE + 63) / 64];
 };
+
+static inline void fd_open_mark(struct fdtable *t, int fd) {
+    t->open_bits[fd >> 6] |= 1ULL << (fd & 63);
+}
+static inline void fd_open_unmark(struct fdtable *t, int fd) {
+    t->open_bits[fd >> 6] &= ~(1ULL << (fd & 63));
+}
+static inline int fd_ctz64(uint64 x) {
+    static const unsigned char tab[64] = {
+        0, 1, 48, 2, 57, 49, 28, 3, 61, 58, 50, 42, 38, 29, 17, 4,
+        62, 55, 59, 36, 53, 51, 43, 22, 45, 39, 33, 30, 24, 18, 12, 5,
+        63, 47, 56, 27, 60, 41, 37, 16, 54, 35, 52, 21, 44, 32, 23, 11,
+        46, 26, 40, 15, 34, 20, 31, 10, 25, 14, 19, 9, 13, 8, 7, 6,
+    };
+    return (int)tab[((x & (0ULL - x)) * 0x03f79d71b4cb0a89ULL) >> 58];
+}
 
 // Virtual Memory Area for mmap
 struct vma {
@@ -224,13 +286,18 @@ struct vma {
     int shm;         // SysV shm slot+1 for a shmat() mapping, 0 otherwise
     int wipe_on_fork; // MADV_WIPEONFORK: child sees zero pages
     int mapped;       // v2287: at least one page fault installed for this VMA
+    /* a66: page-aligned hull [mapped_lo, mapped_hi) of pages that may have
+     * present PTEs; vmaunmap() scans only this span instead of an entire
+     * lazily-mapped 8 MiB pthread stack. */
+    uint64 mapped_lo;
+    uint64 mapped_hi;
 };
 
 // Per-process state
 #ifdef LOONGARCH
 #define LA_DBLOCK_SIZE (128UL * 1024UL)
 #define LA_DBLOCK_SHIFT 17
-#define LA_MAX_CODE_WIN 4
+#define LA_MAX_CODE_WIN 16
 struct la_image {
     uint64 gen;
     int refcnt;
@@ -238,6 +305,9 @@ struct la_image {
     int code_n;
     uint64 code_va;
     uint64 code_span;
+    uint64 code_va_arr[LA_MAX_CODE_WIN];
+    uint32_t code_loadmask;
+    uint32_t code_trim_mask;
     uint64 code_size[LA_MAX_CODE_WIN];
     uint64 code_mem[LA_MAX_CODE_WIN];
     uint64 code_elo0[LA_MAX_CODE_WIN];
@@ -255,11 +325,41 @@ struct la_mm {
     struct la_dblock *dblock;
     uint64 dheap_va;      /* 128K-aligned candidate window, 0 if none */
     int dheap_disabled;
+    int dheap_mapped;     /* all 32 dblock PTEs already installed */
 };
 #endif
 
+/*
+ * v2321: lazy ELF image backing for execve().  Instead of reading and zeroing
+ * every PT_LOAD page up front, faults inside these ranges read one page from
+ * the opened executable file on demand (code-window pages are loaded a whole
+ * contiguous window at a time on LA).  refcounted so fork()/clone() share it
+ * and exit()/execve() release the file reference once.
+ */
+#define EXEC_MAX_SEG 32
+struct exec_seg {
+    uint64 va_start;     /* first page (inclusive, page aligned) */
+    uint64 va_end;       /* end page (exclusive, page aligned) */
+    uint64 file_off;     /* file offset of byte at va_start + first_skip */
+    uint64 file_end;     /* VA where file data ends (filesz), may be < va_start */
+    uint32_t first_skip; /* zero bytes at start of first page */
+    int8_t fidx;         /* 0 main, 1 interpreter, -1 zero-filled gap */
+};
+struct exec_img {
+    int refcnt;
+    struct file *files[2];
+    int nseg;
+    uint64 va_lo;
+    uint64 va_hi;
+    struct exec_seg seg[EXEC_MAX_SEG];
+};
+
 struct proc {
     struct spinlock lock;
+    /* a45: cached index in proc[] (replaces repeated p - proc division by
+     * the non-power-of-two sizeof(struct proc) on every mask/scheduler op).
+     * Kept near the front so field accesses fit the small immediate field. */
+    uint32_t pslot;
 
     // p->lock must be held when using these:
     enum procstate state;  // Process state
@@ -309,6 +409,7 @@ struct proc {
     int wq_linked;         // 1 while on a bucket list
     int is_shell;          // name is sh/ash/busybox/sleep/init (fresh boost)
     int is_hackbench;      // name is hackbench (fork/clone reserve slots)
+    int b68_hint;          // per-process last b68 cache slot + 1 (0 = none)
     int is_cyclictest;     // name is cyclictest (fresh boost under RT)
 
     // wait_lock must be held when using this:
@@ -324,6 +425,7 @@ struct proc {
     uint64 anon_batch;            // v21.48: pages mapped by that fault
     uint64 interp_start;           // Dynamic interpreter (ld.so) load range, if any
     uint64 interp_end;
+    struct exec_img *eximg;        // v2321: lazy ELF backing (file + segments)
     pagetable_t pagetable;        // User page table
     uint64 asid;                  // v21.71: TLB address-space id (shared by CLONE_VM)
 #ifdef LOONGARCH
@@ -428,7 +530,11 @@ struct proc {
     /* personality(2) state: per-task, inherited by fork/clone and kept
      * across execve (Linux only clears PER_CLEAR_ON_SETID on setuid). */
     uint64 persona;
-};
+    /* a66: advisory VMA accelerators (fit in the struct's trailing padding;
+     * every hit is re-validated against the VMA slots). */
+    int vma_my_hint;            /* per-thread last findvma() slot */
+    int16_t vma_cache[768];     /* 256 buckets x 3 ways: addr -> VMA slot */
+} __attribute__((aligned(4096)));
 
 /*
  * B84 trap hot path: the two usertrap() killed() checks and sig_deliver()
@@ -465,3 +571,28 @@ static inline struct proc *proc_vma_owner(struct proc *p) {
     if (p && p->tg_shared && p->leader && p->leader->state != UNUSED) return p->leader;
     return p;
 }
+
+/*
+ * a21: syscall argument fetch.  argint/argaddr used to be out-of-line in
+ * syscall.c calling argraw(), which called myproc() on every argument:
+ * every syscall handler paid a call/return plus a proc lookup per arg.
+ * With cpuid() constant on this hart myproc() is a single load, so inlining
+ * here turns an argument read into trapframe-field load.  Semantics are
+ * identical (0..5 switch, uninitialised n returns 0 like an invalid arg).
+ */
+static inline uint64 argraw(int n) {
+    struct proc *p = myproc();
+    switch (n) {
+        case 0: return p->trapframe->a0;
+        case 1: return p->trapframe->a1;
+        case 2: return p->trapframe->a2;
+        case 3: return p->trapframe->a3;
+        case 4: return p->trapframe->a4;
+        case 5: return p->trapframe->a5;
+    }
+    return 0;
+}
+
+static inline void argint(int n, int *ip) { *ip = (int)argraw(n); }
+
+static inline void argaddr(int n, uint64 *ip) { *ip = argraw(n); }

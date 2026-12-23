@@ -83,6 +83,7 @@ struct semundo {
     int adj;
 };
 static struct semundo semundos[SEM_UNDO_MAX];
+static volatile int semundo_count;
 
 void sysvsem_init(void) {
     if (sem_inited) return;
@@ -533,6 +534,7 @@ static void sem_undo_account(struct semset *s, struct sem_sop *op, int pid) {
         e->semid = s->id;
         e->semnum = op->num;
         e->adj = 0;
+        semundo_count++;
     }
     e->adj -= op->op;
 }
@@ -541,6 +543,7 @@ static void sem_undo_account(struct semset *s, struct sem_sop *op, int pid) {
  * process and wake up blocked semop() callers. */
 void sysvsem_undo_exit(int pid) {
     sysvsem_init();
+    if (__atomic_load_n(&semundo_count, __ATOMIC_ACQUIRE) == 0) return;
     acquire(&semlock);
     for (int i = 0; i < SEM_UNDO_MAX; i++) {
         struct semundo *u = &semundos[i];
@@ -554,6 +557,7 @@ void sysvsem_undo_exit(int pid) {
             wakeup(s);
         }
         u->used = 0;
+        if (semundo_count > 0) semundo_count--;
     }
     release(&semlock);
 }

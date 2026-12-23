@@ -64,7 +64,7 @@ struct fano_group {
 static struct fano_group groups[FANO_GROUPS];
 static struct spinlock fano_glock;
 static int fano_inited;
-static int fano_active;
+int fano_active;
 static int fano_suppress;
 
 void fanotify_suppress_begin(void) { fano_suppress++; }

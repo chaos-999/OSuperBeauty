@@ -40,17 +40,9 @@ struct {
     struct file file[NFILE];
 } ftable;
 
-struct {
-    struct spinlock lock;
-    struct ext4_dir dir[NFILE];
-    int valid[NFILE];
-} ext4_dir_table;
+struct ext4_dir_table_s ext4_dir_table;
 
-struct {
-    struct spinlock lock;
-    struct ext4_file file[NFILE];
-    int valid[NFILE];
-} ext4_file_table;
+struct ext4_file_table_s ext4_file_table;
 
 /*
  * Open-handle bookkeeping for POSIX unlink semantics.  ext4_file_table slots
@@ -264,6 +256,7 @@ struct file *filealloc(void) {
             f->f_ip = 0;
             f->f_owner = 0;
             f->f_atime_checked = 0;
+            f->f_ext4_dir = 0;
             f->f_count = 1;
             fastspin_exit(&ftable.lock, was_on);
             return f;
@@ -319,7 +312,7 @@ void fileclose(struct file *f) {
         f->f_socket = 0;
         f->private_data = 0;
         fastspin_exit(&ftable.lock, was_on);
-        kernel_flock_close(f);
+        /* ramfs/memfd files cannot hold flock locks; skip the call. */
         ramfs_close_private(pd);
         return;
     }
@@ -380,9 +373,7 @@ int filestat(struct file *f, uint64 addr) {
     if (f->f_type == FD_MEMFD)
         return memfd_fstat((struct memfd *)f->private_data, addr);
     if (f->f_type == FD_RAMFS) {
-        if (ramfs_stat_file(f, &st) < 0) return -EBADF;
-        if (copyout(p->pagetable, addr, (char *)(&st), sizeof(st)) < 0) return -EFAULT;
-        return 0;
+        return ramfs_stat_to_user(f, addr);
     }
     if (f->f_type == FD_PROC_TASKDIR) {
         /* glibc's opendir() rejects a descriptor whose fstat is not a
@@ -454,9 +445,7 @@ int filestatx(struct file *f, uint64 addr) {
     if (f->f_type == FD_MEMFD)
         return memfd_statx((struct memfd *)f->private_data, addr);
     if (f->f_type == FD_RAMFS) {
-        if (ramfs_statx_file(f, &sx) < 0) return -EBADF;
-        if (copyout(p->pagetable, addr, (char *)(&sx), sizeof(sx)) < 0) return -EFAULT;
-        return 0;
+        return ramfs_statx_to_user(f, addr);
     }
     if (f->f_type == FD_PROC_TASKDIR) {
         memset(&sx, 0, sizeof(sx));
@@ -1572,7 +1561,6 @@ void free_ext4_dir(struct ext4_dir *dir) {
     acquire(&ext4_dir_table.lock);
     for (i = 0; i < NFILE; i++) {
         if (dir == &ext4_dir_table.dir[i]) {
-            ext4_ev_log(4, i, 0);
             ext4_dir_table.valid[i] = 0;
             break;
         }
@@ -1582,7 +1570,6 @@ void free_ext4_dir(struct ext4_dir *dir) {
 
 void free_ext4_file(struct ext4_file *file) {
     int i;
-    ext4_ev_log(2, ext4_file_slot(file), 0);
     acquire(&ext4_file_table.lock);
     for (i = 0; i < NFILE; i++) {
         if (file == &ext4_file_table.file[i]) {

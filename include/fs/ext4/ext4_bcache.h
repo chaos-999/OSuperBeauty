@@ -94,8 +94,10 @@ struct ext4_buf {
 	/**@brief   LBA tree node*/
 	RB_ENTRY(ext4_buf) lba_node;
 
-	/**@brief   LRU tree node*/
+	/**@brief   LRU list node*/
 	RB_ENTRY(ext4_buf) lru_node;
+	struct ext4_buf *lru_prev;
+	struct ext4_buf *lru_next;
 
 	/**@brief   Dirty list node*/
 	SLIST_ENTRY(ext4_buf) dirty_node;
@@ -141,8 +143,11 @@ struct ext4_bcache {
 	/**@brief   A tree holding all bufs*/
 	RB_HEAD(ext4_buf_lba, ext4_buf) lba_root;
 
-	/**@brief   A tree holding unreferenced bufs*/
+	/**@brief   A tree holding unreferenced bufs (kept for layout compat)*/
 	RB_HEAD(ext4_buf_lru, ext4_buf) lru_root;
+	/* v2320: O(1) LRU list (head = least recently used). */
+	struct ext4_buf *lru_head;
+	struct ext4_buf *lru_tail;
 
 	/**@brief   A singly-linked list holding dirty buffers*/
 	SLIST_HEAD(ext4_buf_dirty, ext4_buf) dirty_list;

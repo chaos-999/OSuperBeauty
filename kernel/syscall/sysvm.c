@@ -171,12 +171,12 @@ static int pvm_lazy_touch(struct proc *p, uint64 va) {
     if (mr != 0) {
         kfree(pa);
         if (mr == -2) {
-            if (v) v->mapped = 1;
+            if (v) vma_note_mapped(v, a, PGSIZE);
             return 1;
         }
         return 0;
     }
-    if (v) v->mapped = 1;
+    if (v) vma_note_mapped(v, a, PGSIZE);
     return 1;
 }
 

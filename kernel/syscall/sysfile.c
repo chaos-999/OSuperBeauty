@@ -8,6 +8,7 @@
 
 #include "types.h"
 #include "platform.h"
+#include "memlayout.h"
 #include "defs.h"
 #include "param.h"
 #include "fs/stat.h"
@@ -25,6 +26,34 @@
 #include "fanotify.h"
 #include "fs/vfs/inotify.h"
 #include "fs/ramfs.h"
+
+/* a95: inline single-page user pointer resolution for hot iovec paths. */
+static inline __attribute__((always_inline)) void *
+uvm_qptr_inline(pagetable_t pagetable, uint64 va, uint64 len, int write) {
+    if (len == 0 || len > PGSIZE) return 0;
+    uint64 end = va + len;
+    if (end < va || va >= MAXVA || end > MAXVA) return 0;
+#ifdef RISCV
+    if ((va < PHYSTOP && end > KERNBASE) ||
+        (va < KDEV_TOP && end > KDEV_BASE)) return 0;
+#endif
+    uint64 va0 = va & ~(uint64)(PGSIZE - 1);
+    if (((end - 1) & ~(uint64)(PGSIZE - 1)) != va0) return 0;
+    uint64 base = va & ~((uint64)UVM_CHUNK_MASK);
+    pte_t *pt = uvm_2m_pt_cached(pagetable, base);
+    if (!pt) return 0;
+    pte_t pte = pt[(va0 - base) / PGSIZE];
+    if (!(pte & PTE_V) || !(pte & PTE_U)) return 0;
+    if (write) {
+        if (!(pte & PTE_W) || (pte & PTE_COW) || is_zero_page(PTE2PA(pte)))
+            return 0;
+    }
+    uint64 pa = PTE2PA(pte);
+#ifdef LOONGARCH
+    pa |= DMWIN_MASK;
+#endif
+    return (void *)(pa + (va - va0));
+}
 
 /* Linux asm-generic open(2) flag values (the internal O_DIRECTORY/O_CLOEXEC
  * defines predate the Linux ABI and are not what user binaries pass). */
@@ -225,6 +254,7 @@ int fdalloc(struct file *f) {
     for (fd = 0; fd < limit; fd++) {
         if (p->ofile[fd] == 0) {
             p->ofile[fd] = f;
+            fd_open_mark(p->files, fd);
             p->files->cloexec[fd] = 0;
             p->files->eventfd[fd] = 0;
             return fd;
@@ -241,6 +271,7 @@ int fdalloc2(struct file *f, int start) {
     for (fd = start; fd < limit; fd++) {
         if (p->ofile[fd] == 0) {
             p->ofile[fd] = f;
+            fd_open_mark(p->files, fd);
             p->files->cloexec[fd] = 0;
             p->files->eventfd[fd] = 0;
             return fd;
@@ -275,6 +306,41 @@ uint64 sys_read(void) {
     n = (int)_p->trapframe->a2;
     if (_fd < 0 || _fd >= NOFILE || (f = _p->ofile[_fd]) == 0) return -EBADF;
     if (n < 0) return -EINVAL;
+    /* /dev/zero (f_type 8): check before the other type chains so the
+     * Simple read / lat_syscall read path does not pay four extra type
+     * comparisons; fill directly from a zero buffer. */
+    if (f->f_type == 8) {
+        if (f->f_flags & O_WRONLY) return -EBADF;
+        IOZ_ADD(sysread_pre_ticks, IOZ_RT() - _t0);
+        if (n == 0) return 0;
+        static char zbuf[4096];
+        if (n == 1) {
+            char *kp = (char *)uvm_quick_userptr(_p->pagetable, p, 1, 1);
+            if (kp != 0) {
+                *kp = 0;
+                IOZ_ADD(sysread_all_ticks, IOZ_RT() - _t0);
+                return 1;
+            }
+        }
+        if (n <= 256 &&
+            copyout_resident(_p->pagetable, p, zbuf, (uint)n) == 0) {
+            IOZ_ADD(sysread_all_ticks, IOZ_RT() - _t0);
+            return n;
+        }
+        uint64 a = p;
+        int remain = n;
+        while (remain > 0) {
+            int skew = (int)(a & (PGSIZE - 1));
+            int chunk = (int)(PGSIZE - skew);
+            if (chunk > remain) chunk = remain;
+            if (chunk > (int)sizeof(zbuf)) chunk = (int)sizeof(zbuf);
+            if (copyout(_p->pagetable, a, zbuf, chunk) < 0) return -1;
+            a += (uint64)chunk;
+            remain -= chunk;
+        }
+        IOZ_ADD(sysread_all_ticks, IOZ_RT() - _t0);
+        return n;
+    }
     /* ctx: pipes are the lat_ctx/lat_pipe hot path; bypass the generic
      * fops indirection and fileread()'s f_type chain. */
     if (f->f_type == FD_PIPE)
@@ -307,10 +373,10 @@ uint64 sys_read(void) {
      * one).  The hooks are no-ops unless fanotify/inotify have a watcher. */
     if (f->f_type == FD_REG) {
         if (f->f_flags & O_WRONLY) return -EBADF;
-        if (f->f_extfile && ext4_is_dir_handle(f->f_extfile)) return -EISDIR;
+        if (f->f_ext4_dir) return -EISDIR;
         IOZ_ADD(sysread_pre_ticks, IOZ_RT() - _t0);
         int _rr = vfs_ext_read(f, 1, p, n);
-        if (_rr > 0 && (fanotify_active() || inotify_watching())) {
+        if (_rr > 0 && (fano_active || in_nwatch)) {
             fanotify_access_event(f);
             inotify_hook_access(f);
         }
@@ -364,7 +430,7 @@ uint64 sys_pwrite64(void) {
         return memfd_write((struct memfd *)f->private_data, p, n, offset, 1);
     if (f->f_type != FD_REG)
         return -ESPIPE;   /* pipes/sockets have no file offset (pwrite02) */
-    if (!get_fops()->writable(f)) return -EBADF;
+    if (!(f->f_flags & (O_WRONLY | O_RDWR))) return -EBADF;
     return vfs_ext_writeat(f, 1, p, n, offset);
 }
 
@@ -382,6 +448,12 @@ uint64 sys_write(void) {
     n = (int)pp->trapframe->a2;
     if (_fd < 0 || _fd >= NOFILE || (f = pp->ofile[_fd]) == 0) return -EBADF;
     if (n < 0) return -EINVAL;
+    /* Synthetic /dev/null (f_type == 9, path "/dev/null"): check first so
+     * Simple write does not walk the pipe/ramfs/socket/reg chains. */
+    if (f->f_type == 9 && f->f_path[5] == 'n') {
+        if (!(f->f_flags & (O_WRONLY | O_RDWR))) return -EBADF;
+        return (uint64)n;
+    }
     if (f->f_type == FD_PIPE)
         return pipewrite(f->f_pipe, p, n, (f->f_flags & O_NONBLOCK) != 0);
     if (f->f_type == FD_RAMFS) {
@@ -396,14 +468,14 @@ uint64 sys_write(void) {
     }
     if (f->f_type == FD_REG) {
         if (!(f->f_flags & (O_WRONLY | O_RDWR))) return -EBADF;
-        if (f->f_extfile && ext4_is_dir_handle(f->f_extfile)) return -EISDIR;
+        if (f->f_ext4_dir) return -EISDIR;
         uint64 lim = pp->rlim_fsize_cur;
         if (lim != (uint64)-1) {
             if (f->f_pos >= lim) return -EFBIG;
             if ((uint64)n > lim - f->f_pos) n = (int)(lim - f->f_pos);
         }
         int r = vfs_ext_write(f, 1, p, n);
-        if (r > 0 && (fanotify_active() || inotify_watching())) {
+        if (r > 0 && (fano_active || in_nwatch)) {
             fanotify_modify_event(f);
             inotify_hook_modify(f);
         }
@@ -421,14 +493,15 @@ uint64 sys_close(void) {
     if (fd < 0 || fd >= NOFILE || (f = p->ofile[fd]) == 0) return -EBADF;
     int fano_evfd = p->files->eventfd[fd];
     p->ofile[fd] = 0;
+    fd_open_unmark(p->files, fd);
     p->files->cloexec[fd] = 0;
     p->files->eventfd[fd] = 0;
-    if (f->f_type == FD_RAMFS && !fano_evfd && !inotify_watching()) {
+    if (f->f_type == FD_RAMFS && !fano_evfd && !in_nwatch) {
         fileclose(f);
         return 0;
     }
-    if (!fano_evfd) fanotify_close_event(f);
-    inotify_hook_close(f);
+    if (!fano_evfd && fano_active) fanotify_close_event(f);
+    if (in_nwatch) inotify_hook_close(f);
     /* POSIX record locks are per (process, inode): closing any fd for the
      * file drops them all, even if other descriptors remain open. */
     posix_lock_release(f, p->pid);
@@ -491,10 +564,47 @@ uint64 sys_fstat(void) {
     int fd = (int)p->trapframe->a0;
     uint64 st = p->trapframe->a1;  // user pointer to struct stat
     if (fd < 0 || fd >= NOFILE || (f = p->ofile[fd]) == 0) return -EBADF;
+    if (f->f_type == FD_RAMFS) {
+        return (uint64)ramfs_stat_to_user(f, st);
+    }
     return filestat(f, st);
 }
 
-uint64 sys_statx(void) {
+__attribute__((optimize("O1"))) static int
+statx_emit(struct proc *sp, uint64 ust, const struct kstat *kst) {
+    struct statx stkx;
+    struct statx *kp = (struct statx *)uvm_quick_userptr(
+        sp->pagetable, ust, sizeof(struct statx), 1);
+    struct statx *stx = kp ? kp : &stkx;
+    memset(stx, 0, sizeof(*stx));
+    stx->stx_mode = kst->st_mode;
+    stx->stx_nlink = kst->st_nlink;
+    stx->stx_uid = kst->st_uid;
+    stx->stx_gid = kst->st_gid;
+    stx->stx_ino = kst->st_ino;
+    stx->stx_size = kst->st_size;
+    stx->stx_blksize = kst->st_blksize;
+    stx->stx_blocks = kst->st_blocks;
+    /* Timestamps: path stat keeps mtime/ctime at zero (see
+     * vfs_ext_stat), but atime is real once a read/readdir updated it.
+     * LoongArch libcs call stat(2) through statx; without these fields
+     * mount03's MS_STRICTATIME directory check always read zero. */
+    stx->stx_atime.tv_sec = kst->st_atime_sec;
+    stx->stx_atime.tv_nsec = kst->st_atime_nsec;
+    stx->stx_mtime.tv_sec = kst->st_mtime_sec;
+    stx->stx_mtime.tv_nsec = kst->st_mtime_nsec;
+    stx->stx_ctime.tv_sec = kst->st_ctime_sec;
+    stx->stx_ctime.tv_nsec = kst->st_ctime_nsec;
+    // Report that we filled common fields
+    stx->stx_mask = 0x7ff;  // broad mask; adequate for tools like git
+    if (!kp &&
+        (copyout_resident(sp->pagetable, ust, (char *)stx, sizeof(*stx)) != 0 &&
+         copyout(sp->pagetable, ust, (char *)stx, sizeof(*stx)) < 0))
+        return -1;
+    return 0;
+}
+
+__attribute__((optimize("O1"))) uint64 sys_statx(void) {
     struct file *f = NULL;
     uint64 ust;  // user pointer to struct statx
     int fd = -1;
@@ -503,27 +613,76 @@ uint64 sys_statx(void) {
     int dirfd = -100;  // AT_FDCWD by default
     char pathname[MAXPATH];
     int has_path = 0;
+    struct proc *sp = myproc();
 
     // Linux ABI: statx(dirfd, pathname, flags, mask, statxbuf)
-    argint(0, &dirfd);
+    dirfd = (int)sp->trapframe->a0;
+    ust = sp->trapframe->a4;
+    /*
+     * Fast path for statx(fd, "", AT_EMPTY_PATH, ...), which is how the
+     * LoongArch glibc/musl fstat() implementations reach this syscall.
+     * Skip the 260-byte copyinstr + all path bookkeeping when the first
+     * byte is already a resident NUL.
+     */
     {
-        uint64 pa;
-        argaddr(1, &pa);
-        if (argstr(1, pathname, MAXPATH) >= 0) {
+        uint64 pa0 = sp->trapframe->a1;
+        if (pa0 != 0) {
+            if (uvm_user_byte0_quick(sp->pagetable, pa0) == 0) {
+                int xflags = (int)sp->trapframe->a2;
+                if (xflags & ~(0x100 | 0x800 | 0x1000 | 0x6000))
+                    return -EINVAL;
+                if (!(xflags & 0x1000)) return -ENOENT;
+                if (dirfd < 0 || dirfd >= NOFILE) return -EBADF;
+                struct file *ff = sp->ofile[dirfd];
+                if (!ff) return -EBADF;
+                if (ff->f_type == FD_RAMFS) {
+                    return (uint64)ramfs_statx_to_user(ff, ust);
+                }
+                return (uint64)get_fops()->statx(ff, ust);
+            }
+        }
+    }
+    /* A52: resident /var/tmp stat on LoongArch (glibc/musl route stat()
+     * through statx): hash/lookup/emit directly from the mapped user page,
+     * bypassing the 260-byte copyinstr buffer. */
+    {
+        uint64 pa = sp->trapframe->a1;
+        int xflags = (int)sp->trapframe->a2;
+        if (pa != 0 && (xflags & ~(0x100 | 0x800 | 0x1000 | 0x6000)) == 0 &&
+            fs_mount_nlive == 0 && fs_bind_nlive == 0) {
+            const char *up = (const char *)uvm_user_str64_quick(sp->pagetable, pa);
+            if (up != 0 && ramfs_user_prefix_ok(up)) {
+                const char *rn;
+                int rl;
+                uint64 rh;
+                if (ramfs_split_user(up, &rn, &rl, &rh) == 0) {
+                    struct kstat kst;
+                    int r = ramfs_stat_prepared(rn, rl, rh, &kst);
+                    if (r < 0)
+                        return r;
+                    return (uint64)statx_emit(sp, ust, &kst);
+                }
+            }
+        }
+    }
+    {
+        uint64 pa = sp->trapframe->a1;
+        if (copyinstr(sp->pagetable, pathname, pa, MAXPATH) >= 0) {
             has_path = 1;
         } else if (pa != 0) {
             /* Distinguish a bad pointer from an over-long path; glibc on
              * LoongArch calls stat() through statx, so nftw01's
              * ENAMETOOLONG blocks depend on this too. */
             char c;
-            if (copyin(myproc()->pagetable, &c, pa, 1) < 0)
+            if (copyin(sp->pagetable, &c, pa, 1) < 0)
                 return -EFAULT;
             return -ENAMETOOLONG;
         }
     }
-    argint(2, &flags);
-    argint(3, &mask);
-    argaddr(4, &ust);
+    flags = (int)sp->trapframe->a2;
+    mask = (int)sp->trapframe->a3;
+    ust = sp->trapframe->a4;
+    (void)mask;
     /* statx flags share the fstatat bit set; glibc 2.38 (LA) implements
      * stat() through statx, so fstatat01's invalid-flags case depends on
      * this check too. */
@@ -532,6 +691,18 @@ uint64 sys_statx(void) {
 
     // If pathname provided, handle by-path statx
     if (has_path && pathname[0] != '\0') {
+        if (pathname[0] == '/' && fs_mount_nlive == 0 && fs_bind_nlive == 0) {
+            const char *rn;
+            int rl;
+            uint64 rh;
+            if (ramfs_split_path(pathname, &rn, &rl, &rh) == 0) {
+                struct kstat kst;
+                int r = ramfs_stat_prepared(rn, rl, rh, &kst);
+                if (r < 0)
+                    return r;
+                return (uint64)statx_emit(sp, ust, &kst);
+            }
+        }
         char absolute_path[MAXPATH] = {0};
         const char *base = NULL;
         {
@@ -541,10 +712,24 @@ uint64 sys_statx(void) {
         }
         get_absolute_path(pathname, base, absolute_path);
         {
-            struct proc *cp = myproc();
-            int pr = vfs_search_check(absolute_path, cp->euid, cp->egid);
-            if (pr < 0)
-                return pr;
+            const char *rn;
+            int rl;
+            uint64 rh;
+            if (ramfs_split_path(absolute_path, &rn, &rl, &rh) == 0) {
+                struct kstat kst;
+                int r = ramfs_stat_prepared(rn, rl, rh, &kst);
+                if (r < 0)
+                    return r;
+                return (uint64)statx_emit(sp, ust, &kst);
+            }
+        }
+        {
+            struct proc *cp = sp;
+            if (cp->euid != 0) {
+                int pr = vfs_search_check(absolute_path, cp->euid, cp->egid);
+                if (pr < 0)
+                    return pr;
+            }
         }
 
         struct filesystem *fs = get_fs_from_path(absolute_path);
@@ -555,37 +740,14 @@ uint64 sys_statx(void) {
         struct kstat kst;
         int r = vfs_ext_stat(absolute_path, &kst, (flags & AT_SYMLINK_NOFOLLOW) ? 1 : 0);
         if (r < 0) {
+            if (sp->euid == 0) {
+                int pr = vfs_search_check(absolute_path, sp->euid, sp->egid);
+                if (pr < 0)
+                    return pr;
+            }
             return r;
         }
-
-        struct statx stx;
-        memset(&stx, 0, sizeof(stx));
-        // Minimal fields mapping from kstat
-        stx.stx_mode = kst.st_mode;
-        stx.stx_nlink = kst.st_nlink;
-        stx.stx_uid = kst.st_uid;
-        stx.stx_gid = kst.st_gid;
-        stx.stx_ino = kst.st_ino;
-        stx.stx_size = kst.st_size;
-        stx.stx_blksize = kst.st_blksize;
-        stx.stx_blocks = kst.st_blocks;
-        /* Timestamps: path stat keeps mtime/ctime at zero (see
-         * vfs_ext_stat), but atime is real once a read/readdir updated it.
-         * LoongArch libcs call stat(2) through statx; without these fields
-         * mount03's MS_STRICTATIME directory check always read zero. */
-        stx.stx_atime.tv_sec = kst.st_atime_sec;
-        stx.stx_atime.tv_nsec = kst.st_atime_nsec;
-        stx.stx_mtime.tv_sec = kst.st_mtime_sec;
-        stx.stx_mtime.tv_nsec = kst.st_mtime_nsec;
-        stx.stx_ctime.tv_sec = kst.st_ctime_sec;
-        stx.stx_ctime.tv_nsec = kst.st_ctime_nsec;
-        // Report that we filled common fields
-        stx.stx_mask = 0x7ff;  // broad mask; adequate for tools like git
-
-        if (copyout(myproc()->pagetable, ust, (char *)&stx, sizeof(stx)) < 0) {
-            return -1;
-        }
-        return 0;
+        return (uint64)statx_emit(sp, ust, &kst);
     }
 
     /* An empty pathname is only valid with AT_EMPTY_PATH; otherwise Linux
@@ -749,21 +911,14 @@ uint64 sys_truncate(void) {
     uint64 r = vfs_ext_ftruncate(f, length);
     get_fops()->close(f);
     p->ofile[fd] = 0;
+    fd_open_unmark(p->files, fd);
     p->files->cloexec[fd] = 0;
     return r;
 }
 
-uint64 sys_unlinkat(void) {
+static __attribute__((noinline)) uint64
+unlinkat_slow(struct proc *p, uint64 upath, int dirfd, int flags) {
     char path[MAXPATH];
-    int dirfd, flags;
-    /* v21.38: fetch all three arguments with one myproc() lookup and copy the
-     * name once.  unlinkat is lat_fs's remove path; argint()/argstr() each
-     * re-resolve myproc() (0.12us on RV, 0.45us on LA under TCG) and the
-     * old code also re-copied the name for the ext4 fallback. */
-    struct proc *p = myproc();
-    dirfd = (int)p->trapframe->a0;
-    uint64 upath = p->trapframe->a1;
-    flags = (int)p->trapframe->a2;
     if (copyinstr(p->pagetable, path, upath, MAXPATH) < 0) {
         char c;
         if (upath == 0 || copyin(p->pagetable, &c, upath, 1) < 0)
@@ -829,6 +984,38 @@ uint64 sys_unlinkat(void) {
         inotify_hook_delete(absolute_path, ino, isdir, (int)nlink);
     }
     return 0;
+}
+
+static __attribute__((noinline)) uint64 unlinkat_slow_tf(void) {
+    struct proc *p = myproc();
+    struct trapframe *tf = p->trapframe;
+    return unlinkat_slow(p, tf->a1, (int)tf->a0, (int)tf->a2);
+}
+
+uint64 sys_unlinkat(void) {
+    /* v21.38: fetch all three arguments with one myproc() lookup and copy the
+     * name once.  unlinkat is lat_fs's remove path; argint()/argstr() each
+     * re-resolve myproc() (0.12us on RV, 0.45us on LA under TCG) and the
+     * old code also re-copied the name for the ext4 fallback.
+     * A52/A88: keep the cold ext4/copyinstr block out of sys_unlinkat and
+     * re-read the trapframe arguments in the slow helper, so nothing has to
+     * be spilled across the ramfs call on the fast path. */
+    struct proc *p = myproc();
+    uint64 upath = p->trapframe->a1;
+    int flags = (int)p->trapframe->a2;
+    /* lat_fs remove path: parse/hash/unlink a resident "/var/tmp/..." name
+     * straight from the mapped user page, skipping the copyinstr + stack
+     * buffer + second walk.  Anything not resident/too close to a page
+     * boundary falls through to the generic path below. */
+    if (upath != 0 && (flags & ~AT_REMOVEDIR) == 0) {
+        const char *up = (const char *)uvm_user_str64_quick(p->pagetable, upath);
+        if (up != 0 && ramfs_user_prefix_ok(up)) {
+            int rr = ramfs_unlink_user(up, (flags & AT_REMOVEDIR) != 0);
+            if (rr != RAMFS_NOTMINE)
+                return (uint64)rr;
+        }
+    }
+    return unlinkat_slow_tf();
 }
 
 uint64 sys_mknod(void) {
@@ -898,6 +1085,7 @@ static uint64 mknod_common(int dirfd, char *path, int mode, int dev) {
             return fd;
         get_fops()->close(p->ofile[fd]);
         p->ofile[fd] = 0;
+        fd_open_unmark(p->files, fd);
         p->files->cloexec[fd] = 0;
         chmod_path(absolute_path, mode & 07777);
         return 0;
@@ -1021,13 +1209,11 @@ uint64 sys_eventfd2(void) {
     return eventfd_create((uint32)initval, flags);
 }
 
-uint64 sys_openat(void) {
-    struct proc *p = myproc();
-    int dirfd = (int)p->trapframe->a0;
-    int flags = (int)p->trapframe->a2;
-    int omode = (int)p->trapframe->a3;
+static __attribute__((noinline)) uint64
+openat_sys_slow(struct proc *p, int dirfd, uint64 upath, int flags,
+                int omode) {
     char path[MAXPATH];
-    if (copyinstr(p->pagetable, path, p->trapframe->a1, MAXPATH) < 0)
+    if (copyinstr(p->pagetable, path, upath, MAXPATH) < 0)
         return -1;
     /*
      * /var/tmp is served by the in-memory ramfs (openat_common's first
@@ -1054,18 +1240,49 @@ uint64 sys_openat(void) {
         int rr = ramfs_open_prepared(rf, rname, rlen, rhash);
         if (rr < 0) {
             get_fops()->close(rf);
-            myproc()->ofile[rfd] = 0;
-            myproc()->files->cloexec[rfd] = 0;
+            p->ofile[rfd] = 0;
+            fd_open_unmark(p->files, rfd);
+            p->files->cloexec[rfd] = 0;
             return (uint64)rr;
         }
-        if (flags & 0x80000) myproc()->files->cloexec[rfd] = 1;
+        if (flags & 0x80000) p->files->cloexec[rfd] = 1;
         return rfd;
     }
     if (flags & (O_CREAT | O_TRUNC))
         fs_dcache_invalidate();
     return openat_common(dirfd, path, flags, omode, -1);
 }
+
+static __attribute__((noinline)) uint64 openat_sys_slow_tf(void) {
+    struct proc *p = myproc();
+    struct trapframe *tf = p->trapframe;
+    return openat_sys_slow(p, (int)tf->a0, tf->a1, (int)tf->a2, (int)tf->a3);
+}
+
+uint64 sys_openat(void) {
+    struct proc *p = myproc();
+    uint64 upath = p->trapframe->a1;
+    /* lat_fs create path: parse/hash a resident "/var/tmp/..." name straight
+     * from the mapped user page and skip the copyinstr + second walk. */
+    if (upath != 0) {
+        const char *up = (const char *)uvm_user_str64_quick(p->pagetable, upath);
+        if (up != 0 && ramfs_user_prefix_ok(up)) {
+            int flags = (int)p->trapframe->a2;
+            int omode = (int)p->trapframe->a3;
+            uint64 r = ramfs_open_at_user(p, up, flags, omode);
+            if ((int64)r != RAMFS_NOTMINE) return r;
+        }
+    }
+    return openat_sys_slow_tf();
+}
 static int is_synthetic_file(const char *path) {
+    /* a21: every synthetic name below starts with one of /etc /proc /dev
+     * /sys /boot.  The old code ran ~80 strcmp()s on every ext4 open (e.g.
+     * "/tmp/foo" failed each one byte-by-byte).  Reject other prefixes once. */
+    if (path[0] != '/') return 0;
+    char c1 = path[1];
+    if (c1 != 'e' && c1 != 'p' && c1 != 'd' && c1 != 's' && c1 != 'b')
+        return 0;
     return !strcmp(path, "/etc/localtime")
         || !strcmp(path, "/etc/adjtime")
         || !strcmp(path, "/proc/mounts")
@@ -1133,6 +1350,9 @@ static int is_synthetic_file(const char *path) {
  * live in the synthetic procfs (LTP's tst_sys_conf_save() probes them with
  * access(F_OK)/access(W_OK) before reading/writing). */
 static int is_kernel_info_file(const char *path) {
+    if (path[0] != '/') return 0;
+    char c1 = path[1];
+    if (c1 != 'p' && c1 != 's' && c1 != 'b') return 0;
     return !strcmp(path, "/proc/sys/kernel/sem")
         || !strcmp(path, "/proc/sys/kernel/core_pattern")
         || !strcmp(path, "/proc/sys/kernel/tainted")
@@ -1193,6 +1413,7 @@ static uint64 openat_common(int dirfd, char *path, int flags, int omode,
         if (rr < 0) {
             get_fops()->close(rf);
             myproc()->ofile[rfd] = 0;
+            fd_open_unmark(myproc()->files, rfd);
             myproc()->files->cloexec[rfd] = 0;
             return (uint64)rr;
         }
@@ -1316,9 +1537,11 @@ static uint64 openat_common(int dirfd, char *path, int flags, int omode,
         char absolute_path[MAXPATH] = {0};
         get_absolute_path(path, dirpath, absolute_path);
 
-        int perm_rc = open_permission_check(absolute_path, flags);
-        if (perm_rc < 0)
-            return perm_rc;
+        if (myproc()->euid != 0) {
+            int perm_rc = open_permission_check(absolute_path, flags);
+            if (perm_rc < 0)
+                return perm_rc;
+        }
 
         /* B57: Linux may_open_dev() -- opening a char/block device node that
          * lives on an MS_NODEV mount fails with EACCES.  mount03's MS_NODEV
@@ -1366,11 +1589,16 @@ static uint64 openat_common(int dirfd, char *path, int flags, int omode,
          * Before this check O_RDWR on a directory returned a valid fd and
          * O_CREAT on a directory succeeded instead of EISDIR.
          */
-        if (flags & (O_WRONLY | O_RDWR | O_CREAT | O_CREATE | O_TRUNC)) {
+        int have_dst_st = 0;
+        {
             struct kstat dst;
-            if (vfs_ext_stat(absolute_path, &dst, 0) == 0 &&
-                (dst.st_mode & K_S_IFMT) == K_S_IFDIR)
-                return -EISDIR;
+            if (flags & (O_WRONLY | O_RDWR | O_CREAT | O_CREATE | O_TRUNC)) {
+                if (vfs_ext_stat(absolute_path, &dst, 0) == 0) {
+                    if ((dst.st_mode & K_S_IFMT) == K_S_IFDIR)
+                        return -EISDIR;
+                    have_dst_st = 1;
+                }
+            }
         }
 
         if ((f = filealloc()) == 0) {
@@ -1393,7 +1621,7 @@ static uint64 openat_common(int dirfd, char *path, int flags, int omode,
         int was_created = 0;
         struct kstat parent_st;
         int have_parent = 0;
-        if (flags & (O_CREAT | O_CREATE)) {
+        if ((flags & (O_CREAT | O_CREATE)) && !have_dst_st) {
             struct kstat tmp_st;
             if (vfs_ext_stat(absolute_path, &tmp_st, 1) != 0) {
                 was_created = 1;
@@ -1421,6 +1649,7 @@ static uint64 openat_common(int dirfd, char *path, int flags, int omode,
         if (rc < 0) {
             get_fops()->close(f);
             myproc()->ofile[fd] = 0;
+            fd_open_unmark(myproc()->files, fd);
             if (!strcmp(path, "./mnt")) {
                 return 2;
             }
@@ -1452,11 +1681,13 @@ static uint64 openat_common(int dirfd, char *path, int flags, int omode,
             if (newmode)
                 chmod_path(absolute_path, newmode);
         }
-        fanotify_open_event(f);
-        /* IN_CREATE (when this open created the file) and IN_OPEN.  Both
-         * are emitted after ext4_owner_set/chmod so the event reflects a
-         * fully created inode. */
-        inotify_hook_open_path(absolute_path, was_created);
+        if (fano_active || in_nwatch) {
+            fanotify_open_event(f);
+            /* IN_CREATE (when this open created the file) and IN_OPEN.  Both
+             * are emitted after ext4_owner_set/chmod so the event reflects a
+             * fully created inode. */
+            inotify_hook_open_path(absolute_path, was_created);
+        }
         return fd;
     }
     return -1;
@@ -1473,6 +1704,7 @@ struct file *fanotify_open_path(const char *path) {
     if (fd < 0 || fd >= NOFILE || myproc()->ofile[fd] == 0) return 0;
     struct file *f = myproc()->ofile[fd];
     myproc()->ofile[fd] = 0;
+    fd_open_unmark(myproc()->files, fd);
     myproc()->files->cloexec[fd] = 0;
     myproc()->files->eventfd[fd] = 0;
     return f;
@@ -1766,6 +1998,7 @@ uint64 sys_name_to_handle_at(void) {
 uint64 sys_open_by_handle_at(void) {
     int mount_fd, flags;
     uint64 uhandle;
+    fs_dcache_invalidate();
     struct {
         uint32 bytes;
         int type;
@@ -1929,20 +2162,58 @@ uint64 sys_chdir(void) {
 static void close_cloexec_fds(void) {
     struct proc *p = myproc();
     if (!p->files) return;
-    for (int fd = 0; fd < NOFILE; fd++) {
-        if (!p->files->cloexec[fd] || !p->ofile[fd]) continue;
-        struct file *f = p->ofile[fd];
-        p->ofile[fd] = 0;
-        p->files->cloexec[fd] = 0;
-        posix_lock_release(f, p->pid);
-        get_fops()->close(f);
+    for (int wi = 0; wi < (int)(sizeof(p->files->open_bits) / sizeof(uint64)); wi++) {
+        uint64 bits = p->files->open_bits[wi];
+        while (bits) {
+            int b = fd_ctz64(bits);
+            bits &= bits - 1;
+            int fd = wi * 64 + b;
+            if (!p->files->cloexec[fd] || !p->ofile[fd]) continue;
+            struct file *f = p->ofile[fd];
+            p->ofile[fd] = 0;
+            fd_open_unmark(p->files, fd);
+            p->files->cloexec[fd] = 0;
+            posix_lock_release(f, p->pid);
+            get_fops()->close(f);
+        }
     }
+}
+
+/* Copy one execve() argument/environment string.  Short strings (the common
+ * case: one path plus a few arguments) are packed into a small kernel-stack
+ * arena, avoiding a 4 KiB page allocate/free per string on every exec.
+ * Anything that does not fit keeps the original page allocation path. */
+static int exec_copy_userstr(uint64 uarg, char *arena, uint64 *used,
+                             uint64 arena_sz, char **out) {
+    uint64 rem = arena_sz - *used;
+    if (rem > 1) {
+        char *dst = arena + *used;
+        int n = fetchstr(uarg, dst, (int)rem);
+        if (n >= 0) {
+            *out = dst;
+            *used += (uint64)n + 1;
+            return 0;
+        }
+    }
+    char *dst = kmalloc_nz(PGSIZE);
+    if (dst == 0) return -1;
+    if (fetchstr(uarg, dst, PGSIZE) < 0) {
+        kfree(dst);
+        return -1;
+    }
+    *out = dst;
+    return 0;
 }
 
 uint64 sys_execve(void) {
     char path[MAXPATH], *argv[MAXARG], *envp[MAXENV];
+    char arg_arena[768];
+    uint64 arg_arena_used = 0;
     int i;
     uint64 uargv, uarg, uenvp, uenv;
+#define EXEC_ARG_ON_STACK(pp, base) \
+    ((uint64)(pp) >= (uint64)(base) && \
+     (uint64)(pp) < (uint64)((base) + sizeof(base)))
 
     argaddr(1, &uargv);
     argaddr(2, &uenvp);
@@ -1984,34 +2255,35 @@ uint64 sys_execve(void) {
      * only the glibc group aborted.
      */
     {
-        char exec_abs[MAXPATH];
-        get_absolute_path(path, myproc()->cwd.path, exec_abs);
-        filesystem_t *exec_fs = get_fs_from_path(exec_abs);
+        filesystem_t *exec_fs;
+        if (fs_mount_nlive == 0) {
+            exec_fs = get_fs_from_path(path);
+        } else {
+            char exec_abs[MAXPATH];
+            get_absolute_path(path, myproc()->cwd.path, exec_abs);
+            exec_fs = get_fs_from_path(exec_abs);
+        }
         if (exec_fs && (exec_fs->mnt_flags & MS_NOEXEC))
             return -EACCES;
     }
 
-    // Initialize arrays to track which entries were allocated
-    memset(argv, 0, sizeof(argv));
-    memset(envp, 0, sizeof(envp));
+    argv[0] = 0;
+    envp[0] = 0;
 
     // Copy argv strings
     for (i = 0;; i++) {
         if (i >= NELEM(argv)) {
             goto bad;
         }
+        argv[i] = 0;
         if (fetchaddr(uargv + sizeof(uint64) * i, (uint64 *)&uarg) < 0) {
             goto bad;
         }
         if (uarg == 0) {
-            argv[i] = 0;
             break;
         }
-        argv[i] = kmalloc_nz(PGSIZE);
-        if (argv[i] == 0) {
-            goto bad;
-        }
-        if (fetchstr(uarg, argv[i], PGSIZE) < 0) {
+        if (exec_copy_userstr(uarg, arg_arena, &arg_arena_used,
+                              sizeof(arg_arena), &argv[i]) < 0) {
             goto bad;
         }
     }
@@ -2022,19 +2294,18 @@ uint64 sys_execve(void) {
             if (i >= NELEM(envp)) {
                 goto bad;
             }
+            envp[i] = 0;
             if (fetchaddr(uenvp + sizeof(uint64) * i, (uint64 *)&uenv) < 0) {
                 goto bad;
             }
             if (uenv == 0) {
-                envp[i] = 0;
                 break;
             }
-            envp[i] = kmalloc_nz(PGSIZE);
-            if (envp[i] == 0) goto bad;
-            if (fetchstr(uenv, envp[i], PGSIZE) < 0) goto bad;
+            if (exec_copy_userstr(uenv, arg_arena, &arg_arena_used,
+                                  sizeof(arg_arena), &envp[i]) < 0) {
+                goto bad;
+            }
         }
-    } else {
-        envp[0] = 0;
     }
 
     // 直接补齐 GIT_DIR/GIT_WORK_TREE/GIT_PAGER（不做 git 检测；使用栈上 cwd 缓冲）
@@ -2132,12 +2403,12 @@ uint64 sys_execve(void) {
     // r_csr_eentry=%lx\n", myproc()->trapframe->era, r_csr_era(), r_csr_eentry()); Clean up
     // allocated memory - only free non-null pointers
     for (i = 0; i < NELEM(argv) && argv[i] != 0; i++) {
-        kfree(argv[i]);
+        if (!EXEC_ARG_ON_STACK(argv[i], arg_arena)) kfree(argv[i]);
         argv[i] = 0;  // Mark as freed
     }
     if (uenvp) {
         for (i = 0; i < NELEM(envp) && envp[i] != 0; i++) {
-            kfree(envp[i]);
+            if (!EXEC_ARG_ON_STACK(envp[i], arg_arena)) kfree(envp[i]);
             envp[i] = 0;  // Mark as freed
         }
     }
@@ -2149,11 +2420,11 @@ bad:
 
     // Clean up any allocated memory on failure
     for (i = 0; i < NELEM(argv) && argv[i] != 0; i++) {
-        kfree(argv[i]);
+        if (!EXEC_ARG_ON_STACK(argv[i], arg_arena)) kfree(argv[i]);
         argv[i] = 0;
     }
     for (i = 0; i < NELEM(envp) && envp[i] != 0; i++) {
-        kfree(envp[i]);
+        if (!EXEC_ARG_ON_STACK(envp[i], arg_arena)) kfree(envp[i]);
         envp[i] = 0;
     }
     return -1;
@@ -2184,7 +2455,7 @@ uint64 sys_pipe2(void) {
     wf->f_flags = O_WRONLY | (extra & (O_NONBLOCK | 0x4000));
     fd0 = -1;
     if ((fd0 = fdalloc(rf)) < 0 || (fd1 = fdalloc(wf)) < 0) {
-        if (fd0 >= 0) p->ofile[fd0] = 0;
+        if (fd0 >= 0) { p->ofile[fd0] = 0; fd_open_unmark(p->files, fd0); }
         get_fops()->close(rf);
         get_fops()->close(wf);
         return -EMFILE;
@@ -2197,6 +2468,8 @@ uint64 sys_pipe2(void) {
         copyout(p->pagetable, fdarray + sizeof(fd0), (char *)&fd1, sizeof(fd1)) < 0) {
         p->ofile[fd0] = 0;
         p->ofile[fd1] = 0;
+        fd_open_unmark(p->files, fd0);
+        fd_open_unmark(p->files, fd1);
         get_fops()->close(rf);
         get_fops()->close(wf);
         return -EFAULT;
@@ -2255,11 +2528,13 @@ uint64 sys_dup3(void) {
     if (p->ofile[newfd] != 0) {
         get_fops()->close(p->ofile[newfd]);
         p->ofile[newfd] = 0;
+        fd_open_unmark(p->files, newfd);
     }
     p->files->cloexec[newfd] = (flags != 0);
 
     // Duplicate the file descriptor
     p->ofile[newfd] = f;
+    fd_open_mark(p->files, newfd);
     get_fops()->dup(f);
 
     return newfd;
@@ -3061,10 +3336,12 @@ uint64 sys_readv(void) {
     struct file *f;
     uint64 iov_addr;
     int iovcnt;
+    struct proc *p = myproc();
 
-    if (argfd(0, 0, &f) < 0) return -EBADF;
-    argaddr(1, &iov_addr);
-    argint(2, &iovcnt);
+    int fd = (int)p->trapframe->a0;
+    if (fd < 0 || fd >= NOFILE || (f = p->ofile[fd]) == 0) return -EBADF;
+    iov_addr = p->trapframe->a1;
+    iovcnt = (int)p->trapframe->a2;
 
     /* Linux: readv(fd, iov, 0) is a successful no-op; only a negative count
      * is EINVAL.  LTP readv01 expects 0 here (it used to get -EPERM). */
@@ -3072,18 +3349,85 @@ uint64 sys_readv(void) {
     if (iovcnt == 0) return 0;
 
     // Use the iovec structure from file.h
-    struct iovec iov[iovcnt > 64 ? 64 : iovcnt];  // Limit stack usage
+    struct iovec iov[64];  // Limit stack usage
     int actual_iovcnt = iovcnt > 64 ? 64 : iovcnt;
 
-    if (copyin(myproc()->pagetable, (char *)iov, iov_addr, sizeof(struct iovec) * actual_iovcnt) <
-        0) {
+    int copied = -1;
+    int rv_tried = 0;
+    if (actual_iovcnt <= 16) {
+        void *kp = uvm_qptr_inline(p->pagetable, iov_addr,
+                                   sizeof(struct iovec) * actual_iovcnt, 0);
+        if (kp) {
+            /* a95: try the coalesced fast path straight from the user iovec
+             * words, avoiding the kernel-stack iov copy on every musl fread. */
+            if (f->f_type == FD_REG && !(f->f_flags & O_WRONLY) &&
+                !f->f_ext4_dir && !(fano_active || in_nwatch)) {
+                int served = 0;
+                rv_tried = 1;
+                if (vfs_ext_readv_fast(f, 1, (struct iovec *)kp,
+                                       actual_iovcnt, &served)) {
+                    if (served < 0) return (int64)served;
+                    return (uint64)served;
+                }
+            }
+            const uint64 *kw = (const uint64 *)kp;
+            for (int i = 0; i < actual_iovcnt; i++) {
+                iov[i].iov_base = (void *)kw[2 * i];
+                iov[i].iov_len = (int)(uint32)kw[2 * i + 1];
+            }
+            copied = 0;
+        }
+    }
+    if (copied != 0 &&
+        copyin(p->pagetable, (char *)iov, iov_addr, sizeof(struct iovec) * actual_iovcnt) < 0) {
         return -EFAULT;
+    }
+
+    /*
+     * Coalesced regular-file fast path (musl stdio fread issues readv with
+     * two iovecs per record): resolve all destinations and serve the whole
+     * contiguous span with one b68 window lookup instead of one per iovec.
+     */
+    if (!rv_tried && f->f_type == FD_REG && !(f->f_flags & O_WRONLY) &&
+        !f->f_ext4_dir && !(fano_active || in_nwatch)) {
+        int served = 0;
+        if (vfs_ext_readv_fast(f, 1, (struct iovec *)iov, actual_iovcnt, &served)) {
+            if (served < 0) return (int64)served;
+            return (uint64)served;
+        }
     }
 
     uint64 total = 0;
     for (int i = 0; i < actual_iovcnt; i++) {
         if (iov[i].iov_len > 0) {
-            int64 n = get_fops()->read(f, (uint64)iov[i].iov_base, iov[i].iov_len);
+            uint64 buf = (uint64)iov[i].iov_base;
+            int len = iov[i].iov_len;
+            int64 n;
+            /* musl stdio reads 1 KiB records through readv(2) with two
+             * iovecs (user buffer + internal buffer).  Dispatch each iovec
+             * directly instead of bouncing through get_fops()->read and
+             * fileread()'s type chain twice per syscall. */
+            if (f->f_type == FD_REG) {
+                if (f->f_flags & O_WRONLY) return -EBADF;
+                if (f->f_ext4_dir) return -EISDIR;
+                n = vfs_ext_read(f, 1, buf, len);
+                if (n > 0 && (fano_active || in_nwatch)) {
+                    fanotify_access_event(f);
+                    inotify_hook_access(f);
+                }
+            } else if (f->f_type == FD_RAMFS) {
+                if (f->f_flags & O_WRONLY) return -EBADF;
+                if (f->f_extfile && ext4_is_dir_handle(f->f_extfile)) return -EISDIR;
+                n = ramfs_read_file(f, 1, buf, len);
+            } else if (f->f_type == FD_PIPE) {
+                n = piperead(f->f_pipe, buf, len, (f->f_flags & O_NONBLOCK) != 0);
+            } else if (f->f_type == FD_SOCKET) {
+                if (f->f_flags & O_WRONLY) return -EBADF;
+                if (f->f_extfile && ext4_is_dir_handle(f->f_extfile)) return -EISDIR;
+                n = socket_read(f->f_socket, buf, len);
+            } else {
+                n = get_fops()->read(f, buf, len);
+            }
             if (n < 0) return n;
             total += n;
             if (n < iov[i].iov_len) break;
@@ -3097,10 +3441,56 @@ uint64 sys_lseek(void) {
     uint64 offset;
     int whence;
 
-    if (argfd(0, 0, &f) < 0) return -EBADF;
+    struct proc *p = myproc();
+    int fd = (int)p->trapframe->a0;
+    if (fd < 0 || fd >= NOFILE || (f = p->ofile[fd]) == 0) return -EBADF;
     /* lseek's off_t is 64-bit; argint() truncated 0x1ffffffff to -1. */
-    argaddr(1, &offset);
-    argint(2, &whence);
+    offset = p->trapframe->a1;
+    whence = (int)p->trapframe->a2;
+
+    /*
+     * iozone's random/stride/backwards read and random-write phases perform
+     * one lseek()+read()/write() per 1 KiB record.  For a regular ext4 file
+     * the generic path only validated the descriptor and called
+     * ext4_fseek(); do the same three SEEK_* cases directly from the
+     * trapframe.  SEEK_DATA/SEEK_HOLE, dirs and all other fd types keep the
+     * full vfs_ext_lseek() path below.
+     */
+    if (f->f_type == FD_REG && !f->f_ext4_dir) {
+        struct ext4_file *ef = (struct ext4_file *)f->f_extfile;
+        if (ef != NULL) {
+            if (whence == SEEK_SET) {
+                if ((int64)offset < 0) return -EINVAL;
+                ef->fpos = offset;
+                f->f_pos = offset;
+                return offset;
+            }
+            if (whence == SEEK_CUR) {
+                int64 o = (int64)offset;
+                if (o < 0) {
+                    if ((uint64)(-o) > f->f_pos) return -EINVAL;
+                    offset = f->f_pos - (uint64)(-o);
+                } else {
+                    offset = f->f_pos + (uint64)o;
+                }
+                if ((int64)offset < 0) return -EINVAL;
+                ef->fpos = offset;
+                f->f_pos = offset;
+                return offset;
+            }
+            if (whence == SEEK_END) {
+                int64 o = (int64)offset;
+                if (o < 0 && (uint64)(-o) > ef->fsize) return -EINVAL;
+                offset = ef->fsize + (uint64)o;
+                if (o >= 0) {
+                    if ((int64)offset < 0) return -EINVAL;
+                }
+                ef->fpos = offset;
+                f->f_pos = offset;
+                return offset;
+            }
+        }
+    }
 
     if (f->f_type == FD_MEMFD)
         return (uint64)memfd_lseek((struct memfd *)f->private_data, f,
@@ -3535,21 +3925,25 @@ uint64 sys_preadv(void) {
     int iovcnt, n;
     struct iovec iov[64];
     uint64 total = 0, cur, sum = 0;
+    struct proc *p = myproc();
 
-    if (argfd(0, 0, &f) < 0) return -EBADF;
-    argaddr(1, &iov_addr);
-    argint(2, &iovcnt);
-    argaddr(3, &off);
+    {
+        int _fd = (int)p->trapframe->a0;
+        if (_fd < 0 || _fd >= NOFILE || (f = p->ofile[_fd]) == 0) return -EBADF;
+    }
+    iov_addr = p->trapframe->a1;
+    iovcnt = (int)p->trapframe->a2;
+    off = p->trapframe->a3;
     if (iovcnt < 0 || iovcnt > 64) return -EINVAL;
     if (iovcnt == 0) return 0;
     /* preadv(2): negative offset is EINVAL. */
     if ((int64)off < 0) return -EINVAL;
-    if (ext4_is_dir_handle(f->f_extfile)) return -EISDIR;
+    if (f->f_type == FD_REG && ext4_is_dir_handle(f->f_extfile)) return -EISDIR;
     /* ESPIPE wins over the access-mode error on pipes, like Linux. */
     if (f->f_type == FD_PIPE || f->f_type == FD_FIFO || f->f_type == FD_SOCKET)
         return -ESPIPE;
-    if (!get_fops()->readable(f)) return -EBADF;
-    if (copyin(myproc()->pagetable, (char *)iov, iov_addr,
+    if (f->f_flags & O_WRONLY) return -EBADF;
+    if (copyin(p->pagetable, (char *)iov, iov_addr,
                sizeof(struct iovec) * iovcnt) < 0)
         return -EFAULT;
     for (int i = 0; i < iovcnt; i++) {
@@ -3590,31 +3984,35 @@ static uint64 rwv2_common(int is_write) {
     int64 off;
     struct iovec iov[64];
     uint64 total = 0, cur, sum = 0;
+    struct proc *p = myproc();
 
-    if (argfd(0, 0, &f) < 0) return -EBADF;
-    argaddr(1, &iov_addr);
-    argint(2, &iovcnt);
-    argaddr(3, (uint64 *)&off);
+    {
+        int _fd = (int)p->trapframe->a0;
+        if (_fd < 0 || _fd >= NOFILE || (f = p->ofile[_fd]) == 0) return -EBADF;
+    }
+    iov_addr = p->trapframe->a1;
+    iovcnt = (int)p->trapframe->a2;
     /* Linux ABI: preadv2(fd, vec, vlen, pos_l, pos_h, flags).  On 64-bit
      * pos_from_hilo() ignores pos_h (arg 5); the flags word is arg 6. */
-    argint(5, &flags);
+    off = (int64)p->trapframe->a3;
+    flags = (int)p->trapframe->a5;
 
     if ((uint64)flags & ~RWF_SUPPORTED) return -EOPNOTSUPP;
     if (iovcnt < 0 || iovcnt > 64) return -EINVAL;
     if (iovcnt == 0) return 0;
     if (off < -1) return -EINVAL;
-    if (ext4_is_dir_handle(f->f_extfile)) return -EISDIR;
+    if (f->f_type == FD_REG && ext4_is_dir_handle(f->f_extfile)) return -EISDIR;
     /* Linux reports ESPIPE for a pipe even when the descriptor is the wrong
      * end (pwritev202 uses the read end and expects ESPIPE, not EBADF);
      * check the file type before the access mode. */
     if (f->f_type == FD_PIPE || f->f_type == FD_FIFO || f->f_type == FD_SOCKET)
         return -ESPIPE;
     if (is_write) {
-        if (!get_fops()->writable(f)) return -EBADF;
+        if (!(f->f_flags & (O_WRONLY | O_RDWR))) return -EBADF;
     } else {
-        if (!get_fops()->readable(f)) return -EBADF;
+        if (f->f_flags & O_WRONLY) return -EBADF;
     }
-    if (copyin(myproc()->pagetable, (char *)iov, iov_addr,
+    if (copyin(p->pagetable, (char *)iov, iov_addr,
                sizeof(struct iovec) * iovcnt) < 0)
         return -EFAULT;
     for (int i = 0; i < iovcnt; i++) {
@@ -3676,19 +4074,23 @@ uint64 sys_pwritev(void) {
     int iovcnt, n;
     struct iovec iov[64];
     uint64 total = 0, cur, sum = 0;
+    struct proc *p = myproc();
 
-    if (argfd(0, 0, &f) < 0) return -EBADF;
-    argaddr(1, &iov_addr);
-    argint(2, &iovcnt);
-    argaddr(3, &off);
+    {
+        int _fd = (int)p->trapframe->a0;
+        if (_fd < 0 || _fd >= NOFILE || (f = p->ofile[_fd]) == 0) return -EBADF;
+    }
+    iov_addr = p->trapframe->a1;
+    iovcnt = (int)p->trapframe->a2;
+    off = p->trapframe->a3;
     if (iovcnt < 0 || iovcnt > 64) return -EINVAL;
     if (iovcnt == 0) return 0;
     if ((int64)off < 0) return -EINVAL;
-    if (ext4_is_dir_handle(f->f_extfile)) return -EISDIR;
+    if (f->f_type == FD_REG && ext4_is_dir_handle(f->f_extfile)) return -EISDIR;
     if (f->f_type == FD_PIPE || f->f_type == FD_FIFO || f->f_type == FD_SOCKET)
         return -ESPIPE;
-    if (!get_fops()->writable(f)) return -EBADF;
-    if (copyin(myproc()->pagetable, (char *)iov, iov_addr,
+    if (!(f->f_flags & (O_WRONLY | O_RDWR))) return -EBADF;
+    if (copyin(p->pagetable, (char *)iov, iov_addr,
                sizeof(struct iovec) * iovcnt) < 0)
         return -EFAULT;
     for (int i = 0; i < iovcnt; i++) {

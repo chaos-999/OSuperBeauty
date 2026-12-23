@@ -288,6 +288,12 @@ int ext4_cache_write_back(const char *path, bool on);
  * @return  Standard error code. */
 int ext4_cache_flush(const char *path);
 
+/* Hold the bcache in write-back mode across a batch of ext4_fwrite() calls
+ * (used by VFS_ext b68_do_flush so metadata blocks are flushed once per
+ * flush rather than once per 64 KiB page). */
+int ext4_writeback_hold_begin(struct ext4_mountpoint *mp);
+int ext4_writeback_hold_end(struct ext4_mountpoint *mp);
+
 /********************************FILE OPERATIONS*****************************/
 
 /**@brief   Remove file by path.

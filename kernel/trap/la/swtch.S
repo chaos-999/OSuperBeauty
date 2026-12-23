@@ -18,6 +18,8 @@ swtch:
         st.d $s7, $a0, 72
         st.d $s8, $a0, 80
         st.d $fp, $a0, 88
+        st.d $tp, $a0, 96
+        st.d $r21, $a0, 104
 
         ld.d $ra, $a1, 0
         ld.d $sp, $a1, 8
@@ -31,6 +33,8 @@ swtch:
         ld.d $s7, $a1, 72
         ld.d $s8, $a1, 80
         ld.d $fp, $a1, 88
+        ld.d $tp, $a1, 96
+        ld.d $r21, $a1, 104
 #ifdef LA2K1000
         # Debug UART write removed for production (avoid stray chars)
 #endif

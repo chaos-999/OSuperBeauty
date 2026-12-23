@@ -21,6 +21,10 @@
 #include "fs/vfs/loopdev.h"
 #include "proc/proc.h"
 #include "b89prof.h"
+/* a95: inline spinlock fast path (identical protocol to acquire/release in
+ * spinlock.c; used by the hot b68 read/write/readv/writev paths). */
+#define acquire(lk) fastlock_acquire(lk)
+#define release(lk) fastlock_release(lk)
 
 #include <fs/ext4/ext4_oflags.h>
 #include "fs/ext4/ext4_errno.h"
@@ -126,19 +130,26 @@ struct spinlock extlock;
  * lock (it may be held across disk I/O).
  */
 static struct sleeplock ext4_mount_sleeplock;
-#define DC_SLOTS 32
+/* a38: direct-mapped path->inode cache.  The old 32-entry linear scan ran
+ * up to 32 strcmp()s per metadata lookup (stat/open/exec).  An FNV-1a hash
+ * selects one of 128 slots, so a hit costs one key comparison; collisions
+ * simply evict the slot and fall back to the full lookup, which is always
+ * correct. */
+#define DC_SLOTS 128
 #define DC_PATH  128
 struct dcache_ent {
     uint64 gen;
-    uint32 ino;
-    uint64 lb;   /* inode-table block of ino (immutable for a given ino) */
-    uint32 off;  /* byte offset inside lb */
+    uint32 ino;   /* 0 for a cached negative (ENOENT/ENOTDIR) entry */
+    uint32 hash;
+    uint64 lb;    /* inode-table block of ino (immutable for a given ino) */
+    uint32 off;   /* byte offset inside lb; cached error for negative entry */
+    uint16 plen;
+    uint16 etype; /* ext4_inode_type() of the cached inode (immutable) */
     char path[DC_PATH];
 };
 static struct dcache_ent dc_tab[DC_SLOTS];
 static struct spinlock dc_lock;
 static uint64 dc_gen = 1;
-static uint32 dc_next;
 
 /* v21.11 path->inode cache (functions defined next to vfs_ext_stat_impl). */
 static int dc_lookup_meta(const char *path, uint32 *ino,
@@ -429,11 +440,15 @@ struct b68_cache {
     uint8_t *page[B68_NPAGES];
     uint8_t valid[B68_NPAGES];
     uint64_t dirty_map[B68_NPAGES]; /* one bit per 1 KiB sector */
+    /* one bit per 1 KiB sector: that sector's bytes are initialised in
+     * page[i].  A page being overwritten for a pre-existing file is
+     * allocated lazily (present=0); unwritten sectors are loaded from ext4
+     * only when a partial-sector write or a read needs their old contents. */
+    uint64_t present[B68_NPAGES];
     struct ext4_file ef;
 };
 static struct b68_cache b68_c[B68_SLOTS];
 static struct spinlock b68_lock;
-static uint32_t b68_ctr;
 /* a15: number of slots holding dirty sectors.  Reads used to take
  * b68_lock and scan all B68_SLOTS slots on *every* read just to find out
  * that nothing was dirty.  A lock-free look at this counter answers that
@@ -470,6 +485,7 @@ static void b68_clear_pages(struct b68_cache *w) {
         w->page[i] = NULL;
         w->valid[i] = 0;
         w->dirty_map[i] = 0;
+        w->present[i] = 0;
     }
     w->base = 0;
 }
@@ -527,16 +543,62 @@ static int b68_inode_dirty(uint32_t ino, struct ext4_mountpoint *mp) {
     return dirty;
 }
 
-/* b68_lock held. */
-static struct b68_cache *b68_alloc(uint32_t ino, struct ext4_mountpoint *mp) {
+
+/* Inline single-page user-copy resolution (same checks as
+ * uvm_quick_userptr(), but avoids two out-of-line helper calls per 1 KiB
+ * read/write; iozone/lmbench user buffers repeat the same VA thousands of
+ * times.) */
+static inline __attribute__((always_inline)) void *
+b68_quick_userptr(pagetable_t pagetable, uint64 va, uint64 len, int write) {
+    if (len == 0 || len > PGSIZE) return 0;
+    uint64 end = va + len;
+    if (end < va || va >= MAXVA || end > MAXVA) return 0;
+#ifdef RISCV
+    if ((va < PHYSTOP && end > KERNBASE) ||
+        (va < KDEV_TOP && end > KDEV_BASE)) return 0;
+#endif
+    uint64 va0 = va & ~(uint64)(PGSIZE - 1);
+    if (((end - 1) & ~(uint64)(PGSIZE - 1)) != va0) return 0;
+    uint64 base = va & ~((uint64)UVM_CHUNK_MASK);
+    pte_t *pt = uvm_2m_pt_cached(pagetable, base);
+    if (!pt) return 0;
+    pte_t pte = pt[(va0 - base) / PGSIZE];
+    if (!(pte & PTE_V) || !(pte & PTE_U)) return 0;
+    if (write) {
+        if (!(pte & PTE_W) || (pte & PTE_COW) || is_zero_page(PTE2PA(pte)))
+            return 0;
+    }
+    uint64 pa = PTE2PA(pte);
+#ifdef LOONGARCH
+    pa |= DMWIN_MASK;
+#endif
+    return (void *)(pa + (va - va0));
+}
+
+/* b68_lock held.  `cp` is the current process (or NULL); its per-process
+ * slot hint avoids the 8-slot table scan when several processes alternate
+ * 1 KiB reads/writes on different files (iozone -t 4, lmbench). */
+static struct b68_cache *b68_alloc(uint32_t ino, struct ext4_mountpoint *mp,
+                                   struct proc *cp) {
+    int hi = cp ? cp->b68_hint - 1 : -1;
+    if (hi >= 0) {
+        struct b68_cache *h = &b68_c[hi];
+        if (h->used && h->ino == ino && h->mp == mp) {
+            b68_hint = hi;
+            return h;
+        }
+    }
     if (b68_hint >= 0) {
         struct b68_cache *h = &b68_c[b68_hint];
-        if (h->used && h->ino == ino && h->mp == mp)
+        if (h->used && h->ino == ino && h->mp == mp) {
+            if (cp) cp->b68_hint = b68_hint + 1;
             return h;
+        }
     }
     struct b68_cache *w = b68_find(ino, mp);
     if (w) {
         b68_hint = (int)(w - b68_c);
+        if (cp) cp->b68_hint = b68_hint + 1;
         return w;
     }
     for (int i = 0; i < B68_SLOTS; i++) {
@@ -546,6 +608,7 @@ static struct b68_cache *b68_alloc(uint32_t ino, struct ext4_mountpoint *mp) {
             b68_c[i].ino = ino;
             b68_c[i].mp = mp;
             b68_hint = i;
+            if (cp) cp->b68_hint = i + 1;
             return &b68_c[i];
         }
     }
@@ -558,6 +621,7 @@ static struct b68_cache *b68_alloc(uint32_t ino, struct ext4_mountpoint *mp) {
             victim->ino = ino;
             victim->mp = mp;
             b68_hint = i;
+            if (cp) cp->b68_hint = i + 1;
             b68_recount_dirty();
             return victim;
         }
@@ -585,7 +649,7 @@ static int b68_wait_idle(struct b68_cache **pw, uint32_t ino,
     for (;;) {
         struct b68_cache *w = *pw;
         if (!w->used || w->ino != ino || w->mp != mp) {
-            w = b68_alloc(ino, mp);
+            w = b68_alloc(ino, mp, myproc());
             if (!w)
                 return -1;
             *pw = w;
@@ -637,6 +701,11 @@ static int b68_do_flush(struct b68_cache *w, struct ext4_file *live) {
     b68_rw_handle(&tmp);
     uint64_t save_fpos = tmp.fpos;
     int r = 0;
+    /* v2320: keep the lwext4 bcache in write-back mode across the whole
+     * multi-page flush so shared metadata (inode, extent leaf, bitmap,
+     * group descriptor) is dirtied once and written to disk once instead
+     * of once per 64 KiB page. */
+    int wb_hold = (tmp.mp && ext4_writeback_hold_begin(tmp.mp) == EOK);
 
     for (int i = 0; i < B68_NPAGES; i++) {
         /* Read the bitmap and size under the lock (F3: no unlocked RMW). */
@@ -681,6 +750,8 @@ static int b68_do_flush(struct b68_cache *w, struct ext4_file *live) {
         if (r != EOK)
             break;
     }
+    if (wb_hold)
+        ext4_writeback_hold_end(tmp.mp);
     tmp.fpos = save_fpos;
     return r;
 }
@@ -792,42 +863,155 @@ static void b68_invalidate_path(const char *path) {
     b68_invalidate(ino, mp);
 }
 
+/* One bit per 1 KiB sector touched by byte range [a,b) inside one 64 KiB
+ * page. */
+static inline __attribute__((always_inline)) uint64_t
+b68_sectors_mask(uint32_t a, uint32_t b) {
+    uint32_t s0 = a >> 10;
+    uint32_t s1 = (b - 1) >> 10;
+    uint32_t n = s1 - s0 + 1;
+    return (n >= 64) ? ~0ULL : (((1ULL << n) - 1) << s0);
+}
+
+/* Sectors completely covered (all 1024 bytes written) by [a,b). */
+static inline __attribute__((always_inline)) uint64_t
+b68_full_sectors(uint32_t a, uint32_t b) {
+    uint32_t fs = (a + 1023) >> 10;
+    uint32_t fe = b >> 10;
+    if (fe <= fs)
+        return 0;
+    uint32_t n = fe - fs;
+    return (n >= 64) ? ~0ULL : (((1ULL << n) - 1) << fs);
+}
+
+/*
+ * Load the selected 1 KiB sectors of one page from ext4 into w->page[idx].
+ * Called with b68_lock released and w->busy owned by this process.  Only
+ * sectors whose present bit is clear are requested, so a dirty sector in the
+ * same page is never overwritten.  Bytes past w->fsize read as zero.
+ */
+static int b68_load_sectors(struct b68_cache *w, int idx, uint64_t mask,
+                            struct ext4_file *live) {
+    if (w->page[idx] == NULL) {
+        w->page[idx] = kmalloc_nz(B68_PAGE);
+        if (w->page[idx] == NULL)
+            return -ENOMEM;
+    }
+    struct ext4_file tmp = w->ef;
+    if (live && live->mp == w->mp && live->inode == w->ino)
+        tmp = *live;
+    b68_rw_handle(&tmp);
+    uint64_t page_off = w->base + (uint64_t)idx * B68_PAGE;
+    int s = 0;
+    while (s < 64) {
+        if (!(mask & (1ULL << s))) {
+            s++;
+            continue;
+        }
+        int start = s;
+        while (s < 64 && (mask & (1ULL << s)))
+            s++;
+        uint64_t off = page_off + (uint64_t)start * 1024;
+        uint32_t len = (uint32_t)(s - start) * 1024;
+        uint8_t *dst = w->page[idx] + start * 1024;
+        uint64_t valid_len = 0;
+        if (off < w->fsize) {
+            valid_len = w->fsize - off;
+            if (valid_len > len)
+                valid_len = len;
+        }
+        if (valid_len) {
+            tmp.fpos = off;
+            tmp.fsize = w->fsize;
+            uint64_t got = 0;
+            int r = ext4_fread(&tmp, dst, (size_t)valid_len, &got);
+            if (r != EOK)
+                return -r;
+            if (got < valid_len)
+                memset(dst + got, 0, valid_len - got);
+        }
+        if (valid_len < len)
+            memset(dst + valid_len, 0, len - valid_len);
+    }
+    return 0;
+}
+
 /* Ensure all pages covering [off, off+len) are resident.  Called with
  * b68_lock held and w->busy owned by this process; drops/reacquires the lock
  * around ext4 fills (which may sleep). */
 static int b68_prepare(struct b68_cache *w, uint64_t off, int len,
-                       struct ext4_file *live) {
+                       struct ext4_file *live, int for_write) {
     int first = (int)((off - w->base) / B68_PAGE);
     int last = (int)((off + (uint64_t)len - 1 - w->base) / B68_PAGE);
+    uint64_t req_end = off + (uint64_t)len;
     for (int i = first; i <= last; i++) {
-        if (w->valid[i])
-            continue;
-        /*
-         * v21.31: a page entirely beyond the cached EOF has no data to
-         * preserve.  Zero it instead of reading 4 KiB from the image: a
-         * sequential append (iozone -w 1k writers, lmdd) used to pay one
-         * disk read per 4 KiB page before overwriting the whole page.
-         */
-        if (w->base + (uint64_t)i * B68_PAGE >= w->fsize) {
-            IOZ_ADD(b68_zero_pages, 1);
-            if (w->page[i] == NULL) {
-                w->page[i] = kmalloc(B68_PAGE);
-                if (w->page[i] == NULL)
-                    return -ENOMEM;
+        uint64_t pstart = w->base + (uint64_t)i * B68_PAGE;
+        uint32_t ra = (off > pstart) ? (uint32_t)(off - pstart) : 0;
+        uint32_t rb = (req_end < pstart + B68_PAGE)
+                          ? (uint32_t)(req_end - pstart) : B68_PAGE;
+        uint64_t touched = b68_sectors_mask(ra, rb);
+        uint64_t full = b68_full_sectors(ra, rb);
+        if (!w->valid[i]) {
+            /*
+             * v21.31: a page entirely beyond the cached EOF has no data to
+             * preserve.  Zero it instead of reading 4 KiB from the image.
+             */
+            if (pstart >= w->fsize) {
+                IOZ_ADD(b68_zero_pages, 1);
+                if (w->page[i] == NULL) {
+                    w->page[i] = kmalloc(B68_PAGE);
+                    if (w->page[i] == NULL)
+                        return -ENOMEM;
+                }
+                memset(w->page[i], 0, B68_PAGE);
+                w->valid[i] = 1;
+                w->dirty_map[i] = 0;
+                w->present[i] = ~0ULL;
+                continue;
             }
-            memset(w->page[i], 0, B68_PAGE);
+            if (for_write) {
+                /* Lazy overwrite page: don't read the old 64 KiB image just
+                 * to overwrite it in 1 KiB records.  Only a partial-sector
+                 * write needs its sector's old bytes loaded. */
+                if (w->page[i] == NULL) {
+                    w->page[i] = kmalloc_nz(B68_PAGE);
+                    if (w->page[i] == NULL)
+                        return -ENOMEM;
+                }
+                w->valid[i] = 1;
+                w->dirty_map[i] = 0;
+                w->present[i] = 0;
+                uint64_t need = touched & ~full;
+                if (need) {
+                    release(&b68_lock);
+                    int r = b68_load_sectors(w, i, need, live);
+                    acquire(&b68_lock);
+                    if (r != 0)
+                        return r;
+                    w->present[i] |= need;
+                }
+                continue;
+            }
+            release(&b68_lock);
+            IOZ_ADD(b68_fill_pages, 1);
+            int r = b68_fill_page(w, i, live);
+            acquire(&b68_lock);
+            if (r != 0)
+                return r;
             w->valid[i] = 1;
             w->dirty_map[i] = 0;
+            w->present[i] = ~0ULL;
             continue;
         }
-        release(&b68_lock);
-        IOZ_ADD(b68_fill_pages, 1);
-        int r = b68_fill_page(w, i, live);
-        acquire(&b68_lock);
-        if (r != 0)
-            return r;
-        w->valid[i] = 1;
-        w->dirty_map[i] = 0;
+        uint64_t need = (for_write ? (touched & ~full) : touched) & ~w->present[i];
+        if (need) {
+            release(&b68_lock);
+            int r = b68_load_sectors(w, i, need, live);
+            acquire(&b68_lock);
+            if (r != 0)
+                return r;
+            w->present[i] |= need;
+        }
     }
     return 0;
 }
@@ -864,45 +1048,21 @@ static int b68_slide(struct b68_cache *w, uint64_t off) {
     return 0;
 }
 
-/* Returns 1 when handled, 0 to fall back to ext4, or a negative errno. */
-static int b68_write(struct ext4_file *file, int user_addr, uint64_t addr,
-                     const char *kbuf, int n, uint64_t *written) {
-    *written = 0;
-    if (n <= 0)
-        return 0;
-    if (file->fpos > file->fsize)
-        return 0; /* sparse/forward seek: leave it to ext4 */
-    if ((uint64_t)n > (uint64_t)B68_NPAGES * B68_PAGE)
-        return 0; /* request larger than the whole 1 MiB window */
-
-    /*
-     * B82/F1: fault the user buffer in *before* taking b68_lock.  copyin()
-     * inside the lock would otherwise demand-fault a file-backed page and
-     * re-enter b68_flush_inode() on this same CPU -> `panic: acquire`.
-     * On failure fall back to the direct ext4 path, which performs its own
-     * copyin() outside any b68 lock and reports EFAULT as before.
-     */
-    if (user_addr && user_prefault(myproc()->pagetable, addr, (uint64_t)n) != 0)
-        return 0;
-
-    acquire(&b68_lock);
-    struct b68_cache *w = b68_alloc(file->inode, file->mp);
-    if (!w) {
-        release(&b68_lock);
-        return 0;
-    }
-    if (b68_wait_idle(&w, file->inode, file->mp) != 0) {
-        release(&b68_lock);
-        return 0;
-    }
-    w->ef = *file;
-    b68_rw_handle(&w->ef);
+static __attribute__((noinline)) int
+b68_write_slow(struct ext4_file *file, int user_addr, uint64_t addr,
+               const char *kbuf, int n, uint64_t *written,
+               struct proc *wp, pagetable_t wpt, void *usrc,
+               struct b68_cache *w) {
+    if (w->ef.inode != file->inode || w->ef.mp != file->mp)
+        w->ef = *file;
+    if (w->ef.flags != O_RDWR)
+        b68_rw_handle(&w->ef);
     if (w->fsize < file->fsize)
         w->fsize = file->fsize;
 
     /* Own the slot for the whole operation: fills, copy and bookkeeping. */
     w->busy = 1;
-    w->busy_pid = myproc()->pid;
+    w->busy_pid = wp->pid;
 
     /*
      * Keep the request inside the window.  A stream that walks past the end
@@ -924,7 +1084,7 @@ static int b68_write(struct ext4_file *file, int user_addr, uint64_t addr,
         }
     }
 
-    int pr = b68_prepare(w, file->fpos, n, file);
+    int pr = b68_prepare(w, file->fpos, n, file, 1);
     if (pr != 0) {
         w->busy = 0;
         w->busy_pid = 0;
@@ -950,19 +1110,8 @@ static int b68_write(struct ext4_file *file, int user_addr, uint64_t addr,
      * instead of two).  Larger writes keep the unlocked copy.
      */
     int fast = 0;
-    if (n > 0 && n <= PGSIZE) {
-        fast = 1;
-        if (user_addr) {
-            pagetable_t pt = myproc()->pagetable;
-            for (uint64_t a = PGROUNDDOWN(addr); a <= (addr + (uint64_t)n - 1); a += PGSIZE) {
-                pte_t *pte = walk(pt, a, 0);
-                if (pte == 0 || (*pte & PTE_V) == 0) {
-                    fast = 0;
-                    break;
-                }
-            }
-        }
-    }
+    if (n > 0 && n <= PGSIZE)
+        fast = 1; /* user buffer already prefaulted (or resolved as usrc) */
     if (!fast)
         release(&b68_lock);
     while (done < n) {
@@ -972,8 +1121,10 @@ static int b68_write(struct ext4_file *file, int user_addr, uint64_t addr,
         uint32_t chunk = B68_PAGE - intra;
         if (chunk > (uint32_t)(n - done))
             chunk = (uint32_t)(n - done);
-        if (user_addr) {
-            if (copyin_faulted(myproc()->pagetable, (char *)w->page[idx] + intra,
+        if (usrc) {
+            memcpy(w->page[idx] + intra, (char *)usrc + done, chunk);
+        } else if (user_addr) {
+            if (copyin_faulted(wpt, (char *)w->page[idx] + intra,
                        addr + done, chunk) != 0) {
                 copy_err = 1;
                 break;
@@ -999,6 +1150,7 @@ static int b68_write(struct ext4_file *file, int user_addr, uint64_t addr,
         uint32_t s1 = (intra + chunk - 1) / 1024;
         for (uint32_t k = s0; k <= s1 && k < 64; k++)
             w->dirty_map[idx] |= 1ULL << k;
+        w->present[idx] |= b68_sectors_mask(intra, intra + chunk);
         w->valid[idx] = 1;
         reg += (int)chunk;
     }
@@ -1008,7 +1160,6 @@ static int b68_write(struct ext4_file *file, int user_addr, uint64_t addr,
     w->fsize = file->fsize;
     w->ef.fpos = file->fpos;
     w->ef.fsize = file->fsize;
-    w->lru = ++b68_ctr;
     *written = (uint64_t)done;
     w->busy = 0;
     w->busy_pid = 0;
@@ -1022,36 +1173,114 @@ static int b68_write(struct ext4_file *file, int user_addr, uint64_t addr,
 }
 
 /* Returns 1 when handled, 0 to fall back to ext4, or a negative errno. */
-static int b68_read(struct ext4_file *file, int user_addr, uint64_t addr,
-                    int n, uint64_t off, uint64_t *got) {
-    *got = 0;
+static int b68_write(struct ext4_file *file, int user_addr, uint64_t addr,
+                     const char *kbuf, int n, uint64_t *written) {
+    *written = 0;
     if (n <= 0)
         return 0;
-    if (off >= file->fsize)
-        return 0; /* let ext4_fread refresh i_size and decide EOF */
-    IOZ_ADD(b68_read_call, 1);
+    if (file->fpos > file->fsize)
+        return 0; /* sparse/forward seek: leave it to ext4 */
+    if ((uint64_t)n > (uint64_t)B68_NPAGES * B68_PAGE)
+        return 0; /* request larger than the whole 1 MiB window */
 
-    /* B82/F1: fault the copyout destination in before taking b68_lock. */
-    uint64_t pf0 = IOZ_RT();
-    if (user_addr && user_prefault(myproc()->pagetable, addr, (uint64_t)n) != 0)
-        return 0;
-    IOZ_ADD(read_pf_ticks, IOZ_RT() - pf0);
+    /*
+     * B82/F1: fault the user buffer in *before* taking b68_lock.  copyin()
+     * inside the lock would otherwise demand-fault a file-backed page and
+     * re-enter b68_flush_inode() on this same CPU -> `panic: acquire`.
+     * On failure fall back to the direct ext4 path, which performs its own
+     * copyin() outside any b68 lock and reports EFAULT as before.
+     *
+     * v2319: for a single resident user page resolve the direct-map pointer
+     * once here; the copy loop then needs neither user_prefault nor
+     * copyin_faulted's second leaf-table walk.
+     */
+    struct proc *wp = myproc();
+    pagetable_t wpt = wp->pagetable;
+    void *usrc = 0;
+    if (user_addr) {
+        if (n <= PGSIZE)
+            usrc = b68_quick_userptr(wpt, addr, (uint64_t)n, 0);
+        if (!usrc && user_prefault(wpt, addr, (uint64_t)n) != 0)
+            return 0;
+    }
 
-    uint64_t al0 = IOZ_RT();
     acquire(&b68_lock);
-    struct b68_cache *w = b68_alloc(file->inode, file->mp);
+    struct b68_cache *w = b68_alloc(file->inode, file->mp, wp);
     if (!w) {
         release(&b68_lock);
-        IOZ_ADD(b68_fallback, 1);
         return 0;
     }
-    if (b68_wait_idle(&w, file->inode, file->mp) != 0) {
+    if (w->busy && b68_wait_idle(&w, file->inode, file->mp) != 0) {
         release(&b68_lock);
-        IOZ_ADD(b68_fallback, 1);
-        IOZ_ADD(b68_fb_busy, 1);
         return 0;
     }
-    IOZ_ADD(read_alloc_ticks, IOZ_RT() - al0);
+    /*
+     * v2320 warm-write fast path: a resident page that already covers the
+     * whole 1 KiB record needs no slot ownership handoff, no ef refresh and
+     * no b68_prepare() call.  The b68_lock we already hold keeps the slot's
+     * pages and dirty bitmap stable while we copy and update bookkeeping.
+     */
+    if (!w->busy && n <= PGSIZE && (usrc || !user_addr) &&
+        file->fpos >= w->base &&
+        file->fpos + (uint64_t)n <= w->base + (uint64_t)B68_NPAGES * B68_PAGE) {
+        uint64_t ppos = file->fpos - w->base;
+        int idx = (int)(ppos / B68_PAGE);
+        uint32_t intra = (uint32_t)(ppos % B68_PAGE);
+        if (w->valid[idx] && (uint64_t)intra + (uint64_t)n <= B68_PAGE) {
+            uint32_t rend = intra + (uint32_t)n;
+            uint64_t touched;
+            uint64_t need;
+            if (n == 1024 && (intra & 1023) == 0) {
+                /* a95: every aligned 1 KiB iozone record covers exactly one
+                 * complete sector: no partial-sector read-modify-write, no
+                 * mask arithmetic, no present-bit test. */
+                touched = 1ULL << (intra >> 10);
+                need = 0;
+            } else {
+                touched = b68_sectors_mask(intra, rend);
+                uint64_t full = b68_full_sectors(intra, rend);
+                need = (touched & ~full) & ~w->present[idx];
+            }
+            /* Partial-sector writes need the old bytes of that sector;
+             * fully covered sectors (all 1 KiB iozone records) never do. */
+            if (need)
+                goto write_slow_call;
+            if (usrc)
+                memmove(w->page[idx] + intra, usrc, (size_t)n);
+            else
+                memmove(w->page[idx] + intra, kbuf, (size_t)n);
+            if (n == 1024 && (intra & 1023) == 0) {
+                uint64_t bit = 1ULL << (intra >> 10);
+                w->dirty_map[idx] |= bit;
+                w->present[idx] |= bit;
+            } else {
+                w->dirty_map[idx] |= touched;
+                w->present[idx] |= touched;
+            }
+            uint64_t newpos = file->fpos + (uint64_t)n;
+            file->fpos = newpos;
+            if (newpos > file->fsize)
+                file->fsize = newpos;
+            if (w->fsize < file->fsize)
+                w->fsize = file->fsize;
+            /* a95: w->ef.fpos/fsize are not used by fill/flush (they set
+             * tmp.fpos/fsize before calling ext4); skip two stores here. */
+            b68_dirty_slots = 1;
+            *written = (uint64_t)n;
+            release(&b68_lock);
+            return 1;
+        }
+    }
+write_slow_call:
+    return b68_write_slow(file, user_addr, addr, kbuf, n, written, wp, wpt, usrc, w);
+}
+
+/* Returns 1 when handled, 0 to fall back to ext4, or a negative errno. */
+static __attribute__((noinline)) int
+b68_read_slow(struct ext4_file *file, int user_addr, uint64_t addr,
+              int n, uint64_t off, uint64_t *got,
+              struct proc *rp, pagetable_t rpt, void *udst,
+              struct b68_cache *w) {
     w->ef = *file;
     b68_rw_handle(&w->ef);
     if (w->fsize < file->fsize)
@@ -1063,7 +1292,7 @@ static int b68_read(struct ext4_file *file, int user_addr, uint64_t addr,
         return 0;
     }
     w->busy = 1;
-    w->busy_pid = myproc()->pid;
+    w->busy_pid = rp->pid;
 
     if (off < w->base ||
         off + (uint64_t)n > w->base + (uint64_t)B68_NPAGES * B68_PAGE) {
@@ -1090,7 +1319,7 @@ static int b68_read(struct ext4_file *file, int user_addr, uint64_t addr,
     }
 
     uint64_t pr0 = IOZ_RT();
-    int pr = b68_prepare(w, off, n, file);
+    int pr = b68_prepare(w, off, n, file, 0);
     IOZ_ADD(read_prep_ticks, IOZ_RT() - pr0);
     if (pr != 0) {
         w->busy = 0;
@@ -1138,12 +1367,14 @@ static int b68_read(struct ext4_file *file, int user_addr, uint64_t addr,
         uint32_t chunk = B68_PAGE - intra;
         if (chunk > total - (uint64_t)done)
             chunk = (uint32_t)(total - (uint64_t)done);
-        if (user_addr) {
+        if (udst) {
+            memmove((char *)udst + done, (char *)w->page[idx] + intra, chunk);
+        } else if (user_addr) {
             /* a15: the destination was already faulted in above, so use the
              * "pages are present" copy: copyout() would walk the page table
              * for user_prefault() a second time on every record (one extra
              * page walk per 1 KiB read). */
-            if (copyout_faulted(myproc()->pagetable, addr + done,
+            if (copyout_faulted(rpt, addr + done,
                                 (char *)w->page[idx] + intra, chunk) != 0) {
                 /* Linux returns -EFAULT when nothing could be delivered and
                  * the partial count otherwise (LTP read02 checks EFAULT). */
@@ -1158,7 +1389,6 @@ static int b68_read(struct ext4_file *file, int user_addr, uint64_t addr,
     IOZ_ADD(read_copy_ticks, IOZ_RT() - copy_t0);
     if (!fast)
         acquire(&b68_lock);
-    w->lru = ++b68_ctr;
     w->busy = 0;
     w->busy_pid = 0;
     if (w->waiters) wakeup(w);
@@ -1168,6 +1398,303 @@ static int b68_read(struct ext4_file *file, int user_addr, uint64_t addr,
     IOZ_ADD(b68_read_bytes, (uint64_t)done);
     if (copy_err && done == 0)
         return -EFAULT;
+    return 1;
+}
+
+static int b68_read(struct ext4_file *file, int user_addr, uint64_t addr,
+                    int n, uint64_t off, uint64_t *got) {
+    *got = 0;
+    if (n <= 0)
+        return 0;
+    if (off >= file->fsize)
+        return 0; /* let ext4_fread refresh i_size and decide EOF */
+    IOZ_ADD(b68_read_call, 1);
+
+    /* B82/F1: fault the copyout destination in before taking b68_lock.
+     * For a single resident private page remember its direct-map pointer so
+     * the copy loop skips the second leaf-table walk in copyout_faulted. */
+    struct proc *rp = myproc();
+    pagetable_t rpt = rp->pagetable;
+    void *udst = 0;
+    uint64_t pf0 = IOZ_RT();
+    if (user_addr) {
+        if (n <= PGSIZE)
+            udst = b68_quick_userptr(rpt, addr, (uint64_t)n, 1);
+        if (!udst && user_prefault(rpt, addr, (uint64_t)n) != 0)
+            return 0;
+    }
+    IOZ_ADD(read_pf_ticks, IOZ_RT() - pf0);
+
+    uint64_t al0 = IOZ_RT();
+    acquire(&b68_lock);
+    struct b68_cache *w = b68_alloc(file->inode, file->mp, rp);
+    if (!w) {
+        release(&b68_lock);
+        IOZ_ADD(b68_fallback, 1);
+        return 0;
+    }
+    if (w->busy && b68_wait_idle(&w, file->inode, file->mp) != 0) {
+        release(&b68_lock);
+        IOZ_ADD(b68_fallback, 1);
+        IOZ_ADD(b68_fb_busy, 1);
+        return 0;
+    }
+    IOZ_ADD(read_alloc_ticks, IOZ_RT() - al0);
+    /*
+     * Warm-hit fast path: the page is already valid, the window covers the
+     * request, and the cached size is at least as new as this handle's.  The
+     * slot lock stays held through the single page copy, so there is no need
+     * to claim busy/waiters or refresh the embedded ext4_file/flags.
+     */
+    if (off >= w->base &&
+        off + (uint64_t)n <= w->base + (uint64_t)B68_NPAGES * B68_PAGE &&
+        w->fsize >= file->fsize) {
+        uint64_t ppos = off - w->base;
+        int idx = (int)(ppos / B68_PAGE);
+        uint32_t intra = (uint32_t)(ppos % B68_PAGE);
+        uint64_t total = w->fsize - off;
+        if (total > (uint64_t)n)
+            total = (uint64_t)n;
+        uint64_t smask = 0;
+        if (total > 0 && total <= (uint64_t)PGSIZE &&
+            (uint64_t)intra + total <= B68_PAGE) {
+            if (total == 1024 && (intra & 1023) == 0)
+                smask = 1ULL << (intra >> 10);
+            else
+                smask = b68_sectors_mask(intra, intra + (uint32_t)total);
+        }
+        if (w->valid[idx] && total > 0 && total <= (uint64_t)PGSIZE &&
+            (uint64_t)intra + total <= B68_PAGE &&
+            (w->present[idx] & smask) == smask) {
+            int done = 0;
+            if (udst) {
+                memmove(udst, (char *)w->page[idx] + intra, (size_t)total);
+                done = (int)total;
+            } else if (user_addr) {
+                if (copyout_faulted(rpt, addr, (char *)w->page[idx] + intra,
+                                    total) != 0) {
+                    release(&b68_lock);
+                    return -EFAULT;
+                }
+                done = (int)total;
+            } else {
+                memmove((char *)addr, (char *)w->page[idx] + intra, (size_t)total);
+                done = (int)total;
+            }
+            release(&b68_lock);
+            *got = (uint64_t)done;
+            return 1;
+        }
+    }
+    return b68_read_slow(file, user_addr, addr, n, off, got, rp, rpt, udst, w);
+}
+
+/*
+ * Coalesced readv() fast path for regular ext4 files.
+ *
+ * musl stdio fread()/fread_unlocked() issues readv() with two iovecs per
+ * 1 KiB record (e.g. 8 bytes into the caller buffer + 1016 bytes into the
+ * FILE's internal buffer).  The generic per-iovec loop performed two full
+ * b68 window lookups, each with its own spinlock acquire/release, page-table
+ * walk and bookkeeping update.  Here all destination buffers are resolved
+ * once, then a single b68 lookup/copy serves every iovec in one lock
+ * critical section.  Only the fully-resident warm case is handled; any
+ * miss/EOF/window-crossing/slow case returns 0 so the caller takes the
+ * existing per-iovec path unchanged.
+ *
+ * Returns 1 and sets *served (byte count or negative errno) when handled,
+ * 0 when the generic path must be used.
+ */
+int vfs_ext_readv_fast(struct file *f, int user_addr, struct iovec *iovp,
+                       int iovcnt, int *served) {
+    if (!user_addr || iovcnt <= 0 || iovcnt > 4) return 0;
+    if (f->f_type != FD_REG || f->f_ext4_dir) return 0;
+    if (f->f_flags & O_WRONLY) return 0;
+    struct ext4_file *file = (struct ext4_file *)f->f_extfile;
+    if (!file) return 0;
+    if (!ext4_handle_ok_fast(file)) return 0;
+    /* a95: iovp may point straight at the user's iovec array already copied
+     * via uvm_qptr_inline (each entry is two 64-bit words: base, len low32),
+     * so read the raw words instead of copying into a kernel iovec array. */
+    const uint64_t *kw = (const uint64_t *)iovp;
+    uint64_t total = 0;
+    for (int i = 0; i < iovcnt; i++) {
+        int l = (int)(uint32_t)kw[2 * i + 1];
+        if (l < 0) return 0;
+        total += (uint64_t)l;
+    }
+    if (total == 0) { *served = 0; return 1; }
+    if (total > PGSIZE) return 0;
+    uint64_t off = file->fpos;
+    if (off >= file->fsize || total > file->fsize - off) return 0;
+
+    struct proc *rp = myproc();
+    pagetable_t rpt = rp->pagetable;
+    void *udst[4];
+    for (int i = 0; i < iovcnt; i++) {
+        int l = (int)(uint32_t)kw[2 * i + 1];
+        udst[i] = 0;
+        if (l <= 0) continue;
+        uint64_t a = kw[2 * i];
+        if ((uint64_t)l <= PGSIZE)
+            udst[i] = b68_quick_userptr(rpt, a, (uint64_t)l, 1);
+        if (!udst[i] && user_prefault(rpt, a, (uint64_t)l) != 0)
+            return 0;
+    }
+    if (!f->f_atime_checked)
+        vfs_ext_touch_atime(f, 0);
+
+    acquire(&b68_lock);
+    struct b68_cache *w = b68_alloc(file->inode, file->mp, rp);
+    if (!w) { release(&b68_lock); return 0; }
+    if (w->busy && b68_wait_idle(&w, file->inode, file->mp) != 0) {
+        release(&b68_lock);
+        return 0;
+    }
+    uint64_t wnd = (uint64_t)B68_NPAGES * B68_PAGE;
+    if (off < w->base || off + total > w->base + wnd ||
+        w->fsize < file->fsize) {
+        release(&b68_lock);
+        return 0;
+    }
+    uint64_t ppos = off - w->base;
+    int idx = (int)(ppos / B68_PAGE);
+    uint32_t intra = (uint32_t)(ppos % B68_PAGE);
+    if (!w->valid[idx] || (uint64_t)intra + total > B68_PAGE) {
+        release(&b68_lock);
+        return 0;
+    }
+    uint64_t mask;
+    if (total == 1024 && (intra & 1023) == 0)
+        mask = 1ULL << (intra >> 10);
+    else
+        mask = b68_sectors_mask(intra, intra + (uint32_t)total);
+    if ((w->present[idx] & mask) != mask) {
+        release(&b68_lock);
+        return 0;
+    }
+    int done = 0;
+    uint64_t cur = 0;
+    for (int i = 0; i < iovcnt; i++) {
+        int l = (int)(uint32_t)kw[2 * i + 1];
+        if (l <= 0) continue;
+        char *src = (char *)w->page[idx] + intra + cur;
+        if (udst[i]) {
+            memmove(udst[i], src, (size_t)l);
+            done += l;
+        } else {
+            if (copyout_faulted(rpt, kw[2 * i], src, (uint64_t)l) != 0) {
+                release(&b68_lock);
+                *served = done > 0 ? done : -EFAULT;
+                return 1;
+            }
+            done += l;
+        }
+        cur += (uint64_t)l;
+    }
+    release(&b68_lock);
+    file->fpos = off + total;
+    f->f_pos = file->fpos;
+    *served = done;
+    return 1;
+}
+
+/*
+ * a95: coalesced writev() fast path for regular ext4 files (musl stdio
+ * fwrite() flushes through writev).  Mirrors vfs_ext_readv_fast(): all
+ * source buffers are resolved once, then one b68_lock critical section
+ * copies every iovec into the resident 64 KiB page and updates bookkeeping.
+ * Only the warm fully-resident case is handled; anything else returns 0 so
+ * the caller runs the existing per-iovec writev loop unchanged.
+ */
+int vfs_ext_writev_fast(struct file *f, int user_addr, void *iovp,
+                        int iovcnt, int *served) {
+    if (!user_addr || iovcnt <= 0 || iovcnt > 4) return 0;
+    if (f->f_type != FD_REG || f->f_ext4_dir) return 0;
+    if (!(f->f_flags & (O_WRONLY | O_RDWR))) return 0;
+    struct ext4_file *file = (struct ext4_file *)f->f_extfile;
+    if (!file) return 0;
+    if (!ext4_handle_ok_fast(file)) return 0;
+    const uint64_t *kw = (const uint64_t *)iovp;
+    uint64_t total = 0;
+    for (int i = 0; i < iovcnt; i++) {
+        int l = (int)(uint32_t)kw[2 * i + 1];
+        if (l < 0) return 0;
+        total += (uint64_t)l;
+    }
+    if (total == 0) { *served = 0; return 1; }
+    if (total > PGSIZE) return 0;
+    if (file->fpos > file->fsize) return 0;
+    uint64_t off = file->fpos;
+
+    struct proc *wp = myproc();
+    pagetable_t wpt = wp->pagetable;
+    void *usrc[4];
+    for (int i = 0; i < iovcnt; i++) {
+        int l = (int)(uint32_t)kw[2 * i + 1];
+        usrc[i] = 0;
+        if (l <= 0) continue;
+        uint64_t a = kw[2 * i];
+        if (a == 0) return 0; /* generic writev rejects NULL base EFAULT */
+        if ((uint64_t)l <= PGSIZE)
+            usrc[i] = b68_quick_userptr(wpt, a, (uint64_t)l, 0);
+        if (!usrc[i])
+            return 0; /* generic per-iovec loop prefaults/handles it */
+    }
+
+    acquire(&b68_lock);
+    struct b68_cache *w = b68_alloc(file->inode, file->mp, wp);
+    if (!w) { release(&b68_lock); return 0; }
+    if (w->busy && b68_wait_idle(&w, file->inode, file->mp) != 0) {
+        release(&b68_lock);
+        return 0;
+    }
+    uint64_t wnd = (uint64_t)B68_NPAGES * B68_PAGE;
+    if (w->busy || off < w->base || off + total > w->base + wnd) {
+        release(&b68_lock);
+        return 0;
+    }
+    uint64_t ppos = off - w->base;
+    int idx = (int)(ppos / B68_PAGE);
+    uint32_t intra = (uint32_t)(ppos % B68_PAGE);
+    if (!w->valid[idx] || (uint64_t)intra + total > B68_PAGE) {
+        release(&b68_lock);
+        return 0;
+    }
+    uint32_t rend = intra + (uint32_t)total;
+    uint64_t touched;
+    uint64_t need;
+    if (total == 1024 && (intra & 1023) == 0) {
+        touched = 1ULL << (intra >> 10);
+        need = 0;
+    } else {
+        touched = b68_sectors_mask(intra, rend);
+        uint64_t full = b68_full_sectors(intra, rend);
+        need = (touched & ~full) & ~w->present[idx];
+    }
+    if (need) {
+        release(&b68_lock);
+        return 0;
+    }
+    uint32_t cur = 0;
+    for (int i = 0; i < iovcnt; i++) {
+        int l = (int)(uint32_t)kw[2 * i + 1];
+        if (l <= 0) continue;
+        memmove((char *)w->page[idx] + intra + cur, usrc[i], (size_t)l);
+        cur += (uint32_t)l;
+    }
+    w->dirty_map[idx] |= touched;
+    w->present[idx] |= touched;
+    uint64_t newpos = off + total;
+    file->fpos = newpos;
+    if (newpos > file->fsize)
+        file->fsize = newpos;
+    if (w->fsize < file->fsize)
+        w->fsize = file->fsize;
+    b68_dirty_slots = 1;
+    release(&b68_lock);
+    f->f_pos = file->fpos;
+    *served = (int)total;
     return 1;
 }
 
@@ -1211,16 +1738,7 @@ static int ext4_read_user(struct ext4_file *f, uint64 uaddr, int n) {
     return done;
 }
 
-static int vfs_ext_read_inner(struct file *f, int user_addr, const uint64 addr, int n);
-
 int vfs_ext_read(struct file *f, int user_addr, const uint64 addr, int n) {
-    uint64 t0 = IOZ_RT();
-    int rr = vfs_ext_read_inner(f, user_addr, addr, n);
-    IOZ_ADD(read_whole_ticks, IOZ_RT() - t0);
-    return rr;
-}
-
-static int vfs_ext_read_inner(struct file *f, int user_addr, const uint64 addr, int n) {
     if (f->f_type == FD_RAMFS) return ramfs_read_file(f, user_addr, addr, n);
     uint64 byteread = 0;
     IOZ_ADD(read_sys_calls, 1);
@@ -1229,7 +1747,7 @@ static int vfs_ext_read_inner(struct file *f, int user_addr, const uint64 addr, 
         return -EBADF;
     }
 
-    if (!ext4_ptr_ok(file->mp) || !ext4_file_live(file)) {
+    if (!ext4_handle_ok_fast(file)) {
         ext4_ev_log(6, ext4_file_slot(file), f->f_path);
         printf("BADREAD slot=%d file=%p mp=%p path=%s pid=%d name=%s\n",
                ext4_file_slot(file), file, file->mp, f->f_path, myproc()->pid, myproc()->name);
@@ -1243,7 +1761,8 @@ static int vfs_ext_read_inner(struct file *f, int user_addr, const uint64 addr, 
      * up front also covers a short/zero-byte read of a just-created file;
      * mount03's atime cases compare fstat() before and after this read.
      */
-    vfs_ext_touch_atime(f, 0);
+    if (!f->f_atime_checked)
+        vfs_ext_touch_atime(f, 0);
     if (n <= 0)
         return 0;
     /* Reads may be short; cap the kernel bounce buffer so a huge userspace
@@ -1347,7 +1866,7 @@ int vfs_ext_readat(struct file *f, int user_addr, const uint64 addr, int n, int 
     if (file == NULL) {
         return -EBADF;
     }
-    if (!ext4_ptr_ok(file->mp) || !ext4_file_live(file)) {
+    if (!ext4_handle_ok_fast(file)) {
         ext4_ev_log(6, ext4_file_slot(file), f->f_path);
         printf("BADREADAT slot=%d file=%p mp=%p path=%s pid=%d name=%s\n",
                ext4_file_slot(file), file, file->mp, f->f_path, myproc()->pid, myproc()->name);
@@ -1355,7 +1874,8 @@ int vfs_ext_readat(struct file *f, int user_addr, const uint64 addr, int n, int 
         return -EIO;
     }
 
-    vfs_ext_touch_atime(f, 0);
+    if (!f->f_atime_checked)
+        vfs_ext_touch_atime(f, 0);
     if (n <= 0)
         return 0;
     if (offset < 0)
@@ -1460,7 +1980,7 @@ int vfs_ext_write(struct file *f, int user_addr, const uint64 addr, int n) {
     if (file == NULL) {
         return -EBADF;
     }
-    if (!ext4_ptr_ok(file->mp) || !ext4_file_live(file)) {
+    if (!ext4_handle_ok_fast(file)) {
         ext4_ev_log(5, ext4_file_slot(file), f->f_path);
         printf("BADWRITE slot=%d file=%p mp=%p path=%s pid=%d name=%s\n",
                ext4_file_slot(file), file, file->mp, f->f_path, myproc()->pid, myproc()->name);
@@ -1551,7 +2071,7 @@ int vfs_ext_writeat(struct file *f, int user_addr, const uint64 addr, int n, int
     if (file == NULL) {
         return -EBADF;
     }
-    if (!ext4_ptr_ok(file->mp) || !ext4_file_live(file)) {
+    if (!ext4_handle_ok_fast(file)) {
         ext4_ev_log(5, ext4_file_slot(file), f->f_path);
         printf("BADWRITEAT slot=%d file=%p mp=%p path=%s pid=%d name=%s\n",
                ext4_file_slot(file), file, file->mp, f->f_path, myproc()->pid, myproc()->name);
@@ -1567,6 +2087,27 @@ int vfs_ext_writeat(struct file *f, int user_addr, const uint64 addr, int n, int
     uint64 original_pos = file->fpos;
 
     /*
+     * v2319: try the B68 window before touching the shared ext4_file.
+     * b68_write only needs (inode, mp, fpos, fsize), so a private copy
+     * carries the pwrite offset; the shared handle's fpos never moves and
+     * the two ext4_fseek() calls disappear from every 1 KiB pwrite/pwritev.
+     */
+    if (user_addr && n > 0 && n <= 1024 * 1024) {
+        uint64_t bw = 0;
+        struct ext4_file lf = *file;
+        lf.fpos = (uint64)offset;
+        int br = b68_write(&lf, 1, addr, NULL, n, &bw);
+        if (br == 1) {
+            if (lf.fsize > file->fsize)
+                file->fsize = lf.fsize;
+            return (int)bw;
+        }
+        if (br < 0)
+            return br;
+        b68_invalidate(file->inode, file->mp);
+    }
+
+    /*
      * pwrite beyond EOF creates a sparse hole on Linux.  The old code
      * wrote zero blocks up to the offset, which made SEEK_DATA report data
      * for the whole range and broke LTP lseek11 (and wasted space).  The
@@ -1579,21 +2120,6 @@ int vfs_ext_writeat(struct file *f, int user_addr, const uint64 addr, int n, int
         return -r;
     }
     if (user_addr) {
-        /* B68 fast path: pwrite/pwritev with a small iovec goes straight
-         * into the per-inode window, avoiding a 4 KiB bounce allocation. */
-        if (n > 0 && n <= 1024 * 1024) {
-            uint64_t bw = 0;
-            int br = b68_write(file, 1, addr, NULL, n, &bw);
-            if (br == 1) {
-                bytewrite = bw;
-                goto b68_writeat_restore;
-            }
-            if (br < 0) {
-                ext4_fseek(file, original_pos, SEEK_SET);
-                return br;
-            }
-            b68_invalidate(file->inode, file->mp);
-        }
         /* Bound the bounce buffer: iov_len may be as large as SSIZE_MAX and
          * the old kmalloc(n + 1) asked buddy for the whole thing at once
          * (SIZE_MAX even became kmalloc(0) -> NULL -> panic).  Copy/write in
@@ -1649,7 +2175,6 @@ int vfs_ext_writeat(struct file *f, int user_addr, const uint64 addr, int n, int
         }
     }
 
-b68_writeat_restore:
     // Restore original file position
     r = ext4_fseek(file, original_pos, SEEK_SET);
     if (r != EOK) {
@@ -1803,7 +2328,6 @@ int vfs_ext_dirclose(struct file *f) {
         f->f_extfile = NULL;
         return 0;
     }
-    ext4_ev_log(is_dir ? 4 : 2, is_dir ? ext4_dir_slot(dir) : ext4_file_slot(dir), f->f_path);
     int r = is_dir ? ext4_dir_close(dir) : ext4_fclose((struct ext4_file *)dir);
     if (r != EOK) {
         printf("vfs_ext_dirclose: cannot close directory\n");
@@ -1845,7 +2369,6 @@ int vfs_ext_fclose(struct file *f) {
     uint64 _cm = rdtime();
     b89p_add(12, _cm - _c0);
 #endif
-    ext4_ev_log(is_dir ? 4 : 2, is_dir ? ext4_dir_slot(file) : ext4_file_slot(file), f->f_path);
     /* B68: close is the write-back point.  Push the inode's pages into the
      * lwext4 bcache, then (for benchmark-sized files) push the bcache to
      * disk as well.  Otherwise dirty bcache blocks from earlier commands are
@@ -1948,7 +2471,6 @@ static int vfs_ext_openat_one(struct file *f) {
                 file = alloc_ext4_file();
                 if (file == NULL)
                     return -ENOMEM;
-                ext4_ev_log(1, ext4_file_slot(file), f->f_path);
                 file->mp = mp;
                 file->inode = ino;
                 file->flags = f->f_flags;
@@ -1961,6 +2483,7 @@ static int vfs_ext_openat_one(struct file *f) {
                     f->f_atime_checked = 1;
                 file->fpos = (f->f_flags & O_APPEND) ? file->fsize : 0;
                 f->f_extfile = file;
+                f->f_ext4_dir = 0;
                 f->f_count = 1;
                 f->f_pos = file->fpos;
                 f->f_type = FD_REG;
@@ -1992,12 +2515,12 @@ static int vfs_ext_openat_one(struct file *f) {
         if (dir == NULL) {
             return -ENOMEM;
         }
-        ext4_ev_log(3, ext4_dir_slot(dir), f->f_path);
         if (ext4_file_refs(dir))
             printf("EXT4 DIR DOUBLE-ALLOC slot=%d refs=%d path=%s pid=%d\n",
                    ext4_dir_slot(dir), ext4_file_refs(dir), f->f_path, myproc()->pid);
         *dir = var.dir;
         f->f_extfile = dir;
+        f->f_ext4_dir = 1;
     } else {
         // printf("DEBUG: vfs_ext_openat - trying to open as file: %s (dir_open returned %d)\n",
         // f->f_path, r);
@@ -2005,7 +2528,6 @@ static int vfs_ext_openat_one(struct file *f) {
         if (file == NULL) {
             return -ENOMEM;
         }
-        ext4_ev_log(1, ext4_file_slot(file), f->f_path);
         if (ext4_file_refs(file))
             printf("EXT4 FILE DOUBLE-ALLOC slot=%d refs=%d path=%s pid=%d\n",
                    ext4_file_slot(file), ext4_file_refs(file), f->f_path, myproc()->pid);
@@ -2032,6 +2554,7 @@ static int vfs_ext_openat_one(struct file *f) {
             }
         }
         f->f_extfile = file;
+        f->f_ext4_dir = 0;
         f->f_pos = file->fpos;
     }
 #if B89_PROF
@@ -2482,18 +3005,40 @@ void fs_dcache_invalidate(void) {
     release(&dc_lock);
 }
 
-static int dc_get(const char *path, struct dcache_ent *out) {
-    int hit = 0;
-    if (path[0] != '/' || strlen(path) >= DC_PATH)
+/* Compute the one-pass cache key: FNV-1a hash plus length.  Rejects
+ * non-absolute paths and names that do not fit the slot buffer. */
+static inline int dc_path_key(const char *path, uint32 *hashp, uint16 *lenp) {
+    if (path == 0 || path[0] != '/') return -1;
+    uint32 h = 2166136261u;
+    int l = 0;
+    while (path[l] != 0) {
+        if (l >= DC_PATH - 1) return -1;
+        h ^= (uint32)(uint8)path[l];
+        h *= 16777619u;
+        l++;
+    }
+    if (h == 0) h = 1; /* keep a non-zero key */
+    *hashp = h;
+    *lenp = (uint16)l;
+    return 0;
+}
+
+static int dc_get(const char *path, struct dcache_ent *out, uint64 *genp) {
+    uint32 h;
+    uint16 l;
+    if (dc_path_key(path, &h, &l) != 0)
         return -1;
+    int hit = 0;
     acquire(&dc_lock);
-    for (int i = 0; i < DC_SLOTS; i++) {
-        if (dc_tab[i].ino != 0 && dc_tab[i].gen == dc_gen &&
-            strcmp(dc_tab[i].path, path) == 0) {
-            *out = dc_tab[i];
-            hit = 1;
-            break;
-        }
+    uint64 gen = dc_gen;
+    if (genp) *genp = gen;
+    struct dcache_ent *e = &dc_tab[h & (DC_SLOTS - 1)];
+    /* e->gen == gen (dc_gen starts at 1) excludes zero-initialised slots;
+     * ino == 0 marks a cached negative result whose error is in off. */
+    if (e->gen == gen && e->hash == h && e->plen == l &&
+        memcmp(e->path, path, (uint64)l + 1) == 0) {
+        *out = *e;
+        hit = 1;
     }
     release(&dc_lock);
     return hit ? 0 : -1;
@@ -2503,39 +3048,41 @@ static int dc_get(const char *path, struct dcache_ent *out) {
  * namespace change happened in between, the entry keeps the old generation
  * and is therefore immediately unusable instead of silently stale. */
 static void dc_put(const char *path, uint32 ino, uint64 lb, uint32 off,
-                   uint64 gen) {
-    if (ino == 0 || path[0] != '/' || strlen(path) >= DC_PATH)
+                   uint16 etype, uint64 gen) {
+    uint32 h;
+    uint16 l;
+    if (ino == 0 || dc_path_key(path, &h, &l) != 0)
         return;
     acquire(&dc_lock);
-    int slot = -1;
-    for (int i = 0; i < DC_SLOTS; i++) {
-        if (dc_tab[i].ino != 0 && dc_tab[i].gen == gen &&
-            strcmp(dc_tab[i].path, path) == 0) {
-            release(&dc_lock); /* already cached: the mapping cannot differ */
-            return;
-        }
-    }
-    for (int i = 0; i < DC_SLOTS; i++) {
-        if (dc_tab[i].ino == 0) {
-            slot = i;
-            break;
-        }
-    }
-    if (slot < 0) {
-        for (int i = 0; i < DC_SLOTS; i++) {
-            if (dc_tab[i].gen != dc_gen) {
-                slot = i;
-                break;
-            }
-        }
-    }
-    if (slot < 0)
-        slot = (int)(dc_next++ % DC_SLOTS);
-    dc_tab[slot].gen = gen;
-    dc_tab[slot].ino = ino;
-    dc_tab[slot].lb = lb;
-    dc_tab[slot].off = off;
-    safestrcpy(dc_tab[slot].path, path, DC_PATH);
+    struct dcache_ent *e = &dc_tab[h & (DC_SLOTS - 1)];
+    e->gen = gen;
+    e->ino = ino;
+    e->hash = h;
+    e->lb = lb;
+    e->off = off;
+    e->plen = l;
+    e->etype = etype;
+    memmove(e->path, path, (uint64)l + 1);
+    release(&dc_lock);
+}
+
+/* Cache a missing path (negative dentry).  Like positive entries it dies on
+ * the next namespace mutation because dc_gen is bumped there. */
+static void dc_put_neg(const char *path, int err, uint64 gen) {
+    uint32 h;
+    uint16 l;
+    if (dc_path_key(path, &h, &l) != 0)
+        return;
+    acquire(&dc_lock);
+    struct dcache_ent *e = &dc_tab[h & (DC_SLOTS - 1)];
+    e->gen = gen;
+    e->ino = 0;
+    e->hash = h;
+    e->lb = 0;
+    e->off = (uint32)err;
+    e->plen = l;
+    e->etype = 0;
+    memmove(e->path, path, (uint64)l + 1);
     release(&dc_lock);
 }
 
@@ -2579,10 +3126,10 @@ static int dc_read_inode(struct ext4_mountpoint *mp, struct dcache_ent *e,
 static int dc_lookup_meta(const char *path, uint32 *ino,
                           struct ext4_inode *inode, struct ext4_sblock **sb) {
     struct dcache_ent e;
-    acquire(&dc_lock);
-    uint64 gen = dc_gen;
-    release(&dc_lock);
-    if (dc_get(path, &e) == 0) {
+    uint64 gen = 0;
+    if (dc_get(path, &e, &gen) == 0) {
+        if (e.ino == 0)
+            return (int)e.off;
         struct ext4_mountpoint *mp = ext4_get_mountpoint(path);
         if (mp && dc_read_inode(mp, &e, inode, sb) == EOK) {
             *ino = e.ino;
@@ -2598,30 +3145,48 @@ static int dc_lookup_meta(const char *path, uint32 *ino,
             acquiresleep(&ext4_mount_sleeplock);
             int lr = ext4_fs_inode_loc(&mp->fs, *ino, &lb, &off);
             releasesleep(&ext4_mount_sleeplock);
-            if (lr == EOK)
-                dc_put(path, *ino, lb, off, gen);
+            if (lr == EOK) {
+                uint16_t et = (*sb != 0) ? (uint16_t)ext4_inode_type(*sb, inode) : 0;
+                dc_put(path, *ino, lb, off, et, gen);
+            }
         }
+    } else if (r == ENOENT || r == ENOTDIR) {
+        dc_put_neg(path, r, gen);
     }
     return r;
 }
 
 static int vfs_ext_stat_impl(const char *path, struct kstat *st, int nofollow,
                              char *resolved_out, int outsz) {
-    if (ramfs_is_path(path)) return ramfs_stat_path(path, st);
+    if (path && path[0] == '/') {
+        const char *rn;
+        int rl;
+        uint64 rh;
+        if (ramfs_split_path(path, &rn, &rl, &rh) == 0)
+            return ramfs_stat_prepared(rn, rl, rh, st);
+    }
     struct ext4_inode inode;
     uint32 ino = 0;
-
-    if (path_component_too_long(path))
-        return -ENAMETOOLONG;
 
     const char *statpath;
     statpath = path;
 
     // Resolve symlinks (follow up to 8 levels), unless the caller asked for
     // AT_SYMLINK_NOFOLLOW (lstat): in that case stat the link itself.
+    // a38: one pass measures and copies the name; path_component_too_long()
+    // only needs to run when the total length could exceed NAME_MAX (255).
     char resolved_stat[MAXPATH];
-    strncpy(resolved_stat, statpath, MAXPATH - 1);
-    resolved_stat[MAXPATH - 1] = '\0';
+    {
+        int plen = 0;
+        while (statpath[plen] != 0) {
+            if (plen < MAXPATH - 1) resolved_stat[plen] = statpath[plen];
+            plen++;
+        }
+        if (plen > 255 && path_component_too_long(statpath))
+            return -ENAMETOOLONG;
+        if (plen >= MAXPATH - 1) plen = MAXPATH - 1;
+        resolved_stat[plen] = 0;
+    }
     /*
      * B89 (from B85): metadata lookup caches the final inode of one path walk,
      * and the leaf type decides whether a readlink probe is needed at all.
@@ -2645,8 +3210,7 @@ static int vfs_ext_stat_impl(const char *path, struct kstat *st, int nofollow,
             int sr = resolve_link_once(resolved_stat, link_tgt, MAXPATH);
             if (sr != 0)
                 break;
-            strncpy(resolved_stat, link_tgt, MAXPATH - 1);
-            resolved_stat[MAXPATH - 1] = '\0';
+            safestrcpy(resolved_stat, link_tgt, MAXPATH);
         }
     } else {
         r = dc_lookup_meta(resolved_stat, &ino, &inode, &sb);
@@ -3056,6 +3620,23 @@ int vfs_ext_is_dir(const char *path) {
     uint32_t ino;
     int r;
     if (path == NULL || path[0] == '\0') return -EINVAL;
+    /* Positive/negative path cache: on a hit the inode type is immutable
+     * (mode changes never turn a directory into a file), so a plain or
+     * negative entry can be answered without reading the inode block.
+     * Symlinks still take the full path below to preserve exact behavior. */
+    {
+        struct dcache_ent e;
+        uint64 gen;
+        if (dc_get(path, &e, &gen) == 0) {
+            if (e.ino == 0) return -(int)e.off;
+            if (e.etype != EXT4_INODE_MODE_SOFTLINK)
+                return e.etype == EXT4_INODE_MODE_DIRECTORY ? EOK : -ENOTDIR;
+        }
+    }
+    r = dc_lookup_meta(path, &ino, &inode, &sb);
+    if (r == EOK && ext4_inode_type(sb, &inode) != EXT4_INODE_MODE_SOFTLINK)
+        return ext4_inode_type(sb, &inode) == EXT4_INODE_MODE_DIRECTORY ? EOK : -ENOTDIR;
+    if (r == ENOENT || r == ENOTDIR) return -r;
     r = ext4_get_sblock(path, &sb);
     if (r != EOK) return -r;
     r = ext4_raw_inode_fill(path, &ino, &inode);
@@ -3092,7 +3673,12 @@ int vfs_ext_get_filesize(const char *path, uint64_t *size) {
     struct ext4_sblock *sb = NULL;
     uint32_t ino;
     b68_flush_path(path);
-    int r = ext4_get_sblock(path, &sb);
+    int r = dc_lookup_meta(path, &ino, &inode, &sb);
+    if (r == EOK && ext4_inode_type(sb, &inode) != EXT4_INODE_MODE_SOFTLINK) {
+        *size = ext4_inode_get_size(sb, &inode);
+        return EOK;
+    }
+    r = ext4_get_sblock(path, &sb);
     if (r != EOK) {
         return -r;
     }
@@ -3233,6 +3819,12 @@ struct inode *vfs_ext_namei(const char *name) {
     uint32_t ino = 0;
     struct ext4_sblock *sb = NULL;
 
+    {
+        struct dcache_ent e;
+        uint64 gen;
+        if (dc_get(name, &e, &gen) == 0 && e.ino == 0)
+            return NULL;
+    }
     inode = get_inode();
     if (inode == NULL) return NULL;
 
@@ -3243,7 +3835,7 @@ struct inode *vfs_ext_namei(const char *name) {
         uint32_t u = ext4_inode_get_uid(ext4_i);
         uint32_t g = ext4_inode_get_gid(ext4_i);
         uint64 sz = ext4_inode_get_size(sb, ext4_i);
-        strncpy(inode->i_info.fname, name, EXT4_PATH_LONG_MAX - 1);
+        safestrcpy(inode->i_info.fname, name, EXT4_PATH_LONG_MAX);
         inode->i_ino = ino;
         inode->i_op = &ext4_inode_op;
         inode->i_mode = m;
@@ -3251,6 +3843,13 @@ struct inode *vfs_ext_namei(const char *name) {
         inode->i_gid = g;
         inode->i_size = sz;
         return inode;
+    }
+    /* Missing paths are already definitively reported by the single
+     * ext4_lookup_meta() walk inside dc_lookup_meta(); retrying the full
+     * ext4_raw_inode_fill() walk would duplicate the directory search. */
+    if (r == ENOENT || r == ENOTDIR) {
+        free_inode(inode);
+        return NULL;
     }
 
     r = ext4_raw_inode_fill(name, &ino, ext4_i);
@@ -3266,7 +3865,7 @@ struct inode *vfs_ext_namei(const char *name) {
         struct ext4_mountpoint *mp = ext4_get_mountpoint(name);
         if (mp) sz = ext4_inode_get_size(&mp->fs.sb, ext4_i);
     }
-    strncpy(inode->i_info.fname, name, EXT4_PATH_LONG_MAX - 1);
+    safestrcpy(inode->i_info.fname, name, EXT4_PATH_LONG_MAX);
     inode->i_ino = ino;
     inode->i_op = &ext4_inode_op;
     inode->i_mode = m;

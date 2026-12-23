@@ -55,6 +55,10 @@ int fs_mount_set_path(filesystem_t *fs, const char *newpath);
 int fs_bind_add(const char *src, const char *dst, unsigned long flags);
 int fs_bind_remove(const char *dst);
 int fs_bind_translate(const char *path, char *out, int n);
+/* Fast-path counters: zero when no bind alias / secondary mount exists, so
+ * the common case skips the locks and path walks entirely. */
+extern volatile int fs_bind_nlive;
+extern volatile int fs_mount_nlive;
 int fs_mount_count(void);
 int fs_mount_info(int idx, const char **path, int *dev, fs_t *type, unsigned long *flags);
 const char *fs_mounts_text(void);

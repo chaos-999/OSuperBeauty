@@ -12,6 +12,479 @@
 #include "fs/vfs/ops.h"
 #include "errno.h"
 
+
+/* v2321: lazy ELF backing helpers.  The executable/interpreter file is
+ * opened once per exec; PT_LOAD pages are faulted in from it on first touch
+ * instead of being read+zeroed eagerly.  Any ineligible image falls back to
+ * the original eager loader in execve(). */
+struct file *exec_open_file_path(const char *path) {
+    struct file *f = filealloc();
+    if (!f) return 0;
+    f->f_flags = 0;
+    f->f_mode = 0;
+    f->f_count = 1;
+    if (path[0] == '/') {
+        safestrcpy(f->f_path, path, MAXPATH);
+    } else {
+        char abs[MAXPATH];
+        get_absolute_path(path, myproc()->cwd.path, abs);
+        safestrcpy(f->f_path, abs, MAXPATH);
+    }
+    int rc = vfs_ext_openat(f);
+    if (rc < 0) {
+        get_fops()->close(f);
+        return 0;
+    }
+    if (f->f_type != FD_REG && f->f_type != FD_RAMFS) {
+        get_fops()->close(f);
+        return 0;
+    }
+    return f;
+}
+
+static struct file *exec_open_interp_file(const char *path) {
+    struct file *f = exec_open_file_path(path);
+    if (f) return f;
+    const char *base = path;
+    for (const char *p = path; *p; p++)
+        if (*p == '/') base = p + 1;
+    char alt[MAXPATH];
+    const char *dirs[] = {"/musl/lib/", "/glibc/lib/"};
+    for (int d = 0; d < (int)(sizeof(dirs) / sizeof(dirs[0])); d++) {
+        int n = strlen(dirs[d]);
+        safestrcpy(alt, dirs[d], MAXPATH);
+        safestrcpy(alt + n, base, MAXPATH - n);
+        f = exec_open_file_path(alt);
+        if (f) return f;
+    }
+    if (strncmp(base, "ld-musl-", 8) == 0)
+        return exec_open_file_path("/musl/lib/libc.so");
+    return 0;
+}
+
+struct exec_img *exec_img_alloc(void) {
+    struct exec_img *im = (struct exec_img *)kmalloc(sizeof(struct exec_img));
+    if (!im) return 0;
+    im->refcnt = 1;
+    im->files[0] = im->files[1] = 0;
+    im->nseg = 0;
+    im->va_lo = ~0ULL;
+    im->va_hi = 0;
+    return im;
+}
+
+struct exec_img *exec_img_ref(struct exec_img *im) {
+    if (im) im->refcnt++;
+    return im;
+}
+
+void exec_img_put(struct exec_img *im) {
+    if (!im) return;
+    if (--im->refcnt > 0) return;
+    for (int i = 0; i < 2; i++) {
+        if (im->files[i]) {
+            get_fops()->close(im->files[i]);
+            im->files[i] = 0;
+        }
+    }
+    kfree(im);
+}
+
+static inline int exec_lazy_perm(void) {
+#ifdef RISCV
+    int p = PTE_W | PTE_X | PTE_R | PTE_U;
+#elif defined(LOONGARCH)
+#ifdef LA2K1000
+    int p = PTE_P | PTE_W | PTE_PLV | PTE_MAT | PTE_D | PTE_U;
+#else
+    int p = PTE_P | PTE_W | PTE_PLV | PTE_MAT | PTE_D;
+#endif
+#else
+    int p = 0;
+#endif
+#ifdef VF2
+    p |= PTE_A | PTE_D;
+#endif
+    return p;
+}
+
+static int exec_img_add(struct exec_img *im, uint64 va_start, uint64 va_end,
+                        uint64 file_off, uint64 file_end, uint32_t first_skip,
+                        int fidx) {
+    if (im->nseg >= EXEC_MAX_SEG) return -1;
+    if (va_end <= va_start) return 0;
+    /* Merge a contiguous zero gap with the previous zero gap if possible. */
+    if (fidx < 0 && im->nseg > 0) {
+        struct exec_seg *p = &im->seg[im->nseg - 1];
+        if (p->fidx < 0 && p->va_end == va_start) {
+            p->va_end = va_end;
+            if (va_end > im->va_hi) im->va_hi = va_end;
+            return 0;
+        }
+    }
+    struct exec_seg *s = &im->seg[im->nseg++];
+    s->va_start = va_start;
+    s->va_end = va_end;
+    s->file_off = file_off;
+    s->file_end = file_end;
+    s->first_skip = first_skip;
+    s->fidx = (int8_t)fidx;
+    if (va_start < im->va_lo) im->va_lo = va_start;
+    if (va_end > im->va_hi) im->va_hi = va_end;
+    return 0;
+}
+
+#ifdef LOONGARCH
+#ifndef LA2K1000
+static int exec_la_window_touch(struct proc *p, uint64 va, int *not_win) {
+    struct la_image *im = (p->lamm) ? p->lamm->img : 0;
+    if (!im || im->code_n <= 0) {
+        *not_win = 1;
+        return 0;
+    }
+    int wi = -1;
+    for (int i = 0; i < im->code_n; i++) {
+        if (im->code_trim_mask & (1u << i)) continue;
+        uint64 ws = im->code_va_arr[i];
+        if (va >= ws && va < ws + im->code_size[i]) {
+            wi = i;
+            break;
+        }
+    }
+    if (wi < 0) {
+        *not_win = 1;
+        return 0;
+    }
+    *not_win = 0;
+    struct exec_img *ex = p->eximg;
+    if (!ex) return -1;
+    uint64 wva = im->code_va_arr[wi];
+    uint32_t wsz = (uint32_t)im->code_size[wi];
+    struct exec_seg *s = 0;
+    for (int i = 0; i < ex->nseg; i++) {
+        if (wva >= ex->seg[i].va_start && wva < ex->seg[i].va_end) {
+            s = &ex->seg[i];
+            break;
+        }
+    }
+    if (!s || s->fidx < 0 || !ex->files[s->fidx]) return -1;
+    uint64 mem = im->code_mem[wi];
+    uint32_t bit = 1u << wi;
+    if (!(im->code_loadmask & bit)) {
+        uint64 skip = 0, foff;
+        if (wva == s->va_start) {
+            skip = s->first_skip;
+            foff = s->file_off;
+        } else {
+            foff = s->file_off + (wva - s->va_start) - s->first_skip;
+        }
+        uint64 file_end = s->file_end;
+        uint64 dstart = wva + skip;
+        uint64 n = 0;
+        if (dstart < file_end) {
+            n = file_end - dstart;
+            if (n > wsz - skip) n = wsz - skip;
+        }
+        if (skip || n < wsz) {
+            /* code_mem is non-zeroed; zero framing bytes (and full tail). */
+            if (skip) memset((void *)mem, 0, skip);
+            if (skip + n < wsz)
+                memset((void *)(mem + skip + n), 0, wsz - skip - n);
+        }
+        if (n) {
+            /* vfs_ext_readat caps a single request at 128 KiB. */
+            uint64 done = 0;
+            while (done < n) {
+                uint64 chunk = n - done;
+                if (chunk > 128 * 1024) chunk = 128 * 1024;
+                int r = get_fops()->readat(ex->files[s->fidx],
+                                           mem + skip + done,
+                                           (int)chunk, foff + done);
+                if (r != (int)chunk) return -1;
+                done += chunk;
+            }
+        }
+        im->code_loadmask |= bit;
+    }
+    int perm = PTE_P | PTE_W | PTE_PLV | PTE_MAT | PTE_D;
+#ifdef VF2
+    perm |= PTE_A | PTE_D;
+#endif
+    for (uint64 off = 0; off < wsz; off += PGSIZE) {
+        pte_t *pte = walk(p->pagetable, wva + off, 1);
+        if (!pte) return -1;
+        if (*pte & PTE_V) continue;
+        *pte = PA2PTE(mem + off) | perm | PTE_V;
+    }
+    if (im->code_ok) la_mm_sync(p);
+    return 1;
+}
+#endif
+#endif
+
+/* Validate that all PT_LOAD segments of @phs are lazy-friendly (monotonic
+ * page ranges, page-congruent file offsets, no page overlap, room in the
+ * exec_img table).  Returns 1 if the whole image can use lazy loading. */
+static int exec_lazy_check(struct proghdr *phs, int phnum, uint64 load_bias) {
+    int n = 0;
+    uint64 prev_end = 0;
+    for (int i = 0; i < phnum; i++) {
+        struct proghdr *ph = &phs[i];
+        if (ph->type != ELF_PROG_LOAD) continue;
+        if (ph->memsz < ph->filesz) return 0;
+        uint64 seg_va = load_bias + ph->vaddr;
+        if (seg_va + ph->memsz < seg_va) return 0;
+        if (ph->off < (seg_va & (PGSIZE - 1))) return 0;
+        if ((ph->off & (PGSIZE - 1)) != (seg_va & (PGSIZE - 1))) return 0;
+        uint64 vs = PGROUNDDOWN(seg_va);
+        uint64 ve = PGROUNDUP(seg_va + ph->memsz);
+        if (n > 0 && vs < prev_end) return 0;
+        prev_end = ve;
+        if (++n > 8) return 0;
+    }
+    return n > 0;
+}
+
+/* Returns 1 if handled, 0 if va is not in a lazy exec segment, -1 on error. */
+int exec_img_touch(struct proc *p, uint64 va) {
+    if (!p || !p->eximg) return 0;
+    struct exec_img *im = p->eximg;
+    va = PGROUNDDOWN(va);
+    if (va < im->va_lo || va >= im->va_hi) return 0;
+#ifdef LOONGARCH
+#ifndef LA2K1000
+    {
+        int not_win = 0;
+        int r = exec_la_window_touch(p, va, &not_win);
+        if (!not_win) return r;
+    }
+#endif
+#endif
+    struct exec_seg *s = 0;
+    for (int i = 0; i < im->nseg; i++) {
+        if (va >= im->seg[i].va_start && va < im->seg[i].va_end) {
+            s = &im->seg[i];
+            break;
+        }
+    }
+    if (!s) return 0;
+    pte_t *pte = walk(p->pagetable, va, 1);
+    if (!pte) return -1;
+    if (*pte & PTE_V) return 1;
+    int has_file = (s->fidx >= 0 && im->files[s->fidx] != 0);
+    uint64 skip = 0, foff = 0, dstart = va, n = 0;
+    if (has_file) {
+        skip = (va == s->va_start) ? s->first_skip : 0;
+        if (va == s->va_start)
+            foff = s->file_off;
+        else
+            foff = s->file_off + (va - s->va_start) - s->first_skip;
+        dstart = va + skip;
+        if (dstart < s->file_end) {
+            n = s->file_end - dstart;
+            if (n > PGSIZE - skip) n = PGSIZE - skip;
+        }
+    }
+    /* A file page whose entire 4 KiB is overwritten by readat() below needs
+     * no eager zeroing (kalloc()'s cbo.zero pass).  Partial pages, BSS and
+     * zero-gap segments still get a zero-filled page. */
+    void *mem = (has_file && skip == 0 && n == PGSIZE) ? kalloc_nz() : kalloc();
+    if (!mem) return -1;
+    if (has_file && n > 0) {
+        int r = get_fops()->readat(im->files[s->fidx],
+                                   (uint64)mem + skip, (int)n, foff);
+        if (r != (int)n) {
+            kfree(mem);
+            return -1;
+        }
+    }
+    *pte = PA2PTE((uint64)mem) | exec_lazy_perm() | PTE_V;
+    return 1;
+}
+
+/* Materialize lazy ELF pages overlapping [va,va+len) before mprotect()
+ * updates their PTE permissions (keeps RELRO/etc. semantics exact). */
+void exec_img_prepare_range(struct proc *p, uint64 va, uint64 len) {
+    if (!p || !p->eximg || len == 0) return;
+    struct exec_img *im = p->eximg;
+    uint64 start = PGROUNDDOWN(va);
+    uint64 end = PGROUNDUP(va + len);
+    if (end <= start || end <= im->va_lo || start >= im->va_hi) return;
+    for (int i = 0; i < im->nseg; i++) {
+        struct exec_seg *s = &im->seg[i];
+        uint64 a = s->va_start > start ? s->va_start : start;
+        uint64 e = s->va_end < end ? s->va_end : end;
+        if (e <= a) continue;
+        for (uint64 x = a; x < e; x += PGSIZE) {
+            if (exec_img_touch(p, x) < 0) return;
+        }
+    }
+}
+
+/* Drop lazy backing for [va,va+len) after munmap()/MAP_FIXED so a later
+ * fault on the unmapped address does not bring the ELF page back. */
+void exec_img_trim_range(struct proc *p, uint64 va, uint64 len) {
+    if (!p || !p->eximg || len == 0) return;
+    struct exec_img *im = p->eximg;
+    uint64 start = PGROUNDDOWN(va);
+    uint64 end = PGROUNDUP(va + len);
+    if (end <= start || end <= im->va_lo || start >= im->va_hi) return;
+#ifdef LOONGARCH
+    if (p->lamm && p->lamm->img) {
+        struct la_image *limg = p->lamm->img;
+        if (limg->code_ok &&
+            start < limg->code_va + limg->code_span &&
+            end > limg->code_va) {
+            la_code_disable(p);
+        }
+        for (int wi = 0; wi < limg->code_n; wi++) {
+            uint64 ws = limg->code_va_arr[wi];
+            uint64 we = ws + limg->code_size[wi];
+            if (start < we && end > ws)
+                limg->code_trim_mask |= (1u << wi);
+        }
+    }
+#endif
+    int i = 0;
+    while (i < im->nseg) {
+        struct exec_seg *s = &im->seg[i];
+        if (end <= s->va_start || start >= s->va_end) {
+            i++;
+            continue;
+        }
+        if (start <= s->va_start && end >= s->va_end) {
+            for (int j = i; j + 1 < im->nseg; j++)
+                im->seg[j] = im->seg[j + 1];
+            im->nseg--;
+            continue;
+        }
+        if (start <= s->va_start) {
+            uint64 d = end - s->va_start;
+            s->va_start = end;
+            if (s->fidx >= 0)
+                s->file_off = s->file_off + d - s->first_skip;
+            s->first_skip = 0;
+            i++;
+            continue;
+        }
+        if (end >= s->va_end) {
+            s->va_end = start;
+            if (s->file_end > start) s->file_end = start;
+            i++;
+            continue;
+        }
+        /* Split in the middle. */
+        if (im->nseg < EXEC_MAX_SEG) {
+            for (int j = im->nseg; j > i + 1; j--)
+                im->seg[j] = im->seg[j - 1];
+            im->nseg++;
+            struct exec_seg tail = *s;
+            tail.va_start = end;
+            if (tail.fidx >= 0)
+                tail.file_off = tail.file_off + (end - s->va_start) - tail.first_skip;
+            tail.first_skip = 0;
+            im->seg[i + 1] = tail;
+            s->va_end = start;
+            if (s->file_end > start) s->file_end = start;
+            i += 2;
+            continue;
+        }
+        /* Out of slots: drop the tail rather than resurrecting it later. */
+        s->va_end = start;
+        if (s->file_end > start) s->file_end = start;
+        i++;
+    }
+}
+
+/* Try to load a dynamic interpreter lazily from @path into @im (file slot 1).
+ * Returns 1 on success, 0 if it should use the old eager interpreter path,
+ * -1 on a malformed interpreter ELF. */
+static int exec_img_load_interp(struct exec_img *im, const char *path,
+                                uint64 base, uint64 *entry_out,
+                                uint64 *end_out) {
+    struct file *f = exec_open_interp_file(path);
+    if (!f) return 0;
+    struct elfhdr lelf;
+    if (get_fops()->readat(f, (uint64)&lelf, sizeof(lelf), 0) != sizeof(lelf) ||
+        lelf.magic != ELF_MAGIC) {
+        get_fops()->close(f);
+        return -1;
+    }
+    if (lelf.phnum > 16) {
+        get_fops()->close(f);
+        return 0;
+    }
+    struct proghdr phs[16];
+    if (lelf.phnum &&
+        get_fops()->readat(f, (uint64)phs, (int)(lelf.phnum * sizeof(struct proghdr)),
+                           lelf.phoff) != (int)(lelf.phnum * sizeof(struct proghdr))) {
+        get_fops()->close(f);
+        return -1;
+    }
+    uint64 maxend = base;
+    /* Validate & check overlap before mutating im. */
+    struct { uint64 vs, ve; uint64 fo, fe; uint32_t fs; } tmp[16];
+    int ntmp = 0;
+    for (int i = 0; i < (int)lelf.phnum; i++) {
+        struct proghdr *ph = &phs[i];
+        if (ph->type != ELF_PROG_LOAD) continue;
+        if (ph->memsz < ph->filesz) { get_fops()->close(f); return -1; }
+        if (ph->vaddr + ph->memsz < ph->vaddr) { get_fops()->close(f); return -1; }
+        uint64 va = base + ph->vaddr;
+        uint64 vend = va + ph->memsz;
+        if (va < base || vend < va) { get_fops()->close(f); return -1; }
+        if (uva_shadowed(va, ph->memsz)) { get_fops()->close(f); return -1; }
+        if (((ph->off & (PGSIZE - 1)) != (va & (PGSIZE - 1)))) {
+            get_fops()->close(f);
+            return 0; /* unusual layout: eager loader */
+        }
+        if (ph->off < (va & (PGSIZE - 1))) {
+            get_fops()->close(f);
+            return 0;
+        }
+        uint64 vs = PGROUNDDOWN(va);
+        uint64 ve = PGROUNDUP(vend);
+        if (ntmp >= 16 || im->nseg + ntmp >= EXEC_MAX_SEG) {
+            get_fops()->close(f);
+            return 0;
+        }
+        /* Overlap with already-added main/interp segments or within tmp? */
+        for (int k = 0; k < im->nseg; k++) {
+            struct exec_seg *os = &im->seg[k];
+            if (vs < os->va_end && ve > os->va_start) {
+                get_fops()->close(f);
+                return 0;
+            }
+        }
+        for (int k = 0; k < ntmp; k++) {
+            if (vs < tmp[k].ve && ve > tmp[k].vs) {
+                get_fops()->close(f);
+                return 0;
+            }
+        }
+        tmp[ntmp].vs = vs;
+        tmp[ntmp].ve = ve;
+        tmp[ntmp].fo = ph->off;
+        tmp[ntmp].fe = va + ph->filesz;
+        tmp[ntmp].fs = (uint32_t)(va & (PGSIZE - 1));
+        ntmp++;
+        if (vend > maxend) maxend = vend;
+    }
+    im->files[1] = f;
+    for (int i = 0; i < ntmp; i++) {
+        if (exec_img_add(im, tmp[i].vs, tmp[i].ve, tmp[i].fo, tmp[i].fe,
+                         tmp[i].fs, 1) < 0) {
+            /* Should not happen after capacity check; roll back. */
+            im->files[1] = 0;
+            get_fops()->close(f);
+            return 0;
+        }
+    }
+    *entry_out = base + lelf.entry;
+    if (end_out) *end_out = maxend;
+    return 1;
+}
+
 int flags2perm(int flags) {
 #ifdef RISCV
     int perm = 0;
@@ -93,8 +566,12 @@ static void set_exec_path(const char *path) {
         && (path[14] == '\0' || path[14] == '/'))
         return;
 
-    get_absolute_path(path, p->cwd.path, absolute);
-    safestrcpy(p->exec_path, absolute, MAXPATH);
+    if (path[0] == '/') {
+        safestrcpy(p->exec_path, path, MAXPATH);
+    } else {
+        get_absolute_path(path, p->cwd.path, absolute);
+        safestrcpy(p->exec_path, absolute, MAXPATH);
+    }
 }
 
 #if defined(RISCV) || defined(LOONGARCH)
@@ -179,6 +656,9 @@ static int exec_load_interp(pagetable_t pagetable, struct inode *ip,
 #elif defined(LOONGARCH)
         int perm = PTE_P | PTE_W | PTE_PLV | PTE_MAT | PTE_D;
 #endif
+#ifdef VF2
+        perm |= PTE_A | PTE_D;
+#endif
         /* kalloc() already zeroes the page.  The old loop zeroed every
          * interpreter page twice (kalloc + memset) and then cleared BSS a
          * third time.  Use kalloc_nz() and zero only the bytes outside the
@@ -186,6 +666,10 @@ static int exec_load_interp(pagetable_t pagetable, struct inode *ip,
          * that image directly. */
         uint64 fstart = va;
         uint64 fend = va + ph.filesz;
+        /* Cache the leaf page-table page across consecutive pages instead
+         * of walking all levels for every 4 KiB of the interpreter
+         * (glibc's ld.so is ~1.4 MiB on LA). */
+        pte_t *l0 = 0;
         for (uint64 pg = PGROUNDDOWN(va); pg < PGROUNDUP(vend); pg += PGSIZE) {
             char *mem = kalloc_nz();
             if (mem == 0)
@@ -198,10 +682,20 @@ static int exec_load_interp(pagetable_t pagetable, struct inode *ip,
                 uint64 s = (fend > pg) ? (fend - pg) : 0;
                 memset(mem + s, 0, PGSIZE - s);
             }
-            if (mappages(pagetable, pg, PGSIZE, (uint64)mem, perm) < 0) {
-                kfree(mem);
-                return -1;
+            int li = PX(0, pg);
+            pte_t *pte;
+            if (l0 == 0 || li == 0) {
+                pte = walk(pagetable, pg, 1);
+                if (pte == 0) {
+                    kfree(mem);
+                    return -1;
+                }
+                l0 = (li == 0) ? pte : (pte - li);
+            } else {
+                pte = &l0[li];
             }
+            if (*pte & PTE_V) panic("mappages: remap");
+            *pte = PA2PTE((uint64)mem) | perm | PTE_V;
         }
 
         /* 拷贝文件内容。va 可能不是页对齐的。改为 64 KiB 批量读，避免每页
@@ -336,6 +830,9 @@ int execve(char *path, char **argv, char **envp) {
     struct elfhdr elf;
     struct inode *ip;
     struct proghdr ph;
+    struct proghdr phs[16];
+    int use_phs = 0, lazy = 0;
+    struct exec_img *eximg = 0;
     char interp_buf[MAXPATH] = {0};
     uint64 interp_off = 0, interp_len = 0;
     uint64 interp_base = 0, interp_entry = 0, interp_end = 0;
@@ -426,6 +923,14 @@ restart:
         goto bad;
     }
 
+    use_phs = (elf.phnum > 0 && elf.phnum <= 16 &&
+               elf.phentsize == sizeof(struct proghdr));
+    if (use_phs) {
+        if (ip->i_op->read(ip, 0, (uint64)phs, elf.phoff,
+                           elf.phnum * sizeof(struct proghdr)) !=
+            (int)(elf.phnum * sizeof(struct proghdr)))
+            goto bad;
+    }
     if ((pagetable = proc_pagetable(p)) == 0) goto bad;
 
     /*
@@ -440,6 +945,19 @@ restart:
     uint64 load_bias = (elf.type == 3 /* ET_DYN */) ? 0x10000 : 0;
     uint64 elf_entry = load_bias + elf.entry;
 
+    if (use_phs && exec_lazy_check(phs, elf.phnum, load_bias)) {
+        eximg = exec_img_alloc();
+        if (eximg) {
+            eximg->files[0] = exec_open_file_path(path);
+            if (eximg->files[0])
+                lazy = 1;
+            else {
+                exec_img_put(eximg);
+                eximg = 0;
+            }
+        }
+    }
+
     // printf("execve: Loading %s, ELF entry point: 0x%lx\n", path, elf_entry);
 
     // Load program into memory.  Map from the first segment base (not 0),
@@ -448,8 +966,11 @@ restart:
     uint64 start_vaddr = 0;
     int first_load_set = 0;
     int start_set = 0;
+    uint64 lazy_last = 0;
+    int lazy_have_last = 0;
     for (i = 0, off = elf.phoff; i < elf.phnum; i++, off += sizeof(ph)) {
-        if (ip->i_op->read(ip, 0, (uint64)&ph, off, sizeof(ph)) != sizeof(ph)) goto bad;
+        if (use_phs) ph = phs[i];
+        else if (ip->i_op->read(ip, 0, (uint64)&ph, off, sizeof(ph)) != sizeof(ph)) goto bad;
         if (ph.type == ELF_PROG_INTERP) {
             if (ph.filesz < MAXPATH) {
                 interp_off = ph.off;
@@ -473,6 +994,22 @@ restart:
         uint64 sz1;
         uint64 alloc_lo = start_vaddr;
         uint64 alloc_hi = PGROUNDUP(seg_end);
+        if (lazy) {
+            uint64 vs = PGROUNDDOWN(seg_va);
+            if (lazy_have_last && vs > lazy_last) {
+                if (exec_img_add(eximg, lazy_last, vs, 0, vs, 0, -1) < 0)
+                    goto bad;
+            }
+            uint64 foff = ph.off - (seg_va & (PGSIZE - 1));
+            if (exec_img_add(eximg, vs, alloc_hi, foff,
+                             seg_va + ph.filesz, 0, 0) < 0)
+                goto bad;
+            lazy_last = alloc_hi;
+            lazy_have_last = 1;
+            start_vaddr = alloc_hi;
+            sz = alloc_hi;
+            continue;
+        }
         if ((sz1 = uvmalloc_nz(pagetable, alloc_lo, alloc_hi,
                                PTE_W | PTE_X | PTE_R | PTE_U)) == 0)
             goto bad;
@@ -507,19 +1044,32 @@ restart:
 
     /* 动态链接：加载解释器，并把入口切到解释器。 */
     if (interp_len > 0) {
-        struct inode *lip = exec_open_interp(interp_buf);
-        if (lip == 0) {
-            printf("execve: interpreter not found: %s\n", interp_buf);
-            goto bad;
-        }
-        lip->i_op->lock(lip);
         interp_base = 0x40000000;
-        if (exec_load_interp(pagetable, lip, interp_base, &interp_entry, &interp_end) < 0) {
-            lip->i_op->unlock(lip);
-            goto bad;
+        int interp_done = 0;
+        if (lazy && eximg) {
+            int ir = exec_img_load_interp(eximg, interp_buf, interp_base,
+                                          &interp_entry, &interp_end);
+            if (ir > 0) {
+                has_interp = 1;
+                interp_done = 1;
+            } else if (ir < 0) {
+                goto bad;
+            }
         }
-        lip->i_op->unlock(lip);
-        has_interp = 1;
+        if (!interp_done) {
+            struct inode *lip = exec_open_interp(interp_buf);
+            if (lip == 0) {
+                printf("execve: interpreter not found: %s\n", interp_buf);
+                goto bad;
+            }
+            lip->i_op->lock(lip);
+            if (exec_load_interp(pagetable, lip, interp_base, &interp_entry, &interp_end) < 0) {
+                lip->i_op->unlock(lip);
+                goto bad;
+            }
+            lip->i_op->unlock(lip);
+            has_interp = 1;
+        }
     }
 
     p = myproc();
@@ -645,6 +1195,9 @@ restart:
 
     // Commit to the user image.
     oldpagetable = p->pagetable;
+    struct exec_img *old_eximg = p->eximg;
+    p->eximg = eximg;
+    eximg = 0;
     uint64 old_interp_start = p->interp_start, old_interp_end = p->interp_end;
     p->pagetable = pagetable;
 #ifdef RISCV
@@ -717,6 +1270,7 @@ restart:
                      (old_interp_end - old_interp_start + PGSIZE - 1) / PGSIZE, 1);
         proc_freepagetable(oldpagetable, oldsz);
     }
+    if (old_eximg) exec_img_put(old_eximg);
     /* The new image is private now: reset the CLONE_VM/VMA/TID state. */
     p->pt_shared = 0;
     p->tg_shared = 0;
@@ -762,6 +1316,7 @@ bad:
      * ip is set to 0 after the success-path put, so this guard is safe.
      */
     if (pagetable) proc_freepagetable(pagetable, sz);
+    if (eximg) exec_img_put(eximg);
     if (ip) ip->i_op->unlock(ip);
     return ret;
 }
@@ -820,6 +1375,9 @@ int execve(char *path, char **argv, char **envp) {
     struct elfhdr elf;
     struct inode *ip;
     struct proghdr ph;
+    struct proghdr phs[16];
+    int use_phs = 0, lazy = 0;
+    struct exec_img *eximg = 0;
     char interp_buf[MAXPATH] = {0};
     uint64 interp_off = 0, interp_len = 0;
     uint64 interp_base = 0, interp_entry = 0, interp_end = 0;
@@ -900,6 +1458,14 @@ restart:
         ret = -ENOEXEC;  // 非 ELF（脚本）：让 shell 回退到解释执行
         goto bad;
     }
+    use_phs = (elf.phnum > 0 && elf.phnum <= 16 &&
+               elf.phentsize == sizeof(struct proghdr));
+    if (use_phs) {
+        if (ip->i_op->read(ip, 0, (uint64)phs, elf.phoff,
+                           elf.phnum * sizeof(struct proghdr)) !=
+            (int)(elf.phnum * sizeof(struct proghdr)))
+            goto bad;
+    }
     if ((pagetable = proc_pagetable(p)) == 0) goto bad;
 
     /* ET_DYN (PIE) images are linked with their first LOAD at vaddr 0.
@@ -910,6 +1476,18 @@ restart:
     uint64 start_vaddr = 0;
     int first_load_set = 0;
     int start_set = 0;
+    if (use_phs && exec_lazy_check(phs, elf.phnum, load_bias)) {
+        eximg = exec_img_alloc();
+        if (eximg) {
+            eximg->files[0] = exec_open_file_path(path);
+            if (eximg->files[0])
+                lazy = 1;
+            else {
+                exec_img_put(eximg);
+                eximg = 0;
+            }
+        }
+    }
     /* v2315: allocate LA address-space metadata and a contiguous code block
      * for the largest aligned R-X prefix of a non-PIE image. */
     newmm = la_mm_alloc();
@@ -924,7 +1502,8 @@ restart:
             for (int pi = 0; pi < (int)elf.phnum && im->code_n == 0; pi++) {
                 struct proghdr pph;
                 uint64 poff = elf.phoff + (uint64)pi * sizeof(pph);
-                if (ip->i_op->read(ip, 0, (uint64)&pph, poff, sizeof(pph)) != sizeof(pph))
+                if (use_phs) pph = phs[pi];
+                else if (ip->i_op->read(ip, 0, (uint64)&pph, poff, sizeof(pph)) != sizeof(pph))
                     goto bad;
                 if (pph.type != ELF_PROG_LOAD) continue;
                 if (!(pph.flags & ELF_PROG_FLAG_EXEC) || (pph.flags & ELF_PROG_FLAG_WRITE)) continue;
@@ -934,7 +1513,9 @@ restart:
                 if (end > pph.vaddr + pph.memsz) end = PGROUNDUP(pph.vaddr + pph.memsz);
                 uint64 base = cur;
                 while (im->code_n < LA_MAX_CODE_WIN) {
-                    uint64 cs = 1048576;
+                    /* Lazy mode splits the code window into <=256 KiB windows
+                     * so an exec only reads the chunks actually executed. */
+                    uint64 cs = lazy ? 262144 : 1048576;
                     while (cs >= 8192) {
                         if ((cur & (cs - 1)) == 0 && cur + cs <= end) break;
                         cs >>= 1;
@@ -944,6 +1525,7 @@ restart:
                     if (mem == 0) goto bad;
                     page_ref_set_block((void *)mem, (int)(cs / PGSIZE));
                     int wi = im->code_n;
+                    im->code_va_arr[wi] = cur;
                     im->code_size[wi] = cs;
                     im->code_mem[wi] = mem;
                     uint64 psz = cs / 2;
@@ -965,8 +1547,11 @@ restart:
         }
 #endif
     }
+    uint64 lazy_last = 0;
+    int lazy_have_last = 0;
     for (i = 0, off = elf.phoff; i < elf.phnum; i++, off += sizeof(ph)) {
-        if (ip->i_op->read(ip, 0, (uint64)&ph, off, sizeof(ph)) != sizeof(ph)) goto bad;
+        if (use_phs) ph = phs[i];
+        else if (ip->i_op->read(ip, 0, (uint64)&ph, off, sizeof(ph)) != sizeof(ph)) goto bad;
         if (ph.type == ELF_PROG_INTERP) {
             if (ph.filesz < MAXPATH) {
                 interp_off = ph.off;
@@ -990,6 +1575,22 @@ restart:
             uint64 sz1;
             uint64 alloc_lo = PGROUNDDOWN(start_vaddr);
             uint64 alloc_hi = PGROUNDUP(seg_va + ph.memsz);
+            if (lazy) {
+                uint64 vs = PGROUNDDOWN(seg_va);
+                if (lazy_have_last && vs > lazy_last) {
+                    if (exec_img_add(eximg, lazy_last, vs, 0, vs, 0, -1) < 0)
+                        goto bad;
+                }
+                uint64 foff = ph.off - (seg_va & (PGSIZE - 1));
+                if (exec_img_add(eximg, vs, alloc_hi, foff,
+                                 seg_va + ph.filesz, 0, 0) < 0)
+                    goto bad;
+                lazy_last = alloc_hi;
+                lazy_have_last = 1;
+                start_vaddr = alloc_hi;
+                sz = alloc_hi;
+                continue;
+            }
             struct la_image *cim = newmm->img;
             int code_window = cim && cim->code_ok && cim->code_n > 0 &&
                               cim->code_va == seg_va &&
@@ -1002,11 +1603,12 @@ restart:
                     uint64 wa = cim->code_va;
                     for (int wj = 0; wj < wi; wj++) wa += cim->code_size[wj];
                     uint64 wend = wa + cim->code_size[wi];
-                    for (uint64 ca = wa; ca < wend; ca += PGSIZE) {
-                        if (mappages(pagetable, ca, PGSIZE,
-                                     cim->code_mem[wi] + (ca - wa), cperm) < 0)
-                            goto bad;
-                    }
+                    /* The whole code window is physically contiguous, so
+                     * map it with a single mappages() call (which caches
+                     * the leaf table) instead of one walk per 4 KiB. */
+                    if (mappages(pagetable, wa, wend - wa,
+                                 cim->code_mem[wi], cperm) < 0)
+                        goto bad;
                     win_end = wend;
                 }
 #endif
@@ -1055,21 +1657,35 @@ restart:
 
     /* 动态链接：加载解释器，并把入口切到解释器。 */
     if (interp_len > 0) {
-        struct inode *lip = exec_open_interp(interp_buf);
-        if (lip == 0) {
-            printf("execve: interpreter not found: %s\n", interp_buf);
-            ret = -ENOENT;
-            goto bad;
-        }
-        lip->i_op->lock(lip);
         interp_base = 0x40000000;
-        if (exec_load_interp(pagetable, lip, interp_base, &interp_entry, &interp_end) < 0) {
-            lip->i_op->unlock(lip);
-            ret = -ENOEXEC;
-            goto bad;
+        int interp_done = 0;
+        if (lazy && eximg) {
+            int ir = exec_img_load_interp(eximg, interp_buf, interp_base,
+                                          &interp_entry, &interp_end);
+            if (ir > 0) {
+                has_interp = 1;
+                interp_done = 1;
+            } else if (ir < 0) {
+                ret = -ENOEXEC;
+                goto bad;
+            }
         }
-        lip->i_op->unlock(lip);
-        has_interp = 1;
+        if (!interp_done) {
+            struct inode *lip = exec_open_interp(interp_buf);
+            if (lip == 0) {
+                printf("execve: interpreter not found: %s\n", interp_buf);
+                ret = -ENOENT;
+                goto bad;
+            }
+            lip->i_op->lock(lip);
+            if (exec_load_interp(pagetable, lip, interp_base, &interp_entry, &interp_end) < 0) {
+                lip->i_op->unlock(lip);
+                ret = -ENOEXEC;
+                goto bad;
+            }
+            lip->i_op->unlock(lip);
+            has_interp = 1;
+        }
     }
 
     p = myproc();
@@ -1215,6 +1831,9 @@ restart:
     }
 
     oldpagetable = p->pagetable;
+    struct exec_img *old_eximg = p->eximg;
+    p->eximg = eximg;
+    eximg = 0;
     uint64 old_interp_start = p->interp_start, old_interp_end = p->interp_end;
     p->pagetable = pagetable;
 #ifdef RISCV
@@ -1298,6 +1917,7 @@ restart:
                      (old_interp_end - old_interp_start + PGSIZE - 1) / PGSIZE, 1);
         proc_freepagetable(oldpagetable, oldsz);
     }
+    if (old_eximg) exec_img_put(old_eximg);
 #ifdef LOONGARCH
     if (old_lamm) la_mm_put(old_lamm);
 #endif
@@ -1343,6 +1963,7 @@ bad:
     if (newmm) la_mm_put(newmm);
 #endif
     if (pagetable) proc_freepagetable(pagetable, sz);
+    if (eximg) exec_img_put(eximg);
     if (ip) ip->i_op->unlock(ip);
     return ret;
 }
@@ -1353,13 +1974,58 @@ bad:
 // va must be page-aligned
 // and the pages from va to va+sz must already be mapped.
 // Returns 0 on success, -1 on failure.
+/* v2321: largest read size accepted by the ext4 inode read path. */
+#define LOADSEG_DIRECT_MAX (128 * 1024)
+/* Minimum physically-contiguous bytes worth bypassing the bounce buffer.
+ * Below this the per-read inode overhead (ext4_file setup/fseek) is larger
+ * than the memmove it would save. */
+#define LOADSEG_DIRECT_MIN (16 * 1024)
+
 static int loadseg_buf(pagetable_t pagetable, uint64 va, struct inode *ip,
                        uint offset, uint sz, char *kbuf, uint bufsz) {
     uint i, done;
     uint n, chunk, intra;
     uint64 pa, cur;
 
-    for (i = 0; i < sz; i += n) {
+    i = 0;
+    while (i < sz) {
+        /*
+         * Try to read directly into the mapped user pages.  walkaddr()
+         * returns a kernel-addressable alias of the page (LA DMW window,
+         * RV kernel direct map), so an i_op->read() can write straight
+         * into contiguous ELF text/BSS pages without the bounce-buffer
+         * memmove (two copies per byte -> one).  LA's huge code windows
+         * are physically contiguous, so most of a binary's text uses this.
+         */
+        uint __n = sz - i;
+        if (__n > LOADSEG_DIRECT_MAX)
+            __n = LOADSEG_DIRECT_MAX;
+        cur = va + i;
+        pa = walkaddr(pagetable, PGROUNDDOWN(cur));
+        if (pa == 0) panic("loadseg: address should exist");
+        intra = (uint)(cur & (PGSIZE - 1));
+        uint __pages = (intra + __n + PGSIZE - 1) / PGSIZE;
+        uint __contig = 1;
+        uint64 __prev = pa;
+        while (__contig < __pages) {
+            uint64 __nxt = walkaddr(pagetable,
+                                    PGROUNDDOWN(cur) + (uint64)__contig * PGSIZE);
+            if (__nxt != __prev + PGSIZE)
+                break;
+            __prev = __nxt;
+            __contig++;
+        }
+        uint64 __bytes = (uint64)__contig * PGSIZE - intra;
+        if (__bytes > __n)
+            __bytes = __n;
+        if (__bytes >= LOADSEG_DIRECT_MIN) {
+            if (ip->i_op->read(ip, 0, pa + intra, offset + i,
+                               (uint)__bytes) != (int)__bytes)
+                return -1;
+            i += (uint)__bytes;
+            continue;
+        }
+
         n = sz - i;
         if (n > bufsz)
             n = bufsz;
@@ -1376,6 +2042,7 @@ static int loadseg_buf(pagetable_t pagetable, uint64 va, struct inode *ip,
             memmove((void *)(pa + intra), kbuf + done, chunk);
             done += chunk;
         }
+        i += n;
     }
     return 0;
 }

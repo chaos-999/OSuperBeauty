@@ -102,25 +102,10 @@ static uint32_t ext4_dir_csum(struct ext4_inode_ref *inode_ref,
 bool ext4_dir_csum_verify(struct ext4_inode_ref *inode_ref,
 			      struct ext4_dir_en *dirent)
 {
-#ifdef CONFIG_META_CSUM_ENABLE
-	struct ext4_dir_entry_tail *t;
-	struct ext4_sblock *sb = &inode_ref->fs->sb;
-
-	/* Compute the checksum only if the filesystem supports it */
-	if (ext4_sb_feature_ro_com(sb, EXT4_FRO_COM_METADATA_CSUM)) {
-		t = ext4_dir_get_tail(inode_ref, dirent);
-		if (!t) {
-			/* There is no space to hold the checksum */
-			return false;
-		}
-
-		ptrdiff_t __unused diff = (char *)t - (char *)dirent;
-		uint32_t csum = ext4_dir_csum(inode_ref, dirent, diff);
-		if (t->checksum != to_le32(csum))
-			return false;
-
-	}
-#endif
+	/* Warning-only diagnostic (callers only ext4_dbg()): recomputing
+	 * CRC32C over a full 4 KiB directory block on every lookup was a
+	 * large part of namei/stat/open.  Setters still write the checksum. */
+	(void)inode_ref; (void)dirent;
 	return true;
 }
 

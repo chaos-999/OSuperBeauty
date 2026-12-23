@@ -15,30 +15,25 @@
 #include "platform.h"
 #include "lock/lock.h"
 
-static inline int fastspin_enter(struct spinlock *lk) {
-    int was_on;
+static inline __attribute__((always_inline)) int fastspin_enter(struct spinlock *lk) {
+    /* Use the kernel_ie software mirror (intr_get/intr_off): CSR accesses
+     * are ~90ns helper calls under TCG, and kernel task context runs with
+     * interrupts already off, so the common path is memory-only.  Nested
+     * calls restore exactly to the caller's prior interrupt state. */
+    int was_on = kernel_ie;   /* mirror is always 0 or 1 */
+    if (was_on) {
 #ifdef RISCV
-    uint64 old;
-    __asm__ volatile("csrrc %0, sstatus, %1"
-                     : "=r"(old)
-                     : "r"((uint64)SSTATUS_SIE)
-                     : "memory");
-    was_on = (old & SSTATUS_SIE) != 0;
+        asm volatile("csrci sstatus, 2" ::: "memory");
 #else
-    uint32 old = r_csr_crmd();
-    w_csr_crmd(old & ~CSR_CRMD_IE);
-    was_on = (old & CSR_CRMD_IE) != 0;
+        w_csr_crmd(r_csr_crmd() & ~CSR_CRMD_IE);
 #endif
+        kernel_ie = 0;
+    }
     while (__sync_lock_test_and_set(&lk->locked, 1) != 0) { }
     return was_on;
 }
 
-static inline void fastspin_exit(struct spinlock *lk, int was_on) {
+static inline __attribute__((always_inline)) void fastspin_exit(struct spinlock *lk, int was_on) {
     __sync_lock_release(&lk->locked);
-#ifdef RISCV
-    if (was_on)
-        __asm__ volatile("csrs sstatus, %0" : : "r"((uint64)SSTATUS_SIE) : "memory");
-#else
-    if (was_on) w_csr_crmd(r_csr_crmd() | CSR_CRMD_IE);
-#endif
+    if (was_on) intr_on();
 }

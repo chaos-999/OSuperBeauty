@@ -16,27 +16,26 @@ handle_tlbr:
 	la.local $t1, la_h_code_limit
 	ld.d	$t1, $t1, 0
 	bge	$t0, $t1, tlbr_check_data
-	/* Huge code window: save t2/t3 only on this rare path. */
+	/* Huge code window: save t2/t3 only on this rare path.  v2321: code
+	 * windows may be lazily populated; scan the sorted loaded rng[] list. */
 	csrwr	$t2, LOONGARCH_CSR_SAVE2
 	csrwr	$t3, LOONGARCH_CSR_SAVE3
-	la.local $t2, la_h_code_end
-	ld.d	$t3, $t2, 0
-	blt	$t0, $t3, tlbr_code0
-	ld.d	$t3, $t2, 8
-	blt	$t0, $t3, tlbr_code1
-	ld.d	$t3, $t2, 16
-	blt	$t0, $t3, tlbr_code2
-	li.d	$t3, 3
-	b	tlbr_code_idx
-tlbr_code0:
-	li.d	$t3, 0
-	b	tlbr_code_idx
-tlbr_code1:
-	li.d	$t3, 1
-	b	tlbr_code_idx
-tlbr_code2:
-	li.d	$t3, 2
-tlbr_code_idx:
+	la.local $t1, la_h_code_rng
+	la.local $t2, la_h_code_n
+	ld.d	$t2, $t2, 0
+tlbr_scan:
+	beqz	$t2, tlbr_huge_miss
+	ld.d	$t3, $t1, 0
+	blt	$t0, $t3, tlbr_huge_miss
+	ld.d	$t3, $t1, 8
+	blt	$t0, $t3, tlbr_found
+	addi.d	$t1, $t1, 16
+	addi.d	$t2, $t2, -1
+	b	tlbr_scan
+tlbr_found:
+	la.local $t3, la_h_code_rng
+	sub.d	$t3, $t1, $t3
+	srli.d	$t3, $t3, 4
 	ori	$t0, $t3, 0x800
 	slli.d	$t2, $t3, 3
 	la.local $t1, la_h_code_elo0
@@ -58,6 +57,11 @@ tlbr_code_idx:
 	csrwr	$t0, LOONGARCH_CSR_TLBIDX
 	tlbwr
 	b	tlbr_huge_done
+
+tlbr_huge_miss:
+	csrrd	$t3, LOONGARCH_CSR_SAVE3
+	csrrd	$t2, LOONGARCH_CSR_SAVE2
+	b	tlbr_check_data
 
 tlbr_check_data:
 	/* ---- per-process 128K heap window (PS=16, writable) ---- */

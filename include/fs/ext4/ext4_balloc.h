@@ -101,6 +101,18 @@ int ext4_balloc_alloc_block(struct ext4_inode_ref *inode_ref,
 			    ext4_fsblk_t goal,
 			    ext4_fsblk_t *baddr);
 
+/**@brief   Allocate a contiguous run of blocks (bounded by max_count).
+ * @param   inode_ref inode reference
+ * @param   goal      preferred first block
+ * @param   max_count maximum blocks requested (>= 1)
+ * @param   baddr     allocated first block address
+ * @param   count     in: max_count, out: allocated count
+ * @return  standard error code
+ */
+int ext4_balloc_alloc_blocks(struct ext4_inode_ref *inode_ref,
+			     ext4_fsblk_t goal, uint32_t max_count,
+			     ext4_fsblk_t *baddr, uint32_t *count);
+
 /**@brief   Try allocate selected block.
  * @param   inode_ref inode reference
  * @param   baddr block address to allocate

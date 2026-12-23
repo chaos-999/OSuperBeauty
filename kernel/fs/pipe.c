@@ -10,6 +10,11 @@
 #include "signal.h"
 #include "pipe.h"
 
+/* inline spinlock fast path (see proc.h) */
+#define acquire(lk) fastlock_acquire(lk)
+#define release(lk) fastlock_release(lk)
+
+
 int pipealloc(struct file **f0, struct file **f1) {
     struct pipe *pi;
 

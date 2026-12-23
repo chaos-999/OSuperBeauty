@@ -10,11 +10,21 @@
 #include "errno.h"
 #include "time.h"
 
+/* a80: inline the lock fast path in the futex bucket wait/wake loops. */
+#define acquire(lk) fastlock_acquire(lk)
+#define release(lk) fastlock_release(lk)
+
 // Global futex hash table
 struct futex_bucket futex_table[FUTEX_HASHSIZE];
 
 // Hash function for futex addresses
 static uint32 futex_hash(uint64 uaddr) { return (uaddr >> 2) % FUTEX_HASHSIZE; }
+
+/* Inline copy of signal_pending() for the futex wait loops: avoids an
+ * out-of-line call on every wait/interrupt check (identical expression). */
+static inline int futex_sig_pending(struct proc *p) {
+    return (p->sig_pending & ~p->sig_blocked.__val[0]) != 0;
+}
 
 /*
  * Absolute futex deadlines are expressed in the caller's clock
@@ -40,6 +50,26 @@ void futex_init(void) {
         initlock(&futex_table[i].lock, "futex");
         list_init(&futex_table[i].waiters);
     }
+}
+
+/*
+ * Read the 32-bit futex word.  An aligned word on a resident page is read
+ * straight through its kernel mapping; otherwise fall back to copyin() so
+ * lazy/COW/error semantics stay identical.  *kp is set to the direct
+ * pointer when available so the under-lock re-check skips a second walk.
+ */
+static int futex_get_u32(pagetable_t pt, uint64 uaddr, uint32 *out,
+                         volatile uint32 **kp) {
+    if ((uaddr & 3) == 0) {
+        volatile uint32 *q = (volatile uint32 *)uvm_quick_userptr(pt, uaddr, 4, 0);
+        if (q) {
+            *out = *q;
+            if (kp) *kp = q;
+            return 0;
+        }
+    }
+    if (kp) *kp = 0;
+    return copyin(pt, (char *)out, uaddr, sizeof(uint32));
 }
 
 /*
@@ -86,7 +116,8 @@ static uint64 futex_wait_common(uint64 uaddr, uint32 val, uint32 bitset, uint64 
      * below; without that re-check a waker that stores the new value and
      * calls FUTEX_WAKE between this copyin and list_add() would be lost.
      */
-    if (copyin(p->pagetable, (char *)&current_val, uaddr, sizeof(uint32)) < 0) {
+    volatile uint32 *ukp = 0;
+    if (futex_get_u32(p->pagetable, uaddr, &current_val, &ukp) < 0) {
         return -EFAULT;
     }
     if (current_val != val) {
@@ -98,12 +129,14 @@ static uint64 futex_wait_common(uint64 uaddr, uint32 val, uint32 bitset, uint64 
     waiter.val = val;
     waiter.bitset = bitset;
     waiter.woken = 0;
-    list_init(&waiter.list);
+    /* list_add() below overwrites both links; list_init() was redundant. */
 
     acquire(&bucket->lock);
 
     /* Re-check under the hash-bucket lock (closes the lost-wakeup race). */
-    if (copyin(p->pagetable, (char *)&current_val, uaddr, sizeof(uint32)) < 0) {
+    if (ukp) {
+        current_val = *ukp;
+    } else if (copyin(p->pagetable, (char *)&current_val, uaddr, sizeof(uint32)) < 0) {
         release(&bucket->lock);
         return -EFAULT;
     }
@@ -120,7 +153,7 @@ static uint64 futex_wait_common(uint64 uaddr, uint32 val, uint32 bitset, uint64 
 
     list_add(&waiter.list, &bucket->waiters);
 
-    while (!waiter.woken && p->killed == 0 && !signal_pending(p)) {
+    while (!waiter.woken && p->killed == 0 && !futex_sig_pending(p)) {
         if (!timed) {
             /* v2211: the bucket lock is the channel lock; use the same
              * direct sleep/wake scheme as pipes (no wait-hash insert/remove
@@ -155,7 +188,7 @@ static uint64 futex_wait_common(uint64 uaddr, uint32 val, uint32 bitset, uint64 
      * unrelated signal became pending in the same window (Linux checks
      * the wakeup first; clone08's CLONE_CHILD_CLEARTID join saw EINTR). */
     if (waiter.woken) return 0;
-    if (p->killed || signal_pending(p)) return -EINTR;
+    if (p->killed || futex_sig_pending(p)) return -EINTR;
     return 0;
 }
 
@@ -406,7 +439,6 @@ uint64 futex_waitv(uint64 waiters, uint32 nr_futexes, uint32 flags, uint64 timeo
         ws[i].val = (uint32)wv.val;
         ws[i].bitset = FUTEX_BITSET_MATCH_ANY;
         ws[i].woken = 0;
-        list_init(&ws[i].list);
     }
 
     for (uint32 i = 0; i < nr_futexes; i++) {
@@ -429,7 +461,7 @@ uint64 futex_waitv(uint64 waiters, uint32 nr_futexes, uint32 flags, uint64 timeo
             ret = -ETIMEDOUT;
             break;
         }
-        if (p->killed || signal_pending(p)) {
+        if (p->killed || futex_sig_pending(p)) {
             ret = -EINTR;
             break;
         }

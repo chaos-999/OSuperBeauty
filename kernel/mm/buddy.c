@@ -353,6 +353,137 @@ void buddy_kfree(void *ptr) {
     release(&buddy_lock);
 }
 
+
+/*
+ * Split a contiguous block previously allocated with buddy_alloc(self, 2^k)
+ * into 2^k independent order-0 leaves, so every page can be freed later via
+ * buddy_free_leaf().  The block root becomes NODE_FULL and all leaves
+ * NODE_USED, which is exactly the state buddy_alloc()/buddy_free() already
+ * maintain for fully occupied subtrees.
+ */
+static void _fill_leaf_used(struct buddy *self, int index, int depth) {
+    if (depth == self->level) {
+        self->tree[index] = NODE_USED;
+        return;
+    }
+    self->tree[index] = NODE_FULL;
+    _fill_leaf_used(self, index * 2 + 1, depth + 1);
+    _fill_leaf_used(self, index * 2 + 2, depth + 1);
+}
+
+static int _block_node_index(struct buddy *self, int offset, int k) {
+    int depth = self->level - k;
+    return ((1 << depth) - 1) + (offset >> (self->level - depth));
+}
+
+/*
+ * Allocate n independent order-0 pages without zeroing.  Greedy power-of-two
+ * contiguous blocks: a 31-page request costs 5 buddy_alloc descents (16+8+
+ * 4+2+1) instead of 31, and every returned page is a normal NODE_USED leaf
+ * that individual kfree()/buddy_free_leaf() can release.  Each contiguous
+ * block is split into its leaves directly in the tree.
+ */
+int buddy_alloc_pages(int n, void **out)
+{
+    if (n <= 0 || !global_buddy) return 0;
+    struct buddy *self = global_buddy;
+    uint64 limit_pages = buddy_mem_size / PGSIZE;
+    int got = 0;
+    acquire(&buddy_lock);
+    while (got < n) {
+        int rem = n - got;
+        int k = 0;
+        while ((1 << (k + 1)) <= rem) k++;
+        int off = -1;
+        for (;;) {
+            off = buddy_alloc(self, 1 << k);
+            if (off < 0) break;
+            if ((uint64)off + (1u << k) <= limit_pages) break;
+            /* Phantom block past the usable tail: leave it marked used, retry. */
+        }
+        if (off < 0) {
+            /* Try a smaller block than the greedy choice. */
+            while (--k >= 0) {
+                off = buddy_alloc(self, 1 << k);
+                if (off >= 0 && (uint64)off + (1u << k) <= limit_pages) break;
+                off = -1;
+            }
+            if (off < 0) break;
+        }
+        int size = 1 << k;
+        int idx = _block_node_index(self, off, k);
+        _fill_leaf_used(self, idx, self->level - k);
+        for (int i = 0; i < size && got < n; i++) {
+            out[got++] = (void *)(buddy_mem_base + (uint64)(off + i) * PGSIZE);
+        }
+    }
+    release(&buddy_lock);
+    return got;
+}
+
+/* Free one order-0 page whose leaf is NODE_USED.  Starts the buddy merge at
+ * the known leaf node instead of re-descending the L-level tree from the
+ * root (saves ~18 dependent branches per freed page on hot unmap paths). */
+void buddy_free_leaf(void *ptr)
+{
+    if (!ptr || !global_buddy) return;
+    struct buddy *self = global_buddy;
+    char *addr = (char *)ptr;
+    if (addr < buddy_mem_base || addr >= buddy_mem_base + buddy_mem_size) {
+        printf("buddy_free_leaf: WARNING address %p out of buddy range\n", ptr);
+        return;
+    }
+    int offset = (addr - buddy_mem_base) / PGSIZE;
+    int leaf = ((1 << self->level) - 1) + offset;
+    acquire(&buddy_lock);
+    if (leaf >= 0 && self->tree[leaf] == NODE_USED)
+        _combine(self, leaf);
+    else
+        buddy_free(self, offset);
+    release(&buddy_lock);
+}
+
+void buddy_free_leaf_many(void **ptrs, int n)
+{
+    if (!global_buddy || n <= 0) return;
+    struct buddy *self = global_buddy;
+    int leaf_base = (1 << self->level) - 1;
+    acquire(&buddy_lock);
+    for (int i = 0; i < n; i++) {
+        void *p = ptrs[i];
+        if (!p) continue;
+        char *addr = (char *)p;
+        if (addr < buddy_mem_base || addr >= buddy_mem_base + buddy_mem_size)
+            continue;
+        int offset = (addr - buddy_mem_base) / PGSIZE;
+        int leaf = leaf_base + offset;
+        if (self->tree[leaf] == NODE_USED)
+            _combine(self, leaf);
+        else
+            buddy_free(self, offset);
+    }
+    release(&buddy_lock);
+}
+
+/* v2321: free a batch of order-0 pointers under one buddy_lock.  Process
+ * teardown and large munmap/brk-shrink paths free hundreds of pages in a
+ * row; taking the spinlock and re-walking the buddy tree per page was the
+ * dominant part of freewalk() under TCG. */
+void buddy_kfree_many(void **ptrs, int n) {
+    if (!global_buddy || n <= 0) return;
+    acquire(&buddy_lock);
+    for (int i = 0; i < n; i++) {
+        void *p = ptrs[i];
+        if (!p) continue;
+        char *addr = (char *)p;
+        if (addr < buddy_mem_base || addr >= buddy_mem_base + buddy_mem_size)
+            continue;
+        int offset = (addr - buddy_mem_base) / PGSIZE;
+        buddy_free(global_buddy, offset);
+    }
+    release(&buddy_lock);
+}
+
 // Get size of allocated block
 uint64 buddy_get_size(void *ptr) {
     if (!ptr || !global_buddy) return 0;

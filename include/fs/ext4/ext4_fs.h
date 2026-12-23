@@ -267,6 +267,18 @@ int ext4_fs_init_inode_dblk_idx(struct ext4_inode_ref *inode_ref,
 int ext4_fs_append_inode_dblk(struct ext4_inode_ref *inode_ref,
 			      ext4_fsblk_t *fblock, ext4_lblk_t *iblock);
 
+/**@brief Look up a contiguous initialized run of physical blocks.
+ * Returns *blocks_out = 0 when the caller should use the single-block API
+ * (hole, unwritten range, or non-extent inode). */
+int ext4_fs_get_inode_dblk_run(struct ext4_inode_ref *inode_ref,
+			       ext4_lblk_t iblock, uint32_t max_blocks,
+			       ext4_fsblk_t *fblock, uint32_t *blocks_out);
+
+/**@brief Append up to max_blocks contiguous logical blocks at EOF. */
+int ext4_fs_append_inode_dblks(struct ext4_inode_ref *inode_ref,
+			       ext4_fsblk_t *fblock, ext4_lblk_t *iblock,
+			       uint32_t max_blocks, uint32_t *blocks_out);
+
 /**@brief   Increment inode link count.
  * @param   inode_ref none handle
  */

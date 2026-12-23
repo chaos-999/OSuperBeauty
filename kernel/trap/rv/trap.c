@@ -5,9 +5,11 @@
 #include <lock/lock.h>
 #include <proc/proc.h>
 #include "defs.h"
+#include "syscall/syscall.h"
 
 static volatile int tick_from_kernel;
 #include "fs/vfs/file.h"
+#include "fs/ramfs.h"
 #include <lib/sbi.h>
 #include <mem.h>
 
@@ -16,7 +18,7 @@ struct spinlock tickslock;
 uint ticks;
 int need_resched;
 
-extern char trampoline[], uservec[], userret[];
+extern char trampoline[], uservec[], userret[], sig_userret[];
 
 // in kernelvec.S, calls kerneltrap().
 void kernelvec();
@@ -42,7 +44,9 @@ void trapinit(void) {
 }
 
 struct vma *findvma(struct proc *p, uint64 va) {
+    struct proc *me = myproc();
     p = proc_vma_owner(p);
+    int mine = (me != 0 && proc_vma_owner(me) == p);
     if (p->vma_min && (va < p->vma_min || (p->vma_max && va >= p->vma_max)))
         return 0;
     /* v2204: try the recently created/updated VMA slots first.  A fault or
@@ -50,17 +54,29 @@ struct vma *findvma(struct proc *p, uint64 va) {
      * mmap), and with thousands of live VMAs the linear scan below was
      * O(n) per page.  The fallback scan is unchanged, so a stale hint can
      * only cost one extra comparison. */
-    int hi = p->vma_hint;
+    /* a66: per-thread last-hit slot; concurrent threads on different stacks
+     * do not fight over the shared leader-level hints. */
+    int hi = mine ? me->vma_my_hint : -1;
     if (hi >= 0 && hi < p->vma_n) {
         struct vma *h = &p->vmas[hi];
         if (h->valid == 1 && va >= h->addr && va < h->addr + h->length)
             return h;
     }
+    hi = p->vma_hint;
+    if (hi >= 0 && hi < p->vma_n) {
+        struct vma *h = &p->vmas[hi];
+        if (h->valid == 1 && va >= h->addr && va < h->addr + h->length) {
+            if (mine) me->vma_my_hint = hi;
+            return h;
+        }
+    }
     hi = p->vma_hint2;
     if (hi >= 0 && hi < p->vma_n) {
         struct vma *h = &p->vmas[hi];
-        if (h->valid == 1 && va >= h->addr && va < h->addr + h->length)
+        if (h->valid == 1 && va >= h->addr && va < h->addr + h->length) {
+            if (mine) me->vma_my_hint = hi;
             return h;
+        }
     }
     for (int i = 0; i < p->vma_n; i++) {
         struct vma *vv = &p->vmas[i];
@@ -68,21 +84,25 @@ struct vma *findvma(struct proc *p, uint64 va) {
         //     printf("findvma: vma[%d] = %lx\n", i, vv->addr);
         // }
         if (vv->valid == 1 && va >= vv->addr && va < vv->addr + vv->length) {
-            // printf("findvma: vma[%d] = %lx\n", i, vv->addr);
+            if (mine) me->vma_my_hint = i;
             return vv;
         }
     }
     return 0;
 }
 
-int vmatrylazytouch(uint64 va) {
+int vmatrylazytouch_pre(uint64 va, pte_t *pre_pte) {
     struct proc *p = myproc();
     struct vma *v = findvma(p, va);
     if (v && (v->prot & (PROT_READ | PROT_WRITE | PROT_EXEC)) == 0)
         return 0;   /* PROT_NONE: genuine fault, never map it */
-    if (v) v->mapped = 1;
+    if (v) vma_note_mapped(v, va, PGSIZE);
     // printf("here1\n");
     if (v == 0) {
+        /* v2321: lazy ELF image page (file-backed PT_LOAD range). */
+        int er = exec_img_touch(p, va);
+        if (er > 0) return 1;
+        if (er < 0) return 0;
         /* v21.43: the exec stack is no longer mapped eagerly.  A fault
          * anywhere inside [USTACK, USTACK_TOP) maps one zero page. */
         if (va >= USTACK && va < USTACK_TOP) {
@@ -108,22 +128,33 @@ int vmatrylazytouch(uint64 va) {
          */
         struct proc *owner = proc_vma_owner(p);
         if (owner->heap_start == 0 || va < owner->heap_start || va >= owner->sz) return 0;
-        {
-            pte_t *zpt = walk(p->pagetable, PGROUNDDOWN(va), 0);
-            if (zpt && (*zpt & PTE_V) && is_zero_page(PTE2PA(*zpt))) {
-                if (zero_page_break_writable(p->pagetable, PGROUNDDOWN(va)) != 0)
-                    return 0;
-                return 1;
-            }
-        }
-        /* v21.48: batch a sequential brk run (see the VMA path below). */
+        /* v21.48: batch a sequential brk run (see the VMA path below).
+         * One leaf walk serves both the zero-page check and the install. */
         {
             uint64 hv = PGROUNDDOWN(va);
+            pte_t *hpt = pre_pte ? pre_pte : walk(p->pagetable, hv, 1);
+            if (hpt == 0) return 0;
+            if (*hpt & PTE_V) {
+                if (is_zero_page(PTE2PA(*hpt))) {
+                    if (zero_page_break_writable(p->pagetable, hv) != 0)
+                        return 0;
+                }
+                return 1;
+            }
             int hb = 1;
-            if (hv == p->last_fault_va + PGSIZE && hv + (uint64)16 * PGSIZE <= owner->sz)
-                hb = 16;
+            uint64 seq = (hv == p->last_fault_va + PGSIZE) ? p->anon_batch + 1 : 1;
+            p->anon_batch = seq;
+            if (seq >= 4 && hv == p->last_fault_va + PGSIZE && owner->sz > hv) {
+                uint64 rem = (owner->sz - hv) >> PGSHIFT;
+                if (rem > 64) rem = 64;
+                if (rem > 1) hb = (int)rem;
+            }
             p->last_fault_va = hv + (uint64)(hb - 1) * PGSIZE;
-            map_anon_batch(p->pagetable, hv, hb, PTE_U | PTE_R | PTE_W);
+            void *hpa = kalloc();
+            if (hpa == NULL) return 0;
+            *hpt = PA2PTE((uint64)hpa) | PTE_U | PTE_R | PTE_W | PTE_V;
+            if (hb > 1)
+                map_anon_batch(p->pagetable, hv + PGSIZE, hb - 1, PTE_U | PTE_R | PTE_W);
             return 1;
         }
         /* v21.14: no satp write on trap return any more.  A PTE that was
@@ -142,7 +173,7 @@ int vmatrylazytouch(uint64 va) {
     /* v2291: walk once with allocation and reuse the leaf PTE pointer for
      * the install below; the old code walked twice on every lazy fault. */
     uint64 va_aligned = PGROUNDDOWN(va);
-    pte_t *pte = walk(p->pagetable, va_aligned, 1);
+    pte_t *pte = pre_pte ? pre_pte : walk(p->pagetable, va_aligned, 1);
     if (pte == 0) return 0;
     if (*pte & PTE_V) {
         if ((v->prot & (PROT_READ | PROT_WRITE | PROT_EXEC)) == 0)
@@ -179,28 +210,31 @@ int vmatrylazytouch(uint64 va) {
         uint64 w1 = w0 + (uint64)16 * PGSIZE;
         if (w0 < v->addr) w0 = v->addr;
         if (w1 > v->addr + v->length) w1 = v->addr + v->length;
-        for (uint64 za = w0; za < w1; za += PGSIZE) {
-            pte_t *zt = walk(p->pagetable, za, 0);
-            if (zt && (*zt & PTE_V)) continue;
-            mappages_try(p->pagetable, za, PGSIZE, zero_page_pa(), zperm);
-        }
+        map_zero_window(p->pagetable, w0, w1, zperm);
+        vma_note_mapped(v, w0, w1 - w0);
         sfence_vma_va(va_aligned);
         return 1;
     }
 
-    void *pa = kalloc();
+    /* File-backed pages are overwritten by the read; only partially read
+     * pages need their tail zeroed.  Anonymous pages still need a zeroed
+     * page (kalloc). */
+    void *pa = (v->f != NULL) ? kalloc_nz() : kalloc();
     if (pa == NULL) return 0;
 
     // For file-backed mappings, read from file
     if (v->f != NULL) {
         int file_off = v->offset + PGROUNDDOWN(va - v->addr);
-        int read_bytes = get_fops()->readat(v->f, (uint64)pa, PGSIZE, file_off);
+        int read_bytes = (v->f->f_type == FD_RAMFS)
+            ? ramfs_read_kernel_page(v->f, (uint64)pa, PGSIZE, (uint64)file_off)
+            : get_fops()->readat(v->f, (uint64)pa, PGSIZE, file_off);
         if (read_bytes < 0) {
             kfree(pa);
             return 0;
         }
         if (read_bytes < PGSIZE) {
-            // zero-fill tail explicitly to be safe (memset already zeroed, but keep note)
+            int tail = read_bytes > 0 ? read_bytes : 0;
+            memset((char *)pa + tail, 0, PGSIZE - tail);
         }
     }
     // For anonymous mappings, memory is already zeroed
@@ -232,10 +266,13 @@ int vmatrylazytouch(uint64 va) {
     if (v->f == NULL && (v->prot & PROT_WRITE)) {
         uint64 lim = v->addr + v->length;
         int batch = 1;
-        if (va_aligned == p->last_fault_va + PGSIZE &&
-            va_aligned + (uint64)16 * PGSIZE <= lim)
-            batch = 16;
-        if (va_aligned + (uint64)batch * PGSIZE > lim) batch = 1;
+        uint64 seq = (va_aligned == p->last_fault_va + PGSIZE) ? p->anon_batch + 1 : 1;
+        p->anon_batch = seq;
+        if (seq >= 4 && va_aligned == p->last_fault_va + PGSIZE && lim > va_aligned) {
+            uint64 rem = (lim - va_aligned) >> PGSHIFT;
+            if (rem > 64) rem = 64;
+            if (rem > 1) batch = (int)rem;
+        }
         p->last_fault_va = va_aligned + (uint64)(batch - 1) * PGSIZE;
         if (batch > 1) {
             /* keep the freshly filled page, batch the rest */
@@ -245,6 +282,7 @@ int vmatrylazytouch(uint64 va) {
             }
             *pte = PA2PTE((uint64)pa) | perm | PTE_V;
             map_anon_batch(p->pagetable, va_aligned + PGSIZE, batch - 1, perm);
+            vma_note_mapped(v, va_aligned, (uint64)batch * PGSIZE);
             return 1;
         }
     } else {
@@ -272,6 +310,7 @@ int vmatrylazytouch(uint64 va) {
         uint64 vs = v->addr, ve = v->addr + v->length;
         if (w0 < vs) w0 = vs;
         if (w1 > ve) w1 = ve;
+        vma_note_mapped(v, w0, w1 - w0);
         /*
          * v21.46: a ramfs file is a linear in-memory buffer, so reading each
          * page straight into the page that will map it is a single copy.
@@ -285,8 +324,8 @@ int vmatrylazytouch(uint64 va) {
                 if (tp && (*tp & PTE_V)) continue;
                 void *np = kalloc_nz();
                 if (np == NULL) break;
-                int got = get_fops()->readat(v->f, (uint64)np, PGSIZE,
-                                             v->offset + (a - v->addr));
+                int got = ramfs_read_kernel_page(v->f, (uint64)np, PGSIZE,
+                                                 v->offset + (a - v->addr));
                 if (got < 0) { kfree(np); break; }
                 if (got < (int)PGSIZE) {
                     int tail = got > 0 ? got : 0;
@@ -310,13 +349,14 @@ int vmatrylazytouch(uint64 va) {
                 if (a == va_aligned) continue;
                 pte_t *tp = walk(p->pagetable, a, 0);
                 if (tp && (*tp & PTE_V)) continue;
-                void *np = kalloc();
+                void *np = kalloc_nz();
                 if (np == NULL) break;
                 int rel = (int)(a - w0);
                 int n = got - rel;
                 if (n < 0) n = 0;
                 if (n > (int)PGSIZE) n = (int)PGSIZE;
                 if (n > 0) memmove(np, scratch + rel, n);
+                if (n < (int)PGSIZE) memset((char *)np + n, 0, PGSIZE - n);
                 if (mappages_try(p->pagetable, a, PGSIZE, (uint64)np, perm) != 0)
                     kfree(np);
             }
@@ -329,16 +369,21 @@ int vmatrylazytouch(uint64 va) {
 }
 
 // set up to take exceptions and traps while in the kernel.
-int trap_vec_kernel = 1;
+int vmatrylazytouch(uint64 va) {
+    return vmatrylazytouch_pre(va, 0);
+}
+
+static uint64 rv_uservec, rv_userret, rv_sig_userret;
 void trap_kernelvec_arm(void) {
-    if (!trap_vec_kernel) {
-        w_stvec((uint64)kernelvec);
-        trap_vec_kernel = 1;
-    }
+    w_stvec((uint64)kernelvec);
 }
 void trapinithart(void) {
     w_stvec((uint64)kernelvec);
-    trap_vec_kernel = 1;
+    /* a45: cache the fixed trampoline entry/return virtual addresses instead
+     * of recomputing TRAMPOLINE + (uservec - trampoline) on every trap. */
+    rv_uservec = TRAMPOLINE + (uint64)uservec - (uint64)trampoline;
+    rv_userret = TRAMPOLINE + (uint64)userret - (uint64)trampoline;
+    rv_sig_userret = TRAMPOLINE + (uint64)sig_userret - (uint64)trampoline;
 }
 
 #if TRAP_PROF2
@@ -425,13 +470,14 @@ void usertrap_other(struct proc *p, uint64 scause, uint64 sepc) {
         // scause 12 matters for mmap(PROT_EXEC): glibc's loader maps libc
         // lazily and the first instruction fetch must populate the page.
         uint64 va = r_stval();
+        pte_t *cpte = 0;
         if (scause == 15) {
             struct vma *pv = findvma(p, va);
             if (pv && !(pv->prot & PROT_WRITE)) {
                 p->sig_pending |= (1ULL << (SIGSEGV - 1));
                 goto page_fault_done;
             }
-            pte_t *cpte = walk(p->pagetable, PGROUNDDOWN(va), 0);
+            cpte = walk(p->pagetable, PGROUNDDOWN(va), 0);
             if (cpte && (*cpte & PTE_V) && (*cpte & PTE_COW)) {
                 if (cow_break(p->pagetable, va) == 0)
                     goto page_fault_done;
@@ -462,7 +508,7 @@ void usertrap_other(struct proc *p, uint64 scause, uint64 sepc) {
                 p->fault_reports++;
             }
             p->sig_pending |= (1ULL << (SIGSEGV - 1));
-        } else if (!vmatrylazytouch(va)) {
+        } else if (!vmatrylazytouch_pre(va, cpte)) {
             p->sig_pending |= (1ULL << (SIGSEGV - 1));
         } else {
             /*
@@ -473,7 +519,7 @@ void usertrap_other(struct proc *p, uint64 scause, uint64 sepc) {
              * unresolvable fault loop.  busybox du/find on RV hit this
              * repeatedly and died after the 8th identical fault.
              */
-            pte_t *npte = walk(p->pagetable, PGROUNDDOWN(va), 0);
+            pte_t *npte = cpte ? cpte : walk(p->pagetable, PGROUNDDOWN(va), 0);
             int ok = npte && (*npte & PTE_V) && (*npte & PTE_U);
             if (ok) {
                 if (scause == 12) ok = (*npte & PTE_X) != 0;
@@ -614,11 +660,7 @@ void usertrapret(struct proc *p) {
      * sstatus is already in the exact shape sret needs.  Saves 2 CSRs. */
 
     // send syscalls, interrupts, and exceptions to uservec in trampoline.S
-    if (trap_vec_kernel) {
-        uint64 trampoline_uservec = TRAMPOLINE + (uservec - trampoline);
-        w_stvec(trampoline_uservec);
-        trap_vec_kernel = 0;
-    }
+    w_stvec(rv_uservec);
 #if TRAP_PROF2
     B84_STAMP(g_ret_tg);
 #endif
@@ -650,7 +692,6 @@ void usertrapret(struct proc *p) {
     // the user page table is already installed (non-KPTI), so userret only
     // restores the user registers and returns with sret.
     asm volatile("csrw sscratch, %0" : : "r"((uint64)p->trapframe));
-    uint64 trampoline_userret = TRAMPOLINE + (userret - trampoline);
 #if TRAP_PROF2
     B84_STAMP(g_ret_call);
     b84p.n++;
@@ -659,7 +700,100 @@ void usertrapret(struct proc *p) {
         b84_prof_dump();
     }
 #endif
-    ((void (*)(uint64))trampoline_userret)((uint64)p->trapframe);
+    ((void (*)(uint64))rv_userret)((uint64)p->trapframe);
+}
+
+/*
+ * A60 fast syscall entry/exit (see trampoline.S).
+ *
+ * Entered from uservec with the trapframe holding only ra, sp, the
+ * caller-saved registers and the syscall arguments; s0-s11 are still live in
+ * the CPU because this C function preserves them by the RISC-V ABI, and
+ * gp/tp are preserved by swtch().  It returns (tf, next) in a0/a1:
+ *   next == 0                  -> userret_fast restores the saved subset
+ *   next == usertrap_fast_finish -> signal pending; asm materializes
+ *                                  s0-s11/gp/tp and jumps here to deliver
+ *   next == usertrap           -> clone/fork/execve/rt_sigreturn/ptraced or
+ *                                  rare syscall: asm materializes the full
+ *                                  trapframe and jumps to the normal path
+ */
+static inline void fast_return_setup(struct trapframe *tf) {
+    w_stvec(rv_uservec);
+    w_sepc(tf->epc);
+    asm volatile("csrw sscratch, %0" : : "r"(tf));
+}
+
+struct trapfast_ret usertrap_fast(struct trapframe *tf) {
+    struct proc *p = myproc();
+    struct trapfast_ret r;
+    kernel_ie = 0;
+
+    uint64 n = tf->a7;
+    if (p->ptraced || (uint32)(n - 220) < 2 || n >= 400) {
+        r.tf = (uint64)tf;
+        r.next = (uint64)usertrap;
+        return r;
+    }
+    if (n == 139) {
+        /* rt_sigreturn: when the saved frame is a resident single page and no
+         * second signal/reschedule is pending, restore all user registers
+         * straight from the user mcontext and sret, avoiding the trapframe
+         * write+read round trip of apply_mcontext+userret.  The rare cases
+         * materialize the trapframe and take the normal path. */
+        if (killed_fast(p)) exit(-1);
+        uint64 mctx = sig_restore_context_direct(p);
+        if (killed_fast(p)) exit(-1);
+        if (need_resched) {
+            need_resched = 0;
+            if (p->state == RUNNING) yield();
+        }
+        if (mctx && !p->sig_pending && !p->sig_suspend_restore) {
+            /* N40 entry expects stvec=uservec, sscratch=trapframe,
+             * sepc=user pc; install them as usertrapret() would. */
+            w_sepc(*(uint64 *)mctx);
+            w_stvec(rv_uservec);
+            asm volatile("csrw sscratch, %0" : : "r"((uint64)p->trapframe));
+            ((void (*)(uint64))rv_sig_userret)(mctx);
+        }
+        if (mctx)
+            sig_apply_mcontext(p, mctx);
+        if (p->sig_pending || p->sig_suspend_restore) sig_deliver(p);
+        usertrapret(p);
+        r.tf = (uint64)tf;
+        r.next = 0;
+        return r;   /* unreachable at runtime */
+    }
+    if (killed_fast(p)) exit(-1);
+    tf->epc = r_sepc() + 4;
+    syscall(p);
+    if (killed_fast(p)) exit(-1);
+    if (need_resched) {
+        need_resched = 0;
+        if (p->state == RUNNING) yield();
+    }
+    if (p->sig_pending || p->sig_suspend_restore) {
+        r.tf = (uint64)tf;
+        r.next = (uint64)usertrap_fast_finish;
+        return r;
+    }
+    fast_return_setup(tf);
+    r.tf = (uint64)tf;
+    r.next = 0;
+    return r;
+}
+
+/* Slow tail for a fast syscall that has a pending signal to deliver.
+ * Return next == 0 so trampoline jumps userret_fast: the C ABI guarantees
+ * the hardware callee-saved registers still hold the user values that
+ * sig_handler_entry() leaves untouched in the trapframe. */
+struct trapfast_ret usertrap_fast_finish(struct trapframe *tf) {
+    struct proc *p = myproc();
+    struct trapfast_ret r;
+    if (p->sig_pending || p->sig_suspend_restore) sig_deliver(p);
+    fast_return_setup(tf);
+    r.tf = (uint64)tf;
+    r.next = 0;
+    return r;
 }
 
 // interrupts and exceptions from kernel code go here via kernelvec,
@@ -722,8 +856,8 @@ static void sleepq_init(void) {
 }
 
 void sleepq_add(struct proc *p) {
-    int i = p - proc;
-    if (i < 0 || i >= NPROC || sleep_pos[i] >= 0) return;
+    int i = p->pslot;
+    if (sleep_pos[i] >= 0) return;
     sleep_pos[i] = sleep_qn;
     sleep_q[sleep_qn++] = i;
 }
@@ -739,8 +873,8 @@ static void sleepq_del_i(int k) {
 }
 
 void sleepq_del(struct proc *p) {
-    int i = p - proc;
-    if (i < 0 || i >= NPROC || sleep_pos[i] < 0) return;
+    int i = p->pslot;
+    if (sleep_pos[i] < 0) return;
     sleepq_del_i(sleep_pos[i]);
 }
 

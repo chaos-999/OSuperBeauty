@@ -1411,6 +1411,26 @@ int ext4_cache_write_back(const char *path, bool on) {
     return ret;
 }
 
+int ext4_writeback_hold_begin(struct ext4_mountpoint *mp) {
+    int r;
+    if (!mp)
+        return ENOENT;
+    EXT4_MP_LOCK(mp);
+    r = ext4_block_cache_write_back(mp->fs.bdev, 1);
+    EXT4_MP_UNLOCK(mp);
+    return r;
+}
+
+int ext4_writeback_hold_end(struct ext4_mountpoint *mp) {
+    int r;
+    if (!mp)
+        return ENOENT;
+    EXT4_MP_LOCK(mp);
+    r = ext4_block_cache_write_back(mp->fs.bdev, 0);
+    EXT4_MP_UNLOCK(mp);
+    return r;
+}
+
 int ext4_cache_flush(const char *path) {
     struct ext4_mountpoint *mp = ext4_get_mount(path);
     int ret;
@@ -1934,19 +1954,42 @@ int ext4_fread(ext4_file *file, void *buf, size_t size, size_t *rcnt) {
     fblock_count = 0;
     while (size >= block_size) {
         while (iblock_idx < iblock_last) {
+            uint32_t avail = iblock_last - iblock_idx;
+            uint32_t run = 0;
+            ext4_fsblk_t runblk = 0;
+            int gr = ext4_fs_get_inode_dblk_run(&ref, iblock_idx, avail,
+                                                &runblk, &run);
+            if (gr == EOK && run > 1 && runblk != 0) {
+                if (!fblock_start) {
+                    fblock_start = runblk;
+                    fblock_count = run;
+                    iblock_idx += run;
+                } else if ((fblock_start + fblock_count) == runblk) {
+                    fblock_count += run;
+                    iblock_idx += run;
+                } else {
+                    break;
+                }
+                continue;
+            }
             r = ext4_fs_get_inode_dblk_idx(&ref, iblock_idx, &fblock, true);
             if (r != EOK)
                 goto Finish;
 
-            iblock_idx++;
-
-            if (!fblock_start)
+            if (!fblock_start) {
                 fblock_start = fblock;
-
-            if ((fblock_start + fblock_count) != fblock)
+                fblock_count = 1;
+                iblock_idx++;
+            } else if ((fblock_start + fblock_count) == fblock) {
+                fblock_count++;
+                iblock_idx++;
+            } else {
                 break;
-
-            fblock_count++;
+            }
+        }
+        if (fblock_count == 0) {
+            r = EIO;
+            goto Finish;
         }
 
         r = ext4_blocks_get_direct(file->mp->fs.bdev, u8_buf, fblock_start, fblock_count);
@@ -1960,8 +2003,8 @@ int ext4_fread(ext4_file *file, void *buf, size_t size, size_t *rcnt) {
         if (rcnt)
             *rcnt += block_size * fblock_count;
 
-        fblock_start = fblock;
-        fblock_count = 1;
+        fblock_start = 0;
+        fblock_count = 0;
     }
 
     if (size) {
@@ -1990,13 +2033,10 @@ Finish:
 int ext4_fwrite(ext4_file *file, const void *buf, size_t size, size_t *wcnt) {
     uint32_t unalg;
     uint32_t iblk_idx;
-    uint32_t iblock_last;
     uint32_t ifile_blocks;
     uint32_t block_size;
 
-    uint32_t fblock_count;
     ext4_fsblk_t fblk;
-    ext4_fsblk_t fblock_start;
 
     struct ext4_inode_ref ref;
     const uint8_t *u8_buf = buf;
@@ -2040,7 +2080,6 @@ int ext4_fwrite(ext4_file *file, const void *buf, size_t size, size_t *wcnt) {
      * use the indexed allocator in that case instead. */
     int sparse = file->fpos > file->fsize;
 
-    iblock_last = (uint32_t) ((file->fpos + size) / block_size);
     iblk_idx = (uint32_t) (file->fpos / block_size);
     ifile_blocks = (uint32_t) ((file->fsize + block_size - 1) / block_size);
 
@@ -2083,74 +2122,68 @@ int ext4_fwrite(ext4_file *file, const void *buf, size_t size, size_t *wcnt) {
         goto Finish;
     wb_started = 1;
 
-    fblock_start = 0;
-    fblock_count = 0;
+    /*
+     * v2320: map and write a whole extent run at a time.  A 64 KiB append
+     * now allocates its 16 blocks with one bitmap update + one extent
+     * insertion, and a rewrite looks up the existing extent run once,
+     * instead of walking the extent tree (and re-hashing the bitmap) per
+     * 4 KiB block.
+     */
     while (size >= block_size) {
+        uint32_t nblk = (uint32_t)(size / block_size);
+        ext4_fsblk_t run_blk = 0;
+        uint32_t cnt = 0;
 
-        while (iblk_idx < iblock_last) {
-            if (iblk_idx < ifile_blocks || sparse) {
-                r = ext4_fs_init_inode_dblk_idx(&ref, iblk_idx, &fblk);
+        if (iblk_idx < ifile_blocks || sparse) {
+            uint32_t run = 0;
+            int gr = ext4_fs_get_inode_dblk_run(&ref, iblk_idx, nblk,
+                                                &run_blk, &run);
+            if (gr == EOK && run > 1 && run_blk != 0) {
+                cnt = run;
+                iblk_idx += run;
+            } else {
+                r = ext4_fs_init_inode_dblk_idx(&ref, iblk_idx, &run_blk);
                 if (r != EOK)
                     goto Finish;
-                if (fblk == 0) {
+                if (run_blk == 0) {
                     r = EIO;
                     goto Finish;
                 }
-            } else {
-                rr = ext4_fs_append_inode_dblk(&ref, &fblk, &iblk_idx);
-                if (rr != EOK) {
-                    /* Unable to append more blocks. But
-                     * some block might be allocated already
-                     * */
-                    break;
-                }
+                iblk_idx++;
+                cnt = 1;
             }
-
-            iblk_idx++;
-
-            if (!fblock_start) {
-                fblock_start = fblk;
+        } else {
+            uint32_t want = nblk;
+            uint32_t nb = 0;
+            if (want > 64)
+                want = 64;
+            rr = ext4_fs_append_inode_dblks(&ref, &run_blk, &iblk_idx,
+                                            want, &nb);
+            if (rr != EOK) {
+                r = rr;
+                goto out_fsize;
             }
-
-            if ((fblock_start + fblock_count) != fblk)
-                break;
-
-            fblock_count++;
+            if (nb == 0 || run_blk == 0) {
+                r = EIO;
+                goto out_fsize;
+            }
+            iblk_idx += nb;
+            cnt = nb;
         }
-
-        /* Defensive: ext4_fs_append_inode_dblk() always appends at EOF and
-         * can hand back a longer contiguous run than this request covers
-         * when fpos > fsize.  Without the clamp the size_t subtraction
-         * below wraps and the loop rewrites one block forever (LTP
-         * writev02 used to hang here).  VFS now fills the gap first; this
-         * guard keeps any future caller from spinning. */
-        if (fblock_count > size / block_size)
-            fblock_count = (uint32_t)(size / block_size);
-        if (fblock_count == 0) {
+        if (cnt > nblk)
+            cnt = nblk;
+        if (cnt == 0) {
             r = EIO;
             break;
         }
-        r = ext4_blocks_set_direct(file->mp->fs.bdev, u8_buf, fblock_start, fblock_count);
+        r = ext4_blocks_set_direct(file->mp->fs.bdev, u8_buf, run_blk, cnt);
         if (r != EOK)
             break;
-
-        size -= block_size * fblock_count;
-        u8_buf += block_size * fblock_count;
-        file->fpos += block_size * fblock_count;
-
+        size -= block_size * cnt;
+        u8_buf += block_size * cnt;
+        file->fpos += block_size * cnt;
         if (wcnt)
-            *wcnt += block_size * fblock_count;
-
-        fblock_start = fblk;
-        fblock_count = 1;
-
-        if (rr != EOK) {
-            /*ext4_fs_append_inode_block has failed and no
-             * more blocks might be written. But node size
-             * should be updated.*/
-            r = rr;
-            goto out_fsize;
-        }
+            *wcnt += block_size * cnt;
     }
 
     /*Stop write back cache mode*/

@@ -135,16 +135,20 @@ void get_absolute_path(const char *path, const char *cwd, char *absolute_path) {
             if (n >= MAXPATH) n = MAXPATH - 1;
             memmove(absolute_path, path, n);
             absolute_path[n] = 0;
-            char translated[MAXPATH];
-            if (fs_bind_translate(absolute_path, translated, sizeof(translated)))
-                strcpy(absolute_path, translated);
+            if (fs_bind_nlive) {
+                char translated[MAXPATH];
+                if (fs_bind_translate(absolute_path, translated, sizeof(translated)))
+                    strcpy(absolute_path, translated);
+            }
             return;
         }
     }
     get_absolute_path_raw(path, cwd, absolute_path);
-    char translated[MAXPATH];
-    if (fs_bind_translate(absolute_path, translated, sizeof(translated)))
-        strcpy(absolute_path, translated);
+    if (fs_bind_nlive) {
+        char translated[MAXPATH];
+        if (fs_bind_translate(absolute_path, translated, sizeof(translated)))
+            strcpy(absolute_path, translated);
+    }
 }
 
 // Paths

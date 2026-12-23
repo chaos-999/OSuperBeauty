@@ -16,17 +16,86 @@ extern int proc_active_next(int *cur);
 
 extern struct proc proc[NPROC];
 
-// rt_sigaction系统调用
-uint64 sys_rt_sigaction(void) {
-    struct proc *p = myproc();
-    int signum = (int)p->trapframe->a0;
-    uint64 act_addr = p->trapframe->a1;
-    uint64 oldact_addr = p->trapframe->a2;
-    int sigsetsize = (int)p->trapframe->a3;
-    if (sigsetsize != 8) {
-        return -EINVAL;
+/* Inline resident single-page user pointer lookup (same semantics as
+ * uvm_quick_userptr) so rt_sigaction/rt_sigprocmask constant sizes fold and
+ * no out-of-line walk prologue is paid on the signal syscall fast paths. */
+static inline void *sig_quick_userptr(pagetable_t pagetable, uint64 va,
+                                      uint64 len, int write) {
+    if (len == 0 || len > PGSIZE) return 0;
+    uint64 end = va + len;
+    if (end < va || va >= MAXVA || end > MAXVA) return 0;
+#ifdef RISCV
+    if ((va < PHYSTOP && end > KERNBASE) ||
+        (va < KDEV_TOP && end > KDEV_BASE)) return 0;
+#endif
+    uint64 va0 = PGROUNDDOWN(va);
+    if (PGROUNDDOWN(end - 1) != va0) return 0;
+    uint64 base = va & ~(uint64)UVM_CHUNK_MASK;
+    struct uvm_pt_cache_entry *e = uvm_pt_cache;
+    pte_t *pt;
+    if (e[0].pg == pagetable && e[0].base == base)
+        pt = e[0].pt;
+    else if (e[1].pg == pagetable && e[1].base == base)
+        pt = e[1].pt;
+    else
+        return uvm_quick_userptr(pagetable, va, len, write);
+    if (!pt) return 0;
+    pte_t pte = pt[PX(0, va)];
+    if (!(pte & PTE_V) || !(pte & PTE_U)) return 0;
+    if (write) {
+        if (!(pte & PTE_W) || (pte & PTE_COW) || is_zero_page(PTE2PA(pte)))
+            return 0;
     }
+    uint64 pa = PTE2PA(pte);
+#ifdef LOONGARCH
+    pa |= DMWIN_MASK;
+#endif
+    return (void *)(pa + (va - va0));
+}
 
+/*
+ * a118: compact always-inlined resolver for the common signal-syscall case:
+ * an aligned resident struct/mask inside one page whose 2MB leaf table is
+ * already in uvm_pt_cache.  Any miss or unusual layout returns 0 and the
+ * caller falls through to the fully general slow path, so permissions and
+ * error semantics are unchanged.  Keeping this inline avoids the out-of-line
+ * sig_quick_userptr prologue/checks on every lmbench install/procmask call.
+ */
+static inline __attribute__((always_inline)) void *sig_fast_userptr(
+        pagetable_t pagetable, uint64 va, uint64 len, int write) {
+    if (va > MAXVA - len) return 0;
+#ifdef RISCV
+    if ((va < PHYSTOP && va + len > KERNBASE) ||
+        (va < KDEV_TOP && va + len > KDEV_BASE)) return 0;
+#endif
+    if ((va & (PGSIZE - 1)) > PGSIZE - len) return 0;
+    uint64 base = va & ~(uint64)UVM_CHUNK_MASK;
+    struct uvm_pt_cache_entry *e = uvm_pt_cache;
+    pte_t *pt;
+    if (e[0].pg == pagetable && e[0].base == base)
+        pt = e[0].pt;
+    else if (e[1].pg == pagetable && e[1].base == base)
+        pt = e[1].pt;
+    else
+        return 0;
+    if (!pt) return 0;
+    pte_t pte = pt[PX(0, va)];
+    if (!(pte & PTE_V) || !(pte & PTE_U)) return 0;
+    if (write) {
+        if (!(pte & PTE_W) || (pte & PTE_COW) || is_zero_page(PTE2PA(pte)))
+            return 0;
+    }
+    uint64 pa = PTE2PA(pte);
+#ifdef LOONGARCH
+    pa |= DMWIN_MASK;
+#endif
+    return (void *)(pa + (va & (PGSIZE - 1)));
+}
+
+// rt_sigaction system call - compact fast path for the lmbench install loop,
+// general copyin/copyout logic kept in an out-of-line slow helper.
+static __attribute__((noinline)) int sig_action_slow(struct proc *p, int signum,
+                                                     uint64 act_addr, uint64 oldact_addr) {
     struct sigaction act, oldact;
 
     // 复制用户空间的sigaction结构
@@ -37,7 +106,7 @@ uint64 sys_rt_sigaction(void) {
     }
 
     // 注册信号处理器
-    if (sig_register(signum, act_addr ? &act : NULL, oldact_addr ? &oldact : NULL) < 0) {
+    if (sig_register(p, signum, act_addr ? &act : NULL, oldact_addr ? &oldact : NULL) < 0) {
         return -EINVAL;
     }
 
@@ -51,36 +120,133 @@ uint64 sys_rt_sigaction(void) {
     return 0;
 }
 
-// rt_sigprocmask系统调用
-uint64 sys_rt_sigprocmask(void) {
+uint64 sys_rt_sigaction(void) {
     struct proc *p = myproc();
-    int how = (int)p->trapframe->a0;
-    uint64 set_addr = p->trapframe->a1;
-    uint64 oldset_addr = p->trapframe->a2;
-    uint64 sigsetsize = p->trapframe->a3;
+    struct trapframe *tf = p->trapframe;
+    int signum = (int)tf->a0;
+    uint64 act_addr = tf->a1;
+    uint64 oldact_addr = tf->a2;
 
-    // 检查sigset大小
-    if (sigsetsize != sizeof(sigset_t)) {
+    if ((int)tf->a3 != 8) {
         return -EINVAL;
     }
 
-    sigset_t set, oldset;
+    /*
+     * a118 fast path: both structs non-NULL, 8-byte aligned, non-overlapping
+     * and inside the same 4 KiB page, with a resident writable mapping whose
+     * leaf table is cached.  lmbench's signal-handler install loop has this
+     * exact layout.  Anything else takes sig_action_slow().
+     */
+    if (act_addr && oldact_addr) {
+        uint64 ad = act_addr > oldact_addr ? act_addr - oldact_addr
+                                           : oldact_addr - act_addr;
+        if (((act_addr | oldact_addr) & 7) == 0 &&
+            ad >= sizeof(struct sigaction) &&
+            (act_addr >> PGSHIFT) == (oldact_addr >> PGSHIFT) &&
+            (oldact_addr & (PGSIZE - 1)) <= PGSIZE - sizeof(struct sigaction) &&
+            (act_addr & (PGSIZE - 1)) <= PGSIZE - sizeof(struct sigaction)) {
+            struct sigaction *uold = (struct sigaction *)sig_fast_userptr(
+                p->pagetable, oldact_addr, sizeof(struct sigaction), 1);
+            if (uold) {
+                struct sig_handlers *sh = p->sig_handlers;
+                if (sh->refcount == 1) {
+                    if (!sig_valid(signum) || signum == SIGKILL || signum == SIGSTOP)
+                        return -EINVAL;
+                    struct sigaction *uact = (struct sigaction *)(
+                        (char *)uold + ((long)act_addr - (long)oldact_addr));
+                    struct sigaction *slot = &sh->handlers[signum];
+                    *uold = *slot;
+                    *slot = *uact;
+                    slot->sa_mask.__val[0] &=
+                        ~((1ULL << (SIGKILL - 1)) | (1ULL << (SIGSTOP - 1)));
+                    return 0;
+                }
+                if (sig_register(p, signum, (struct sigaction *)(
+                        (char *)uold + ((long)act_addr - (long)oldact_addr)),
+                        uold) < 0) {
+                    return -EINVAL;
+                }
+                return 0;
+            }
+        }
+    }
+    return (uint64)sig_action_slow(p, signum, act_addr, oldact_addr);
+}
 
-    // 复制用户空间的sigset
-    if (set_addr) {
-        if (copyin(p->pagetable, (char *)&set, set_addr, sizeof(set)) < 0) {
+// rt_sigprocmask system call - compact fast path for aligned same-page masks
+// (pthread_create posts this 4x per thread), general code in slow helper.
+static __attribute__((noinline)) int sig_procmask_slow(struct proc *p, int how,
+                                                       uint64 set_addr, uint64 oldset_addr) {
+    sigset_t set, oldset;
+    int set_loaded = 0;
+    void *oldkp = NULL;
+
+    if (oldset_addr && (oldset_addr & 7) == 0) {
+        if (set_addr && (set_addr & 7) == 0 &&
+            PGROUNDDOWN(set_addr) == PGROUNDDOWN(oldset_addr)) {
+            void *kp = sig_quick_userptr(p->pagetable, oldset_addr,
+                                         sizeof(oldset), 1);
+            if (kp) {
+                oldkp = kp;
+                void *skp = (char *)kp + ((long)set_addr - (long)oldset_addr);
+                set.__val[0] = *(volatile uint64 *)skp;
+                set_loaded = 1;
+            }
+        } else {
+            oldkp = sig_quick_userptr(p->pagetable, oldset_addr,
+                                      sizeof(oldset), 1);
+        }
+    }
+
+    if (set_addr && !set_loaded) {
+        if ((set_addr & 7) == 0) {
+            void *kp = sig_quick_userptr(p->pagetable, set_addr,
+                                         sizeof(set), 0);
+            if (kp) {
+                set.__val[0] = *(volatile uint64 *)kp;
+                set_loaded = 1;
+            }
+        }
+        if (!set_loaded &&
+            copyin(p->pagetable, (char *)&set, set_addr, sizeof(set)) < 0) {
             return -EFAULT;
         }
     }
 
-    // 修改信号屏蔽字
-    if (sig_mask_change(p, how, set_addr ? &set : NULL, oldset_addr ? &oldset : NULL) < 0) {
-        return -EINVAL;
+    if (oldset_addr) oldset.__val[0] = p->sig_blocked.__val[0];
+    if (set_addr) {
+        switch (how) {
+            case SIG_BLOCK:
+                p->sig_blocked.__val[0] |= set.__val[0];
+                break;
+            case SIG_UNBLOCK:
+                p->sig_blocked.__val[0] &= ~set.__val[0];
+                break;
+            case SIG_SETMASK:
+                p->sig_blocked.__val[0] = set.__val[0];
+                break;
+            default:
+                return -EINVAL;
+        }
+        p->sig_blocked.__val[0] &=
+            ~((1ULL << (SIGKILL - 1)) | (1ULL << (SIGSTOP - 1)));
     }
 
-    // 返回旧的sigset
     if (oldset_addr) {
-        if (copyout(p->pagetable, oldset_addr, (char *)&oldset, sizeof(oldset)) < 0) {
+        if (oldkp) {
+            *(volatile uint64 *)oldkp = oldset.__val[0];
+            return 0;
+        }
+        if ((oldset_addr & 7) == 0) {
+            void *kp = sig_quick_userptr(p->pagetable, oldset_addr,
+                                         sizeof(oldset), 1);
+            if (kp) {
+                *(volatile uint64 *)kp = oldset.__val[0];
+                return 0;
+            }
+        }
+        if (copyout(p->pagetable, oldset_addr, (char *)&oldset,
+                    sizeof(oldset)) < 0) {
             return -EFAULT;
         }
     }
@@ -88,19 +254,49 @@ uint64 sys_rt_sigprocmask(void) {
     return 0;
 }
 
-// rt_sigsuspend(mask, sigsetsize): atomically install mask and sleep until a
-// deliverable signal arrives.  Always returns -EINTR; the pending signal is
-// delivered on the trap-return path with the temporary mask in effect, and
-// sig_deliver() rewrites the saved context so rt_sigreturn restores the
-// caller's original mask (POSIX semantics).
-/*
- * sigaltstack(2).  The kernel only needs the validation rules that glibc
- * performs in user space but musl forwards to the kernel: SS_ONSTACK may
- * not be set by the caller (EINVAL) and a too-small alternate stack is
- * ENOMEM.  Delivery on the alternate stack is not implemented (no LTP case
- * in this list exercises it); querying returns "disabled", which is correct
- * for a process that never installed one.
- */
+uint64 sys_rt_sigprocmask(void) {
+    struct proc *p = myproc();
+    struct trapframe *tf = p->trapframe;
+    int how = (int)tf->a0;
+    uint64 set_addr = tf->a1;
+    uint64 oldset_addr = tf->a2;
+
+    if (tf->a3 != sizeof(sigset_t)) {
+        return -EINVAL;
+    }
+
+    /*
+     * a118 fast path: both aligned 8-byte masks share one resident writable
+     * page whose leaf table is cached, and how is one of the three valid
+     * operations.  Read the new mask first (so aliasing is still safe), then
+     * update sig_blocked and write the old mask through the same mapping.
+     */
+    if (set_addr && oldset_addr && ((set_addr | oldset_addr) & 7) == 0 &&
+        (set_addr >> PGSHIFT) == (oldset_addr >> PGSHIFT) &&
+        (unsigned)how <= SIG_SETMASK) {
+        void *oldkp = sig_fast_userptr(p->pagetable, oldset_addr,
+                                       sizeof(sigset_t), 1);
+        if (oldkp) {
+            uint64 setv = *(volatile uint64 *)((char *)oldkp +
+                                               ((long)set_addr - (long)oldset_addr));
+            uint64 oldv = p->sig_blocked.__val[0];
+            uint64 nv;
+            if (how == SIG_BLOCK)
+                nv = oldv | setv;
+            else if (how == SIG_UNBLOCK)
+                nv = oldv & ~setv;
+            else
+                nv = setv;
+            nv &= ~((1ULL << (SIGKILL - 1)) | (1ULL << (SIGSTOP - 1)));
+            p->sig_blocked.__val[0] = nv;
+            *(volatile uint64 *)oldkp = oldv;
+            return 0;
+        }
+    }
+
+    return (uint64)sig_procmask_slow(p, how, set_addr, oldset_addr);
+}
+
 uint64 sys_sigaltstack(void) {
     uint64 ss_addr, oss_addr;
     struct proc *p = myproc();
@@ -258,16 +454,21 @@ uint64 sys_rt_sigtimedwait(void) {
 
 // rt_sigreturn系统调用
 uint64 sys_rt_sigreturn(void) {
-    sig_restore_context();
-    return 0;
+    struct proc *p = myproc();
+    sig_restore_context(p);
+    /* Return the restored user a0 so syscall()'s unconditional store keeps
+     * the interrupted context intact (Linux ignores rt_sigreturn's own
+     * return value).  When the frame could not be restored the killed task
+     * exits before returning to user mode; a0 is then unchanged. */
+    return p->trapframe->a0;
 }
 
 // kill系统调用
 uint64 sys_kills(void) {
-    int pid, sig;
-
-    argint(0, &pid);
-    argint(1, &sig);
+    struct proc *p = myproc();
+    struct trapframe *tf = p->trapframe;
+    int pid = (int)tf->a0;
+    int sig = (int)tf->a1;
 
     return send_signal(pid, sig);
 }

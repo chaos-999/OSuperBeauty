@@ -88,7 +88,7 @@ static struct in_inst in_insts[IN_MAX_INSTANCES];
 static struct spinlock in_glock;
 static int in_inited;
 static int in_active;   /* number of live instances */
-static int in_nwatch;   /* number of live watches */
+int in_nwatch;   /* number of live watches */
 static int in_dirwatch; /* watches on directories (child-event interest) */
 static unsigned int in_interest; /* OR of every watch mask */
 static unsigned int in_cookie;

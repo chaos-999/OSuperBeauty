@@ -29,6 +29,10 @@ extern struct filesystem_op ext4_fs_op;
 int vfs_ext_openat(struct file *f);
 int vfs_ext_fclose(struct file *f);
 int vfs_ext_read(struct file *f, int is_user_addr, const uint64 addr, int n);
+int vfs_ext_readv_fast(struct file *f, int is_user_addr, struct iovec *iov,
+                       int iovcnt, int *served);
+int vfs_ext_writev_fast(struct file *f, int is_user_addr, void *iov,
+                        int iovcnt, int *served);
 int vfs_ext_readat(struct file *f, int is_user_addr, const uint64 addr, int n, int offset);
 int vfs_ext_write(struct file *f, int is_user_addr, const uint64 addr, int n);
 int vfs_ext_writeat(struct file *f, int is_user_addr, const uint64 addr, int n, int offset);

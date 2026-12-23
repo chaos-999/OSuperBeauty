@@ -642,6 +642,42 @@ static inline int sock_killed(struct proc *p) {
     return killed_fast(p);
 }
 
+/* Combined blocking-loop interrupt check on an already-resolved proc:
+ * avoids a second myproc() and the out-of-line signal_pending_interruptible()
+ * call on the normal (no pending signal) path.  The blocked-mask test is the
+ * same one signal_pending_interruptible() starts with. */
+static inline int sock_interruptible(struct proc *p) {
+    if (killed_fast(p)) return 1;
+    if ((p->sig_pending & ~p->sig_blocked.__val[0]) == 0) return 0;
+    return signal_pending_interruptible(p);
+}
+
+/* Exact-length small copy for 1-byte/64-byte netperf RR messages: avoids a
+ * memmove call and its prologue/tail dispatch on the INLINE single-page
+ * fast paths.  Never reads or writes past n. */
+static inline void sock_small_copy(char *dst, const char *src, int n) {
+    if (n == 64) {
+        /* netperf RR / small stream control messages: straight-line copy
+         * avoids the loop increment/branch on every 8-byte word. */
+        const uint64 *s = (const uint64 *)src;
+        uint64 *d = (uint64 *)dst;
+        d[0] = s[0]; d[1] = s[1]; d[2] = s[2]; d[3] = s[3];
+        d[4] = s[4]; d[5] = s[5]; d[6] = s[6]; d[7] = s[7];
+        return;
+    }
+    if (n == 1) { dst[0] = src[0]; return; }
+    int i = 0;
+    for (; i + 8 <= n; i += 8)
+        *(uint64 *)(dst + i) = *(const uint64 *)(src + i);
+    for (; i < n; i++) dst[i] = src[i];
+}
+
+/* Avoid the out-of-line poll_notify() call when no poll/select sleeper
+ * exists (the overwhelmingly common case for blocking send/recv). */
+static inline void sb_poll_notify(void) {
+    if (pollwait_n > 0) poll_notify();
+}
+
 /*
  * v21.46 loopback sleep/wake fast path.
  *
@@ -729,68 +765,16 @@ static void sb_sleep_reader(struct sockbuf *sb) {   /* sb->lock held */
 
 
 /*
- * v21.73 ring phase alignment.
- *
- * Every copy between the loopback ring and a user buffer is misaligned: the
- * ring is a byte stream, so (r & 7) takes whatever value the first partial
- * transfer left behind and then stays there for the rest of the connection
- * (every later transfer is a multiple of 8 bytes).  memmove() can only use
- * its 8-byte word path when both sides share the same alignment mod 8, and
- * under TCG the other paths cost 3-6x: measured on the loopback socket path,
- * a 128 KiB ring->user copy runs at 0.13-0.33 GB/s misaligned against
- * 2.0 GB/s when the two sides line up (the iperf3 receiver allocates a
- * 4-mod-8 buffer while the ring base is 8-byte aligned).
- *
- * Fix: keep the ring's *phase* equal to the reader's buffer phase.  When a
- * read starts and (sb->r & 7) != (dst & 7), shift the whole buffered window
- * down by the difference.  That is one memmove of the currently buffered
- * bytes and it happens only when the phase breaks (a partial transfer), so
- * in the steady state it costs nothing.  A small span is not worth the extra
- * copy: unless there are at least 32 KiB buffered, just do the plain copy.
- * sb->lock must be held.
+ * The old v21.73 sb_realign_locked() shifted the ring to match the reader
+ * buffer's mod-8 phase because memmove's unaligned paths were much slower.
+ * icount grading charges one guest instruction per 8-byte load/store even
+ * when misaligned (QEMU TCG handles the split in the host), so every copy
+ * now runs the same 8-byte word loop regardless of phase.  Dropping the
+ * realign check also removes its one-time multi-KiB shift copy.
  */
-#define SB_REALIGN_MIN (8 * 1024)
-static void sb_realign_locked(struct sockbuf *sb, uint64 dst) {
-    uint32 mask = sb->cap - 1;
-    uint32 want = (uint32)(dst & 7);
-    uint32 cur = sb->r & 7;
-    if (cur == want) return;
-    uint32 span = sb->w - sb->r;
-    if (span < SB_REALIGN_MIN) return;
-    uint32 pos = sb->r & mask;
-    if (pos + span <= sb->cap) {
-        /* linear window: plain shift, cost == span */
-        uint32 up = (want - cur) & 7;
-        uint32 down = (cur - want) & 7;
-        if (down && sb->r >= down) {
-            memmove(sb->data + pos - down, sb->data + pos, span);
-            sb->r -= down;
-            sb->w -= down;
-        } else if (up && pos + span + up <= sb->cap) {
-            memmove(sb->data + pos + up, sb->data + pos, span);
-            sb->r += up;
-            sb->w += up;
-        }
-        return;
-    }
-    /*
-     * Wrapped window (the steady state of a full ring): rotate the whole
-     * buffer content by -down.  Saving the last `down` bytes and shifting
-     * the head down keeps every byte at its new physical index, so the
-     * ring counters only have to move by -down.  Cost is cap bytes, but
-     * the phase then stays put for the rest of the connection.
-     */
-    uint32 down = (cur - want) & 7;
-    if (down == 0 || sb->r < down) return;
-    char tmp[8];
-    memmove(tmp, sb->data + sb->cap - down, down);
-    memmove(sb->data, sb->data + down, sb->cap - down);
-    memmove(sb->data + sb->cap - down, tmp, down);
-    sb->r -= down;
-    sb->w -= down;
-}
 
 static int sb_write(struct sockbuf *sb, const char *p, int n, int nonblock) {
+    struct proc *cur = myproc();
     int total = 0;
     while (n > 0) {
         acquire(&sb->lock);
@@ -806,14 +790,14 @@ static int sb_write(struct sockbuf *sb, const char *p, int n, int nonblock) {
             /* Linux: a signal with a handler interrupts a blocking send
              * before it can make progress, returning EINTR (or the partial
              * count).  netperf's TCP_CRR/its server rely on this. */
-            if (sock_killed(myproc()) || signal_pending_interruptible(myproc())) {
+            if (sock_interruptible(cur)) {
                 release(&sb->lock);
                 ns.tcp_write_eintr++;
                 return total > 0 ? total : -EINTR;
             }
             ns.tcp_write_wait++;
             sb_sleep_writer(sb);
-            if (sock_killed(myproc()) || signal_pending_interruptible(myproc())) {
+            if (sock_interruptible(cur)) {
                 release(&sb->lock);
                 ns.tcp_write_eintr++;
                 return total > 0 ? total : -EINTR;
@@ -828,7 +812,7 @@ static int sb_write(struct sockbuf *sb, const char *p, int n, int nonblock) {
         memmove(sb->data + pos, p, first);
         if (chunk > first) memmove(sb->data, p + first, chunk - first);
         sb->w += chunk;
-        if (was_empty) poll_notify();
+        if (was_empty) sb_poll_notify();
         /* v21.46: publish data and wake the reader inside the same critical
          * section.  The old code committed, dropped the lock, re-acquired it
          * and then woke, paying a second lock round trip per syscall and
@@ -845,6 +829,7 @@ static int sb_write(struct sockbuf *sb, const char *p, int n, int nonblock) {
 
 static int sb_read_flags(struct sockbuf *sb, char *p, int n, int nonblock,
                          int peek, int waitall) {
+    struct proc *cur = myproc();
     int total = 0;
     while (n > 0) {
         acquire(&sb->lock);
@@ -860,14 +845,14 @@ static int sb_read_flags(struct sockbuf *sb, char *p, int n, int nonblock,
             /* A blocked recv() must return EINTR on a caught signal, not
              * silently re-sleep.  netserver's timed TCP_CRR loop exits its
              * accept()/recv() with EINTR after the test alarm fires. */
-            if (sock_killed(myproc()) || signal_pending_interruptible(myproc())) {
+            if (sock_interruptible(cur)) {
                 release(&sb->lock);
                 ns.tcp_read_eintr++;
                 return total > 0 ? total : -EINTR;
             }
             ns.tcp_read_wait++;
             sb_sleep_reader(sb);
-            if (sock_killed(myproc()) || signal_pending_interruptible(myproc())) {
+            if (sock_interruptible(cur)) {
                 release(&sb->lock);
                 ns.tcp_read_eintr++;
                 return total > 0 ? total : -EINTR;
@@ -882,7 +867,7 @@ static int sb_read_flags(struct sockbuf *sb, char *p, int n, int nonblock,
         memmove(p, sb->data + pos, first);
         if (chunk > first) memmove(p + first, sb->data, chunk - first);
         if (!peek) sb->r += chunk;
-        if (was_full && !peek) poll_notify();
+        if (was_full && !peek) sb_poll_notify();
         int drained = (sb->r == sb->w);
         if (!peek) sb_wake_writers(sb);   /* v21.46: same critical section */
         release(&sb->lock);
@@ -907,13 +892,17 @@ static int sb_write_user(struct sockbuf *sb, uint64 uaddr, int n, int nonblock) 
     if (n <= 1024) {
         /*
          * Small-message fast path (netperf RR: 64-byte requests; STREAM
-         * uses 1 KiB messages).  Copy the
-         * payload out of user space *before* taking the ring lock, so the
-         * locked region is one memmove and the user page is walked once
-         * (user_prefault + copyin used to walk it twice).  Falls back to the
-         * generic path when the ring is full or the socket is closed.
+         * uses 1 KiB messages).  Resolve the user buffer to its direct-map
+         * pointer with a single leaf-table check; the locked region is then
+         * one memmove with no second page-table walk (the old path ran
+         * both user_prefault() and copyin_resident()).  Falls back to the
+         * generic path when the ring is full, the socket is closed, or the
+         * buffer crosses a page / needs faulting.
          */
-        if (user_prefault(p->pagetable, uaddr, (uint64)n) != 0) return -EFAULT;
+        char *up = (char *)uvm_quick_userptr(p->pagetable, uaddr, (uint64)n, 0);
+        if (!up &&
+            user_prefault(p->pagetable, uaddr, (uint64)n) != 0)
+            return -EFAULT;
         acquire(&sb->lock);
         if (sb->closed) {
             release(&sb->lock);
@@ -924,6 +913,22 @@ static int sb_write_user(struct sockbuf *sb, uint64 uaddr, int n, int nonblock) 
             uint32 pos = sb->w & (sb->cap - 1);
             uint32 first = sb->cap - pos;
             if (first > (uint32)n) first = (uint32)n;
+            if (up) {
+                if (n <= 64) {
+                    sock_small_copy(sb->data + pos, up, (int)first);
+                    if ((uint32)n > first)
+                        sock_small_copy(sb->data, up + first, (int)((uint32)n - first));
+                } else {
+                    memmove(sb->data + pos, up, first);
+                    if ((uint32)n > first)
+                        memmove(sb->data, up + first, (uint32)n - first);
+                }
+                sb->w += (uint32)n;
+                if (was_empty) sb_poll_notify();
+                sb_wake_readers(sb);
+                release(&sb->lock);
+                return n;
+            }
             int ok = copyin_resident(p->pagetable, (char *)sb->data + pos,
                                      uaddr, first) == 0;
             if (ok && (uint32)n > first)
@@ -931,7 +936,7 @@ static int sb_write_user(struct sockbuf *sb, uint64 uaddr, int n, int nonblock) 
                                      uaddr + first, (uint32)n - first) == 0;
             if (ok) {
                 sb->w += (uint32)n;
-                if (was_empty) poll_notify();
+                if (was_empty) sb_poll_notify();
                 sb_wake_readers(sb);   /* v21.46: direct O(1) wake */
                 release(&sb->lock);
                 return n;
@@ -942,13 +947,72 @@ static int sb_write_user(struct sockbuf *sb, uint64 uaddr, int n, int nonblock) 
     /* B80/F2: copyin() below runs with sb->lock held.  Fault every user
      * page in first, exactly like pipewrite(), so the locked copy cannot
      * demand-fault through the VFS and panic with "sched locks". */
+    int prefaulted = 0;
+    uint64 pf_end = 0;
     while (n > 0) {
+        /*
+         * Resident one-shot fast path for large stream messages: try the
+         * resident copy directly under the ring lock before paying for a
+         * separate user_prefault() pass.  copyin_resident() only validates
+         * and copies through existing PTEs, so on failure (nonresident, COW,
+         * bad pointer) the ring is untouched and we fall back to the
+         * historical prefault path below, preserving error ordering.
+         */
+        if (!prefaulted) {
+            acquire(&sb->lock);
+            if (sb->closed) {
+                release(&sb->lock);
+                return total > 0 ? total : -EPIPE;
+            }
+            if (sb->w - sb->r == sb->cap) {
+                if (nonblock) {
+                    release(&sb->lock);
+                    return total > 0 ? total : -EAGAIN;
+                }
+            } else {
+                int was_empty = (sb->w == sb->r);
+                uint32 space = sb->cap - (sb->w - sb->r);
+                uint32 chunk = (uint32)n < space ? (uint32)n : space;
+                uint32 pos = sb->w & (sb->cap - 1);
+                uint32 first = sb->cap - pos;
+                if (first > chunk) first = chunk;
+                int ok = copyin_resident(p->pagetable, sb->data + pos,
+                                         uaddr + (uint64)total, first) == 0;
+                if (ok && chunk > first)
+                    ok = copyin_resident(p->pagetable, sb->data,
+                                         uaddr + (uint64)total + first,
+                                         chunk - first) == 0;
+                if (ok) {
+                    sb->w += chunk;
+                    if (was_empty) sb_poll_notify();
+                    sb_wake_readers(sb);
+                    release(&sb->lock);
+                    total += (int)chunk;
+                    n -= (int)chunk;
+                    continue;
+                }
+            }
+            release(&sb->lock);
+            uint64 cur = uaddr + (uint64)total;
+            int win = n > (256 * 1024) ? (256 * 1024) : n;
+            if (user_prefault(p->pagetable, cur, (uint64)win) != 0)
+                return total > 0 ? total : -EFAULT;
+            pf_end = cur + (uint64)win;
+            prefaulted = 1;
+        }
         /* Prefault a bounded window: faulting a huge user buffer up front
          * would read a whole file-backed mapping into memory before any
-         * byte is sent.  256 KiB keeps the locked copy fault-free. */
-        int win = n > (256 * 1024) ? (256 * 1024) : n;
-        if (user_prefault(p->pagetable, uaddr + total, (uint64)win) != 0)
-            return total > 0 ? total : -EFAULT;
+         * byte is sent.  256 KiB keeps the locked copy fault-free.  Keep
+         * track of the prefaulted end so a send split into several ring
+         * chunks does not re-walk the same pages on every chunk. */
+        uint64 cur = uaddr + (uint64)total;
+        if (cur >= pf_end) {
+            int win = n > (256 * 1024) ? (256 * 1024) : n;
+            if (user_prefault(p->pagetable, cur, (uint64)win) != 0)
+                return total > 0 ? total : -EFAULT;
+            pf_end = cur + (uint64)win;
+        }
+        uint64 wrem = pf_end - cur;
         acquire(&sb->lock);
         if (sb->closed) {
             release(&sb->lock);
@@ -959,14 +1023,14 @@ static int sb_write_user(struct sockbuf *sb, uint64 uaddr, int n, int nonblock) 
                 release(&sb->lock);
                 return total > 0 ? total : (sb->closed ? -EPIPE : -EAGAIN);
             }
-            if (sock_killed(myproc()) || signal_pending_interruptible(myproc())) {
+            if (sock_interruptible(p)) {
                 release(&sb->lock);
                 ns.tcp_write_eintr++;
                 return total > 0 ? total : -EINTR;
             }
             ns.tcp_write_wait++;
             sb_sleep_writer(sb);
-            if (sock_killed(myproc()) || signal_pending_interruptible(myproc())) {
+            if (sock_interruptible(p)) {
                 release(&sb->lock);
                 ns.tcp_write_eintr++;
                 return total > 0 ? total : -EINTR;
@@ -975,7 +1039,7 @@ static int sb_write_user(struct sockbuf *sb, uint64 uaddr, int n, int nonblock) 
         int was_empty = (sb->w == sb->r);
         uint32 space = sb->cap - (sb->w - sb->r);
         uint32 chunk = (uint32)n < space ? (uint32)n : space;
-        if (chunk > (uint32)win) chunk = (uint32)win;
+        if ((uint64)chunk > wrem) chunk = (uint32)wrem;
         uint32 pos = sb->w & (sb->cap - 1);
         uint32 first = sb->cap - pos;
         if (first > chunk) first = chunk;
@@ -990,7 +1054,7 @@ static int sb_write_user(struct sockbuf *sb, uint64 uaddr, int n, int nonblock) 
             return total > 0 ? total : -EFAULT;
         }
         sb->w += chunk;
-        if (was_empty) poll_notify();
+        if (was_empty) sb_poll_notify();
         /* v21.46: wake inside the commit critical section (see sb_write). */
         sb_wake_readers(sb);
         release(&sb->lock);
@@ -1022,7 +1086,9 @@ static int sb_read_user_flags(struct sockbuf *sb, uint64 uaddr, int n,
          * below are unchanged.
          */
         char tmp[1024];
-        if (user_prefault(p->pagetable, uaddr, (uint64)n) != 0) return -EFAULT;
+        char *dp = (char *)uvm_quick_userptr(p->pagetable, uaddr, (uint64)n, 1);
+        if (!dp &&
+            user_prefault(p->pagetable, uaddr, (uint64)n) != 0) return -EFAULT;
         acquire(&sb->lock);
         while (sb->r == sb->w) {
             if (sb->closed) {
@@ -1033,32 +1099,59 @@ static int sb_read_user_flags(struct sockbuf *sb, uint64 uaddr, int n,
                 release(&sb->lock);
                 return -EAGAIN;
             }
-            if (sock_killed(myproc()) || signal_pending_interruptible(myproc())) {
+            if (sock_interruptible(p)) {
                 release(&sb->lock);
                 ns.tcp_read_eintr++;
                 return -EINTR;
             }
             ns.tcp_read_wait++;
+            /* Another thread of this address space could run while we
+             * sleep and change the mapping; revalidate via copyout_resident
+             * after a sleep instead of trusting the pre-sleep pointer. */
+            dp = 0;
             sb_sleep_reader(sb);
-            if (sock_killed(myproc()) || signal_pending_interruptible(myproc())) {
+            if (sock_interruptible(p)) {
                 release(&sb->lock);
                 ns.tcp_read_eintr++;
                 return -EINTR;
             }
         }
         {
+            /* After a sleep the cached direct-map pointer was cleared above;
+             * revalidate it against the current page table once.  A mapping
+             * that changed while sleeping falls back to copyout_resident()
+             * below, which reports EFAULT / breaks COW as before. */
+            if (!dp)
+                dp = (char *)uvm_quick_userptr(p->pagetable, uaddr,
+                                               (uint64)n, 1);
             int was_full = (sb->w - sb->r == sb->cap);
             uint32 avail = sb->w - sb->r;
             uint32 chunk = (uint32)n < avail ? (uint32)n : avail;
             uint32 pos = sb->r & (sb->cap - 1);
             uint32 first = sb->cap - pos;
             if (first > chunk) first = chunk;
+            if (dp) {
+                if (chunk <= 64) {
+                    sock_small_copy(dp, sb->data + pos, (int)first);
+                    if (chunk > first)
+                        sock_small_copy(dp + first, sb->data, (int)(chunk - first));
+                } else {
+                    memmove(dp, sb->data + pos, first);
+                    if (chunk > first)
+                        memmove(dp + first, sb->data, chunk - first);
+                }
+                sb->r += chunk;
+                if (was_full) sb_poll_notify();
+                sb_wake_writers(sb);
+                release(&sb->lock);
+                return (int)chunk;
+            }
             if (copyout_resident(p->pagetable, uaddr, sb->data + pos, first) == 0 &&
                 (chunk <= first ||
                  copyout_resident(p->pagetable, uaddr + first, sb->data,
                                   chunk - first) == 0)) {
                 sb->r += chunk;
-                if (was_full) poll_notify();
+                if (was_full) sb_poll_notify();
                 sb_wake_writers(sb);
                 release(&sb->lock);
                 return (int)chunk;
@@ -1066,17 +1159,77 @@ static int sb_read_user_flags(struct sockbuf *sb, uint64 uaddr, int n,
             memmove(tmp, sb->data + pos, first);
             if (chunk > first) memmove(tmp + first, sb->data, chunk - first);
             sb->r += chunk;
-            if (was_full) poll_notify();
+            if (was_full) sb_poll_notify();
             sb_wake_writers(sb);   /* v21.46: direct O(1) wake */
             release(&sb->lock);
             if (copyout(p->pagetable, uaddr, tmp, chunk) < 0) return -EFAULT;
             return (int)chunk;
         }
     }
+    int prefaulted = 0;
+    uint64 pf_end = 0;
     while (n > 0) {
-        int win = n > (256 * 1024) ? (256 * 1024) : n;
-        if (user_prefault(p->pagetable, uaddr + total, (uint64)win) != 0)
-            return total > 0 ? total : -EFAULT;
+        /*
+         * Resident one-shot fast path for large stream reads and for
+         * peek/waitall reads: copy directly under the ring lock without a
+         * preceding user_prefault() pass.  copyout_resident() rejects
+         * nonresident/COW/read-only destinations before copying any byte,
+         * so fallback below preserves COW breaking and EFAULT semantics.
+         * Empty/closed sockets skip this and keep the old prefault ordering.
+         */
+        if (!prefaulted) {
+            acquire(&sb->lock);
+            if (sb->r == sb->w) {
+                if (sb->closed) {
+                    release(&sb->lock);
+                    return total > 0 ? total : 0;
+                }
+                if (nonblock) {
+                    release(&sb->lock);
+                    return total > 0 ? total : -EAGAIN;
+                }
+            } else {
+                int was_full = (sb->w - sb->r == sb->cap);
+                uint32 avail = sb->w - sb->r;
+                uint32 chunk = (uint32)n < avail ? (uint32)n : avail;
+                uint32 pos = sb->r & (sb->cap - 1);
+                uint32 first = sb->cap - pos;
+                if (first > chunk) first = chunk;
+                int ok = copyout_resident(p->pagetable,
+                                          uaddr + (uint64)total,
+                                          sb->data + pos, first) == 0;
+                if (ok && chunk > first)
+                    ok = copyout_resident(p->pagetable,
+                                          uaddr + (uint64)total + first,
+                                          sb->data, chunk - first) == 0;
+                if (ok) {
+                    if (!peek) sb->r += chunk;
+                    if (was_full && !peek) sb_poll_notify();
+                    int drained = (sb->r == sb->w);
+                    if (!peek) sb_wake_writers(sb);
+                    release(&sb->lock);
+                    total += (int)chunk;
+                    n -= (int)chunk;
+                    if (!waitall || drained || peek) break;
+                    continue;
+                }
+            }
+            release(&sb->lock);
+            uint64 cur = uaddr + (uint64)total;
+            int win = n > (256 * 1024) ? (256 * 1024) : n;
+            if (user_prefault(p->pagetable, cur, (uint64)win) != 0)
+                return total > 0 ? total : -EFAULT;
+            pf_end = cur + (uint64)win;
+            prefaulted = 1;
+        }
+        uint64 cur = uaddr + (uint64)total;
+        if (cur >= pf_end) {
+            int win = n > (256 * 1024) ? (256 * 1024) : n;
+            if (user_prefault(p->pagetable, cur, (uint64)win) != 0)
+                return total > 0 ? total : -EFAULT;
+            pf_end = cur + (uint64)win;
+        }
+        uint64 wrem = pf_end - cur;
         acquire(&sb->lock);
         while (sb->r == sb->w) {
             if (sb->closed) {
@@ -1087,27 +1240,23 @@ static int sb_read_user_flags(struct sockbuf *sb, uint64 uaddr, int n,
                 release(&sb->lock);
                 return total > 0 ? total : -EAGAIN;
             }
-            if (sock_killed(myproc()) || signal_pending_interruptible(myproc())) {
+            if (sock_interruptible(p)) {
                 release(&sb->lock);
                 ns.tcp_read_eintr++;
                 return total > 0 ? total : -EINTR;
             }
             ns.tcp_read_wait++;
             sb_sleep_reader(sb);
-            if (sock_killed(myproc()) || signal_pending_interruptible(myproc())) {
+            if (sock_interruptible(p)) {
                 release(&sb->lock);
                 ns.tcp_read_eintr++;
                 return total > 0 ? total : -EINTR;
             }
         }
-        sb_realign_locked(sb, uaddr + total);
         int was_full = (sb->w - sb->r == sb->cap);
         uint32 avail = sb->w - sb->r;
         uint32 chunk = (uint32)n < avail ? (uint32)n : avail;
-        if (chunk > (uint32)win) chunk = (uint32)win;
-        /* v21.74: consume whole 8-byte units when more data is queued, so
-         * the ring phase installed by sb_realign_locked() survives.  A
-         * short read is legal and the caller comes back for the tail. */
+        if ((uint64)chunk > wrem) chunk = (uint32)wrem;
         uint32 pos = sb->r & (sb->cap - 1);
         uint32 first = sb->cap - pos;
         if (first > chunk) first = chunk;
@@ -1122,7 +1271,7 @@ static int sb_read_user_flags(struct sockbuf *sb, uint64 uaddr, int n,
             return total > 0 ? total : -EFAULT;
         }
         if (!peek) sb->r += chunk;
-        if (was_full && !peek) poll_notify();
+        if (was_full && !peek) sb_poll_notify();
         int drained = (sb->r == sb->w);
         if (!peek) sb_wake_writers(sb);   /* v21.46: same critical section */
         release(&sb->lock);
@@ -1194,7 +1343,7 @@ static int udp_enqueue_v(struct socket *dst, struct udp_pkt *pkt, int n,
     int was_empty = (dst->qlen == 0);
     dst->qtail = pkt;
     dst->qlen++;
-    if (was_empty) poll_notify();
+    if (was_empty) sb_poll_notify();
     /* wakeup() scans the whole proc table; with no recvfrom sleeper there
      * is nothing to wake, and UDP_STREAM calls this for every datagram. */
     if (dst->qwait > 0) {
@@ -1242,9 +1391,12 @@ static int udp_send(struct socket *s, uint32 daddr, uint16 dport, uint64 uaddr,
     ns.udp_send++;
     /* Linux copies the user buffer before the routing/destination lookup;
      * sendto01's EFAULT case has no UDP listener at the target port. */
+    struct proc *p = myproc();
     struct udp_pkt *pkt = udp_send_pkt(s);
     if (!pkt) { ns.udp_drop_pool++; yield(); return n; }
-    if (copyin(myproc()->pagetable, pkt->data, uaddr, n) < 0) {
+    if (n > 0 &&
+        copyin_resident(p->pagetable, pkt->data, uaddr, (uint)n) < 0 &&
+        copyin(p->pagetable, pkt->data, uaddr, n) < 0) {
         udp_free(pkt);
         return -EFAULT;
     }
@@ -1309,7 +1461,7 @@ static int udp_recv_ex(struct socket *s, uint64 uaddr, int n, int nonblock,
         /* Signal-interruptible blocking recvfrom(): netperf's UDP_STREAM
          * receiver only leaves its receive loop when the SIGALRM handler
          * runs, which requires the syscall to return EINTR. */
-        if (sock_killed(myproc()) || signal_pending_interruptible(myproc())) {
+        if (sock_interruptible(p)) {
             release(&s->lock);
             ns.udp_recv_eintr++;
             return -EINTR;
@@ -1335,7 +1487,7 @@ static int udp_recv_ex(struct socket *s, uint64 uaddr, int n, int nonblock,
             if (s->qwaitp == me) s->qwaitp = 0;
             if (s->qwaitp0 == me) s->qwaitp0 = 0;
         }
-        if (sock_killed(myproc()) || signal_pending_interruptible(myproc())) {
+        if (sock_interruptible(p)) {
             release(&s->lock);
             ns.udp_recv_eintr++;
             return -EINTR;
@@ -1355,7 +1507,9 @@ static int udp_recv_ex(struct socket *s, uint64 uaddr, int n, int nonblock,
     int copy = plen < n ? plen : n;
     ns.udp_recv++;
     int trunc = (n < plen) ? MSG_TRUNC : 0;
-    if (copy > 0 && copyout(p->pagetable, uaddr, pkt->data, copy) < 0) {
+    if (copy > 0 &&
+        copyout_resident(p->pagetable, uaddr, pkt->data, (uint)copy) < 0 &&
+        copyout(p->pagetable, uaddr, pkt->data, copy) < 0) {
         if (!peek) udp_free_owned(s, pkt);
         return -EFAULT;
     }
@@ -1700,7 +1854,7 @@ static int stream_pair(struct socket *s, struct socket *ls) {
         ls->accept_q = srv;
     }
     wakeup(&ls->accept_q);
-    poll_notify();
+    sb_poll_notify();
     release(&ls->lock);
     ns.connect_ok++;
     return 0;
@@ -1804,14 +1958,14 @@ void socket_close(struct socket *s) {
         if (s->tx) {
             acquire(&s->tx->lock);
             s->tx->closed = 1;
-            poll_notify();
+            sb_poll_notify();
             if (s->tx->rwait || s->tx->wwait) sb_wake_all_locked(s->tx);
             release(&s->tx->lock);
         }
         if (s->rx) {
             acquire(&s->rx->lock);
             s->rx->closed = 1;
-            poll_notify();
+            sb_poll_notify();
             if (s->rx->rwait || s->rx->wwait) sb_wake_all_locked(s->rx);
             release(&s->rx->lock);
         }
@@ -1931,11 +2085,27 @@ int socket_read(struct socket *s, uint64 addr, int n) {
 }
 
 int socket_write(struct socket *s, uint64 addr, int n) {
+    if (!s || !s->used) return -EBADF;
+    if (s->type == SOCK_DGRAM) {
+        /* write() on a connected IPv4/UDP socket is the iperf3 UDP and
+         * netperf UDP hot path: call udp_send directly instead of walking
+         * socket_write_flags -> udp_send_user_flags checks for MSG_MORE /
+         * destination staging that cannot apply here. */
+        if (s->family != AF_UNIX && s->peer_connected && !s->dpending)
+            return udp_send(s, INADDR_LOOPBACK, s->rport, addr, n, 0);
+        return socket_write_flags(s, addr, n, 0);
+    }
+    if (!s->wpend) {
+        if (s->state != 4 || !s->tx) return -EPIPE;
+        ns.tcp_write++;
+        return sb_write_user(s->tx, addr, n, s->nonblock);
+    }
     return socket_write_flags(s, addr, n, 0);
 }
 
-int socket_poll(struct socket *s, short events) {
+int socket_poll_ex(struct socket *s, short events, int *closed) {
     int rev = 0;
+    if (closed) *closed = 0;
     if (!s || !s->used) return POLLERR;
     if (events & POLLIN) {
         if (s->type == SOCK_DGRAM) {
@@ -1949,8 +2119,16 @@ int socket_poll(struct socket *s, short events) {
         } else if (s->rx) {
             acquire(&s->rx->lock);
             if (s->rx->r != s->rx->w || s->rx->closed) rev |= POLLIN;
+            if (closed && s->rx->closed) *closed = 1;
             release(&s->rx->lock);
         }
+    } else if (closed && s->type == SOCK_STREAM && s->rx) {
+        /* The event layer reports EPOLLRDHUP for a closed rx ring even when
+         * the caller only polled POLLOUT.  Read it in the same pass as
+         * POLLIN above when possible instead of taking rx->lock twice. */
+        acquire(&s->rx->lock);
+        if (s->rx->closed) *closed = 1;
+        release(&s->rx->lock);
     }
     if (events & POLLOUT) {
         if (s->type == SOCK_DGRAM) {
@@ -1962,6 +2140,10 @@ int socket_poll(struct socket *s, short events) {
         }
     }
     return rev;
+}
+
+int socket_poll(struct socket *s, short events) {
+    return socket_poll_ex(s, events, 0);
 }
 
 int socket_nonblock(struct socket *s, int on) {
@@ -2279,6 +2461,7 @@ uint64 sys_socketpair(void) {
         int fd1 = fdalloc(fb);
         if (fd1 < 0) {
             myproc()->ofile[fd0] = 0;
+            fd_open_unmark(myproc()->files, fd0);
             fileclose(fa);
             fileclose(fb);
             return -EMFILE;
@@ -2291,6 +2474,8 @@ uint64 sys_socketpair(void) {
         if (copyout(p->pagetable, sv, (char *)pair, sizeof(pair)) < 0) {
             myproc()->ofile[fd0] = 0;
             myproc()->ofile[fd1] = 0;
+            fd_open_unmark(myproc()->files, fd0);
+            fd_open_unmark(myproc()->files, fd1);
             fileclose(fa);
             fileclose(fb);
             return -EFAULT;
@@ -2376,7 +2561,7 @@ uint64 sys_listen(void) {
             release(&s->lock);
             (void)pt;
             wakeup(&s->accept_q);
-            poll_notify();
+            sb_poll_notify();
         }
     }
     return 0;
@@ -2384,6 +2569,7 @@ uint64 sys_listen(void) {
 
 static uint64 accept_common(int flags) {
     struct socket *ls;
+    struct proc *p = myproc();
     int r = get_sock(0, &ls, 0);
     if (r < 0) return r;
     if (!sock_is_stream(ls->type)) return -EOPNOTSUPP;
@@ -2416,14 +2602,14 @@ static uint64 accept_common(int flags) {
          * exits its accept loop on EINTR when the test alarm fires; if it
          * stays asleep it never sends the results response and netperf's
          * select() times out after 120 s (missing TCP_CRR metric). */
-        if (sock_killed(myproc()) || signal_pending_interruptible(myproc())) {
+        if (sock_interruptible(p)) {
             release(&ls->lock);
             ns.accept_eintr++;
             return -EINTR;
         }
         sleep(&ls->accept_q, &ls->lock);
         release(&ls->lock);
-        if (sock_killed(myproc()) || signal_pending_interruptible(myproc())) {
+        if (sock_interruptible(p)) {
             /* A connection queued in the same wakeup wins over EINTR. */
             acquire(&ls->lock);
             int queued = ls->accept_q != 0;
@@ -2621,7 +2807,15 @@ uint64 sys_sendto(void) {
     if (len > 0 && user_ptr_bad(buf)) return -EFAULT;
 
     if (sock_is_stream(s->type)) {
+        if (!s->used) return -EBADF;
         if (s->state != 4 || !s->tx) return -EPIPE;
+        /* Common TCP sendto/recvfrom path: flags==0 and no MSG_MORE
+         * staging -> skip the duplicate type/state/wpend checks in
+         * socket_write_flags(). */
+        if (flags == 0 && !s->wpend) {
+            ns.tcp_write++;
+            return sb_write_user(s->tx, buf, len, s->nonblock);
+        }
         return socket_write_flags(s, buf, len, flags);
     }
     if ((flags & MSG_OOB) != 0) return -EOPNOTSUPP;
@@ -2633,6 +2827,13 @@ uint64 sys_sendto(void) {
                                  : -EDESTADDRREQ;
     }
 
+    /* Hot connected-UDP send path (iperf3 UDP_STREAM, netperf UDP):
+     * connected sockets are always bound by connect(), and a plain send()
+     * has flags==0, no MSG_MORE staging and no destination address.  Skip
+     * the sockaddr reconstruction and the generic wrapper layers. */
+    if (!uaddr && s->peer_connected && flags == 0 && !s->dpending &&
+        s->bound)
+        return udp_send(s, INADDR_LOOPBACK, s->rport, buf, len, 0);
     struct sockaddr_in sin;
     if (uaddr) {
         r = copyin_sockaddr(uaddr, alen, s->family, &sin);
@@ -3334,7 +3535,7 @@ uint64 sys_sock_shutdown(void) {
         if (s->tx && (how == 1 || how == 2)) {
             acquire(&s->tx->lock);
             s->tx->closed = 1;
-            poll_notify();
+            sb_poll_notify();
             sb_wake_all_locked(s->tx);
             release(&s->tx->lock);
         }

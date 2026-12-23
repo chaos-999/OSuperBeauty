@@ -91,6 +91,7 @@ static struct mq_queue mq_queues[MQ_MAX_QUEUES];
 static struct spinlock mq_lock;
 static int mq_inited;
 static int mq_queues_count; /* live objects (named or still open) */
+static volatile int mq_notify_count; /* queues with a pending notification */
 
 static int mq_queues_max = MQ_DFLT_QUEUES_MAX;
 static int mq_msg_max = MQ_DFLT_MSG_MAX;
@@ -111,6 +112,18 @@ static struct mq_queue *mq_find(const char *name) {
 }
 
 /* Called with mq_lock held. */
+static void mq_notify_clear_locked(struct mq_queue *q) {
+    if (!q->notify_valid) return;
+    q->notify_valid = 0;
+    q->notify_kind = 0;
+    q->notify_signo = 0;
+    q->notify_value = 0;
+    q->notify_pid = 0;
+    q->notify_uid = 0;
+    if (mq_notify_count > 0) mq_notify_count--;
+}
+
+/* Called with mq_lock held. */
 static void mq_free_locked(struct mq_queue *q) {
     struct mq_msg *m = q->head;
     while (m) {
@@ -118,6 +131,7 @@ static void mq_free_locked(struct mq_queue *q) {
         kfree(m);
         m = next;
     }
+    mq_notify_clear_locked(q);
     if (q->used) mq_queues_count--;
     memset(q, 0, sizeof(*q));
 }
@@ -229,12 +243,7 @@ static void mq_notify_locked(struct mq_queue *q) {
         send_signal_mesgq(q->notify_pid, q->notify_signo, q->notify_value,
                           myproc()->tgid, myproc()->euid);
     /* Registration is one-shot, including SIGEV_NONE (Linux does the same). */
-    q->notify_valid = 0;
-    q->notify_kind = 0;
-    q->notify_signo = 0;
-    q->notify_value = 0;
-    q->notify_pid = 0;
-    q->notify_uid = 0;
+    mq_notify_clear_locked(q);
 }
 
 uint64 sys_mq_open(void) {
@@ -339,6 +348,7 @@ uint64 sys_mq_open(void) {
 err:
     release(&mq_lock);
     myproc()->ofile[fd] = 0;
+    fd_open_unmark(myproc()->files, fd);
     myproc()->files->cloexec[fd] = 0;
     fileclose(f);
     return r;
@@ -599,14 +609,8 @@ uint64 sys_mq_notify(void) {
 
     acquire(&mq_lock);
     if (ev_addr == 0) {
-        if (q->notify_valid && q->notify_pid == p->tgid) {
-            q->notify_valid = 0;
-            q->notify_kind = 0;
-            q->notify_signo = 0;
-            q->notify_value = 0;
-            q->notify_pid = 0;
-            q->notify_uid = 0;
-        }
+        if (q->notify_valid && q->notify_pid == p->tgid)
+            mq_notify_clear_locked(q);
     } else if (q->notify_valid) {
         r = -EBUSY;
     } else {
@@ -616,6 +620,7 @@ uint64 sys_mq_notify(void) {
         q->notify_value = ev.sigev_value;
         q->notify_pid = p->tgid;
         q->notify_uid = p->euid;
+        mq_notify_count++;
     }
     release(&mq_lock);
     return r;
@@ -710,17 +715,12 @@ int mq_sysctl_write(const char *path, const char *val) {
  * the pid reference with the task). */
 void mq_exit_cleanup(int tgid) {
     mq_init();
+    if (__atomic_load_n(&mq_notify_count, __ATOMIC_ACQUIRE) == 0) return;
     acquire(&mq_lock);
     for (int i = 0; i < MQ_MAX_QUEUES; i++) {
         struct mq_queue *q = &mq_queues[i];
-        if (q->used && q->notify_valid && q->notify_pid == tgid) {
-            q->notify_valid = 0;
-            q->notify_kind = 0;
-            q->notify_signo = 0;
-            q->notify_value = 0;
-            q->notify_pid = 0;
-            q->notify_uid = 0;
-        }
+        if (q->used && q->notify_valid && q->notify_pid == tgid)
+            mq_notify_clear_locked(q);
     }
     release(&mq_lock);
 }

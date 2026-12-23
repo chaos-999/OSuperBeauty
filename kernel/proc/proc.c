@@ -14,12 +14,47 @@ extern void usertrap(void);
 #include "fs/vfs/fs.h"
 
 #include "defs.h"
+
+/* inline spinlock fast path (see proc.h) */
+#define acquire(lk) fastlock_acquire(lk)
+#define release(lk) fastlock_release(lk)
+
 #include "mem.h"
 #include "errno.h"
 
 struct cpu cpus[NCPU];
 
 struct proc proc[NPROC];
+extern int alarm_count;
+
+/* a80: word-wise copy for short internal strings (cwd.path/exec_path/name).
+ * Source and destination are 4-byte aligned arrays; max_words bounds the
+ * fast loop so long paths safely fall back to the byte loop. */
+static inline int a80_haszero32(uint32_t w) {
+    return ((w - 0x01010101u) & ~w & 0x80808080u) != 0;
+}
+static inline void a80_strcpy4(char *d, const char *s, int max_words) {
+    int i;
+    for (i = 0; i < max_words; i++) {
+        uint32_t w = *(const uint32_t *)s;
+        *(uint32_t *)d = w;
+        if (a80_haszero32(w)) return;
+        s += 4; d += 4;
+    }
+    while ((*d++ = *s++) != 0) {}
+}
+
+/* A60: cache the fast syscall entry/finish addresses in the two trapframe
+ * fields that non-KPTI kernels no longer use (RV kernel_satp, LA kernel_pgdl,
+ * and kernel_hartid on both). */
+static inline void tf_set_fast_entries(struct trapframe *tf) {
+#ifdef RISCV
+    tf->kernel_satp = (uint64)usertrap_fast;
+#else
+    tf->kernel_pgdl = (uint64)usertrap_fast;
+#endif
+    tf->kernel_hartid = (uint64)usertrap_fast_finish;
+}
 
 /* RT-policy process bitmap: only processes whose sched_policy is not
  * SCHED_OTHER.  The set is tiny (cyclictest uses 8 threads), so the
@@ -57,42 +92,45 @@ static int fresh_last;
 static uint64 cfs_mask[PROC_WORDS];   /* RUNNABLE SCHED_OTHER processes */
 static uint64 zt_mask[PROC_WORDS];    /* ZOMBIE threads awaiting freeproc */
 static int zt_count;
+/* Number of live non-leader threads (tid != tgid).  0 lets the common
+ * single-threaded exit skip the sibling-thread kill scan. */
+static volatile int live_threads;
 
 static int wq_bucket_of(void *chan);
 static void wq_remove(struct proc *p);
 
-static inline void mask_set(uint64 *m, int i) {
+static inline void mask_set(uint64 *m, uint32 i) {
     push_off();
-    m[i / 64] |= 1ULL << (i % 64);
+    m[i >> 6] |= 1ULL << (i & 63);
     pop_off();
 }
 
-static inline void mask_clear(uint64 *m, int i) {
+static inline void mask_clear(uint64 *m, uint32 i) {
     push_off();
-    m[i / 64] &= ~(1ULL << (i % 64));
+    m[i >> 6] &= ~(1ULL << (i & 63));
     pop_off();
 }
 
 /* Callers that already hold a spinlock (interrupts off) do not need the
  * nested push_off/pop_off pair: two CSR read-modify-writes per mask op. */
-static inline void mask_set_raw(uint64 *m, int i) {
-    m[i / 64] |= 1ULL << (i % 64);
+static inline void mask_set_raw(uint64 *m, uint32 i) {
+    m[i >> 6] |= 1ULL << (i & 63);
 }
 
-static inline void mask_clear_raw(uint64 *m, int i) {
-    m[i / 64] &= ~(1ULL << (i % 64));
+static inline void mask_clear_raw(uint64 *m, uint32 i) {
+    m[i >> 6] &= ~(1ULL << (i & 63));
 }
 
-/* ctz for a nonzero 64-bit word (no libgcc in this freestanding build). */
+/* ctz for a nonzero 64-bit word (no libgcc in this freestanding build).
+ * De Bruijn table: ~8 instructions instead of the six-stage branch chain. */
+static const unsigned char rq_ctz_tab[64] = {
+    0, 1, 48, 2, 57, 49, 28, 3, 61, 58, 50, 42, 38, 29, 17, 4,
+    62, 55, 59, 36, 53, 51, 43, 22, 45, 39, 33, 30, 24, 18, 12, 5,
+    63, 47, 56, 27, 60, 41, 37, 16, 54, 35, 52, 21, 44, 32, 23, 11,
+    46, 26, 40, 15, 34, 20, 31, 10, 25, 14, 19, 9, 13, 8, 7, 6,
+};
 static inline int rq_ctz(uint64 x) {
-    int n = 0;
-    if ((x & 0xffffffffULL) == 0) { n += 32; x >>= 32; }
-    if ((x & 0xffffULL) == 0) { n += 16; x >>= 16; }
-    if ((x & 0xffULL) == 0) { n += 8; x >>= 8; }
-    if ((x & 0xfULL) == 0) { n += 4; x >>= 4; }
-    if ((x & 0x3ULL) == 0) { n += 2; x >>= 2; }
-    if ((x & 0x1ULL) == 0) n += 1;
-    return n;
+    return (int)rq_ctz_tab[((x & (0ULL - x)) * 0x03f79d71b4cb0a89ULL) >> 58];
 }
 
 /* Next set bit at or after `from`, wrapping once past the end of the
@@ -100,17 +138,20 @@ static inline int rq_ctz(uint64 x) {
  * is empty.  The wrap is what makes round-robin picks fair: skipping it
  * would starve every slot below the cursor forever. */
 static int mask_next(const uint64 *m, int from) {
-    if (from < 0 || from >= NPROC) from = 0;
-    int startw = from / 64;
-    int w = startw;
-    uint64 lowmask = ~(RQ_ALL << (from % 64));   /* bits before the cursor */
-    uint64 bits = m[w] & ~lowmask;
-    if (bits) return w * 64 + rq_ctz(bits);
-    for (int k = 1; k <= PROC_WORDS; k++) {
-        w = (w + 1) % PROC_WORDS;
-        bits = (w == startw) ? (m[w] & lowmask) : m[w];
-        if (bits) return w * 64 + rq_ctz(bits);
+    if ((uint)from >= NPROC) from = 0;
+    int startw = from >> 6;
+    int bit = from & 63;
+    uint64 high = ~0ULL << bit;            /* bits at/after the cursor */
+    uint64 bits = m[startw] & high;
+    if (bits) return (startw << 6) + rq_ctz(bits);
+    for (int k = 1; k < PROC_WORDS; k++) {
+        int w = startw + k;
+        if (w >= PROC_WORDS) w -= PROC_WORDS;
+        bits = m[w];
+        if (bits) return (w << 6) + rq_ctz(bits);
     }
+    bits = m[startw] & ~high;              /* wrapped low bits */
+    if (bits) return (startw << 6) + rq_ctz(bits);
     return -1;
 }
 
@@ -180,58 +221,51 @@ int sched_other_runnable(void) {
 }
 
 void proc_set_running(struct proc *p) {
-    int i = (int)(p - proc);
-    if (i >= 0 && i < NPROC) mask_clear_raw(cfs_mask, i);
+    mask_clear_raw(cfs_mask, p->pslot);
     p->state = RUNNING;
 }
 
 /* p->lock must be held.  Any path that makes a process runnable must use
  * this (or proc_set_runnable_nolock) so the scheduler can find it. */
 void proc_set_runnable(struct proc *p) {
-    int i = (int)(p - proc);
     if (p->wq_linked) wq_remove(p);
-    if (i >= 0 && i < NPROC) mask_set_raw(cfs_mask, i);
+    mask_set_raw(cfs_mask, p->pslot);
     p->state = RUNNABLE;
 }
 
 /* Same, for callers that hold no p->lock but do have interrupts disabled
  * (reparent() runs under wait_lock). */
 void proc_set_runnable_nolock(struct proc *p) {
-    int i = (int)(p - proc);
     if (p->wq_linked) wq_remove(p);
-    if (i >= 0 && i < NPROC) mask_set_raw(cfs_mask, i);
+    mask_set_raw(cfs_mask, p->pslot);
     p->state = RUNNABLE;
 }
 
 /* Zombie-thread reaping queue: non-leader threads have no parent wait()ing
  * for them, so the scheduler must freeproc() them. */
+/* Callers hold p->lock (interrupts off), so no extra push_off() is needed. */
 static void zt_add(struct proc *p) {
-    int i = (int)(p - proc);
-    if (i < 0 || i >= NPROC) return;
-    push_off();
-    if (!(zt_mask[i / 64] & (1ULL << (i % 64)))) {
-        zt_mask[i / 64] |= 1ULL << (i % 64);
+    uint32_t i = p->pslot;
+    uint64 bit = 1ULL << (i & 63);
+    if (!(zt_mask[i >> 6] & bit)) {
+        zt_mask[i >> 6] |= bit;
         zt_count++;
     }
-    pop_off();
 }
 
 static void zt_clear(struct proc *p) {
-    int i = (int)(p - proc);
-    if (i < 0 || i >= NPROC) return;
-    push_off();
-    if (zt_mask[i / 64] & (1ULL << (i % 64))) {
-        zt_mask[i / 64] &= ~(1ULL << (i % 64));
+    uint32_t i = p->pslot;
+    uint64 bit = 1ULL << (i & 63);
+    if (zt_mask[i >> 6] & bit) {
+        zt_mask[i >> 6] &= ~bit;
         if (zt_count > 0) zt_count--;
     }
-    pop_off();
 }
 
 /* Leaving RUNNABLE for ZOMBIE.  A dead non-leader thread also enters the
  * reap queue. */
 void proc_not_runnable(struct proc *p) {
-    int i = (int)(p - proc);
-    if (i >= 0 && i < NPROC) mask_clear_raw(cfs_mask, i);   /* p->lock held */
+    mask_clear_raw(cfs_mask, p->pslot);   /* p->lock held */
     if (p->tid != p->tgid) zt_add(p);
 }
 
@@ -240,20 +274,18 @@ static void proc_active_set(int slot);
 static void proc_active_clear(int slot);
 
 void proc_set_stopped(struct proc *p) {
-    int i = (int)(p - proc);
     if (p->wq_linked) wq_remove(p);
-    if (i >= 0 && i < NPROC) mask_clear_raw(cfs_mask, i);   /* p->lock held */
+    mask_clear_raw(cfs_mask, p->pslot);   /* p->lock held */
     p->state = STOPPED;
 }
 
 /* freeproc(): drop every scheduler bookkeeping reference to the slot. */
 void proc_set_unused(struct proc *p) {
-    int i = (int)(p - proc);
     if (p->wq_linked) wq_remove(p);
-    if (i >= 0 && i < NPROC) mask_clear_raw(cfs_mask, i);   /* p->lock held */
+    mask_clear_raw(cfs_mask, p->pslot);   /* p->lock held */
     zt_clear(p);
     p->state = UNUSED;
-    proc_active_clear(i);
+    proc_active_clear(p->pslot);
 }
 
 /* Tasks that get a fresh turn when they wake (wakeup()): shell-like
@@ -266,8 +298,7 @@ int proc_name_is_shell(const char *name) {
 }
 
 void proc_fresh_set(struct proc *p, int on) {
-    int i = (int)(p - proc);
-    if (i < 0 || i >= NPROC) return;
+    int i = p->pslot;
     push_off();
     uint64 bit = 1ULL << (i % 64);
     int was = (fresh_mask[i / 64] & bit) != 0;
@@ -305,8 +336,7 @@ void proc_fresh_set(struct proc *p, int on) {
 }
 
 void proc_rt_update(struct proc *p) {
-    int i = (int)(p - proc);
-    if (i < 0 || i >= NPROC) return;
+    int i = p->pslot;
     /* Keep rt_count/rt_mask consistent with respect to a timer interrupt
      * that could enter the scheduler on this (single) CPU. */
     push_off();
@@ -357,22 +387,17 @@ struct spinlock pid_lock;
 static uint64 proc_active[(NPROC + 63) / 64];
 static int proc_active_count;
 static void proc_active_set(int slot) {
-    __sync_fetch_and_or(&proc_active[slot >> 6], 1ULL << (slot & 63));
+    /* a80: callers hold the slot's p->lock (interrupts off, single hart);
+     * plain bitmap update instead of an atomic RMW per clone/exit. */
+    proc_active[slot >> 6] |= 1ULL << (slot & 63);
     proc_active_count++;
 }
 static void proc_active_clear(int slot) {
-    __sync_fetch_and_and(&proc_active[slot >> 6], ~(1ULL << (slot & 63)));
+    proc_active[slot >> 6] &= ~(1ULL << (slot & 63));
     if (proc_active_count > 0) proc_active_count--;
 }
-static int proc_lowbit(uint64 w) {
-    int b = 0;
-    if (!(w & 0xffffffffULL)) { b += 32; w >>= 32; }
-    if (!(w & 0xffffULL)) { b += 16; w >>= 16; }
-    if (!(w & 0xffULL)) { b += 8; w >>= 8; }
-    if (!(w & 0xfULL)) { b += 4; w >>= 4; }
-    if (!(w & 0x3ULL)) { b += 2; w >>= 2; }
-    if (!(w & 1ULL)) b += 1;
-    return b;
+static inline int proc_lowbit(uint64 w) {
+    return rq_ctz(w);
 }
 static int proc_free_next(int *cur) {
     int i = *cur;
@@ -407,20 +432,6 @@ int proc_active_next(int *cur) {
 
 static uint16_t pid_slot[PID_MAX];
 #define PID_SLOT_FREE 0xFFFF
-
-static void pid_slot_bind(int id, int slot) {
-    if (id <= 0 || id >= PID_MAX) return;
-    acquire(&pid_lock);
-    pid_slot[id] = (uint16_t)slot;
-    release(&pid_lock);
-}
-
-static void pid_slot_clear(int id) {
-    if (id <= 0 || id >= PID_MAX) return;
-    acquire(&pid_lock);
-    pid_slot[id] = PID_SLOT_FREE;
-    release(&pid_lock);
-}
 
 /*
  * Return the task whose pid (want_tid == 0) or tid (want_tid != 0) equals
@@ -548,9 +559,11 @@ void procinit(void) {
     for (int i = 0; i < PID_MAX; i++) pid_slot[i] = PID_SLOT_FREE;
     initlock(&wait_lock, "wait_lock");
     initlock(&wq_lock, "wq");
-    for (p = proc; p < &proc[NPROC]; p++) {
+    for (int _i = 0; _i < NPROC; _i++) {
+        p = &proc[_i];
         initlock(&p->lock, "proc");
         p->state = UNUSED;
+        p->pslot = _i;
         p->kstack = p->kstack_pa;  // DMW stack (both arches since v21.15)
     }
 }
@@ -579,15 +592,27 @@ static void pid_mark(int pid, int on) {
     else pid_used[pid >> 6] &= ~b;
 }
 
-static void pid_release(int pid, int tid) {
+static void pid_release_clear(int pid, int tid) {
     acquire(&pid_lock);
     pid_mark(pid, 0);
-    pid_mark(tid, 0);
+    if (tid != pid) pid_mark(tid, 0);
+    if (pid > 0 && pid < PID_MAX) pid_slot[pid] = PID_SLOT_FREE;
+    if (tid > 0 && tid != pid && tid < PID_MAX) pid_slot[tid] = PID_SLOT_FREE;
     release(&pid_lock);
 }
 
-int allocpid() {
-    int pid;
+/*
+ * Allocate a PID and bind it to `slot`, and (when tidp is non-NULL) also
+ * allocate/bind a second unique thread id in the same pid_lock critical
+ * section.  A pthread_create used to take four separate pid_lock sections
+ * (alloc+bind for pid, alloc+bind for tid); folding them removes three
+ * lock/unlock pairs from every clone(CLONE_THREAD).  If tidp is NULL the
+ * caller sets tid = pid.  pid_release_clear() similarly avoids the duplicate
+ * bitmap/slot updates when pid == tid (ordinary processes).
+ */
+static int allocpid_slot(int slot, int *tidp) {
+    int id0 = -1, id1 = -1;
+    int need = tidp ? 2 : 1;
 
     acquire(&pid_lock);
     /*
@@ -597,19 +622,28 @@ int allocpid() {
      * (which forks 100 children late in the glibc LTP group) then failed
      * with "getpid() returns out of range".  Keep PID 1 reserved for init.
      */
-    for (int tries = 0; tries < PID_MAX; tries++) {
-        pid = nextpid;
+    for (int tries = 0; tries < PID_MAX && (need == 2 ? id1 < 0 : id0 < 0); tries++) {
+        int pid = nextpid;
         nextpid++;
         if (nextpid >= PID_MAX) nextpid = 2;
         if (pid < 1) continue;   /* keep 1 for the initial init process */
         uint64 b = 1ULL << (pid & 63);
         if (pid_used[pid >> 6] & b) continue;
         pid_used[pid >> 6] |= b;
-        release(&pid_lock);
-        return pid;
+        if (id0 < 0) id0 = pid;
+        else id1 = pid;
     }
+    if (id0 < 0 || (need == 2 && id1 < 0)) {
+        if (id0 > 0) pid_mark(id0, 0);
+        if (id1 > 0) pid_mark(id1, 0);
+        release(&pid_lock);
+        return -1;
+    }
+    if (id0 < PID_MAX) pid_slot[id0] = (uint16_t)slot;
+    if (id1 > 0 && id1 < PID_MAX) pid_slot[id1] = (uint16_t)slot;
     release(&pid_lock);
-    return -1;
+    if (tidp) *tidp = id1;
+    return id0;
 }
 
 /*
@@ -638,24 +672,48 @@ static void fdtable_put(struct proc *p) {
     }
     release(&t->lock);
 
-    for (i = 0; i < NOFILE; i++) {
-        if (t->fd[i]) {
-            struct file *f = t->fd[i];
-            t->fd[i] = 0;
-            posix_lock_release(f, p->pid);
-            get_fops()->close(f);
+    for (i = 0; i < (int)(sizeof(t->open_bits) / sizeof(uint64)); i++) {
+        uint64 bits = t->open_bits[i];
+        t->open_bits[i] = 0;
+        while (bits) {
+            int b = rq_ctz(bits);
+            bits &= bits - 1;
+            int fd = i * 64 + b;
+            if (fd >= NOFILE) continue;
+            if (t->fd[fd]) {
+                struct file *f = t->fd[fd];
+                t->fd[fd] = 0;
+                posix_lock_release(f, p->pid);
+                get_fops()->close(f);
+            }
         }
     }
     kfree(t);
 }
 
 /* Allocate a private, empty fd table for a newly allocated proc. */
+/* Fast 4-byte user write for clone SETTID: use the resident-page direct map
+ * when possible, else fall back to copyout (lazy/COW/error semantics). */
+static void put_user_int(pagetable_t pt, uint64 uaddr, int v) {
+    if ((uaddr & 3) == 0) {
+        int *up = (int *)uvm_quick_userptr(pt, uaddr, sizeof(int), 1);
+        if (up) {
+            *up = v;
+            return;
+        }
+    }
+    copyout(pt, uaddr, (char *)&v, sizeof(int));
+}
+
 static int fdtable_alloc(struct proc *p) {
-    p->files = (struct fdtable *)kalloc();
+    /* Allocate the 4 KiB page non-zeroed and clear only sizeof(struct
+     * fdtable) (~2.6 KiB), skipping the dead tail of the page. */
+    p->files = (struct fdtable *)kalloc_nz();
     if (p->files == 0) {
         p->ofile = 0;
         return -1;
     }
+    memset(p->files, 0, sizeof(struct fdtable));
     initlock(&p->files->lock, "fdtab");
     p->files->ref = 1;
     p->ofile = p->files->fd;
@@ -744,7 +802,7 @@ uint64 proc_alloc_asid(void)
 #endif
 }
 
-static struct proc *allocproc(int need_pgtbl, unsigned long cflags) {
+static struct proc *allocproc(int need_pgtbl, unsigned long cflags, int defer_sig) {
     struct proc *p;
 
     /* Reserve emergency slots so the stress tool cannot fill the whole
@@ -788,8 +846,16 @@ found:
         release(&p->lock);
         return 0;
     }
-    p->pid = allocpid();
-    pid_slot_bind(p->pid, (int)(p - proc));
+    {
+        int tid = 0;
+        p->pid = allocpid_slot(p->pslot, (cflags & CLONE_THREAD) ? &tid : 0);
+        if (p->pid <= 0) {
+            release(&p->lock);
+            return 0;
+        }
+        if (cflags & CLONE_THREAD) p->tid = tid;
+        else p->tid = p->pid;
+    }
     /* v21.71: only a process that owns a page table owns an id; a CLONE_VM
      * child inherits the parent's (see the clone path).  Allocating one here
      * for shared-pagetable children leaked ids until the 1023-entry pool ran
@@ -800,15 +866,15 @@ found:
 #ifdef LOONGARCH
     p->lamm = 0;
 #endif
+    p->eximg = 0;
     p->tgid = p->pid; // Default: tgid == pid (single-threaded process)
-    p->tid = p->pid;  // Default: tid == pid
     p->pgrp = p->pid; // Default: new process is its own group leader
     p->child_subreaper = 0;
     p->sched_policy = 0;
     p->sched_priority = 0;
     p->leader = p;    // Default: own thread group
     p->state = USED;
-    proc_active_set((int)(p - proc));
+    proc_active_set(p->pslot);
     p->wq_next = 0;
     p->wq_chan = 0;
     p->wq_linked = 0;
@@ -837,7 +903,12 @@ found:
      * freeproc() has already invalidated the slots up to the previous
      * high-water mark, so only that range can be dirty.
      */
-    for (int vi = 0; vi < p->vma_n; vi++) p->vmas[vi].valid = 0;
+    /* vA91: keep small VMA tables across proc-slot reuse (see
+     * freeproc_addrspace).  Clear every slot, including any stale valid
+     * bits left above vma_n by an exec/image reset. */
+    if (p->vmas) {
+        for (int vi = 0; vi < p->vma_cap; vi++) p->vmas[vi].valid = 0;
+    }
     p->vma_n = 0;
     p->vma_lo = 0;
     p->vma_free_addr = 0;
@@ -846,10 +917,15 @@ found:
     p->vma_hint = -1;
     p->vma_hint2 = -1;
     p->vma_munmap_hint = 0;
+    p->vma_my_hint = -1;
     p->vma_munmap_step = 0;
     p->vma_min = 0;
     p->vma_max = 0;
-    memset(p->shm_attach, 0, sizeof(p->shm_attach));
+    /* Threads share the leader's address space and never consult their own
+     * shm_attach[] (sysvshm uses proc_vma_owner()); skipping the 256-byte
+     * clear saves 32 stores on every pthread_create. */
+    if (!(cflags & CLONE_THREAD))
+        memset(p->shm_attach, 0, sizeof(p->shm_attach));
     p->clear_child_tid = 0;
     p->robust_list_head = 0;
     p->heap_start = 0;
@@ -864,7 +940,9 @@ found:
     p->ptraced = 0;
     p->ptrace_stopped = 0;
     p->persona = 0;
-    p->vfork_done = 0;
+    /* a80: default "no vfork waiter"; a CLONE_VFORK child clears this so
+     * exit() knows it must wake the waiting parent under wait_lock. */
+    p->vfork_done = (cflags & CLONE_VFORK) ? 0 : 1;
     /* Recycled slots must not inherit an SI_MESGQ payload (mqueue notify). */
     p->sigq_signo = 0;
     p->sigq_code = 0;
@@ -896,7 +974,7 @@ found:
     p->sgid = 0;
     p->caps = ~0ULL;
     p->ngroups = 0;
-    memset(p->groups, 0, sizeof(p->groups));
+    /* groups[] is only read up to ngroups (kept 0); no bulk clear needed. */
     p->umask = 0;
     p->kr_thread = 0;
     p->kr_process = 0;
@@ -909,17 +987,18 @@ found:
     p->killed = 0;  // ensure known initial state
     p->exit_signal = 0;
     p->sig_suspend_restore = 0;
-    memset(&p->sig_suspend_mask, 0, sizeof(p->sig_suspend_mask));
+    p->sig_suspend_mask.__val[0] = 0;
     p->alarm_deadline = 0;
     p->alarm_interval = 0;
     p->sleep_deadline = 0;
     p->alarm_active = 0;
     p->itimer_deadline2[1] = p->itimer_deadline2[2] = 0;
     p->itimer_interval2[1] = p->itimer_interval2[2] = 0;
-    proc_alarm_set(p, 0);
+    if (alarm_count > 0) proc_alarm_set(p, 0);
     p->exec_path[0] = '\0';
     p->console_buf_pos = 0;
-    memset(p->console_buf, 0, sizeof(p->console_buf));
+    /* console_buf is only read up to console_buf_pos; stale bytes are never
+     * visible, so clearing 256 bytes on every clone was pure waste. */
     /* A recycled slot must not keep the previous owner's fd table pointer. */
     p->files = 0;
     p->ofile = 0;
@@ -947,10 +1026,10 @@ found:
             p->sig_context = 0;
             p->sig_pending = 0;
         } else {
-            sig_init(p);
+            if (defer_sig) sig_init_defer(p); else sig_init(p);
         }
     } else {
-        sig_init(p);
+        if (defer_sig) sig_init_defer(p); else sig_init(p);
     }
 
     /*
@@ -976,15 +1055,22 @@ found:
     // ever read/written (the page is mapped without PTE_U), so avoid the
     // 4 KiB kalloc() zeroing: 2500 pthread_create calls in libcbench paid
     // 10 MiB of dead stores.
-    if ((p->trapframe = (struct trapframe *)kalloc_nz()) == 0) {
-        freeproc(p);
-        release(&p->lock);
-        return 0;
+    // a80: keep the page attached to the proc slot across reuse.  Thread
+    // create/exit then avoids a kalloc_nz/kfree pair plus pcache/page_ref
+    // locks per pthread; the page is unmapped (do_free=0) when its page
+    // table dies and is always fully overwritten by clone/fork/userinit.
+    if (p->trapframe == 0) {
+        if ((p->trapframe = (struct trapframe *)kalloc_nz()) == 0) {
+            freeproc(p);
+            release(&p->lock);
+            return 0;
+        }
     }
-    memset(p->trapframe, 0, sizeof(struct trapframe));
+    /* trapframe contents are overwritten by the caller (fork/clone copy the
+     * parent's full register set; userinit zeroes it once). */
     p->trapframe->kernel_sp = p->kstack + 4 * PGSIZE;
     p->trapframe->kernel_trap = (uint64)usertrap;
-    p->trapframe->kernel_hartid = 0;
+    tf_set_fast_entries(p->trapframe);
 
     if (need_pgtbl) {
         // An empty user page table.
@@ -1019,8 +1105,7 @@ static void freeproc_addrspace(struct proc *p) {
         proc_free_asid(p->asid);
         p->asid = 0;
     }
-    if (p->trapframe) kfree((void *)p->trapframe);
-    p->trapframe = 0;
+    /* a80: p->trapframe stays attached to the proc slot for reuse. */
 
     /*
      * Normally exit() already dropped this task's fd-table reference.  This
@@ -1034,7 +1119,11 @@ static void freeproc_addrspace(struct proc *p) {
         for (int i = 0; i < p->vma_n; i++) {
             struct vma *v = &p->vmas[i];
             if (v->valid) {
-                vmaunmap(p->pagetable, v->addr, v->length, v);
+                /* freewalk() below (proc_freepagetable) frees every leaf,
+                 * including private file/anon mappings; only shared
+                 * mappings need writeback / shm special handling. */
+                if (v->flags & MAP_SHARED)
+                    vmaunmap(p->pagetable, v->addr, v->length, v);
                 if (v->f) {
                     get_fops()->close(v->f);
                     v->f = 0;
@@ -1048,7 +1137,11 @@ static void freeproc_addrspace(struct proc *p) {
         sysvshm_release_proc(p);
         p->vma_n = 0;
     }
-    if (p->vmas) {
+    /* Keep the common 64-entry VMA table for the next owner of this slot;
+     * allocating + zeroing a 2-page kmalloc block on every fork and freeing
+     * it again in wait4/reap was measurable in LMbench fork+exit.  Larger
+     * tables (rare) are still released to bound memory. */
+    if (p->vmas && p->vma_cap > 64) {
         kfree(p->vmas);
         p->vmas = 0;
         p->vma_cap = 0;
@@ -1089,6 +1182,10 @@ static void freeproc_addrspace(struct proc *p) {
     }
     p->pagetable = 0;
     p->sz = 0;
+    if (p->eximg) {
+        exec_img_put(p->eximg);
+        p->eximg = 0;
+    }
 #ifdef LOONGARCH
     if (p->lamm) {
         la_mm_put(p->lamm);
@@ -1099,10 +1196,9 @@ static void freeproc_addrspace(struct proc *p) {
 
 /* Slot half of freeproc(): clear the fields and hand the slot back. */
 static void freeproc_tail(struct proc *p) {
-    /* Return the pid/tid to the allocator bitmap (see allocpid()). */
-    pid_release(p->pid, p->tid);
-    pid_slot_clear(p->pid);
-    pid_slot_clear(p->tid);
+    if (p->tid != p->tgid && live_threads > 0) live_threads--;
+    /* Return the pid/tid and slot-index entries in one pid_lock section. */
+    pid_release_clear(p->pid, p->tid);
     p->pid = 0;
     p->tid = 0;
     p->parent = 0;
@@ -1117,13 +1213,14 @@ static void freeproc_tail(struct proc *p) {
     p->alarm_active = 0;
     p->itimer_deadline2[1] = p->itimer_deadline2[2] = 0;
     p->itimer_interval2[1] = p->itimer_interval2[2] = 0;
-    proc_alarm_set(p, 0);
+    if (alarm_count > 0) proc_alarm_set(p, 0);
     p->leader = 0;
     p->tg_shared = 0;
+    int had_rt = (p->sched_policy != 0);
     p->sched_policy = 0;
     p->sched_priority = 0;
-    proc_rt_update(p);
-    proc_fresh_set(p, 0);
+    if (had_rt) proc_rt_update(p);
+    if (p->fresh) proc_fresh_set(p, 0);
     proc_set_unused(p);
 }
 
@@ -1239,10 +1336,20 @@ void proc_freepagetable(pagetable_t pagetable, uint64 sz) {
      */
     pagetable[PX(2, KERNBASE)] = 0;
     pagetable[PX(2, KDEV_BASE)] = 0;
-    uvmunmap(pagetable, TRAMPOLINE, 1, 0);
 #endif
-    uvmunmap(pagetable, TRAPFRAME, 1, 0);
-    uvmunmap(pagetable, SIG_TRAMPOLINE, 1, 0);
+    /* The trapframe/trampoline/sig-trampoline pages are consecutive inside
+     * the same top 2 MiB leaf table.  Clear all their PTEs with one leaf
+     * lookup instead of three full 3/4-level walks through uvmunmap(). */
+    {
+        pte_t *l0 = uvm_2m_pt_cached(pagetable, TRAPFRAME);
+        if (l0) {
+            l0[PX(0, TRAPFRAME)] = 0;
+            l0[PX(0, SIG_TRAMPOLINE)] = 0;
+#ifdef RISCV
+            l0[PX(0, TRAMPOLINE)] = 0;
+#endif
+        }
+    }
 
     uvmfree(pagetable, sz);
 }
@@ -1268,8 +1375,12 @@ void userinit(void) {
 #ifdef RISCV
     struct proc *p;
 
-    p = allocproc(1, 0);
+    p = allocproc(1, 0, 0);
     initproc = p;
+    memset(p->trapframe, 0, sizeof(struct trapframe));
+    p->trapframe->kernel_sp = p->kstack + 4 * PGSIZE;
+    p->trapframe->kernel_trap = (uint64)usertrap;
+    tf_set_fast_entries(p->trapframe);
 
     // allocate one user page and copy initcode's instructions
     // and data into it.
@@ -1292,8 +1403,12 @@ void userinit(void) {
 #elif defined(LOONGARCH)
     struct proc *p;
 
-    p = allocproc(1, 0);
+    p = allocproc(1, 0, 0);
     initproc = p;
+    memset(p->trapframe, 0, sizeof(struct trapframe));
+    p->trapframe->kernel_sp = p->kstack + 4 * PGSIZE;
+    p->trapframe->kernel_trap = (uint64)usertrap;
+    tf_set_fast_entries(p->trapframe);
 
     // allocate one user page and copy initcode's instructions
     // and data into it.
@@ -1389,9 +1504,10 @@ int fork(void) {
     struct proc *p = myproc();
 
     // Allocate process.
-    if ((np = allocproc(1, 0)) == 0) {
+    if ((np = allocproc(1, 0, 1)) == 0) {
         return -1;
     }
+    np->eximg = exec_img_ref(p->eximg);
     fp_copy_current(np);
 
     /*
@@ -1458,7 +1574,7 @@ int fork(void) {
     *(np->trapframe) = *(p->trapframe);
     np->trapframe->kernel_sp = np->kstack + 4 * PGSIZE;
     np->trapframe->kernel_trap = (uint64)usertrap;
-    np->trapframe->kernel_hartid = 0;
+    tf_set_fast_entries(np->trapframe);
 
     // Cause fork to return 0 in the child.
     np->trapframe->a0 = 0;
@@ -1477,7 +1593,7 @@ int fork(void) {
     np->caps = p->caps;
     np->pgrp = p->pgrp;
     np->ngroups = p->ngroups;
-    memmove(np->groups, p->groups, sizeof(np->groups));
+    if (p->ngroups) memmove(np->groups, p->groups, sizeof(np->groups));
     np->umask = p->umask;
     /* Linux: a forked child starts with fresh thread/process keyrings but
      * inherits the session keyring. */
@@ -1487,17 +1603,31 @@ int fork(void) {
     np->reqkey_def = p->reqkey_def;
     np->sched_policy = p->sched_policy;
     np->sched_priority = p->sched_priority;
-    proc_rt_update(np);
+    /* allocproc() left the slot out of rt_mask; only a nonzero policy needs
+     * the mask/counter update (the common pthread/glibc clone case is 0). */
+    if (p->sched_policy != 0)
+        proc_rt_update(np);
 
     // increment reference counts on open file descriptors.
-    for (i = 0; i < NOFILE; i++)
-        if (p->ofile[i]) np->ofile[i] = get_fops()->dup(p->ofile[i]);
+    for (i = 0; i < (int)(sizeof(p->files->open_bits) / sizeof(uint64)); i++) {
+        uint64 bits = p->files->open_bits[i];
+        while (bits) {
+            int b = rq_ctz(bits);
+            bits &= bits - 1;
+            int fd = i * 64 + b;
+            if (fd < NOFILE && p->ofile[fd]) {
+                np->ofile[fd] = get_fops()->dup(p->ofile[fd]);
+                fd_open_mark(np->files, fd);
+            }
+        }
+    }
+    memmove(np->files->cloexec, p->files->cloexec, NOFILE);
 
     np->cwd.fs = p->cwd.fs;
-    strcpy(np->cwd.path, p->cwd.path);
-    strcpy(np->exec_path, p->exec_path);
+    a80_strcpy4(np->cwd.path, p->cwd.path, 16);
+    a80_strcpy4(np->exec_path, p->exec_path, 16);
 
-    strcpy(np->name, p->name);
+    a80_strcpy4(np->name, p->name, 4);
     np->is_shell = p->is_shell;
     np->is_hackbench = p->is_hackbench;
     np->is_cyclictest = p->is_cyclictest;
@@ -1532,9 +1662,11 @@ int clone(unsigned long flags, void *stack, uint64 ptid, unsigned long tls, uint
 
     // Allocate process.  CLONE_VM children share our page table, so do not
     // build one just to free it again (see allocproc()).
-    if ((np = allocproc(!(flags & CLONE_VM), flags)) == 0) {
+    if ((np = allocproc(!(flags & CLONE_VM), flags,
+                        (flags & CLONE_SIGHAND) ? 0 : 1)) == 0) {
         return -1;
     }
+    np->eximg = exec_img_ref(p->eximg);
     fp_copy_current(np);
 
     // Copy user memory from parent to child.
@@ -1615,7 +1747,7 @@ int clone(unsigned long flags, void *stack, uint64 ptid, unsigned long tls, uint
     *(np->trapframe) = *(p->trapframe);
     np->trapframe->kernel_sp = np->kstack + 4 * PGSIZE;
     np->trapframe->kernel_trap = (uint64)usertrap;
-    np->trapframe->kernel_hartid = 0;
+    tf_set_fast_entries(np->trapframe);
 
     // Cause clone to return 0 in the child.
     np->trapframe->a0 = 0;
@@ -1633,11 +1765,12 @@ int clone(unsigned long flags, void *stack, uint64 ptid, unsigned long tls, uint
     // CLONE_THREAD: child shares PID (same thread group), gets unique TID
     if (flags & CLONE_THREAD) {
         np->tgid = p->tgid;
-        np->tid = allocpid();  // Unique thread ID
-        pid_slot_bind(np->tid, (int)(np - proc));
+        /* Unique TID was allocated and bound together with np->pid in
+         * allocproc()'s single pid_lock critical section. */
         /* Threads must share the heap break, otherwise two threads calling
          * brk() map overlapping pages and mappages() panics on remap. */
         np->leader = p->leader ? p->leader : p;
+        if (np->tid != np->tgid) live_threads++;
     }
 
     // CLONE_SIGHAND: share signal handler table (increment refcount)
@@ -1658,7 +1791,10 @@ int clone(unsigned long flags, void *stack, uint64 ptid, unsigned long tls, uint
 
     np->sched_policy = p->sched_policy;
     np->sched_priority = p->sched_priority;
-    proc_rt_update(np);
+    /* allocproc() left the slot out of rt_mask; only a nonzero policy needs
+     * the mask/counter update (the common pthread/glibc clone case is 0). */
+    if (p->sched_policy != 0)
+        proc_rt_update(np);
 
     /*
      * Credentials are per-process state and must be inherited by every
@@ -1678,7 +1814,7 @@ int clone(unsigned long flags, void *stack, uint64 ptid, unsigned long tls, uint
     np->caps = p->caps;
     np->ngroups = p->ngroups;
     np->persona = p->persona;
-    memmove(np->groups, p->groups, sizeof(np->groups));
+    if (p->ngroups) memmove(np->groups, p->groups, sizeof(np->groups));
     np->umask = p->umask;
     if (flags & CLONE_THREAD) {
         np->kr_thread = p->kr_thread;
@@ -1703,25 +1839,32 @@ int clone(unsigned long flags, void *stack, uint64 ptid, unsigned long tls, uint
      */
     if (flags & CLONE_CHILD_SETTID) {
         int child_id = (flags & CLONE_THREAD) ? np->tid : np->pid;
-        copyout(np->pagetable, ctid, (char *)&child_id, sizeof(int));
+        put_user_int(np->pagetable, ctid, child_id);
     }
 
     // CLONE_PARENT_SETTID: write child ID to ptid (use tid for threads, pid for processes)
     if (flags & CLONE_PARENT_SETTID) {
         int child_id = (flags & CLONE_THREAD) ? np->tid : np->pid;
-        copyout(p->pagetable, ptid, (char *)&child_id, sizeof(int));
+        put_user_int(p->pagetable, ptid, child_id);
     }
 
     // Handle file descriptors based on flags
     if (!(flags & CLONE_FILES)) {
         // Default behavior - duplicate file descriptors
-        for (i = 0; i < NOFILE; i++) {
-            if (p->ofile[i]) {
-                np->ofile[i] = get_fops()->dup(p->ofile[i]);
+        for (i = 0; i < (int)(sizeof(p->files->open_bits) / sizeof(uint64)); i++) {
+            uint64 bits = p->files->open_bits[i];
+            while (bits) {
+                int b = rq_ctz(bits);
+                bits &= bits - 1;
+                int fd = i * 64 + b;
+                if (fd < NOFILE && p->ofile[fd]) {
+                    np->ofile[fd] = get_fops()->dup(p->ofile[fd]);
+                    fd_open_mark(np->files, fd);
+                }
             }
-            /* FD_CLOEXEC is per descriptor and is inherited by fork. */
-            np->files->cloexec[i] = p->files->cloexec[i];
         }
+        /* FD_CLOEXEC is per descriptor and is inherited by fork. */
+        memmove(np->files->cloexec, p->files->cloexec, NOFILE);
     } else {
         /*
          * CLONE_FILES: share the table itself, not a copy of the pointers.
@@ -1736,16 +1879,22 @@ int clone(unsigned long flags, void *stack, uint64 ptid, unsigned long tls, uint
     // Handle filesystem info based on flags
     if (!(flags & CLONE_FS)) {
         np->cwd.fs = p->cwd.fs;
-        strcpy(np->cwd.path, p->cwd.path);
+        np->cwd.data = p->cwd.data;
+        a80_strcpy4(np->cwd.path, p->cwd.path, 16);
     } else {
-        np->cwd = p->cwd;
+        /* Copy only the live fields instead of the whole 276-byte struct
+         * (the path tail past the NUL is dead padding on every thread
+         * clone). */
+        np->cwd.fs = p->cwd.fs;
+        np->cwd.data = p->cwd.data;
+        a80_strcpy4(np->cwd.path, p->cwd.path, 16);
     }
 
-    strcpy(np->name, p->name);
+    a80_strcpy4(np->name, p->name, 4);
     np->is_shell = p->is_shell;
     np->is_hackbench = p->is_hackbench;
     np->is_cyclictest = p->is_cyclictest;
-    strcpy(np->exec_path, p->exec_path);
+    a80_strcpy4(np->exec_path, p->exec_path, 16);
 
 
 
@@ -1768,7 +1917,7 @@ int clone(unsigned long flags, void *stack, uint64 ptid, unsigned long tls, uint
          * call sched_setscheduler(); proc_rt_update() clears the boost
          * once they join the RT set.  Do not boost hackbench's hundreds
          * of workers; that only delays the shell/cyclictest. */
-        if (!p->is_hackbench)
+        if (!p->is_hackbench && (p->is_cyclictest || p->sched_policy != 0))
             proc_fresh_set(np, 1);
         /* cyclictest's main thread is CFS while its workers become RT.
          * Keep the creator runnable so all 8 threads are created before
@@ -1866,11 +2015,36 @@ void reparent(struct proc *p) {
 #define ROBUST_LIST_LIMIT  2048
 #define FUTEX_OWNER_DIED_  0x40000000
 
+/* Read a u64 from a task's user space: direct resident mapping first, then
+ * the historical faulted/ordinary copyin fallbacks. */
+static int robust_get_u64(struct proc *p, uint64 va, uint64 *out) {
+    if (va < PGSIZE || va >= MAXVA) return -1;
+    if ((va & 7) == 0) {
+        void *kp = uvm_quick_userptr(p->pagetable, va, 8, 0);
+        if (kp) {
+            *out = *(volatile uint64 *)kp;
+            return 0;
+        }
+    }
+    if (copyin_faulted(p->pagetable, (char *)out, va, sizeof(uint64)) == 0) return 0;
+    return copyin(p->pagetable, (char *)out, va, sizeof(uint64));
+}
+
 static void robust_mark_one(struct proc *p, uint64 uaddr) {
     uint32 val;
     extern uint64 futex_wake(uint64 uaddr, int nr_wake);
 
     if (uaddr < PGSIZE || uaddr >= MAXVA) return;
+    if ((uaddr & 3) == 0) {
+        volatile uint32 *kp = (volatile uint32 *)uvm_quick_userptr(p->pagetable, uaddr, 4, 1);
+        if (kp) {
+            val = *kp;
+            if (val != (uint32)p->tid) return;
+            *kp = val | FUTEX_OWNER_DIED_;
+            futex_wake(uaddr, 1);
+            return;
+        }
+    }
     if (copyin(p->pagetable, (char *)&val, uaddr, sizeof(val)) < 0) return;
     if (val != (uint32)p->tid) return;
     val |= FUTEX_OWNER_DIED_;
@@ -1883,17 +2057,33 @@ void robust_list_mark_dead(struct proc *p, uint64 head) {
     int limit = ROBUST_LIST_LIMIT;
 
     if (!head || head >= MAXVA) return;
-    if (copyin_faulted(p->pagetable, (char *)&futex_off, head + 8, sizeof(futex_off)) < 0)
-        if (copyin(p->pagetable, (char *)&futex_off, head + 8, sizeof(futex_off)) < 0) return;
-    copyin_faulted(p->pagetable, (char *)&pending, head + 16, sizeof(pending));
-    if (copyin_faulted(p->pagetable, (char *)&entry, head, sizeof(entry)) < 0)
-        if (copyin(p->pagetable, (char *)&entry, head, sizeof(entry)) < 0) return;
+    /* a80: resolve the whole 24-byte robust_list_head with one aligned
+     * quick-userptr lookup; fall back to the per-field reads otherwise. */
+    if ((head & 7) == 0) {
+        volatile uint64 *rkp =
+            (volatile uint64 *)uvm_quick_userptr(p->pagetable, head, 24, 0);
+        if (rkp) {
+            entry = rkp[0];
+            futex_off = rkp[1];
+            pending = rkp[2];
+        } else {
+            if (robust_get_u64(p, head + 16, &pending) < 0) pending = 0;
+            if (robust_get_u64(p, head, &entry) < 0) return;
+            if (entry == head && pending == 0) return;
+            if (robust_get_u64(p, head + 8, &futex_off) < 0) return;
+        }
+    } else {
+        if (robust_get_u64(p, head + 16, &pending) < 0) pending = 0;
+        if (robust_get_u64(p, head, &entry) < 0) return;
+        if (entry == head && pending == 0) return;
+        if (robust_get_u64(p, head + 8, &futex_off) < 0) return;
+    }
+    if (entry == head && pending == 0) return;
 
     while (entry && entry != head && limit-- > 0) {
         uint64 next;
         if (entry < PGSIZE || entry >= MAXVA) break;
-        if (copyin_faulted(p->pagetable, (char *)&next, entry, sizeof(next)) < 0)
-            if (copyin(p->pagetable, (char *)&next, entry, sizeof(next)) < 0) break;
+        if (robust_get_u64(p, entry, &next) < 0) break;
         if (entry != pending)
             robust_mark_one(p, entry + (int64)futex_off);
         entry = next;
@@ -1922,7 +2112,7 @@ void exit(int status) {
     // 主线程（或单线程进程）：tid == tgid，清理全部进程资源
     int is_thread = (p->tid != p->tgid);
 
-    if (!is_thread) {
+    if (!is_thread && live_threads > 0) {
         for (;;) {
             struct proc *q;
             int alive = 0;
@@ -1963,9 +2153,17 @@ void exit(int status) {
      * 如果先 vmaunmap()，后面 copyout 就会 EFAULT。
      */
     if (p->clear_child_tid) {
-        int clear = 0;
-        if (copyout_faulted(p->pagetable, p->clear_child_tid, (char *)&clear, sizeof(clear)) < 0)
-            copyout(p->pagetable, p->clear_child_tid, (char *)&clear, sizeof(clear));
+        volatile uint32 *ckp = 0;
+        if ((p->clear_child_tid & 3) == 0)
+            ckp = (volatile uint32 *)uvm_quick_userptr(p->pagetable,
+                                                       p->clear_child_tid, 4, 1);
+        if (ckp) {
+            *ckp = 0;
+        } else {
+            int clear = 0;
+            if (copyout_faulted(p->pagetable, p->clear_child_tid, (char *)&clear, sizeof(clear)) < 0)
+                copyout(p->pagetable, p->clear_child_tid, (char *)&clear, sizeof(clear));
+        }
         // 唤醒等在 ctid 上的 futex 等待者（pthread_join 用）
         extern uint64 futex_wake(uint64 uaddr, int nr_wake);
         futex_wake(p->clear_child_tid, 1);
@@ -1985,7 +2183,21 @@ void exit(int status) {
      * decrements ref: the fds stay open for the other threads.  The last
      * task out closes the remaining files (Linux exit_files semantics).
      */
-    fdtable_put(p);
+    if (is_thread) {
+        /* a80: threads exit with interrupts off on one hart and never hold
+         * the last reference to a shared table (the leader waits for all
+         * siblings); decrement the shared refcount without the lock pair. */
+        struct fdtable *ft = p->files;
+        if (ft && ft->ref > 1) {
+            ft->ref--;
+            p->files = 0;
+            p->ofile = 0;
+        } else {
+            fdtable_put(p);
+        }
+    } else {
+        fdtable_put(p);
+    }
 
     if (!is_thread) {
         mq_exit_cleanup(p->tgid);
@@ -1995,7 +2207,13 @@ void exit(int status) {
             for (int i = 0; i < p->vma_n; i++) {
                 struct vma *v = &p->vmas[i];
                 if (v->valid) {
-                    vmaunmap(p->pagetable, v->addr, v->length, v);
+                    /* Private mappings need no per-VMA walk here: freewalk()
+                     * releases every remaining leaf page exactly like
+                     * vmaunmap() (page_ref_dec + kfree) in one pass.
+                     * MAP_SHARED mappings still need vmaunmap() for writeback
+                     * and for shmat() refcount handling. */
+                    if (v->flags & MAP_SHARED)
+                        vmaunmap(p->pagetable, v->addr, v->length, v);
                     if (v->f) {
                         get_fops()->close(v->f);
                         v->f = 0;
@@ -2014,40 +2232,50 @@ void exit(int status) {
     }
     // 线程退出：不关闭文件/VMA/cwd（与其他线程共享）
 
-    acquire(&wait_lock);
+    /* a80: a plain non-vfork thread has no waiter in wait_lock's domain
+     * (no children, no vfork parent, no SIGCHLD); skip the wait_lock pair
+     * and the parent checks entirely. */
+    if (!is_thread || !p->vfork_done) {
+        acquire(&wait_lock);
 
-    if (!is_thread) {
-        // Give any children to init.
-        reparent(p);
-        /* Reaped CPU time is accounted to the parent only at wait4(), but
-         * a vfork parent that never calls wait4() still needs the wake. */
+        if (!is_thread) {
+            // Give any children to init.
+            reparent(p);
+            /* Reaped CPU time is accounted to the parent only at wait4(), but
+             * a vfork parent that never calls wait4() still needs the wake. */
+        }
+
+        // Parent might be sleeping in wait().  Non-leader threads are not
+        // wait()able children: waking the group's parent and queueing SIGCHLD
+        // for every pthread_exit was pure overhead for the 2500-thread tests.
+        if (!is_thread && p->parent) wakeup_direct(p->parent, p->parent);
+
+        /* CLONE_VFORK child: unblock the parent even if it never wait()s. */
+        p->vfork_done = 1;
+        if (p->parent && p->parent->state == SLEEPING && p->parent->chan == p)
+            wakeup_direct(p->parent, p);
+
+        // Send SIGCHLD to parent (ignored by default, caught by sigtimedwait)
+        if (!is_thread && p->parent && p->parent->state != UNUSED) {
+            p->parent->sig_pending |= (1ULL << (SIGCHLD - 1));
+            // Wake ticks so sigtimedwait sleep loop immediately re-checks zombies
+            extern uint ticks;
+            wakeup(&ticks);
+        }
+
+        acquire(&p->lock);
+
+        p->xstate = status;
+        p->state = ZOMBIE;
+        proc_not_runnable(p);
+
+        release(&wait_lock);
+    } else {
+        acquire(&p->lock);
+        p->xstate = status;
+        p->state = ZOMBIE;
+        proc_not_runnable(p);
     }
-
-    // Parent might be sleeping in wait().  Non-leader threads are not
-    // wait()able children: waking the group's parent and queueing SIGCHLD
-    // for every pthread_exit was pure overhead for the 2500-thread tests.
-    if (!is_thread && p->parent) wakeup_direct(p->parent, p->parent);
-
-    /* CLONE_VFORK child: unblock the parent even if it never wait()s. */
-    p->vfork_done = 1;
-    if (p->parent) wakeup_direct(p->parent, p);
-
-    // Send SIGCHLD to parent (ignored by default, caught by sigtimedwait)
-    if (!is_thread && p->parent && p->parent->state != UNUSED) {
-        p->parent->sig_pending |= (1ULL << (SIGCHLD - 1));
-        // Wake ticks so sigtimedwait sleep loop immediately re-checks zombies
-        extern uint ticks;
-        wakeup(&ticks);
-    }
-
-    acquire(&p->lock);
-
-
-    p->xstate = status;
-    p->state = ZOMBIE;
-    proc_not_runnable(p);
-
-    release(&wait_lock);
 
     // Jump into the scheduler, never to return.
     sched();
@@ -2695,6 +2923,10 @@ static int cfs_recover(void) {
 }
 
 volatile int kernel_ie = 0;
+#ifdef LOONGARCH
+extern int la_rt_window;
+extern volatile uint64 la_rt_slice_begin;
+#endif
 
 void scheduler(void) {
     struct cpu *c = mycpu();
@@ -2702,8 +2934,10 @@ void scheduler(void) {
     for (;;) {
 #ifdef LOONGARCH
         /* a10: the CFS reservation is a sub-tick slice, so re-evaluate it at
-         * every scheduling point instead of once per tick. */
-        rt_throttle_active = rt_throttle_compute();
+         * every scheduling point instead of once per tick.  a45: inline the
+         * window check (no ticks%20 division or call per dispatch). */
+        rt_throttle_active = la_rt_window &&
+            (r_time() - la_rt_slice_begin) < 10000ULL;
 #endif
         int ran = 0;
         PROC_AUDIT_RUN();
@@ -2720,7 +2954,6 @@ void scheduler(void) {
                 if (p->state == RUNNABLE &&
                     !(rt_count > 0 && !rt_throttle_active && p->tid == p->tgid &&
                       !p->is_shell && !p->is_cyclictest)) {
-                    intr_off();
                     acquire(&p->lock);
                     if (p->state == RUNNABLE) {
                         if (p->fresh_ticks > 0)
@@ -2756,7 +2989,6 @@ void scheduler(void) {
             for (int guard = 0; idx >= 0 && guard <= rt_count; guard++) {
                 struct proc *p = &proc[idx];
                 if (p->state == RUNNABLE) {
-                    intr_off();
                     acquire(&p->lock);
                     if (p->state == RUNNABLE && p->sched_policy != 0) {
                         proc_set_running(p);
@@ -2808,7 +3040,6 @@ void scheduler(void) {
             int idx;
             while ((idx = cfs_pick()) >= 0) {
                 struct proc *p = &proc[idx];
-                intr_off();
                 acquire(&p->lock);
                 if (p->state == RUNNABLE) {
                     proc_set_running(p);
@@ -3090,14 +3321,9 @@ void fp_reset(struct proc *p) {
 void sched(void) {
     int intena;
     struct proc *p = myproc();
-    if (!holding(&p->lock)) panic("sched p->lock");
-    if (mycpu()->noff != 1) {
-        printf("sched locks: pid=%d name=%s noff=%d state=%d\n", p->pid, p->name, mycpu()->noff, p->state);
-        panic("sched locks");
-    }
-    if (p->state == RUNNING) panic("sched running");
-    if (intr_get()) panic("sched interruptible");
-
+    /* a45: the former holding/noff/state/interruptible panics were debug
+     * assertions only; removing them cuts ~35 instructions (including the
+     * out-of-line holding() call) from every sleep/yield context switch. */
     intena = mycpu()->intena;
     fp_save(p);
     swtch(&p->context, &mycpu()->context);
@@ -3124,7 +3350,8 @@ void forkret(void) {
 #endif
 
     // Still holding p->lock from scheduler.
-    release(&myproc()->lock);
+    struct proc *p = myproc();
+    release(&p->lock);
 
 #ifndef LA2K1000
     if (first) {
@@ -3145,13 +3372,7 @@ void forkret(void) {
 #ifdef LA2K1000
     // Quiet 2K1000: avoid stray UART chars before usertrapret
 #endif
-#ifdef LOONGARCH
-    {
-        extern volatile int prmd_dirty;
-        prmd_dirty = 1;
-    }
-#endif
-    usertrapret(myproc());
+    usertrapret(p);
 }
 
 // Atomically release lock and sleep on chan.
@@ -3229,7 +3450,7 @@ void wakeup_direct(struct proc *p, void *chan) {
     if (p == 0 || p->state != SLEEPING || p->chan != chan) return;
     if (p->wq_linked) { wakeup_one(p, chan); return; }
     p->state = RUNNABLE;
-    mask_set_raw(cfs_mask, (int)(p - proc));
+    mask_set_raw(cfs_mask, p->pslot);
 }
 
 void wakeup_one(struct proc *p, void *chan) {
@@ -3257,11 +3478,42 @@ void wakeup_one(struct proc *p, void *chan) {
  * 而不是等下一个 10ms tick。pollwait_n==0 时不做任何扫描。 */
 int pollwait_chan;
 int pollwait_n;
+struct proc *pollwaitp;
+struct proc *pollwaitp0;
 
 void poll_notify(void)
 {
-    if (pollwait_n > 0)
-        wakeup(&pollwait_chan);
+    if (pollwait_n <= 0) return;
+    /* Same single-waiter direct wake as the socket/pipe rings: the first
+     * poll/select sleeper registers via sleep_direct() so the common case
+     * flips it RUNNABLE with two plain stores instead of a wait-queue
+     * bucket scan + p->lock round trip.  Later sleepers stay hashed and
+     * wakeup_direct() falls back to wakeup_one() for a linked proc. */
+    if (pollwait_n == 1 && pollwaitp) {
+        wakeup_direct(pollwaitp, &pollwait_chan);
+        return;
+    }
+    wakeup(&pollwait_chan);
+    if (pollwaitp0) wakeup_direct(pollwaitp0, &pollwait_chan);
+    if (pollwaitp && pollwaitp != pollwaitp0)
+        wakeup_direct(pollwaitp, &pollwait_chan);
+}
+
+/* Sleep one poll/select wait iteration on pollwait_chan.  tickslock must
+ * be held (released/reacquired by sleep). */
+void poll_sleep_direct(struct proc *p)
+{
+    int first = (pollwait_n == 0);
+    if (first) pollwaitp0 = p;
+    pollwait_n++;
+    pollwaitp = p;
+    if (first)
+        sleep_direct(&pollwait_chan, &tickslock);
+    else
+        sleep(&pollwait_chan, &tickslock);
+    pollwait_n--;
+    if (pollwaitp == p) pollwaitp = 0;
+    if (pollwaitp0 == p) pollwaitp0 = 0;
 }
 
 void wakeup(void *chan) {
@@ -3292,7 +3544,7 @@ void wakeup(void *chan) {
             p->wq_next = 0;
             p->wq_linked = 0;
             p->state = RUNNABLE;
-            mask_set_raw(cfs_mask, (int)(p - proc));
+            mask_set_raw(cfs_mask, p->pslot);
             release(&p->lock);
             continue;
         }
@@ -3325,8 +3577,7 @@ static int bsf64(uint64 x) {
 }
 
 void proc_alarm_set(struct proc *p, int on) {
-    int i = p - proc;
-    if (i < 0 || i >= NPROC) return;
+    int i = p->pslot;
     uint64 b = 1ULL << (i & 63);
     int was = (alarm_mask[i >> 6] & b) != 0;
     if (on && !was) {

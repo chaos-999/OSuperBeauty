@@ -1,8 +1,11 @@
 #pragma once
 
 #include "types.h"
+#include "platform.h"
+#include "memlayout.h"
 
 struct file;
+struct proc;
 struct kstat;
 struct statx;
 struct timespec;
@@ -26,6 +29,68 @@ struct linux_dirent64;
  * all; the caller must fall back to ext4.  Chosen outside the errno range. */
 #define RAMFS_NOTMINE (-4096)
 
+
+/*
+ * Specialized read-only 64-byte resident user-string translation for the
+ * "/var/tmp/..." fast paths.  Same semantics as uvm_quick_userptr(pt, va,
+ * 64, 0) but inlined: no function call, no generic len/write checks, and a
+ * single two-level walk to the 4 KiB leaf PTE table.
+ */
+static inline const char *uvm_user_str64_quick(pagetable_t pt, uint64 va) {
+    if (va > MAXVA - 64) return 0;
+    uint64 end = va + 64;
+    if ((va & (PGSIZE - 1)) > PGSIZE - 64) return 0;
+#ifdef RISCV
+    if ((va < PHYSTOP && end > KERNBASE) ||
+        (va < KDEV_TOP && end > KDEV_BASE)) return 0;
+    pte_t r = pt[PX(2, va)];
+    if ((r & PTE_V) == 0 || PTE_FLAGS(r) != PTE_V) return 0;
+    pagetable_t l1 = (pagetable_t)PTE2PA(r);
+    r = l1[PX(1, va)];
+    if ((r & PTE_V) == 0 || PTE_FLAGS(r) != PTE_V) return 0;
+    pte_t *leaf = (pte_t *)PTE2PA(r);
+#else
+    pte_t r = pt[PX(3, va)];
+    if ((r & PTE_V) == 0 || PTE_FLAGS(r) != PTE_V) return 0;
+    pagetable_t l2 = (pagetable_t)(PTE2PA(r) | DMWIN_MASK);
+    r = l2[PX(2, va)];
+    if ((r & PTE_V) == 0 || PTE_FLAGS(r) != PTE_V) return 0;
+    pagetable_t l1 = (pagetable_t)(PTE2PA(r) | DMWIN_MASK);
+    r = l1[PX(1, va)];
+    if ((r & PTE_V) == 0 || PTE_FLAGS(r) != PTE_V) return 0;
+    pte_t *leaf = (pte_t *)(PTE2PA(r) | DMWIN_MASK);
+#endif
+    pte_t lp = leaf[PX(0, va)];
+    if ((lp & PTE_V) == 0 || (lp & PTE_U) == 0) return 0;
+    uint64 pa = PTE2PA(lp);
+#ifdef LOONGARCH
+    pa |= DMWIN_MASK;
+#endif
+    return (const char *)(pa + (va & (PGSIZE - 1)));
+}
+
+/* Single resident user byte for AT_EMPTY_PATH ("") checks: same leaf-cache
+ * validation as copyin_resident's 1-byte path, without the out-of-line call
+ * and generic length branches.  Returns -1 when not resident/invalid so the
+ * caller falls through to the slow path exactly as before. */
+static inline int uvm_user_byte0_quick(pagetable_t pt, uint64 va) {
+    if (va >= MAXVA || uva_shadowed(va, 1)) return -1;
+    pte_t *leaf = uvm_2m_pt_cached(pt, va);
+    if (!leaf) return -1;
+    pte_t lp = leaf[PX(0, va)];
+    if ((lp & PTE_V) == 0 || (lp & PTE_U) == 0) return -1;
+    uint64 pa = PTE2PA(lp);
+#ifdef LOONGARCH
+    pa |= DMWIN_MASK;
+#endif
+    return (int)*(const unsigned char *)(pa + (va & (PGSIZE - 1)));
+}
+
+static inline int ramfs_user_prefix_ok(const char *up) {
+    return *(const uint32 *)up == 0x7261762fu &&
+           *(const uint32 *)(up + 4) == 0x706d742fu && up[8] == '/';
+}
+
 int ramfs_is_path(const char *path);
 
 /* v21.45: one-pass path split for the syscall fast paths.  Fills the name
@@ -44,11 +109,14 @@ int ramfs_open_file(struct file *f);
 int ramfs_close_file(struct file *f);
 int ramfs_read_file(struct file *f, int is_user, uint64 addr, int n);
 int ramfs_readat_file(struct file *f, int is_user, uint64 addr, int n, uint64 off);
+int ramfs_read_kernel_page(struct file *f, uint64 dst, int n, uint64 off);
 int ramfs_write_file(struct file *f, int is_user, uint64 addr, int n);
 int ramfs_writeat_file(struct file *f, int is_user, uint64 addr, int n, uint64 off);
 int64 ramfs_lseek_file(struct file *f, int64 off, int whence);
 int ramfs_stat_file(struct file *f, struct kstat *st);
 int ramfs_statx_file(struct file *f, struct statx *st);
+int ramfs_stat_to_user(struct file *f, uint64 addr);
+int ramfs_statx_to_user(struct file *f, uint64 addr);
 int ramfs_ftruncate_file(struct file *f, uint64 len);
 int ramfs_fflush_file(struct file *f);
 int ramfs_fchmod_file(struct file *f, uint32_t mode);
@@ -57,11 +125,20 @@ int ramfs_futimens_file(struct file *f, const struct timespec *ts);
 int ramfs_getdents_file(struct file *f, struct linux_dirent64 *dirp, int count);
 
 int ramfs_stat_path(const char *path, struct kstat *st);
+int ramfs_stat_prepared(const char *name, int len, uint64 hash,
+                        struct kstat *st);
 int ramfs_is_dir_path(const char *path);
 int ramfs_mkdir_path(const char *path, uint64 mode);
 int ramfs_unlink_path(const char *path);
 int ramfs_unlink_at(const char *path, int want_dir);
 int ramfs_unlink_fast(const char *path, int want_dir);
+int ramfs_unlink_user(const char *up, int want_dir);
+int ramfs_split_user(const char *up, const char **name, int *len,
+                     uint64 *hash);
+/* A64/A88: parse a resident /var/tmp path and open/create the ramfs entry,
+ * allocating the file descriptor inside.  Returns the fd, a negative errno,
+ * or RAMFS_NOTMINE when the name needs the generic parser. */
+uint64 ramfs_open_at_user(struct proc *p, const char *up, int flags, int omode);
 int ramfs_lstat_ino_path(const char *path, uint32_t *ino, int *isdir,
                          uint32_t *nlink);
 int ramfs_rename_path(const char *oldpath, const char *newpath);

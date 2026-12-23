@@ -74,6 +74,7 @@ struct file {
     uint16 f_count;
     short f_major;
     char f_atime_checked; /* relatime: first read of this open checked atime */
+    unsigned char f_ext4_dir; /* f_extfile is an ext4_dir handle (not a regular file) */
     void *private_data;   /* 隐私数据 */
     int f_owner;          /* 拥有file的进程 */
     struct inode *f_ip;   /* FD_REG and FD_DEVICE */
@@ -121,10 +122,60 @@ void posix_lock_release(struct file *f, int pid);
 void fileinit(void);
 struct ext4_dir *alloc_ext4_dir(void);
 struct ext4_file *alloc_ext4_file(void);
+/* Shared open-handle tables (defined in kernel/fs/vfs/file.c).  Exposed so
+ * the hot VFS read/write paths can inline the handle-validation check. */
+struct ext4_file_table_s {
+    struct spinlock lock;
+    struct ext4_file file[NFILE];
+    int valid[NFILE];
+};
+struct ext4_dir_table_s {
+    struct spinlock lock;
+    struct ext4_dir dir[NFILE];
+    int valid[NFILE];
+};
+extern struct ext4_file_table_s ext4_file_table;
+extern struct ext4_dir_table_s ext4_dir_table;
+static inline int ext4_ptr_ok_fast(void *p) {
+    uint64 v = (uint64)p;
+#if defined(LOONGARCH)
+    if ((v >> 60) != 0x9ULL) return 0;
+    v &= 0x0FFFFFFFFFFFFFFFULL;
+    return v >= 0x80000000ULL && v < 0xC0000000ULL;
+#else
+    return v >= 0x80000000ULL && v < 0x90000000ULL;
+#endif
+}
+static inline int ext4_file_live_fast(void *p) {
+    if (!p) return 0;
+    uint64 q = (uint64)p;
+    uint64 base = (uint64)&ext4_file_table.file[0];
+    uint64 end = base + sizeof(struct ext4_file) * NFILE;
+    if (q >= base && q < end) {
+        uint64 off = q - base;
+        uint64 sz = sizeof(struct ext4_file);
+        if (off % sz) return 0;
+        return ext4_file_table.valid[off / sz];
+    }
+    base = (uint64)&ext4_dir_table.dir[0];
+    end = base + sizeof(struct ext4_dir) * NFILE;
+    if (q >= base && q < end) {
+        uint64 off = q - base;
+        uint64 sz = sizeof(struct ext4_dir);
+        if (off % sz) return 0;
+        return ext4_dir_table.valid[off / sz];
+    }
+    return 0;
+}
+static inline int ext4_handle_ok_fast(struct ext4_file *file) {
+    return ext4_ptr_ok_fast(file->mp) && ext4_file_live_fast(file);
+}
 void ext4_ev_log(int type, int slot, const char *path);
 void ext4_ev_dump(void);
 int ext4_file_slot(void *p);
 int ext4_file_live(void *p);
+extern int fano_active;
+extern int in_nwatch;
 int fanotify_active(void);
 int inotify_watching(void);
 int ext4_dir_slot(void *p);

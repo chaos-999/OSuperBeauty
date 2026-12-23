@@ -167,6 +167,7 @@ int socket_read(struct socket *s, uint64 addr, int n);
 int socket_write(struct socket *s, uint64 addr, int n);
 int socket_write_flags(struct socket *s, uint64 addr, int n, int flags);
 int socket_poll(struct socket *s, short events);
+int socket_poll_ex(struct socket *s, short events, int *closed);
 int socket_nonblock(struct socket *s, int on);
 /* /proc/net/netstat: accept/connect/close/ring/UDP counters for debugging. */
 int netstat_text(char *buf, int cap);

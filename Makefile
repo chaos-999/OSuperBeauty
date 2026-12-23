@@ -92,7 +92,7 @@ FAST_MYPROC ?= 1
 # trap dispatch) and gives a measured 6-24% on the syscall/pipe cells.
 # -fno-strict-aliasing is required: the kernel aliases structures through
 # uint64 pointers (virtio_pci.c warns under -O2) and must not be miscompiled.
-CFLAGS_COMMON = -Wall -Werror -O2 -fno-strict-aliasing -fomit-frame-pointer -ggdb -gdwarf-2
+CFLAGS_COMMON = -Wall -Werror -O3 -funroll-loops -fno-strict-aliasing -fomit-frame-pointer -ggdb -gdwarf-2
 CFLAGS_COMMON += -MD
 CFLAGS_COMMON += -ffreestanding -fno-common -nostdlib
 CFLAGS_COMMON += -fno-builtin-strncpy -fno-builtin-strncmp -fno-builtin-strlen -fno-builtin-memset
@@ -103,9 +103,17 @@ CFLAGS_COMMON += -fno-builtin-memcpy -Wno-main -Wno-unused-variable
 CFLAGS_COMMON += -fno-builtin-printf -fno-builtin-fprintf -fno-builtin-vprintf
 CFLAGS_COMMON += -I./include -I./include/fs/ext4 
 CFLAGS_COMMON += -D QEMU
+# A39 icount compiler-level config: cross-TU intra-unit IPA pointer analysis
+# plus no instruction-wasting NOP alignment padding (icount counts NOPs).
+A39_CFLAGS = -fipa-pta -falign-functions=1 -falign-loops=1 -falign-jumps=1
+CFLAGS_COMMON += $(A39_CFLAGS)
+# A63 icount LTO (RV-only after LA LTO hang): fat LTO objects keep direct-ld
+# initcode linkage working; RV kernel is linked through the gcc driver and
+# suppresses the default build-id note so _entry stays at 0x80200000.
+LTO_FLAGS_RV = -flto -ffat-lto-objects
 
 # RISC-V specific CFLAGS
-CFLAGS_RV = $(CFLAGS_COMMON)
+CFLAGS_RV = $(CFLAGS_COMMON) $(LTO_FLAGS_RV)
 CFLAGS_RV += -mcmodel=medany -mno-relax
 CFLAGS_RV += -D RISCV
 CFLAGS_RV += -D TRAP_PROF2=$(TRAP_PROF2) -D FAST_MYPROC=$(FAST_MYPROC)
@@ -114,6 +122,7 @@ CFLAGS_LA += -D FAST_MYPROC=$(FAST_MYPROC)
 # LoongArch specific CFLAGS  
 CFLAGS_LA = $(CFLAGS_COMMON)
 CFLAGS_LA += -D LOONGARCH
+CFLAGS_LA += -fno-tree-vectorize -fno-tree-slp-vectorize
 # B87: LA user-visible clock is the real 100 MHz QEMU stable counter.
 # Without this the guest reports time on the historical 10 MHz scale and
 # every benchmark elapsed time/throughput is off by 10x.
@@ -146,6 +155,8 @@ CFLAGS_LA += -Wno-shift-overflow
 LDFLAGS = -z max-page-size=4096
 LDFLAGS_RV = $(LDFLAGS) -static -nostdlib
 LDFLAGS_LA = $(LDFLAGS) -static -nostdlib
+# gcc-driver RV LTO link flags (LA stays plain ld / non-LTO)
+LDFLAGS_LTO_RV = -static -nostdlib -Wl,-z,max-page-size=4096 -Wl,--build-id=none -mcmodel=medany -mno-relax -Wl,--no-relax
 
 ULIB_C_SOURCES = $U/ulib.c $U/printf.c $U/umalloc.c
 ULIB_S_SOURCES_RV = $U/usys-rv.S
@@ -155,7 +166,7 @@ ULIB_O_FILES_LA = $(patsubst %.c,%-la.o,$(ULIB_C_SOURCES)) $(patsubst %.S,%.o,$(
 
 # RISC-V kernel build
 kernel-rv: $U/initcode-rv $(OBJS_RV) $K/rv/kernel.ld
-	$(LD_RV) $(LDFLAGS_RV) -T $K/rv/kernel.ld -o kernel-rv $(OBJS_RV) 
+	$(CC_RV) $(LDFLAGS_LTO_RV) $(LTO_FLAGS_RV) -T $K/rv/kernel.ld -o kernel-rv $(OBJS_RV) 
 	$(OBJDUMP_RV) -S kernel-rv > kernel-rv.asm
 	$(OBJDUMP_RV) -t kernel-rv | sed '1,/SYMBOL TABLE/d; s/ .* / /; /^$$/d' > kernel-rv.sym
 
@@ -167,7 +178,7 @@ kernel-la: $U/initcode-la $(OBJS_LA) $K/la/kernel.ld
 
 # RISC-V kernel build for sh variant
 kernel-rv-sh: $U/initcode-rv-sh $(OBJS_RV_SH) $K/rv/kernel.ld
-	$(LD_RV) $(LDFLAGS_RV) -T $K/rv/kernel.ld -o kernel-rv-sh $(OBJS_RV_SH) 
+	$(CC_RV) $(LDFLAGS_LTO_RV) $(LTO_FLAGS_RV) -T $K/rv/kernel.ld -o kernel-rv-sh $(OBJS_RV_SH) 
 	$(OBJDUMP_RV) -S kernel-rv-sh > kernel-rv-sh.asm
 	$(OBJDUMP_RV) -t kernel-rv-sh | sed '1,/SYMBOL TABLE/d; s/ .* / /; /^$$/d' > kernel-rv-sh.sym
 
@@ -424,8 +435,18 @@ fs-la.img: $(UPROGS_LA) README
 # LTP statx03 case traps inside syscall() (era resolves to syscall+0x54) with
 # an invalid kernel load and the guest dies in kerneltrap; with -O1 the same
 # tree runs it (it fails the case, as it always has, but does not panic).
-# Keep the whole syscall layer at -O1 and take the -O2 win in the mm/trap/net
-# code, which is where the measured speedup comes from.
+# Later bisection traced the statx03 failure to the sys_statx handler in
+# sysfile.c (-O2), so kernel/syscall/syscall.c (dispatch + arg helpers) and
+# the sys_statx function itself stay at -O1; the cold syscall files stay -O1
+# as well (no score upside).
+# Conservative selective lift (icount tuning, 2026-12-22): sysproc.c
+# (fork/clone/wait/mmap/munmap/mprotect/futex/ppoll/pselect6/clock_*/
+# fstatat), syssig.c (rt_sigaction/rt_sigprocmask/rt_sigreturn), sysvm.c
+# and the non-statx part of sysfile.c (read/write/openat/close/fstat/fcntl/
+# ioctl/pipe2/execve) are built at the normal -O2 baseline.  sys_statx is
+# pinned back to -O1 with __attribute__((optimize("O1"))) in
+# kernel/syscall/sysfile.c so the known statx03 miscompile site keeps the
+# safe -O1 codegen.
 SYSCALL_C = kernel/syscall/sysaio.c kernel/syscall/syscall.c \
             kernel/syscall/sysfile.c kernel/syscall/sysinotify.c \
             kernel/syscall/syskey.c kernel/syscall/sysmq.c \
@@ -433,8 +454,13 @@ SYSCALL_C = kernel/syscall/sysaio.c kernel/syscall/syscall.c \
             kernel/syscall/syssem.c kernel/syscall/syssig.c \
             kernel/syscall/sysvm.c kernel/syscall/sysvmsg.c \
             kernel/syscall/sysxattr.c
-$(patsubst %.c,%-rv.o,$(SYSCALL_C)): CFLAGS_RV += -O1
-$(patsubst %.c,%-la.o,$(SYSCALL_C)): CFLAGS_LA += -O1
+SYSCALL_O2_C = kernel/syscall/sysproc.c kernel/syscall/syssig.c \
+               kernel/syscall/sysvm.c kernel/syscall/sysfile.c
+SYSCALL_O1_C = $(filter-out $(SYSCALL_O2_C),$(SYSCALL_C))
+$(patsubst %.c,%-rv.o,$(SYSCALL_O1_C)): CFLAGS_RV += -O1 $(A39_CFLAGS)
+$(patsubst %.c,%-la.o,$(SYSCALL_O1_C)): CFLAGS_LA += -O1 $(A39_CFLAGS)
+$(patsubst %.c,%-rv.o,$(SYSCALL_O2_C)): CFLAGS_RV += -O2 $(A39_CFLAGS)
+$(patsubst %.c,%-la.o,$(SYSCALL_O2_C)): CFLAGS_LA += -O2 $(A39_CFLAGS)
 
 # v21.64: -O3 for the memory / network / ramfs / string hot paths, RISC-V only.
 # Measured A/B against the -O2 build (kp probe, same guest image, same host):
@@ -444,10 +470,10 @@ $(patsubst %.c,%-la.o,$(SYSCALL_C)): CFLAGS_LA += -O1
 O3_C = kernel/mm/vm.c kernel/mm/kalloc.c kernel/mm/buddy.c \
        kernel/net/socket.c kernel/fs/ramfs.c kernel/util/string.c \
        kernel/util/futex.c
-$(patsubst %.c,%-rv.o,$(O3_C)): CFLAGS_RV += -O3
+$(patsubst %.c,%-rv.o,$(O3_C)): CFLAGS_RV += -O3 $(A39_CFLAGS)
 # v2280: LA O3 subset (string/socket/ramfs only)
 O3_LA = kernel/util/string.c kernel/net/socket.c kernel/fs/ramfs.c
-$(patsubst %.c,%-la.o,$(O3_LA)): CFLAGS_LA += -O3
+$(patsubst %.c,%-la.o,$(O3_LA)): CFLAGS_LA += -O3 $(A39_CFLAGS)
 
 # RISC-V object file compilation rules
 %-rv.o: %.c

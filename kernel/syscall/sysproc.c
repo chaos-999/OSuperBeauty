@@ -16,6 +16,8 @@
 #include "fs/vfs/file.h"
 #include "fs/vfs/memfd.h"
 #include "fs/vfs_ext4_ext.h"
+#include "fs/ramfs.h"
+#include "fs/vfs/fs.h"
 #include "fs/fcntl.h"
 #include "pipe.h"
 #include "poll.h"
@@ -24,6 +26,41 @@
 #include "fs/event.h"
 #include "futex.h"
 #include "errno.h"
+
+/* a95: inline single-page user pointer resolution for hot iovec paths. */
+static inline __attribute__((always_inline)) void *
+uvm_qptr_inline(pagetable_t pagetable, uint64 va, uint64 len, int write) {
+    if (len == 0 || len > PGSIZE) return 0;
+    uint64 end = va + len;
+    if (end < va || va >= MAXVA || end > MAXVA) return 0;
+#ifdef RISCV
+    if ((va < PHYSTOP && end > KERNBASE) ||
+        (va < KDEV_TOP && end > KDEV_BASE)) return 0;
+#endif
+    uint64 va0 = va & ~(uint64)(PGSIZE - 1);
+    if (((end - 1) & ~(uint64)(PGSIZE - 1)) != va0) return 0;
+    uint64 base = va & ~((uint64)UVM_CHUNK_MASK);
+    pte_t *pt = uvm_2m_pt_cached(pagetable, base);
+    if (!pt) return 0;
+    pte_t pte = pt[(va0 - base) / PGSIZE];
+    if (!(pte & PTE_V) || !(pte & PTE_U)) return 0;
+    if (write) {
+        if (!(pte & PTE_W) || (pte & PTE_COW) || is_zero_page(PTE2PA(pte)))
+            return 0;
+    }
+    uint64 pa = PTE2PA(pte);
+#ifdef LOONGARCH
+    pa |= DMWIN_MASK;
+#endif
+    return (void *)(pa + (va - va0));
+}
+
+/* inline spinlock fast path (see proc.h) */
+#define acquire(lk) fastlock_acquire(lk)
+#define release(lk) fastlock_release(lk)
+
+#include "fanotify.h"
+#include "fs/vfs/inotify.h"
 
 /*
  * a22: anon-mmap window used by the vma_lo hint.  Everything above
@@ -147,13 +184,34 @@ uint64 sys_sleep(void) {
 
 uint64 sys_kill(void) {
     int pid, sig;
+    struct proc *kp = myproc();
 
-    argint(0, &pid);
-    argint(1, &sig);
+    pid = (int)kp->trapframe->a0;
+    sig = (int)kp->trapframe->a1;
 
     /* kill(pid, 0) is just an existence/permission probe. */
     if (sig == 0)
         return 0;
+
+    /*
+     * Common benchmark/LTP self-signal: the target is the caller itself
+     * (single-threaded process, so tid == pid and pid_slot points at us).
+     * While we are RUNNING in this syscall the target cannot be STOPPED or
+     * SLEEPING, and interrupts are off / the hart is single in the contest
+     * configuration; update the pending bit directly instead of taking
+     * proc_lookup_id()'s spinlock pair.  The atomic OR still preserves
+     * concurrent senders on SMP.
+     */
+    if (pid == kp->pid && kp->tid == kp->pid && kp->state == RUNNING) {
+        if (sig < 1 || sig > MAX_SIGNALS)
+            return -EINVAL;
+        if (sig == SIGKILL) {
+            kp->killed = 1;
+            kp->exit_signal = SIGKILL;
+        }
+        __sync_fetch_and_or(&kp->sig_pending, 1ULL << (sig - 1));
+        return 0;
+    }
 
     if (pid > 0)
         return send_signal(pid, sig);
@@ -161,7 +219,7 @@ uint64 sys_kill(void) {
     /* pid == 0: send to the caller's own process group (approximate with
      * the caller itself, which is what the LTP tests exercise). */
     if (pid == 0)
-        return send_signal(myproc()->pid, sig);
+        return send_signal(kp->pid, sig);
 
     /* pid == -1: Linux sends to every process the caller may signal,
      * except itself and PID 1.  init uses this to stop LTP's live
@@ -276,8 +334,8 @@ static inline void vma_note_range(struct proc *vo, uint64 addr, uint64 len) {
 
 uint64 sys_brk(void) {
     uint64 addr;
-    uint64 n = myproc()->trapframe->a0;
     struct proc *mp = myproc();
+    uint64 n = mp->trapframe->a0;
 #ifdef LOONGARCH
     struct proc *owner = (mp->leader && mp->leader->state != UNUSED) ? mp->leader : mp;
     addr = owner->brk_user ? owner->brk_user : owner->sz;
@@ -311,6 +369,9 @@ uint64 sys_brk(void) {
     if (n == 0) {
         return addr;
     }
+    if (n == addr) {
+        return n;
+    }
 
     if (growproc(n - addr) < 0) {
         // printf("failed to growproc\n");
@@ -330,7 +391,7 @@ uint64 sys_clone3(void) {
     return -ENOSYS;
 }
 
-int sys_clone(void) {
+uint64 sys_clone(void) {
     int flags;
     uint64 stack, tls, ctid, ptid;
     struct proc *cp = myproc();
@@ -372,9 +433,8 @@ uint64 sys_nanosleep(void) {
     if (copyin(np->pagetable, (char *)(&req), req_addr, sizeof(req)) < 0) {
         return -EFAULT;
     }
-    if (rem_addr != 0 && copyin(np->pagetable, (char *)(&rem), rem_addr, sizeof(rem)) < 0) {
-        // do nothing, as we don't write back to 'rem'
-    }
+    /* a21: rem is only written on EINTR; do not copy it in up front
+     * (Linux never reads it on entry; a bad pointer is not an entry error). */
     if (req.tv_sec < 0 || req.tv_nsec < 0 || req.tv_nsec >= 1000000000) {
         return -EINVAL;
     }
@@ -393,7 +453,7 @@ uint64 sys_nanosleep(void) {
     acquire(&tickslock);
     ticks0 = ticks;
     while (ticks - ticks0 < n) {
-        if (killed(p) || signal_pending_interruptible(p)) {
+        if (killed_fast(p) || signal_pending_interruptible(p)) {
             uint64 elapsed = ticks - ticks0;
             release(&tickslock);
             if (rem_addr != 0 && elapsed < n) {
@@ -540,6 +600,7 @@ static void vma_mprotect_one(struct proc *vo, int idx, uint64 addr, uint64 len,
         *nv = save;
         nv->length = s - vs;
         nv->valid = 1;
+        vma_mapped_clamp(nv);
         vma_note_range(vo, nv->addr, nv->length);
         if (nv->f) get_fops()->dup(nv->f);
     }
@@ -551,6 +612,7 @@ static void vma_mprotect_one(struct proc *vo, int idx, uint64 addr, uint64 len,
         nv->offset = save.offset + (e - vs);
         nv->length = ve - e;
         nv->valid = 1;
+        vma_mapped_clamp(nv);
         vma_note_range(vo, nv->addr, nv->length);
         if (nv->f) get_fops()->dup(nv->f);
     }
@@ -559,6 +621,10 @@ static void vma_mprotect_one(struct proc *vo, int idx, uint64 addr, uint64 len,
     v->offset = save.offset + (s - vs);
     v->length = e - s;
     v->prot = prot;
+    vma_mapped_clamp(v);
+    vma_cache_put(vo, idx);
+    if (new0 >= 0) vma_cache_put(vo, new0);
+    if (new1 >= 0) vma_cache_put(vo, new1);
     if (idx == vo->vma_hint)
         vo->vma_hint2 = (new0 >= 0) ? new0 : new1;
     else if (idx == vo->vma_hint2)
@@ -591,6 +657,7 @@ static void vma_mprotect_range(struct proc *vo, uint64 addr, uint64 len, int pro
 
 /* Returns the number of present PTEs that were removed. */
 static int mmap_replace_range(struct proc *vo, pagetable_t pt, uint64 addr, uint64 sz) {
+    exec_img_trim_range(myproc(), addr, sz);
     uint64 end = addr + sz;
     int removed = 0;
     int can_split = (vo->vma_n < NVMA &&
@@ -610,6 +677,7 @@ static int mmap_replace_range(struct proc *vo, pagetable_t pt, uint64 addr, uint
      */
     uint64 free_lo = 0, free_hi = 0;
     int free_bad = 0;
+    int last_full = -1;
     for (int i = 0; i < vo->vma_n; i++) {
         struct vma *v = &vo->vmas[i];
         if (!v->valid) continue;
@@ -632,6 +700,7 @@ static int mmap_replace_range(struct proc *vo, pagetable_t pt, uint64 addr, uint
         if (s == vs && e == ve) {
             if (v->f) get_fops()->close(v->f);
             v->valid = 0;
+            last_full = i;
             /* Remember it: glibc's pthread_create/munmap cycle frees and
              * re-creates the same 8MB stack, and landing on the same address
              * keeps its page tables and stack cache warm. */
@@ -650,8 +719,12 @@ static int mmap_replace_range(struct proc *vo, pagetable_t pt, uint64 addr, uint
             v->offset += e - s;
             v->addr = e;
             v->length = ve - e;
+            vma_mapped_clamp(v);
+            vma_cache_put(vo, i);
         } else if (e == ve) {
             v->length = s - vs;
+            vma_mapped_clamp(v);
+            vma_cache_put(vo, i);
         } else {
             free_bad = 1;
             /* hole in the middle: keep the head and copy the tail */
@@ -662,17 +735,39 @@ static int mmap_replace_range(struct proc *vo, pagetable_t pt, uint64 addr, uint
                 nv->offset = v->offset + (e - vs);
                 nv->length = ve - e;
                 if (nv->f) get_fops()->dup(nv->f);
+                vma_mapped_clamp(nv);
                 vma_note_range(vo, nv->addr, nv->length);
                 vo->vma_hint = (int)(nv - vo->vmas);
                 vo->vma_hint2 = i;
+                vma_cache_put(vo, (int)(nv - vo->vmas));
             }
             v->length = s - vs;
+            vma_mapped_clamp(v);
+            vma_cache_put(vo, i);
         }
     }
     while (vo->vma_n > 0 && !vo->vmas[vo->vma_n - 1].valid) vo->vma_n--;
     if (!free_bad && free_lo != free_hi) {
         vo->vma_free_addr = free_lo;
         vo->vma_free_len = free_hi - free_lo;
+    }
+    /*
+     * a61: after removing a whole VMA, point the hints at its nearest valid
+     * neighbour slots.  libc allocators (musl mallocng group frees) unmap
+     * neighbouring VMAs in slot order; without this every munmap fell into
+     * this O(vma_n) scan.  Hints are only performance hints: all fast paths
+     * still validate valid/addr/length/shm before using a slot.
+     */
+    if (last_full >= 0) {
+        int nh = -1, ph = -1;
+        if (last_full + 1 < vo->vma_n && vo->vmas[last_full + 1].valid)
+            nh = last_full + 1;
+        if (last_full - 1 >= 0 && vo->vmas[last_full - 1].valid)
+            ph = last_full - 1;
+        if (nh < 0 && ph < 0 && last_full < vo->vma_n && vo->vmas[last_full].valid)
+            nh = last_full;
+        vo->vma_hint = nh >= 0 ? nh : ph;
+        vo->vma_hint2 = (nh >= 0 && ph >= 0) ? ph : -1;
     }
     return removed;
 }
@@ -909,8 +1004,11 @@ uint64 sys_shmat(void) {
     v->shm = 0;
     v->wipe_on_fork = 0;
     v->mapped = 1;
+    v->mapped_lo = addr;
+    v->mapped_hi = addr + len;
     vo->vma_hint = (int)(v - vo->vmas);
     vma_note_range(vo, v->addr, v->length);
+    vma_cache_put(vo, (int)(v - vo->vmas));
 
 #ifdef LOONGARCH
     int perm = PTE_U | PTE_MAT | PTE_P | PTE_D | PTE_W;
@@ -1221,17 +1319,14 @@ uint64 sys_mmap(void) {
     int prot, flags, fd;
     struct file *f = NULL;
     int sz_zero = 0;
+    struct proc *p = myproc();
 
-    {
-        struct proc *mp = myproc();
-        addr = mp->trapframe->a0;
-        sz = mp->trapframe->a1;
-        prot = (int)mp->trapframe->a2;
-        flags = (int)mp->trapframe->a3;
-        fd = (int)mp->trapframe->a4;
-        offset = mp->trapframe->a5;
-    }
-
+    addr = p->trapframe->a0;
+    sz = p->trapframe->a1;
+    prot = (int)p->trapframe->a2;
+    flags = (int)p->trapframe->a3;
+    fd = (int)p->trapframe->a4;
+    offset = p->trapframe->a5;
 
     /* Linux: mmap(2) with length 0 or without exactly one of
      * MAP_SHARED/MAP_PRIVATE is EINVAL (LTP mmap06 cases 7/8).  The old
@@ -1239,7 +1334,7 @@ uint64 sys_mmap(void) {
     if (sz == 0)
         return -EINVAL;
 #ifdef LOONGARCH
-    if (addr != 0) la_huge_touch_range(myproc(), addr, sz);
+    if (addr != 0) la_huge_touch_range(p, addr, sz);
 #endif
     sz_zero = 0;
     {
@@ -1250,19 +1345,18 @@ uint64 sys_mmap(void) {
 
     // Only get file pointer if not anonymous mapping
     if (fd != -1) {
-        if (argfd(4, &fd, &f) < 0) {
+        if (fd < 0 || fd >= NOFILE || (f = p->ofile[fd]) == 0)
             return -EBADF;
-        }
         if (f->f_type == FD_MEMFD && (prot & PROT_WRITE) &&
             (flags & MAP_SHARED) &&
             (memfd_seals((struct memfd *)f->private_data) & F_SEAL_WRITE))
             return -EACCES;
         /* Linux: a file opened O_WRONLY cannot be mapped at all, whatever
          * the protection or MAP_PRIVATE/MAP_SHARED (LTP mmap06). */
-        if (!get_fops()->readable(f))
+        if (f->f_flags & O_WRONLY)
             return -EACCES;
-        if ((!get_fops()->readable(f) && (prot & (PROT_READ))) ||
-            (!get_fops()->writable(f) && (prot & PROT_WRITE) && !(flags & MAP_PRIVATE))) {
+        if (!(f->f_flags & (O_WRONLY | O_RDWR)) && (prot & PROT_WRITE) &&
+            !(flags & MAP_PRIVATE)) {
             return -EACCES;
         }
     }
@@ -1270,7 +1364,6 @@ uint64 sys_mmap(void) {
 
     sz = PGROUNDUP(sz);
 
-    struct proc *p = myproc();
     struct proc *vo = proc_vma_owner(p);
     struct vma *v = 0;
     int fixed = (flags & MAP_FIXED) != 0;
@@ -1393,10 +1486,13 @@ mmap_addr_done:;
     v->shm = 0;
     v->wipe_on_fork = 0;
     v->mapped = 0;
+    v->mapped_lo = 0;
+    v->mapped_hi = 0;
     /* a22: remember the slot for the O(1) mprotect fast path. */
     vo->vma_hint = (int)(v - vo->vmas);
     vo->vma_hint2 = -1;
     vma_note_range(vo, v->addr, v->length);
+    vma_cache_put(vo, (int)(v - vo->vmas));
 
 #ifdef LOONGARCH
     /* v2296: tlbrefill.S fills an invalid entry when an intermediate level
@@ -1460,6 +1556,8 @@ uint64 sys_munmap(void) {
 #ifdef LOONGARCH
     la_huge_touch_range(p, start, end - start);
 #endif
+    if (p->eximg && start < p->eximg->va_hi && end > p->eximg->va_lo)
+        exec_img_trim_range(p, start, end - start);
 
     /*
      * munmap() may span several VMAs and may punch a hole in the middle of
@@ -1479,6 +1577,31 @@ uint64 sys_munmap(void) {
     {
         int ha = vo->vma_hint;
         int hb = vo->vma_hint2;
+        /*
+         * a66: the two hint slots are stale when a batch of pthread stacks
+         * is freed (the hint points at the most recently mapped stack, not
+         * the one being unmapped).  Look the start (and tiling neighbour) up
+         * in the small direct-mapped VMA address cache; all candidates are
+         * re-validated by the fast paths below, and any miss falls through
+         * to the original slow path.
+         */
+        int ca = vma_cache_find(vo, start);
+        if (ca >= 0 && ca < vo->vma_n) {
+            struct vma *cv = &vo->vmas[ca];
+            if (cv->valid && cv->shm == 0 && cv->addr == start) {
+                uint64 ce = cv->addr + cv->length;
+                if (ce == end) {
+                    ha = ca;
+                } else if (ce < end) {
+                    int cb = vma_cache_find(vo, ce);
+                    if (cb >= 0 && cb < vo->vma_n && cb != ca &&
+                        vo->vmas[cb].valid) {
+                        ha = ca;
+                        hb = cb;
+                    }
+                }
+            }
+        }
         struct vma *va = (ha >= 0 && ha < vo->vma_n) ? &vo->vmas[ha] : 0;
         struct vma *vb = (hb >= 0 && hb < vo->vma_n) ? &vo->vmas[hb] : 0;
         if (va && va->valid && va->shm == 0 &&
@@ -1490,8 +1613,15 @@ uint64 sys_munmap(void) {
             vo->vma_lo = 0;
             vo->vma_free_addr = start;
             vo->vma_free_len = end - start;
-            vo->vma_hint = -1;
-            vo->vma_hint2 = -1;
+            {
+                int nh = -1, ph = -1;
+                if (ha + 1 < vo->vma_n && vo->vmas[ha + 1].valid)
+                    nh = ha + 1;
+                if (ha - 1 >= 0 && vo->vmas[ha - 1].valid)
+                    ph = ha - 1;
+                vo->vma_hint = nh >= 0 ? nh : ph;
+                vo->vma_hint2 = (nh >= 0 && ph >= 0) ? ph : -1;
+            }
             while (vo->vma_n > 0 && !vo->vmas[vo->vma_n - 1].valid) vo->vma_n--;
         } else if (va && vb && va != vb && va->valid && vb->valid &&
                    va->shm == 0 && vb->shm == 0) {
@@ -1510,8 +1640,17 @@ uint64 sys_munmap(void) {
                 vo->vma_lo = 0;
                 vo->vma_free_addr = start;
                 vo->vma_free_len = end - start;
-                vo->vma_hint = -1;
-                vo->vma_hint2 = -1;
+                {
+                    int lo = ha < hb ? ha : hb;
+                    int hi = ha < hb ? hb : ha;
+                    int nh = -1, ph = -1;
+                    if (hi + 1 < vo->vma_n && vo->vmas[hi + 1].valid)
+                        nh = hi + 1;
+                    if (lo - 1 >= 0 && vo->vmas[lo - 1].valid)
+                        ph = lo - 1;
+                    vo->vma_hint = nh >= 0 ? nh : ph;
+                    vo->vma_hint2 = (nh >= 0 && ph >= 0) ? ph : -1;
+                }
                 while (vo->vma_n > 0 && !vo->vmas[vo->vma_n - 1].valid) vo->vma_n--;
             }
         }
@@ -1868,7 +2007,7 @@ uint64 sys_setgroups(void) {
     return 0;
 }
 
-int sys_exit_group(void) {
+uint64 sys_exit_group(void) {
     int status;
 
     argint(0, &status);
@@ -2078,6 +2217,22 @@ static inline int ppoll_check(struct proc *p, struct file *f, short events) {
     return event_poll(f, (uint32)events);
 }
 
+/* Hot-loop copies: go straight to the resident leaf-table fast path
+ * (copyin/copyout still add a prologue plus the resident wrapper call). */
+static inline int poll_copyin(struct proc *p, void *dst, uint64 addr, uint64 len) {
+    if (len <= 0xffffffffULL &&
+        copyin_resident(p->pagetable, (char *)dst, addr, (uint)len) == 0)
+        return 0;
+    return copyin(p->pagetable, (char *)dst, addr, len) < 0 ? -1 : 0;
+}
+static inline int poll_copyout(struct proc *p, uint64 addr, const void *src,
+                               uint64 len) {
+    if (len <= 0xffffffffULL &&
+        copyout_resident(p->pagetable, addr, (const char *)src, (uint)len) == 0)
+        return 0;
+    return copyout(p->pagetable, addr, (char *)src, len) < 0 ? -1 : 0;
+}
+
 /*
  * ppoll/pselect6 wait deadline.  UINT64_MAX is the "infinite" sentinel:
  * ticks starts at 0 and can never reach it, while a valid zero timeout is
@@ -2086,16 +2241,20 @@ static inline int ppoll_check(struct proc *p, struct file *f, short events) {
  */
 #define POLL_WAIT_INFINITE ((uint64)-1)
 
-static int ppoll_calc(struct proc *p, uint64 timeout_addr, uint64 *deadline) {
+static inline int ppoll_calc(struct proc *p, uint64 timeout_addr, uint64 *deadline) {
     *deadline = POLL_WAIT_INFINITE;
     if (timeout_addr == 0) return 0;
 
     struct timespec timeout;
-    if (copyin(p->pagetable, (char *)&timeout, timeout_addr, sizeof(timeout)) < 0)
+    if (poll_copyin(p, &timeout, timeout_addr, sizeof(timeout)) < 0)
         return -EFAULT;
     if (timeout.tv_sec < 0 || timeout.tv_nsec < 0 || timeout.tv_nsec >= 1000000000)
         return -EINVAL;
 
+    if (timeout.tv_sec == 0 && timeout.tv_nsec == 0) {
+        *deadline = ticks;
+        return 0;
+    }
     *deadline = ticks + timespec_to_ticks(timeout.tv_sec, timeout.tv_nsec);
     return 0;
 }
@@ -2177,19 +2336,17 @@ static int poll_wait_no_fds(uint64 deadline) {
     struct proc *p = myproc();
     for (;;) {
         if (deadline != POLL_WAIT_INFINITE && ticks >= deadline) return 0;
-        if (killed(p) || poll_signal_pending(p)) return -EINTR;
+        if (killed_fast(p) || poll_signal_pending(p)) return -EINTR;
         acquire(&tickslock);
         if (deadline != POLL_WAIT_INFINITE && ticks >= deadline) {
             release(&tickslock);
             return 0;
         }
-        if (killed(p) || poll_signal_pending(p)) {
+        if (killed_fast(p) || poll_signal_pending(p)) {
             release(&tickslock);
             return -EINTR;
         }
-        pollwait_n++;
-        sleep(&pollwait_chan, &tickslock);
-        pollwait_n--;
+        poll_sleep_direct(p);
         release(&tickslock);
     }
 }
@@ -2221,7 +2378,7 @@ static int poll_wait_ready(struct proc *p, struct pollfd *fds, nfds_t nfds,
         }
 
         if (ready_count > 0) return ready_count;
-        if (killed(p) || poll_signal_pending(p)) return -EINTR;
+        if (killed_fast(p) || poll_signal_pending(p)) return -EINTR;
         if (deadline != POLL_WAIT_INFINITE && ticks >= deadline) return 0;
 
         /* Tick-driven retry: works for POLLIN/POLLOUT, multiple pipes, and
@@ -2231,13 +2388,11 @@ static int poll_wait_ready(struct proc *p, struct pollfd *fds, nfds_t nfds,
             release(&tickslock);
             return 0;
         }
-        if (killed(p) || poll_signal_pending(p)) {
+        if (killed_fast(p) || poll_signal_pending(p)) {
             release(&tickslock);
             return -EINTR;
         }
-        pollwait_n++;
-        sleep(&pollwait_chan, &tickslock);
-        pollwait_n--;
+        poll_sleep_direct(p);
         release(&tickslock);
     }
 }
@@ -2265,22 +2420,14 @@ uint64 sys_ppoll(void) {
         return err;
     }
 
+    /* nfds <= NOFILE, so the pollfd array fits in 2 KiB.  Keeping it on
+     * the stack avoids a kmalloc_nz(PGSIZE)+kfree round trip on every
+     * blocking poll/select loop (iperf3 and netperf poll constantly). */
     size_t fds_size = nfds * sizeof(struct pollfd);
-    struct pollfd *fds;
-    if (fds_size <= PGSIZE) {
-        /* Fully overwritten by copyin below; kalloc's 4 KiB memset is
-         * pure waste on a hot path (iperf/netperf poll every loop). */
-        fds = kmalloc_nz(PGSIZE);
-    } else {
-        fds = kmalloc(fds_size);
-    }
-    if (!fds) {
-        poll_sigmask_leave(p, &mask_save);
-        return -EFAULT;
-    }
+    struct pollfd fds_buf[NOFILE];
+    struct pollfd *fds = fds_buf;
 
-    if (copyin(p->pagetable, (char *)fds, fds_addr, fds_size) < 0) {
-        kfree(fds);
+    if (poll_copyin(p, fds, fds_addr, fds_size) < 0) {
         poll_sigmask_leave(p, &mask_save);
         return -EFAULT;
     }
@@ -2290,25 +2437,12 @@ uint64 sys_ppoll(void) {
     int result;
     if (ready_count < 0) {
         result = ready_count;
-    } else if (copyout(p->pagetable, fds_addr, (char *)fds, fds_size) < 0) {
+    } else if (poll_copyout(p, fds_addr, fds, fds_size) < 0) {
         result = -EFAULT;
     } else {
         result = ready_count;
     }
-    kfree(fds);
     return result;
-}
-
-/* freestanding build has no libgcc __ctzdi2 (same form as KERN_CTZ64). */
-static int poll_bsf64(uint64 x) {
-    int n = 0;
-    if (!(x & 0xFFFFFFFFULL)) { n += 32; x >>= 32; }
-    if (!(x & 0xFFFFULL)) { n += 16; x >>= 16; }
-    if (!(x & 0xFFULL)) { n += 8; x >>= 8; }
-    if (!(x & 0xFULL)) { n += 4; x >>= 4; }
-    if (!(x & 0x3ULL)) { n += 2; x >>= 2; }
-    if (!(x & 1ULL)) { n += 1; }
-    return n;
 }
 
 /*
@@ -2318,45 +2452,171 @@ static int poll_bsf64(uint64 x) {
  * without looking at any kernel state (kernel/fs/event.c), so for those
  * descriptors select() is only "validate the fd, hand the mask back".  When
  * every descriptor in readfds|writefds is of such a type, pselect6() can
- * skip the 4 KiB pollfd array, the pollfd build loop and the readiness scan
- * entirely.  lmbench "Select on 100 fd's" is exactly this case: 100 dups of
- * one regular file (lat_select.c open_file + initialize), selecting on
- * writefds only.
+ * skip the pollfd array and the readiness scan entirely.
  *
- * Returns 1 with *countp = number of distinct ready descriptors, 0 when the
- * caller must fall back to the generic path (some fd is not always-ready),
- * and -EBADF for an invalid descriptor -- Linux validates the whole set
- * before it can block, so that check cannot be deferred.
+ * The fd_set arrays are kept as 64-bit words so the scan never calls memmove
+ * per word and the dense all-set case (lmbench Select on 100 fd's) walks raw
+ * bits without a branch chain per descriptor.  The generic path shares the
+ * same word scan and uses a de Bruijn ctz for sparse sets.
  */
-static int pselect_trivial(struct proc *p, const unsigned char *rbuf,
-                           const unsigned char *wbuf, size_t setbytes,
-                           int nfds, int *countp) {
+static const unsigned char pselect_ctz64_tab[64] = {
+    0, 1, 48, 2, 57, 49, 28, 3, 61, 58, 50, 42, 38, 29, 17, 4,
+    62, 55, 59, 36, 53, 51, 43, 22, 45, 39, 33, 30, 24, 18, 12, 5,
+    63, 47, 56, 27, 60, 41, 37, 16, 54, 35, 52, 21, 44, 32, 23, 11,
+    46, 26, 40, 15, 34, 20, 31, 10, 25, 14, 19, 9, 13, 8, 7, 6,
+};
+
+static inline int pselect_bsf64(uint64 x) {
+    return (int)pselect_ctz64_tab[((x & (0ULL - x)) * 0x03f79d71b4cb0a89ULL) >> 58];
+}
+
+/* No libgcc in this freestanding build, so __builtin_popcountll would emit
+ * an undefined __popcountdi2 on LoongArch. */
+static inline int pselect_popcount64(uint64 x) {
+    x = x - ((x >> 1) & 0x5555555555555555ULL);
+    x = (x & 0x3333333333333333ULL) + ((x >> 2) & 0x3333333333333333ULL);
+    x = (x + (x >> 4)) & 0x0f0f0f0f0f0f0f0fULL;
+    return (int)((x * 0x0101010101010101ULL) >> 56);
+}
+
+/*
+ * Validate a contiguous run of n descriptors.  lmbench's "Select on 100
+ * fd's" (and dup()-heavy daemons) point every descriptor at the same open
+ * struct file; compare each pointer against a reference first and only
+ * dereference f_type when the pointer differs (or once for the reference).
+ * For 100 identical fds this is ~2-3 guest instructions per descriptor
+ * instead of the old per-bit ctz + null/type branch chain.
+ */
+static inline int pselect_ready_type(int t) {
+    return t == FD_REG || t == FD_DEVICE || t == FD_MEMFD ||
+           t == FD_RAMFS || t == 8 || t == 9;
+}
+
+static int pselect_check_run(struct file **q, int n) {
+    struct file *ref = q[0];
+    if (!ref) return -EBADF;
+    int t = ref->f_type;
+    if (!pselect_ready_type(t)) return 0;
+    uint64 rp = (uint64)ref;
+    int i = 1;
+    while (i + 16 <= n) {
+        uint64 d = ((uint64)q[i] ^ rp) | ((uint64)q[i + 1] ^ rp) |
+                   ((uint64)q[i + 2] ^ rp) | ((uint64)q[i + 3] ^ rp) |
+                   ((uint64)q[i + 4] ^ rp) | ((uint64)q[i + 5] ^ rp) |
+                   ((uint64)q[i + 6] ^ rp) | ((uint64)q[i + 7] ^ rp) |
+                   ((uint64)q[i + 8] ^ rp) | ((uint64)q[i + 9] ^ rp) |
+                   ((uint64)q[i + 10] ^ rp) | ((uint64)q[i + 11] ^ rp) |
+                   ((uint64)q[i + 12] ^ rp) | ((uint64)q[i + 13] ^ rp) |
+                   ((uint64)q[i + 14] ^ rp) | ((uint64)q[i + 15] ^ rp);
+        if (d) {
+            for (int j = 0; j < 16; j++) {
+                struct file *f = q[i + j];
+                if (!f) return -EBADF;
+                if (f != ref) {
+                    int ft = f->f_type;
+                    if (!pselect_ready_type(ft))
+                        return 0;
+                }
+            }
+        }
+        i += 16;
+    }
+    while (i + 8 <= n) {
+        uint64 d = ((uint64)q[i] ^ rp) | ((uint64)q[i + 1] ^ rp) |
+                   ((uint64)q[i + 2] ^ rp) | ((uint64)q[i + 3] ^ rp) |
+                   ((uint64)q[i + 4] ^ rp) | ((uint64)q[i + 5] ^ rp) |
+                   ((uint64)q[i + 6] ^ rp) | ((uint64)q[i + 7] ^ rp);
+        if (d) {
+            for (int j = 0; j < 8; j++) {
+                struct file *f = q[i + j];
+                if (!f) return -EBADF;
+                if (f != ref) {
+                    int ft = f->f_type;
+                    if (!pselect_ready_type(ft))
+                        return 0;
+                }
+            }
+        }
+        i += 8;
+    }
+    while (i + 4 <= n) {
+        uint64 d = ((uint64)q[i] ^ rp) | ((uint64)q[i + 1] ^ rp) |
+                   ((uint64)q[i + 2] ^ rp) | ((uint64)q[i + 3] ^ rp);
+        if (d) {
+            for (int j = 0; j < 4; j++) {
+                struct file *f = q[i + j];
+                if (!f) return -EBADF;
+                if (f != ref) {
+                    int ft = f->f_type;
+                    if (!pselect_ready_type(ft))
+                        return 0;
+                }
+            }
+        }
+        i += 4;
+    }
+    for (; i < n; i++) {
+        struct file *f = q[i];
+        if (!f) return -EBADF;
+        if (f != ref) {
+            int ft = f->f_type;
+            if (ft != FD_REG && ft != FD_DEVICE && ft != FD_MEMFD)
+                return 0;
+        }
+    }
+    return 1;
+}
+
+/* Returns 1 with *countp = number of distinct ready descriptors, 0 when the
+ * caller must fall back to the generic path (some fd is not always-ready),
+ * and -EBADF for an invalid descriptor. */
+static int pselect_trivial(struct proc *p, const uint64 *rbuf,
+                           const uint64 *wbuf, size_t nwords, int nfds,
+                           int *countp) {
     int count = 0;
-    size_t nwords = (setbytes + 7) / 8;
+    int tail = nfds & 63;
+    uint64 lastmask = tail ? ((1ULL << tail) - 1) : ~0ULL;
+    int fits = (nfds <= NOFILE);
 
     for (size_t wi = 0; wi < nwords; wi++) {
-        uint64 rv = 0, wv = 0;
-        size_t off = wi * 8;
-        size_t left = setbytes - off;
-        if (left > 8) left = 8;
-        memmove(&rv, rbuf + off, left);
-        memmove(&wv, wbuf + off, left);
-        uint64 bits = rv | wv;
-        while (bits) {
-            int bit = poll_bsf64(bits);
-            bits &= bits - 1;
-            int i = (int)(wi * 64) + bit;
-            if (i >= nfds) break;
-            if (i >= NOFILE || !p->ofile[i]) return -EBADF;
-            switch (p->ofile[i]->f_type) {
-                case FD_REG:
-                case FD_DEVICE:
-                case FD_MEMFD:
-                    break;
-                default:
+        uint64 bits = rbuf[wi] | wbuf[wi];
+        if (wi + 1 == nwords && tail) bits &= lastmask;
+        if (!bits) continue;
+        int base = (int)(wi << 6);
+        if (fits) {
+            struct file **fp = &p->ofile[base];
+            uint64 t = bits;
+            int off = 0;
+            while (t) {
+                int tz = pselect_bsf64(t);
+                off += tz;
+                t >>= tz;
+                /* Length of the run of consecutive set bits starting at
+                 * bit 0 of t (ctz(~t)); all-ones has ctz(~t) == 64.  Every
+                 * validated run contributes its length to the ready count,
+                 * so no separate popcount is needed. */
+                uint64 inv = ~t;
+                int run = inv ? pselect_bsf64(inv) : 64;
+                int r = pselect_check_run(fp + off, run);
+                if (r <= 0) return r;
+                count += run;
+                off += run;
+                if (run >= 64) t = 0;
+                else t >>= run;
+            }
+        } else {
+            count += pselect_popcount64(bits);
+            while (bits) {
+                int bit = pselect_bsf64(bits);
+                bits &= bits - 1;
+                int i = base + bit;
+                if (i >= NOFILE) return -EBADF;
+                struct file *f = p->ofile[i];
+                if (!f) return -EBADF;
+                int t = f->f_type;
+                if (!pselect_ready_type(t))
                     return 0;
             }
-            count++;
         }
     }
     *countp = count;
@@ -2385,12 +2645,6 @@ uint64 sys_pselect6(void) {
     int err = ppoll_calc(p, timeout_addr, &deadline);
     if (err < 0) return err;
 
-    /*
-     * Linux pselect6's sixth argument points at
-     *   struct { const sigset_t *ss; size_t ss_len; }
-     * glibc/musl build this on the caller stack; ignoring it left the
-     * temporary mask in place (or not applied at all).
-     */
     struct poll_sigmask_save mask_save;
     uint64 ss_addr = 0, ss_len = 0;
     if (sigmask_addr) {
@@ -2398,7 +2652,7 @@ uint64 sys_pselect6(void) {
             uint64 ss;
             uint64 ss_len;
         } ps;
-        if (copyin(p->pagetable, (char *)&ps, sigmask_addr, sizeof(ps)) < 0)
+        if (poll_copyin(p, &ps, sigmask_addr, sizeof(ps)) < 0)
             return -EFAULT;
         ss_addr = ps.ss;
         ss_len = ps.ss_len;
@@ -2412,120 +2666,114 @@ uint64 sys_pselect6(void) {
         return err;
     }
 
-    size_t setbytes = (nfds + 7) / 8;
-    unsigned char rbuf[1024 / 8 + 1], wbuf[1024 / 8 + 1],
-                  ebuf[1024 / 8 + 1];
+    size_t setbytes = ((size_t)nfds + 7) / 8;
+    size_t nwords = (setbytes + 7) / 8;
+    uint64 rbuf[17], wbuf[17], ebuf[17];
+    int have_r = rfds_addr != 0;
+    int have_w = wfds_addr != 0;
+    int have_e = efds_addr != 0;
+    /* Buffers that are copied in are fully overwritten for the bits the
+     * caller asks about (the last word is masked by lastmask below), so
+     * only absent sets need zeroing; ebuf is never read unless have_e. */
+    if (have_r) {
+        if (poll_copyin(p, rbuf, rfds_addr, setbytes) < 0) {
+            poll_sigmask_leave(p, &mask_save);
+            return -EFAULT;
+        }
+    } else {
+        for (size_t i = 0; i < nwords; i++) rbuf[i] = 0;
+    }
+    if (have_w) {
+        if (poll_copyin(p, wbuf, wfds_addr, setbytes) < 0) {
+            poll_sigmask_leave(p, &mask_save);
+            return -EFAULT;
+        }
+    } else {
+        for (size_t i = 0; i < nwords; i++) wbuf[i] = 0;
+    }
+    if (have_e) {
+        if (poll_copyin(p, ebuf, efds_addr, setbytes) < 0) {
+            poll_sigmask_leave(p, &mask_save);
+            return -EFAULT;
+        }
+    }
 
-    memset(rbuf, 0, sizeof(rbuf));
-    memset(wbuf, 0, sizeof(wbuf));
-    memset(ebuf, 0, sizeof(ebuf));
-    if (rfds_addr && copyin(p->pagetable, (char *)rbuf, rfds_addr, setbytes) < 0) {
-        poll_sigmask_leave(p, &mask_save);
-        return -EFAULT;
-    }
-    if (wfds_addr && copyin(p->pagetable, (char *)wbuf, wfds_addr, setbytes) < 0) {
-        poll_sigmask_leave(p, &mask_save);
-        return -EFAULT;
-    }
-    if (efds_addr && copyin(p->pagetable, (char *)ebuf, efds_addr, setbytes) < 0) {
-        poll_sigmask_leave(p, &mask_save);
-        return -EFAULT;
-    }
-
-    /*
-     * v21.68: always-ready fast path (regular files, devices, memfds).
-     * See pselect_trivial().  Never taken for the pipe/socket/epoll
-     * descriptors that the generic path below still has to poll.
-     */
     {
         int trivial_count = 0;
-        int triv = pselect_trivial(p, rbuf, wbuf, setbytes, nfds,
+        int triv = pselect_trivial(p, rbuf, wbuf, nwords, nfds,
                                    &trivial_count);
         if (triv < 0) {
             poll_sigmask_leave(p, &mask_save);
             return triv;
         }
         if (triv && trivial_count > 0) {
-            /* exceptfds must still be EBADF-checked (Linux order: after the
-             * read/write sets).  This kernel has no POLLPRI producers, so a
-             * valid exceptfds always comes back empty. */
-            for (int i = 0; i < nfds; i++) {
-                if (!(ebuf[i / 8] & (1 << (i % 8)))) continue;
-                if (i >= NOFILE || !p->ofile[i]) {
-                    poll_sigmask_leave(p, &mask_save);
-                    return -EBADF;
+            /* exceptfds must still be EBADF-checked; this kernel has no
+             * POLLPRI producers, so valid exceptfds always come back empty. */
+            int tail = nfds & 63;
+            uint64 lastmask = tail ? ((1ULL << tail) - 1) : ~0ULL;
+            if (have_e) {
+                for (size_t wi = 0; wi < nwords; wi++) {
+                    uint64 bits = ebuf[wi];
+                    if (wi + 1 == nwords && tail) bits &= lastmask;
+                    while (bits) {
+                        int bit = pselect_bsf64(bits);
+                        bits &= bits - 1;
+                        int i = (int)(wi << 6) + bit;
+                        if (i >= NOFILE || !p->ofile[i]) {
+                            poll_sigmask_leave(p, &mask_save);
+                            return -EBADF;
+                        }
+                    }
                 }
             }
-            /* Ready set == request set: drop the bits past nfds that can
-             * still live in the last valid byte of the incoming fd_set. */
-            int tail = nfds & 7;
+            /* Ready set == request set; clear bits past nfds that the last
+             * valid byte can carry. */
             if (tail) {
-                unsigned char keep = (unsigned char)((1u << tail) - 1);
-                rbuf[nfds / 8] &= keep;
-                wbuf[nfds / 8] &= keep;
+                rbuf[nwords - 1] &= lastmask;
+                wbuf[nwords - 1] &= lastmask;
             }
-            memset(ebuf, 0, sizeof(ebuf));
+            if (have_e)
+                for (size_t wi = 0; wi < nwords; wi++) ebuf[wi] = 0;
             int rc = trivial_count;
-            if (rfds_addr && copyout(p->pagetable, rfds_addr, (char *)rbuf, setbytes) < 0)
+            if (have_r && poll_copyout(p, rfds_addr, rbuf, setbytes) < 0)
                 rc = -EFAULT;
-            if (wfds_addr && rc >= 0 &&
-                copyout(p->pagetable, wfds_addr, (char *)wbuf, setbytes) < 0)
+            if (have_w && rc >= 0 &&
+                poll_copyout(p, wfds_addr, wbuf, setbytes) < 0)
                 rc = -EFAULT;
-            if (efds_addr && rc >= 0 &&
-                copyout(p->pagetable, efds_addr, (char *)ebuf, setbytes) < 0)
+            if (have_e && rc >= 0 &&
+                poll_copyout(p, efds_addr, ebuf, setbytes) < 0)
                 rc = -EFAULT;
             poll_sigmask_leave(p, &mask_save);
             return rc;
         }
     }
 
-    /*
-     * Build a compact pollfd array containing only the descriptors that
-     * are actually set in the incoming fd_sets.  select() callers (glibc,
-     * busybox, libctest) pass nfds=FD_SETSIZE=1024 but usually watch one
-     * or two low fds; scanning 512 pollfds for every select made the
-     * non-LTP groups take twice the 7200s budget.  The compact form also
-     * fixes an out-of-bounds read in the old revents copy loop.
-     */
-    struct pollfd *pfds = kmalloc_nz(PGSIZE);
-    if (!pfds) {
-        poll_sigmask_leave(p, &mask_save);
-        return -EFAULT;
-    }
+    /* Every valid descriptor is < NOFILE (256), so at most NOFILE pollfds
+     * can be produced; a stack array removes the per-call kmalloc/kfree
+     * from the select loops of netperf/iperf/glibc callers. */
+    struct pollfd pfds[NOFILE];
     int nf = 0;
     {
-        /* freestanding build has no libgcc __ctzdi2 */
-        #define KERN_CTZ64(x) ({ uint64 _x = (x); int _n = 0; \
-            if (!(_x & 0xFFFFFFFFULL)) { _n += 32; _x >>= 32; } \
-            if (!(_x & 0xFFFFULL)) { _n += 16; _x >>= 16; } \
-            if (!(_x & 0xFFULL)) { _n += 8; _x >>= 8; } \
-            if (!(_x & 0xFULL)) { _n += 4; _x >>= 4; } \
-            if (!(_x & 0x3ULL)) { _n += 2; _x >>= 2; } \
-            if (!(_x & 1ULL)) { _n += 1; } \
-            _n; })
-        size_t nwords = (setbytes + 7) / 8;
+        int tail = nfds & 63;
+        uint64 lastmask = tail ? ((1ULL << tail) - 1) : ~0ULL;
         for (size_t wi = 0; wi < nwords; wi++) {
-            uint64 rv = 0, wv = 0;
-            size_t off = wi * 8;
-            size_t left = setbytes - off;
-            if (left > 8) left = 8;
-            memmove(&rv, rbuf + off, left);
-            memmove(&wv, wbuf + off, left);
+            uint64 rv = rbuf[wi];
+            uint64 wv = wbuf[wi];
             uint64 bits = rv | wv;
+            if (wi + 1 == nwords && tail) bits &= lastmask;
             while (bits) {
-                int bit = KERN_CTZ64(bits);
+                int bit = pselect_bsf64(bits);
                 bits &= bits - 1;
-                int i = (int)(wi * 64) + bit;
+                int i = (int)(wi << 6) + bit;
                 if (i >= nfds) break;
                 short events = 0;
                 if (rv & (1ULL << bit)) events |= POLLIN;
                 if (wv & (1ULL << bit)) events |= POLLOUT;
                 if (i >= NOFILE || !p->ofile[i]) {
-                    kfree(pfds);
                     poll_sigmask_leave(p, &mask_save);
                     return -EBADF;
                 }
-                if (nf < 512) {
+                if (nf < NOFILE) {
                     pfds[nf].fd = i;
                     pfds[nf].events = events;
                     pfds[nf].revents = 0;
@@ -2535,19 +2783,28 @@ uint64 sys_pselect6(void) {
         }
     }
     /* exceptfds must still be validated: Linux returns EBADF for a bad
-     * descriptor there even though this kernel has no POLLPRI sources
-     * (LTP select03 "Invalid exceptfds"). */
-    {
+     * descriptor there even though this kernel has no POLLPRI sources. */
+    if (have_e) {
+        int tail = nfds & 63;
+        uint64 lastmask = tail ? ((1ULL << tail) - 1) : ~0ULL;
         int any = 0;
-        for (size_t i = 0; i < setbytes; i++)
-            if (ebuf[i]) { any = 1; break; }
+        for (size_t wi = 0; wi < nwords; wi++) {
+            uint64 bits = ebuf[wi];
+            if (wi + 1 == nwords && tail) bits &= lastmask;
+            if (bits) { any = 1; break; }
+        }
         if (any) {
-            for (int i = 0; i < nfds; i++) {
-                if (!(ebuf[i / 8] & (1 << (i % 8)))) continue;
-                if (i >= NOFILE || !p->ofile[i]) {
-                    kfree(pfds);
-                    poll_sigmask_leave(p, &mask_save);
-                    return -EBADF;
+            for (size_t wi = 0; wi < nwords; wi++) {
+                uint64 bits = ebuf[wi];
+                if (wi + 1 == nwords && tail) bits &= lastmask;
+                while (bits) {
+                    int bit = pselect_bsf64(bits);
+                    bits &= bits - 1;
+                    int i = (int)(wi << 6) + bit;
+                    if (i >= NOFILE || !p->ofile[i]) {
+                        poll_sigmask_leave(p, &mask_save);
+                        return -EBADF;
+                    }
                 }
             }
         }
@@ -2555,76 +2812,68 @@ uint64 sys_pselect6(void) {
 
     int ready = poll_wait_ready(p, pfds, nf, deadline);
     poll_sigmask_leave(p, &mask_save);
-    if (ready < 0) { kfree(pfds); return ready; }
+    if (ready < 0) return ready;
 
-    memset(rbuf, 0, sizeof(rbuf));
-    memset(wbuf, 0, sizeof(wbuf));
-    memset(ebuf, 0, sizeof(ebuf));
+    if (have_r)
+        for (size_t wi = 0; wi < nwords; wi++) rbuf[wi] = 0;
+    if (have_w)
+        for (size_t wi = 0; wi < nwords; wi++) wbuf[wi] = 0;
+    if (have_e)
+        for (size_t wi = 0; wi < nwords; wi++) ebuf[wi] = 0;
     for (int k = 0; k < nf; k++) {
         int i = pfds[k].fd;
         short re = pfds[k].revents;
-        if (re & (POLLIN | POLLHUP | POLLERR | POLLNVAL))
-            rbuf[i / 8] |= (1 << (i % 8));
-        if (re & (POLLOUT | POLLHUP | POLLERR))
-            wbuf[i / 8] |= (1 << (i % 8));
+        uint64 m = 1ULL << (i & 63);
+        if (have_r && (re & (POLLIN | POLLHUP | POLLERR | POLLNVAL)))
+            rbuf[i >> 6] |= m;
+        if (have_w && (re & (POLLOUT | POLLHUP | POLLERR)))
+            wbuf[i >> 6] |= m;
         /* No POLLPRI-producing file type in this kernel yet. */
     }
     int rc = ready;
-    if (rfds_addr && copyout(p->pagetable, rfds_addr, (char *)rbuf, setbytes) < 0)
+    if (have_r && poll_copyout(p, rfds_addr, rbuf, setbytes) < 0)
         rc = -EFAULT;
-    if (wfds_addr && rc >= 0 &&
-        copyout(p->pagetable, wfds_addr, (char *)wbuf, setbytes) < 0)
+    if (have_w && rc >= 0 &&
+        poll_copyout(p, wfds_addr, wbuf, setbytes) < 0)
         rc = -EFAULT;
-    if (efds_addr && rc >= 0 &&
-        copyout(p->pagetable, efds_addr, (char *)ebuf, setbytes) < 0)
+    if (have_e && rc >= 0 &&
+        poll_copyout(p, efds_addr, ebuf, setbytes) < 0)
         rc = -EFAULT;
-    kfree(pfds);
     return rc;
 }
 
-uint64 sys_writev(void) {
-    struct file *f;
-    uint64 iov_addr;
-    int iovcnt;
-    int fd;
-
-    // 获取参数：fd, iovec数组地址, iovec数组长度
-    argint(0, &fd);
-    argaddr(1, &iov_addr);
-    argint(2, &iovcnt);
-
-    // 检查参数有效性
-    if (fd < 0 || fd >= NOFILE || (f = myproc()->ofile[fd]) == 0) {
-        return -EBADF;
+static __attribute__((noinline)) uint64
+sys_writev_slow(struct file *f, struct proc *p, uint64 iov_addr, int iovcnt,
+                int iov_size, void *kp0)
+{
+    /* Common case (musl stdio flushes, LTP): a handful of iovecs fits on
+     * the kernel stack; no need to allocate/free a whole page per call. */
+    struct iovec siov[16];
+    struct iovec *iov;
+    int heap_iov = 0;
+    if (iovcnt <= 16) {
+        iov = siov;
+    } else {
+        iov = (struct iovec *)kmalloc_nz(PGSIZE);
+        if (!iov) return -ENOMEM;
+        heap_iov = 1;
     }
 
-    if (iovcnt < 0 || iovcnt > IOV_MAX) {  // IOV_MAX 通常为 1024
-        return -EINVAL;
+    int copied = -1;
+    if (iovcnt <= 16) {
+        void *kp = kp0;
+        if (kp) {
+            const uint64 *kw = (const uint64 *)kp;
+            for (int i = 0; i < iovcnt; i++) {
+                iov[i].iov_base = (void *)kw[2 * i];
+                iov[i].iov_len = (int)(uint32)kw[2 * i + 1];
+            }
+            copied = 0;
+        }
     }
-    /* Linux: writev(fd, iov, 0) succeeds without touching iov. */
-    if (iovcnt == 0) {
-        return 0;
-    }
-
-    if (!get_fops()->writable(f)) {
-        return -EBADF;
-    }
-
-    // 分配内核缓冲区来存储 iovec 数组（copyin 会整块覆盖）
-    struct iovec *iov = kmalloc_nz(PGSIZE);
-    if (!iov) {
-        return -ENOMEM;
-    }
-
-    // 从用户空间复制 iovec 数组
-    int iov_size = iovcnt * sizeof(struct iovec);
-    if (iov_size > PGSIZE) {
-        kfree(iov);
-        return -EINVAL;
-    }
-
-    if (copyin(myproc()->pagetable, (char *)iov, iov_addr, iov_size) < 0) {
-        kfree(iov);
+    if (copied != 0 &&
+        copyin(p->pagetable, (char *)iov, iov_addr, iov_size) < 0) {
+        if (heap_iov) kfree(iov);
         return -EFAULT;
     }
 
@@ -2636,21 +2885,70 @@ uint64 sys_writev(void) {
         }
 
         if (iov[i].iov_base == 0) {
-            kfree(iov);
+            if (heap_iov) kfree(iov);
             return -EFAULT;  // 无效的缓冲区指针
         }
         /* A 32-bit negative length is Linux's >SSIZE_MAX iovec (LTP
          * writev01 passes SIZE_MAX); reject it instead of writing the
          * following iovecs and reporting a bogus partial success. */
         if (iov[i].iov_len < 0) {
-            kfree(iov);
+            if (heap_iov) kfree(iov);
             return -EINVAL;
         }
 
         // 写入当前缓冲区
-        int written = get_fops()->write(f, (uint64)iov[i].iov_base, iov[i].iov_len);
+        int written;
+        uint64 ibuf = (uint64)iov[i].iov_base;
+        int ilen = iov[i].iov_len;
+        if (f->f_type == FD_REG) {
+            /* Direct ext4 write path (same checks as filewrite()), avoiding
+             * the get_fops()->write + filewrite() dispatch per iovec for
+             * musl fwrite() flushes. */
+            if (f->f_ext4_dir) {
+                if (heap_iov) kfree(iov);
+                return total_written > 0 ? total_written : (uint64)(int64)-EISDIR;
+            }
+            uint64 lim = p->rlim_fsize_cur;
+            if (lim != (uint64)-1) {
+                if (f->f_pos >= lim) {
+                    if (heap_iov) kfree(iov);
+                    return total_written > 0 ? total_written : (uint64)(int64)-EFBIG;
+                }
+                if ((uint64)ilen > lim - f->f_pos)
+                    ilen = (int)(lim - f->f_pos);
+            }
+            written = vfs_ext_write(f, 1, ibuf, ilen);
+            if (written > 0 && (fano_active || in_nwatch)) {
+                fanotify_modify_event(f);
+                inotify_hook_modify(f);
+            }
+        } else if (f->f_type == FD_PIPE) {
+            written = pipewrite(f->f_pipe, ibuf, ilen, (f->f_flags & O_NONBLOCK) != 0);
+        } else if (f->f_type == FD_RAMFS) {
+            if (!(f->f_flags & (O_WRONLY | O_RDWR))) {
+                if (heap_iov) kfree(iov);
+                return total_written > 0 ? total_written : (uint64)(int64)-EBADF;
+            }
+            if (f->f_extfile && ext4_is_dir_handle(f->f_extfile)) {
+                if (heap_iov) kfree(iov);
+                return total_written > 0 ? total_written : (uint64)(int64)-EISDIR;
+            }
+            written = ramfs_write_file(f, 1, ibuf, ilen);
+        } else if (f->f_type == FD_SOCKET) {
+            if (!(f->f_flags & (O_WRONLY | O_RDWR))) {
+                if (heap_iov) kfree(iov);
+                return total_written > 0 ? total_written : (uint64)(int64)-EBADF;
+            }
+            if (f->f_extfile && ext4_is_dir_handle(f->f_extfile)) {
+                if (heap_iov) kfree(iov);
+                return total_written > 0 ? total_written : (uint64)(int64)-EISDIR;
+            }
+            written = socket_write(f->f_socket, ibuf, ilen);
+        } else {
+            written = get_fops()->write(f, ibuf, ilen);
+        }
         if (written < 0) {
-            kfree(iov);
+            if (heap_iov) kfree(iov);
             /* Preserve the negative errno (EFAULT/EINVAL/...) so the
              * userland sees the same errno as Linux (LTP writev02). */
             return total_written > 0 ? total_written : written;
@@ -2664,10 +2962,63 @@ uint64 sys_writev(void) {
         }
     }
 
-    kfree(iov);
+    if (heap_iov) kfree(iov);
     return total_written;
 }
 
+uint64 sys_writev(void) {
+    struct file *f;
+    uint64 iov_addr;
+    int iovcnt;
+    int fd;
+    struct proc *p = myproc();
+
+    // 获取参数：fd, iovec数组地址, iovec数组长度
+    fd = (int)p->trapframe->a0;
+    iov_addr = p->trapframe->a1;
+    iovcnt = (int)p->trapframe->a2;
+
+    // 检查参数有效性
+    if (fd < 0 || fd >= NOFILE || (f = p->ofile[fd]) == 0) {
+        return -EBADF;
+    }
+
+    if (iovcnt < 0 || iovcnt > IOV_MAX) {  // IOV_MAX 通常为 1024
+        return -EINVAL;
+    }
+    /* Linux: writev(fd, iov, 0) succeeds without touching iov. */
+    if (iovcnt == 0) {
+        return 0;
+    }
+
+    if (f->f_type == FD_REG) {
+        if (!(f->f_flags & (O_WRONLY | O_RDWR))) return -EBADF;
+    } else if (!get_fops()->writable(f)) {
+        return -EBADF;
+    }
+
+    int iov_size = iovcnt * (int)sizeof(struct iovec);
+    if (iov_size > PGSIZE) {
+        return -EINVAL;
+    }
+
+    /* a105: hot syscall path without the stack iovec array; submit the
+     * coalesced writev fast path directly, else hand off to the slow body. */
+    void *kp0 = 0;
+    if (iovcnt <= 16)
+        kp0 = uvm_qptr_inline(p->pagetable, iov_addr,
+                              sizeof(struct iovec) * iovcnt, 0);
+    if (kp0 && f->f_type == FD_REG && iovcnt <= 4 && !f->f_ext4_dir &&
+        !(fano_active || in_nwatch) &&
+        p->rlim_fsize_cur == (uint64)-1) {
+        int served = 0;
+        if (vfs_ext_writev_fast(f, 1, kp0, iovcnt, &served)) {
+            if (served < 0) return (int64_t)served;
+            return (uint64_t)served;
+        }
+    }
+    return sys_writev_slow(f, p, iov_addr, iovcnt, iov_size, kp0);
+}
 uint64 sys_set_robust_list(void) {
     uint64 head;
     uint64 len;
@@ -2903,8 +3254,15 @@ uint64 sys_clock_gettime(void) {
         case CLOCK_MONOTONIC_COARSE:
         case CLOCK_BOOTTIME: {
             uint64 timestamp = rdtime();
-            ts.tv_sec = timestamp / FREQUENCY;
-            ts.tv_nsec = (timestamp % FREQUENCY) * 1000000000ULL / FREQUENCY;
+            uint64 sec = timestamp / FREQUENCY;
+            ts.tv_sec = sec;
+#ifdef LOONGARCH
+            /* 100 MHz (LA_CLOCK_REAL): 1e9 / 1e8 = 10 exactly */
+            ts.tv_nsec = (timestamp - sec * FREQUENCY) * 10;
+#else
+            /* 10 MHz: 1e9 / 1e7 = 100 exactly */
+            ts.tv_nsec = (timestamp - sec * FREQUENCY) * 100;
+#endif
             break;
         }
         case CLOCK_PROCESS_CPUTIME_ID:
@@ -2915,7 +3273,10 @@ uint64 sys_clock_gettime(void) {
         default:
             return -EINVAL;
     }
-    if (copyout(gp->pagetable, (uint64)addr, (char *)&ts, sizeof(ts)) < 0) return -EFAULT;
+    if (copyout_resident(gp->pagetable, (uint64)addr, (char *)&ts,
+                         sizeof(ts)) < 0 &&
+        copyout(gp->pagetable, (uint64)addr, (char *)&ts, sizeof(ts)) < 0)
+        return -EFAULT;
     return 0;
 }
 
@@ -2994,13 +3355,65 @@ uint64 sys_settimeofday(void) {
     return 0;
 }
 
+static __attribute__((noinline)) uint64
+fstatat_slow(struct proc *fp, int dirfd, uint64 pa, uint64 st, int flags);
+
 uint64 sys_fstatat(void) {
-    char pathname[MAXPATH];
     struct proc *fp = myproc();
     int dirfd = (int)fp->trapframe->a0;
     uint64 pa = fp->trapframe->a1;
     uint64 st = fp->trapframe->a2;
     int flags = (int)fp->trapframe->a3;
+    /* A52: Simple stat/fstat on /var/tmp/lmbench.  A resident absolute name
+     * can be hashed and looked up straight from the mapped user page,
+     * skipping the byte-at-a-time copyinstr into the 260-byte stack buffer.
+     * glibc/musl implement fstat(fd) as newfstatat(fd, "", ..., AT_EMPTY_PATH):
+     * check that empty path with a single resident byte first and finish the
+     * RAMFS fstat directly.  Keep the ext4/copyinstr path out of line so
+     * this fast path has a tiny frame; error precedence is unchanged because
+     * every fast path only runs when its exact preconditions hold and
+     * falls through otherwise. */
+    if (pa != 0 && (flags & ~(0x100 | 0x800 | 0x1000 | 0x6000)) == 0) {
+        /* fstat(fd) -> newfstatat(fd, "", AT_EMPTY_PATH): a descriptor stat
+         * never consults mounts or a path, so resolve it before the mount
+         * checks used by the pathname fast path. */
+        if ((flags & 0x1000 /* AT_EMPTY_PATH */) && dirfd != AT_FDCWD) {
+            if (uvm_user_byte0_quick(fp->pagetable, pa) == 0) {
+                if (dirfd < 0 || dirfd >= NOFILE)
+                    return -EBADF;
+                struct file *ef = fp->ofile[dirfd];
+                if (ef == 0)
+                    return -EBADF;
+                if (ef->f_type == FD_RAMFS)
+                    return (uint64)ramfs_stat_to_user(ef, st);
+                return (uint64)get_fops()->fstat(ef, st);
+            }
+        }
+        if (fs_mount_nlive != 0 || fs_bind_nlive != 0)
+            return fstatat_slow(fp, dirfd, pa, st, flags);
+        const char *up = (const char *)uvm_user_str64_quick(fp->pagetable, pa);
+        if (up != 0 && ramfs_user_prefix_ok(up)) {
+            const char *rn;
+            int rl;
+            uint64 rh;
+            if (ramfs_split_user(up, &rn, &rl, &rh) == 0) {
+                struct kstat kbuf;
+                int r = ramfs_stat_prepared(rn, rl, rh, &kbuf);
+                if (r < 0)
+                    return r;
+                if (copyout_resident(fp->pagetable, st, (char *)&kbuf,
+                                     sizeof(kbuf)) != 0 &&
+                    copyout(fp->pagetable, st, (char *)&kbuf, sizeof(kbuf)) < 0)
+                    return -EFAULT;
+                return 0;
+            }
+        }
+    }
+    return fstatat_slow(fp, dirfd, pa, st, flags);
+}
+static __attribute__((noinline)) uint64
+fstatat_slow(struct proc *fp, int dirfd, uint64 pa, uint64 st, int flags) {
+    char pathname[MAXPATH];
     if (copyinstr(fp->pagetable, pathname, pa, MAXPATH) < 0) {
         /* Linux distinguishes a bad pointer (EFAULT) from an over-long
          * path (ENAMETOOLONG); nftw01 blocks 23/24 check the latter. */
@@ -3028,7 +3441,7 @@ uint64 sys_fstatat(void) {
         pathname[0] == '\0') {
         struct file *f;
         if (dirfd < 0 || dirfd >= NOFILE) return -EBADF;
-        f = myproc()->ofile[dirfd];
+        f = fp->ofile[dirfd];
         if (f == 0) return -EBADF;
         return get_fops()->fstat(f, st);
     }
@@ -3036,6 +3449,28 @@ uint64 sys_fstatat(void) {
      * ENOENT otherwise (nftw01 test27A). */
     if (pathname[0] == '\0')
         return -ENOENT;
+    /*
+     * Fast path for the common lmbench case: an absolute /var/tmp name
+     * with no mounts or bind aliases.  ramfs_split() already rejects any
+     * dot / duplicate-slash component, so the normalized path is identical
+     * to pathname; skip path resolution, fs lookup and the search walk.
+     */
+    if (pathname[0] == '/' && fs_mount_nlive == 0 && fs_bind_nlive == 0) {
+        const char *rn;
+        int rl;
+        uint64 rh;
+        if (ramfs_split_path(pathname, &rn, &rl, &rh) == 0) {
+            struct kstat kbuf;
+            int r = ramfs_stat_prepared(rn, rl, rh, &kbuf);
+            if (r < 0)
+                return r;
+            if (copyout_resident(fp->pagetable, st, (char *)&kbuf,
+                                 sizeof(kbuf)) != 0 &&
+                copyout(fp->pagetable, st, (char *)&kbuf, sizeof(kbuf)) < 0)
+                return -EFAULT;
+            return 0;
+        }
+    }
     struct filesystem *fs = get_fs_from_path(pathname);
     if (fs == NULL)
         return -ENOENT;
@@ -3050,7 +3485,22 @@ uint64 sys_fstatat(void) {
         char absolute_path[MAXPATH];
         get_absolute_path(pathname, dirfd_path, absolute_path);
         {
-            struct proc *cp = myproc();
+            const char *rn;
+            int rl;
+            uint64 rh;
+            if (ramfs_split_path(absolute_path, &rn, &rl, &rh) == 0) {
+                int r = ramfs_stat_prepared(rn, rl, rh, &kbuf);
+                if (r < 0)
+                    return r;
+                if (copyout_resident(fp->pagetable, st, (char *)&kbuf,
+                                     sizeof(kbuf)) != 0 &&
+                    copyout(fp->pagetable, st, (char *)&kbuf, sizeof(kbuf)) < 0)
+                    return -EFAULT;
+                return 0;
+            }
+        }
+        {
+            struct proc *cp = fp;
             /*
              * B89 (from B85): root bypasses search-permission checks, and a
              * successful lookup already proved every intermediate component
@@ -3070,7 +3520,7 @@ uint64 sys_fstatat(void) {
              * trailing-slash retry: stat("regular_file/") must stay ENOTDIR
              * and must not silently degrade into a successful stat of the
              * file without the slash. */
-            struct proc *cp = myproc();
+            struct proc *cp = fp;
             if (cp->euid == 0) {
                 int pr = vfs_search_check(absolute_path, cp->euid, cp->egid);
                 if (pr < 0)
@@ -3086,7 +3536,7 @@ uint64 sys_fstatat(void) {
                 return r;
             }
         }
-        if (copyout(myproc()->pagetable, st, (char *)(&kbuf), sizeof(kbuf)) < 0) {
+        if (copyout(fp->pagetable, st, (char *)(&kbuf), sizeof(kbuf)) < 0) {
             return -EFAULT;
         }
     }
@@ -3284,8 +3734,8 @@ uint64 sys_clock_nanosleep(void) {
         uint64 current_loop_time = rdtime();
 
         // Check if process was killed or a signal is pending
-        if (killed(myproc()) || signal_pending_interruptible(myproc())) {
-            int rv = nsleep_write_rem(myproc(), rem_addr, flags, start_time,
+        if (killed_fast(np) || signal_pending_interruptible(np)) {
+            int rv = nsleep_write_rem(np, rem_addr, flags, start_time,
                                       sleep_duration);
             return rv < 0 ? rv : -EINTR;
         }
@@ -3318,9 +3768,9 @@ uint64 sys_clock_nanosleep(void) {
                 //        myproc()->pid, ticks_to_wait, start_ticks);
 
                 while (ticks - start_ticks < ticks_to_wait && rdtime() < target_time) {
-                    if (killed(myproc()) || signal_pending_interruptible(myproc())) {
+                    if (killed_fast(np) || signal_pending_interruptible(np)) {
                         release(&tickslock);
-                        int rv = nsleep_write_rem(myproc(), rem_addr, flags,
+                        int rv = nsleep_write_rem(np, rem_addr, flags,
                                                   start_time, sleep_duration);
                         return rv < 0 ? rv : -EINTR;
                     }
@@ -3351,7 +3801,7 @@ uint64 sys_clock_nanosleep(void) {
             sleepq_add(sp);
             timer_arm(target_time);
             while (rdtime() < target_time) {
-                if (killed(sp) || signal_pending(sp)) {
+                if (killed_fast(sp) || signal_pending(sp)) {
                     intr = 1;
                     break;
                 }
@@ -3519,6 +3969,10 @@ uint64 sys_mprotect(void) {
 #ifdef LOONGARCH
     la_huge_touch_range(p, addr, len);
 #endif
+    /* v2321: materialize lazy ELF pages in the range before updating PTEs
+     * so mprotect() (RELRO, guard pages) sees and updates real pages. */
+    if (p->eximg && addr < p->eximg->va_hi && addr + len > p->eximg->va_lo)
+        exec_img_prepare_range(p, addr, len);
 
     /*
      * a22: pthread_create mprotects the thread stack it just mmap()ed, and
@@ -3596,7 +4050,7 @@ uint64 sys_mprotect(void) {
      * (83us of a 0.65s test on the fast host, more on the platform).
      */
     for (uint64 a = addr & ~(uint64)UVM_CHUNK_MASK; a < addr + len; a += (1UL << 21)) {
-        if (uvm_2m_pt(p->pagetable, a)) goto mprot_walk;
+        if (uvm_2m_pt_cached(p->pagetable, a)) goto mprot_walk;
     }
     goto mprot_walk_done;
 mprot_walk:
@@ -3613,7 +4067,7 @@ mprot_walk:
                 va = he;
                 continue;
             }
-            pte_t *pt = uvm_2m_pt(p->pagetable, va);
+            pte_t *pt = uvm_2m_pt_cached(p->pagetable, va);
             if (pt) {
                 for (uint64 i = 0; i < (1UL << 21) / PGSIZE; i++) {
                     pte_t *pte = &pt[i];

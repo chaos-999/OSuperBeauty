@@ -3,6 +3,8 @@
 
 struct buf;
 struct context;
+struct trapframe;
+struct trapfast_ret { uint64 tf; uint64 next; };
 struct file;
 struct inode;
 struct pipe;
@@ -145,6 +147,7 @@ void userinit(void);
 int wait(uint64);
 void wakeup(void *);
 void poll_notify(void);
+void poll_sleep_direct(struct proc *);
 extern int pollwait_chan;
 extern int pollwait_n;
 void wakeup_one(struct proc *, void *);
@@ -183,6 +186,7 @@ void initsleeplock(struct sleeplock *, char *);
 
 // string.c
 int memcmp(const void *, const void *, uint);
+int mem_is_zero(const void *, uint64);
 void *memmove(void *, const void *, uint);
 void *memset(void *, int, uint);
 int memcpy(void *, const void *, uint);
@@ -199,9 +203,7 @@ char *safestrcpy(char *dest, const char *src, int n);
 int snprintf(char *str, size_t size, const char *fmt, ...);
 
 // syscall.c
-void argint(int, int *);
 int argstr(int, char *, int);
-void argaddr(int, uint64 *);
 int fetchstr(uint64, char *, int);
 int fetchaddr(uint64, uint64 *);
 void syscall(struct proc *p);
@@ -219,6 +221,8 @@ void trapinithart(void);
 extern struct spinlock tickslock;
 extern struct spinlock interrupt;
 void usertrapret(struct proc *p);
+struct trapfast_ret usertrap_fast(struct trapframe *tf);
+struct trapfast_ret usertrap_fast_finish(struct trapframe *tf);
 uint64 get_clock(void);
 uint64 get_virtio(void);
 uint64 get_uart(void);
@@ -238,6 +242,7 @@ void kvmmap(pagetable_t, uint64, uint64, uint64, uint64);
 int mappages(pagetable_t, uint64, uint64, uint64, uint64);
 int mappages_try(pagetable_t, uint64, uint64, uint64, uint64);
 int map_anon_batch(pagetable_t, uint64, int, int);
+void map_zero_window(pagetable_t, uint64, uint64, uint64);
 pagetable_t uvmcreate(void);
 void uvmfirst(pagetable_t, uchar *, uint);
 uint64 uvmalloc(pagetable_t, uint64, uint64, int);
@@ -254,6 +259,7 @@ int copyin_faulted(pagetable_t, char *, uint64, uint64);
 int copyin_resident(pagetable_t, char *, uint64, uint);
 int copyout_resident(pagetable_t, uint64, const char *, uint);
 int user_all_zero_resident(pagetable_t, uint64, int);
+void *uvm_quick_userptr_slow(pagetable_t, uint64, uint64, int);
 int copyout_faulted(pagetable_t, uint64, char *, uint64);
 int zeroout_faulted(pagetable_t, uint64, uint64);
 int copyin(pagetable_t, char *, uint64, uint64);
@@ -261,9 +267,84 @@ int copyinstr(pagetable_t, char *, uint64, uint64);
 uint64 kwalkaddr(uint64 va);
 void pci_map(int bus, int dev, int func, void *pages);
 int vmaunmap(pagetable_t, uint64, uint64, struct vma *);
+void vma_note_mapped(struct vma *, uint64, uint64);
+void vma_mapped_clamp(struct vma *);
+void vma_cache_put(struct proc *, int);
+int vma_cache_find(struct proc *, uint64);
 uint64 uvm_hole_end(pagetable_t, uint64);
-pte_t *uvm_2m_pt(pagetable_t, uint64);
+/*
+ * a65: two-entry leaf-table cache for the hot user-copy paths.
+ *
+ * Keyed by (pagetable root, 2MB chunk base).  Entries hold pointers to the
+ * level-0 page-table page (the 512-PTE page covering one 2MB chunk), not
+ * PTEs, so PTE permission/COW/present changes are always observed.  The
+ * only operation that can invalidate the pointer itself is freeing a
+ * page-table page; all such frees go through freewalk(), which clears both
+ * entries before kfree().  Single-hart configuration (cpuid() == 0), so no
+ * cross-CPU invalidation is needed.
+ */
+struct uvm_pt_cache_entry {
+    pagetable_t pg;
+    uint64 base;
+    pte_t *pt;
+};
+extern struct uvm_pt_cache_entry uvm_pt_cache[2];
+pte_t *uvm_2m_pt_walk(pagetable_t, uint64);
 #define UVM_CHUNK_MASK ((1UL << 21) - 1)
+static inline __attribute__((always_inline)) pte_t *
+uvm_2m_pt_cached(pagetable_t pagetable, uint64 va) {
+    uint64 base = va & ~(uint64)UVM_CHUNK_MASK;
+    struct uvm_pt_cache_entry *e = uvm_pt_cache;
+    if (e[0].pg == pagetable && e[0].base == base)
+        return e[0].pt;
+    if (e[1].pg == pagetable && e[1].base == base)
+        return e[1].pt;
+    pte_t *pt = uvm_2m_pt_walk(pagetable, base);
+    if (pt) {
+        e[1] = e[0];
+        e[0].pg = pagetable;
+        e[0].base = base;
+        e[0].pt = pt;
+    }
+    return pt;
+}
+/* a80: common aligned 4/8-byte user pointer resolution, inlined at hot
+ * callers (pthread create/join/exit/sigprocmask paths call it ~6-8 times per
+ * thread).  Unaligned, cross-page, larger and unusual cases fall back to the
+ * original vm.c implementation. */
+extern uint64 zero_page_phys;
+static inline __attribute__((always_inline)) void *
+uvm_quick_userptr(pagetable_t pagetable, uint64 va, uint64 len, int write) {
+    if ((len == 1 || len == 4 || len == 8) && (va & (len - 1)) == 0 && va < MAXVA) {
+#ifdef RISCV
+        /* Equivalent to uva_shadowed(va, len) for len <= 8: the reserved
+         * windows are [KERNBASE, KDEV_TOP).  Keep literals so this header
+         * stays independent of memlayout.h include order. */
+#ifdef VF2
+        if (va < 0xE0000000ULL && va + len > 0x80400000ULL) return 0;
+#else
+        if (va < 0xE0000000ULL && va + len > 0x80000000ULL) return 0;
+#endif
+#endif
+        uint64 base = va & ~(uint64)UVM_CHUNK_MASK;
+        pte_t *pt = uvm_2m_pt_cached(pagetable, base);
+        if (!pt) return 0;
+        pte_t pte = pt[(va & UVM_CHUNK_MASK) >> PGSHIFT];
+        if (!(pte & PTE_V) || !(pte & PTE_U)) return 0;
+        if (write) {
+            if (!(pte & PTE_W) || (pte & PTE_COW)) return 0;
+            if (zero_page_phys != 0 && ((PTE2PA(pte) & ~(uint64)4095) == zero_page_phys))
+                return 0;
+        }
+        uint64 pa = PTE2PA(pte);
+#ifdef LOONGARCH
+        pa |= 0x9000000000000000ULL; /* DMWIN_MASK (memlayout.h) */
+#endif
+        return (void *)(pa + (va & (PGSIZE - 1)));
+    }
+    return uvm_quick_userptr_slow(pagetable, va, len, write);
+}
+pte_t *uvm_2m_pt(pagetable_t, uint64);
 
 // plic.c
 void plicinit(void);
@@ -287,7 +368,7 @@ void buddy_init(void);
 void *buddy_kalloc(uint64 size);
 void *buddy_kalloc_nz(uint64 size);
 #ifdef LOONGARCH
-struct la_mm; struct la_image; struct la_dblock; struct proc;
+struct la_mm; struct la_image; struct la_dblock; struct proc; struct exec_img;
 void page_ref_set_block(void *base, int npages);
 void page_ref_clear_block(void *base, int npages);
 struct la_mm *la_mm_alloc(void);
@@ -306,6 +387,10 @@ void la_image_put(struct la_image *img);
 #endif
 void *kmalloc_nz(uint64);
 void buddy_kfree(void *ptr);
+void buddy_kfree_many(void **ptrs, int n);
+int buddy_alloc_pages(int n, void **out);
+void buddy_free_leaf(void *ptr);
+void buddy_free_leaf_many(void **ptrs, int n);
 uint64 buddy_get_size(void *ptr);
 
 // sysext4.c
@@ -389,6 +474,11 @@ void ramdisk_init(void);
 void ramdisk_rw(struct buf *b, int write);
 #endif
 
+extern uint64 zero_page_phys;
+static inline int is_zero_page(uint64 pa) {
+    return zero_page_phys != 0 && ((pa & ~(uint64)4095) == zero_page_phys);
+}
+
 #endif
 void timer_arm(uint64);
 
@@ -397,7 +487,6 @@ void page_ref_inc(uint64);
 void page_ref_inc_many(uint64 *, int);
 void zero_page_init(void);
 uint64 zero_page_pa(void);
-int is_zero_page(uint64 pa);
 int vma_zero_backed(struct vma *v);
 int zero_page_unshare(pagetable_t pagetable, uint64 va);
 int zero_page_break_writable(pagetable_t pagetable, uint64 va);
@@ -427,3 +516,11 @@ extern volatile uint64 cur_satp, cur_pgdl, cur_asid;
 void la_tlb_update_pair(uint64 pair, uint64 pte0, uint64 pte1);
 void la_tlb_inv_va(uint64 va);
 void la_tlb_reload_va(pagetable_t pt, uint64 va);
+
+/* v2321: lazy ELF exec image helpers (kernel/proc/exec.c) */
+struct exec_img *exec_img_alloc(void);
+struct exec_img *exec_img_ref(struct exec_img *im);
+void exec_img_put(struct exec_img *im);
+int exec_img_touch(struct proc *p, uint64 va);
+void exec_img_prepare_range(struct proc *p, uint64 va, uint64 len);
+void exec_img_trim_range(struct proc *p, uint64 va, uint64 len);
