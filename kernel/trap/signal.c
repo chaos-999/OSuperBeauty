@@ -93,27 +93,27 @@ static inline void *sig_quick_ucptr(pagetable_t pagetable, uint64 va) {
 static inline void sig_clear_frame(uint8 *p) {
     uint64 a = (uint64)p;
     asm volatile(
-        ".option push\n\t"
-        ".option arch,+zicboz\n\t"
-        "cbo.zero (%0)\n\t"
-        "addi %0, %0, 64\n\t"
-        "cbo.zero (%0)\n\t"
-        "addi %0, %0, 64\n\t"
-        "cbo.zero (%0)\n\t"
-        "addi %0, %0, 64\n\t"
-        "cbo.zero (%0)\n\t"
-        "addi %0, %0, 64\n\t"
-        "cbo.zero (%0)\n\t"
-        "addi %0, %0, 64\n\t"
-        "cbo.zero (%0)\n\t"
-        "addi %0, %0, 64\n\t"
-        "cbo.zero (%0)\n\t"
-        "addi %0, %0, 64\n\t"
-        "cbo.zero (%0)\n\t"
-        "addi %0, %0, 64\n\t"
-        "cbo.zero (%0)\n\t"
-        ".option pop\n\t"
-        : "+r"(a) :: "memory");
+        "mv t0, %0\n\t"
+        ".word 0x0042a00f\n\t"
+        "addi t0, t0, 64\n\t"
+        ".word 0x0042a00f\n\t"
+        "addi t0, t0, 64\n\t"
+        ".word 0x0042a00f\n\t"
+        "addi t0, t0, 64\n\t"
+        ".word 0x0042a00f\n\t"
+        "addi t0, t0, 64\n\t"
+        ".word 0x0042a00f\n\t"
+        "addi t0, t0, 64\n\t"
+        ".word 0x0042a00f\n\t"
+        "addi t0, t0, 64\n\t"
+        ".word 0x0042a00f\n\t"
+        "addi t0, t0, 64\n\t"
+        ".word 0x0042a00f\n\t"
+        "addi t0, t0, 64\n\t"
+        ".word 0x0042a00f\n\t"
+        :
+        : "r"(a)
+        : "t0", "memory");
 }
 #endif
 

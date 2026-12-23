@@ -11,15 +11,17 @@
  * replacing eight 8-byte stores with one cbo.zero cuts page zeroing from
  * ~11 instructions per 64 B to ~2.1.  The address must be 64-byte aligned.
  */
+/* Platform compile toolchains may not know the Zicboz mnemonic/extension;
+ * emit the raw encoding of cbo.zero (t0): opcode 0x0f, funct3=2, imm12=4,
+ * rd=0, rs1=x5.  Uses t0 as scratch. */
+#define RV_CBO_ZERO_T0 ".word 0x0042a00f\n\t"
 static inline void rv_cbo_zero(void *p) {
     asm volatile(
-        ".option push\n\t"
-        ".option arch,+zicboz\n\t"
-        "cbo.zero (%0)\n\t"
-        ".option pop\n\t"
+        "mv t0, %0\n\t"
+        RV_CBO_ZERO_T0
         :
         : "r"(p)
-        : "memory");
+        : "t0", "memory");
 }
 #endif
 
@@ -43,139 +45,137 @@ void *memset(void *dst, int c, uint n) {
                 /* a106: page zeroing is the hottest memset: 64 cbo.zero
                  * instructions, unrolled without the 512-byte loop. */
                 asm volatile(
-                    ".option push\n\t"
-                    ".option arch,+zicboz\n\t"
-                    "cbo.zero (%0)\n\t"
-                    "addi %0, %0, 64\n\t"
-                    "cbo.zero (%0)\n\t"
-                    "addi %0, %0, 64\n\t"
-                    "cbo.zero (%0)\n\t"
-                    "addi %0, %0, 64\n\t"
-                    "cbo.zero (%0)\n\t"
-                    "addi %0, %0, 64\n\t"
-                    "cbo.zero (%0)\n\t"
-                    "addi %0, %0, 64\n\t"
-                    "cbo.zero (%0)\n\t"
-                    "addi %0, %0, 64\n\t"
-                    "cbo.zero (%0)\n\t"
-                    "addi %0, %0, 64\n\t"
-                    "cbo.zero (%0)\n\t"
-                    "addi %0, %0, 64\n\t"
-                    "cbo.zero (%0)\n\t"
-                    "addi %0, %0, 64\n\t"
-                    "cbo.zero (%0)\n\t"
-                    "addi %0, %0, 64\n\t"
-                    "cbo.zero (%0)\n\t"
-                    "addi %0, %0, 64\n\t"
-                    "cbo.zero (%0)\n\t"
-                    "addi %0, %0, 64\n\t"
-                    "cbo.zero (%0)\n\t"
-                    "addi %0, %0, 64\n\t"
-                    "cbo.zero (%0)\n\t"
-                    "addi %0, %0, 64\n\t"
-                    "cbo.zero (%0)\n\t"
-                    "addi %0, %0, 64\n\t"
-                    "cbo.zero (%0)\n\t"
-                    "addi %0, %0, 64\n\t"
-                    "cbo.zero (%0)\n\t"
-                    "addi %0, %0, 64\n\t"
-                    "cbo.zero (%0)\n\t"
-                    "addi %0, %0, 64\n\t"
-                    "cbo.zero (%0)\n\t"
-                    "addi %0, %0, 64\n\t"
-                    "cbo.zero (%0)\n\t"
-                    "addi %0, %0, 64\n\t"
-                    "cbo.zero (%0)\n\t"
-                    "addi %0, %0, 64\n\t"
-                    "cbo.zero (%0)\n\t"
-                    "addi %0, %0, 64\n\t"
-                    "cbo.zero (%0)\n\t"
-                    "addi %0, %0, 64\n\t"
-                    "cbo.zero (%0)\n\t"
-                    "addi %0, %0, 64\n\t"
-                    "cbo.zero (%0)\n\t"
-                    "addi %0, %0, 64\n\t"
-                    "cbo.zero (%0)\n\t"
-                    "addi %0, %0, 64\n\t"
-                    "cbo.zero (%0)\n\t"
-                    "addi %0, %0, 64\n\t"
-                    "cbo.zero (%0)\n\t"
-                    "addi %0, %0, 64\n\t"
-                    "cbo.zero (%0)\n\t"
-                    "addi %0, %0, 64\n\t"
-                    "cbo.zero (%0)\n\t"
-                    "addi %0, %0, 64\n\t"
-                    "cbo.zero (%0)\n\t"
-                    "addi %0, %0, 64\n\t"
-                    "cbo.zero (%0)\n\t"
-                    "addi %0, %0, 64\n\t"
-                    "cbo.zero (%0)\n\t"
-                    "addi %0, %0, 64\n\t"
-                    "cbo.zero (%0)\n\t"
-                    "addi %0, %0, 64\n\t"
-                    "cbo.zero (%0)\n\t"
-                    "addi %0, %0, 64\n\t"
-                    "cbo.zero (%0)\n\t"
-                    "addi %0, %0, 64\n\t"
-                    "cbo.zero (%0)\n\t"
-                    "addi %0, %0, 64\n\t"
-                    "cbo.zero (%0)\n\t"
-                    "addi %0, %0, 64\n\t"
-                    "cbo.zero (%0)\n\t"
-                    "addi %0, %0, 64\n\t"
-                    "cbo.zero (%0)\n\t"
-                    "addi %0, %0, 64\n\t"
-                    "cbo.zero (%0)\n\t"
-                    "addi %0, %0, 64\n\t"
-                    "cbo.zero (%0)\n\t"
-                    "addi %0, %0, 64\n\t"
-                    "cbo.zero (%0)\n\t"
-                    "addi %0, %0, 64\n\t"
-                    "cbo.zero (%0)\n\t"
-                    "addi %0, %0, 64\n\t"
-                    "cbo.zero (%0)\n\t"
-                    "addi %0, %0, 64\n\t"
-                    "cbo.zero (%0)\n\t"
-                    "addi %0, %0, 64\n\t"
-                    "cbo.zero (%0)\n\t"
-                    "addi %0, %0, 64\n\t"
-                    "cbo.zero (%0)\n\t"
-                    "addi %0, %0, 64\n\t"
-                    "cbo.zero (%0)\n\t"
-                    "addi %0, %0, 64\n\t"
-                    "cbo.zero (%0)\n\t"
-                    "addi %0, %0, 64\n\t"
-                    "cbo.zero (%0)\n\t"
-                    "addi %0, %0, 64\n\t"
-                    "cbo.zero (%0)\n\t"
-                    "addi %0, %0, 64\n\t"
-                    "cbo.zero (%0)\n\t"
-                    "addi %0, %0, 64\n\t"
-                    "cbo.zero (%0)\n\t"
-                    "addi %0, %0, 64\n\t"
-                    "cbo.zero (%0)\n\t"
-                    "addi %0, %0, 64\n\t"
-                    "cbo.zero (%0)\n\t"
-                    "addi %0, %0, 64\n\t"
-                    "cbo.zero (%0)\n\t"
-                    "addi %0, %0, 64\n\t"
-                    "cbo.zero (%0)\n\t"
-                    "addi %0, %0, 64\n\t"
-                    "cbo.zero (%0)\n\t"
-                    "addi %0, %0, 64\n\t"
-                    "cbo.zero (%0)\n\t"
-                    "addi %0, %0, 64\n\t"
-                    "cbo.zero (%0)\n\t"
-                    "addi %0, %0, 64\n\t"
-                    "cbo.zero (%0)\n\t"
-                    "addi %0, %0, 64\n\t"
-                    "cbo.zero (%0)\n\t"
-                    "addi %0, %0, 64\n\t"
-                    "cbo.zero (%0)\n\t"
-                    ".option pop\n\t"
-                    : "+r"(cdst)
+                    "mv t0, %0\n\t"
+                    RV_CBO_ZERO_T0
+                    "addi t0, t0, 64\n\t"
+                    RV_CBO_ZERO_T0
+                    "addi t0, t0, 64\n\t"
+                    RV_CBO_ZERO_T0
+                    "addi t0, t0, 64\n\t"
+                    RV_CBO_ZERO_T0
+                    "addi t0, t0, 64\n\t"
+                    RV_CBO_ZERO_T0
+                    "addi t0, t0, 64\n\t"
+                    RV_CBO_ZERO_T0
+                    "addi t0, t0, 64\n\t"
+                    RV_CBO_ZERO_T0
+                    "addi t0, t0, 64\n\t"
+                    RV_CBO_ZERO_T0
+                    "addi t0, t0, 64\n\t"
+                    RV_CBO_ZERO_T0
+                    "addi t0, t0, 64\n\t"
+                    RV_CBO_ZERO_T0
+                    "addi t0, t0, 64\n\t"
+                    RV_CBO_ZERO_T0
+                    "addi t0, t0, 64\n\t"
+                    RV_CBO_ZERO_T0
+                    "addi t0, t0, 64\n\t"
+                    RV_CBO_ZERO_T0
+                    "addi t0, t0, 64\n\t"
+                    RV_CBO_ZERO_T0
+                    "addi t0, t0, 64\n\t"
+                    RV_CBO_ZERO_T0
+                    "addi t0, t0, 64\n\t"
+                    RV_CBO_ZERO_T0
+                    "addi t0, t0, 64\n\t"
+                    RV_CBO_ZERO_T0
+                    "addi t0, t0, 64\n\t"
+                    RV_CBO_ZERO_T0
+                    "addi t0, t0, 64\n\t"
+                    RV_CBO_ZERO_T0
+                    "addi t0, t0, 64\n\t"
+                    RV_CBO_ZERO_T0
+                    "addi t0, t0, 64\n\t"
+                    RV_CBO_ZERO_T0
+                    "addi t0, t0, 64\n\t"
+                    RV_CBO_ZERO_T0
+                    "addi t0, t0, 64\n\t"
+                    RV_CBO_ZERO_T0
+                    "addi t0, t0, 64\n\t"
+                    RV_CBO_ZERO_T0
+                    "addi t0, t0, 64\n\t"
+                    RV_CBO_ZERO_T0
+                    "addi t0, t0, 64\n\t"
+                    RV_CBO_ZERO_T0
+                    "addi t0, t0, 64\n\t"
+                    RV_CBO_ZERO_T0
+                    "addi t0, t0, 64\n\t"
+                    RV_CBO_ZERO_T0
+                    "addi t0, t0, 64\n\t"
+                    RV_CBO_ZERO_T0
+                    "addi t0, t0, 64\n\t"
+                    RV_CBO_ZERO_T0
+                    "addi t0, t0, 64\n\t"
+                    RV_CBO_ZERO_T0
+                    "addi t0, t0, 64\n\t"
+                    RV_CBO_ZERO_T0
+                    "addi t0, t0, 64\n\t"
+                    RV_CBO_ZERO_T0
+                    "addi t0, t0, 64\n\t"
+                    RV_CBO_ZERO_T0
+                    "addi t0, t0, 64\n\t"
+                    RV_CBO_ZERO_T0
+                    "addi t0, t0, 64\n\t"
+                    RV_CBO_ZERO_T0
+                    "addi t0, t0, 64\n\t"
+                    RV_CBO_ZERO_T0
+                    "addi t0, t0, 64\n\t"
+                    RV_CBO_ZERO_T0
+                    "addi t0, t0, 64\n\t"
+                    RV_CBO_ZERO_T0
+                    "addi t0, t0, 64\n\t"
+                    RV_CBO_ZERO_T0
+                    "addi t0, t0, 64\n\t"
+                    RV_CBO_ZERO_T0
+                    "addi t0, t0, 64\n\t"
+                    RV_CBO_ZERO_T0
+                    "addi t0, t0, 64\n\t"
+                    RV_CBO_ZERO_T0
+                    "addi t0, t0, 64\n\t"
+                    RV_CBO_ZERO_T0
+                    "addi t0, t0, 64\n\t"
+                    RV_CBO_ZERO_T0
+                    "addi t0, t0, 64\n\t"
+                    RV_CBO_ZERO_T0
+                    "addi t0, t0, 64\n\t"
+                    RV_CBO_ZERO_T0
+                    "addi t0, t0, 64\n\t"
+                    RV_CBO_ZERO_T0
+                    "addi t0, t0, 64\n\t"
+                    RV_CBO_ZERO_T0
+                    "addi t0, t0, 64\n\t"
+                    RV_CBO_ZERO_T0
+                    "addi t0, t0, 64\n\t"
+                    RV_CBO_ZERO_T0
+                    "addi t0, t0, 64\n\t"
+                    RV_CBO_ZERO_T0
+                    "addi t0, t0, 64\n\t"
+                    RV_CBO_ZERO_T0
+                    "addi t0, t0, 64\n\t"
+                    RV_CBO_ZERO_T0
+                    "addi t0, t0, 64\n\t"
+                    RV_CBO_ZERO_T0
+                    "addi t0, t0, 64\n\t"
+                    RV_CBO_ZERO_T0
+                    "addi t0, t0, 64\n\t"
+                    RV_CBO_ZERO_T0
+                    "addi t0, t0, 64\n\t"
+                    RV_CBO_ZERO_T0
+                    "addi t0, t0, 64\n\t"
+                    RV_CBO_ZERO_T0
+                    "addi t0, t0, 64\n\t"
+                    RV_CBO_ZERO_T0
+                    "addi t0, t0, 64\n\t"
+                    RV_CBO_ZERO_T0
+                    "addi t0, t0, 64\n\t"
+                    RV_CBO_ZERO_T0
+                    "addi t0, t0, 64\n\t"
+                    RV_CBO_ZERO_T0
+                    "addi t0, t0, 64\n\t"
+                    RV_CBO_ZERO_T0
                     :
-                    : "memory");
+                    : "r"(cdst)
+                    : "t0", "memory");
                 return dst;
             }
             while (n >= 512) {
