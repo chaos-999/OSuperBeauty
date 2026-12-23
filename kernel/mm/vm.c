@@ -2154,6 +2154,33 @@ int copyout_resident(pagetable_t pagetable, uint64 dstva, const char *src, uint 
         if (i < len) dp[i] = src[i];
         return 0;
     }
+#ifdef RISCV
+    /* <= PGSIZE copy crossing a 4 KiB boundary: validate the two pages and
+     * do one SUM memmove instead of splitting into per-page memmoves. */
+    if (len <= PGSIZE && dstva < MAXVA && dstva + len <= MAXVA &&
+        !uva_shadowed(dstva, len)) {
+        uint64 va0 = PGROUNDDOWN(dstva);
+        uint64 va1 = PGROUNDDOWN(dstva + len - 1);
+        int ok = 1;
+        for (uint64 va = va0; va <= va1; va += PGSIZE) {
+            pte_t *pt = vm_leaf_pt_inl(pagetable, va);
+            if (!pt) { ok = 0; break; }
+            pte_t pte = pt[PX(0, va)];
+            if (!(pte & PTE_V) || !(pte & PTE_U) || !(pte & PTE_W) ||
+                (pte & PTE_COW) || is_zero_page(PTE2PA(pte))) {
+                ok = 0;
+                break;
+            }
+        }
+        if (ok) {
+            uint64 sv = r_sstatus();
+            w_sstatus(sv | SSTATUS_SUM);
+            memmove((void *)dstva, src, len);
+            w_sstatus(sv);
+            return 0;
+        }
+    }
+#endif
     return copyout_resident_slow(pagetable, dstva, src, len);
 }
 
@@ -2208,41 +2235,63 @@ int user_pin_range(pagetable_t pt, uint64 uva, uint32 len,
 #endif
     uint64 va0 = PGROUNDDOWN(uva);
     uint64 va_last = PGROUNDDOWN(end - 1);
+    uint64 va_end = va_last + PGSIZE;
     int npages = (int)((va_last - va0) / PGSIZE) + 1;
     if (npages > max_segs) return -1;
-    for (uint64 va = va0; va <= va_last; va += PGSIZE) {
-        pte_t *tbl = vm_leaf_pt_inl(pt, va);
+    /* Validate in 2 MiB leaf-table chunks: one leaf lookup per chunk instead
+     * of one per 4 KiB page (iperf/netperf pin 32+ pages per send). */
+    uint64 a = va0;
+    while (a < va_end) {
+        uint64 base = a & ~(uint64)UVM_CHUNK_MASK;
+        uint64 seg_end = base + (1UL << 21);
+        if (seg_end > va_end) seg_end = va_end;
+        pte_t *tbl = uvm_2m_pt_cached(pt, base);
         if (!tbl) return -1;
-        pte_t p = tbl[PX(0, va)];
-        if (!(p & PTE_V) || !(p & PTE_U)) return -1;
-        if (!(p & PTE_COW) && !(p & PTE_W)) return -1;
-        if (is_zero_page(PTE2PA(p))) return -1;
+        uint64 idx = (a - base) >> PGSHIFT;
+        uint64 cnt = (seg_end - a) >> PGSHIFT;
+        for (uint64 i = 0; i < cnt; i++, idx++) {
+            pte_t p = tbl[idx];
+            if (!(p & PTE_V) || !(p & PTE_U)) return -1;
+            if (!(p & PTE_COW) && !(p & PTE_W)) return -1;
+            if (is_zero_page(PTE2PA(p))) return -1;
 #ifdef LOONGARCH
-        if (!(p & PTE_P)) return -1;
+            if (!(p & PTE_P)) return -1;
 #endif
+        }
+        a = seg_end;
     }
     uint64 pasbuf[32];
     int pn = 0;
     int si = 0;
     uint64 cur = uva;
-    for (uint64 va = va0; va <= va_last; va += PGSIZE) {
-        pte_t *tbl = vm_leaf_pt_inl(pt, va);
-        pte_t p = tbl[PX(0, va)];
-        uint64 pa = PTE2PA(p);
-        if ((p & PTE_COW) == 0 || (p & COW_WRITE_BITS)) {
-            tbl[PX(0, va)] = (p & ~COW_WRITE_BITS) | PTE_COW;
-            cow_flush_tlb_va(pt, va);
+    a = va0;
+    while (a < va_end) {
+        uint64 base = a & ~(uint64)UVM_CHUNK_MASK;
+        uint64 seg_end = base + (1UL << 21);
+        if (seg_end > va_end) seg_end = va_end;
+        pte_t *tbl = uvm_2m_pt_cached(pt, base);
+        if (!tbl) return -1;
+        uint64 idx = (a - base) >> PGSHIFT;
+        uint64 cnt = (seg_end - a) >> PGSHIFT;
+        for (uint64 i = 0; i < cnt; i++, idx++) {
+            pte_t p = tbl[idx];
+            uint64 pa = PTE2PA(p);
+            if ((p & PTE_COW) == 0 || (p & COW_WRITE_BITS)) {
+                tbl[idx] = (p & ~COW_WRITE_BITS) | PTE_COW;
+                cow_flush_tlb_va(pt, a);
+            }
+            pasbuf[pn++] = pa;
+            if (pn == 32) { page_ref_inc_many(pasbuf, pn); pn = 0; }
+            uint32 off = (uint32)(cur - a);
+            uint32 seglen = PGSIZE - off;
+            if (seglen > (uint32)(end - cur)) seglen = (uint32)(end - cur);
+            segs[si].pa = pa;
+            segs[si].off = off;
+            segs[si].len = seglen;
+            si++;
+            cur += seglen;
+            a += PGSIZE;
         }
-        pasbuf[pn++] = pa;
-        if (pn == 32) { page_ref_inc_many(pasbuf, pn); pn = 0; }
-        uint32 off = (uint32)(cur - va);
-        uint32 seglen = PGSIZE - off;
-        if (seglen > (uint32)(end - cur)) seglen = (uint32)(end - cur);
-        segs[si].pa = pa;
-        segs[si].off = off;
-        segs[si].len = seglen;
-        si++;
-        cur += seglen;
     }
     if (pn) page_ref_inc_many(pasbuf, pn);
     return si;
@@ -2333,6 +2382,102 @@ int user_zc_do_replace(pagetable_t pt, uint64 va, uint64 pa) {
     }
     return 0;
 }
+/* Range forms of the receiver-side zero-copy replace check/commit.  A
+ * multi-page receive buffer is validated with one findvma() and one leaf
+ * walk per 2 MiB chunk instead of per page, and old pages are released in
+ * batches with a single TLB flush for the whole remap. */
+int user_zc_check_replace_range(pagetable_t pt, uint64 va, uint64 npages) {
+    if (npages == 0) return 1;
+    if ((va & (PGSIZE - 1)) != 0) return 0;
+    uint64 len = npages * PGSIZE;
+    if (len / PGSIZE != npages) return 0;
+    uint64 end = va + len;
+    if (end < va || va >= MAXVA || end > MAXVA || uva_shadowed(va, len))
+        return 0;
+    struct proc *cp = myproc();
+    if (!cp || pt != cp->pagetable) return 0;
+    struct vma *v = findvma(cp, va);
+    int anon = 0;
+    if (v && v->shm == 0 && !(v->flags & MAP_SHARED) &&
+        (v->prot & PROT_WRITE) && !(v->prot & PROT_EXEC) &&
+        va >= v->addr && end <= v->addr + v->length)
+        anon = 1;
+    if (!anon && v == 0) {
+        if (va >= USTACK && end <= USTACK_TOP) {
+            anon = 1;
+        } else {
+            struct proc *owner = proc_vma_owner(cp);
+            if (owner->heap_start != 0 && va >= owner->heap_start &&
+                end <= owner->sz)
+                anon = 1;
+        }
+    }
+    if (!anon) return 0;
+#ifdef LOONGARCH
+    if (cp->lamm && cp->lamm->dblock) {
+        struct la_dblock *db = cp->lamm->dblock;
+        if (va < db->va + LA_DBLOCK_SIZE && end > db->va) return 0;
+    }
+#endif
+    uint64 a = va;
+    while (a < end) {
+        uint64 base = a & ~((1UL << 21) - 1);
+        uint64 seg_end = base + (1UL << 21);
+        if (seg_end > end) seg_end = end;
+        pte_t *tbl = uvm_2m_pt_cached(pt, base);
+        if (!tbl) return 0;
+        uint64 idx = (a - base) >> PGSHIFT;
+        uint64 cnt = (seg_end - a) >> PGSHIFT;
+        for (uint64 i = 0; i < cnt; i++, idx++) {
+            pte_t p = tbl[idx];
+            if (!(p & PTE_V) || !(p & PTE_U)) return 0;
+#ifdef LOONGARCH
+            if (!(p & PTE_P)) return 0;
+#endif
+            if (!(p & PTE_W) && !(p & PTE_COW)) return 0;
+            if (is_zero_page(PTE2PA(p))) return 0;
+        }
+        a = seg_end;
+    }
+    return 1;
+}
+
+int user_zc_do_replace_range(pagetable_t pt, uint64 va, int npages,
+                             const uint64 *pas) {
+    uint64 end = va + (uint64)npages * PGSIZE;
+    uint64 dead[32];
+    int dn = 0;
+    int pi = 0;
+    uint64 a = va;
+    while (a < end) {
+        uint64 base = a & ~((1UL << 21) - 1);
+        uint64 seg_end = base + (1UL << 21);
+        if (seg_end > end) seg_end = end;
+        pte_t *tbl = uvm_2m_pt_cached(pt, base);
+        if (!tbl) return -1;
+        uint64 idx = (a - base) >> PGSHIFT;
+        uint64 cnt = (seg_end - a) >> PGSHIFT;
+        for (uint64 i = 0; i < cnt; i++, idx++, pi++) {
+            pte_t old = tbl[idx];
+            uint64 npa = pas[pi];
+            uint64 flags = (PTE_FLAGS(old) & ~COW_WRITE_BITS) | PTE_COW | PTE_V;
+#ifdef LOONGARCH
+            flags |= PTE_P;
+#endif
+            tbl[idx] = PA2PTE(npa) | flags;
+            uint64 oldpa = PTE2PA(old);
+            if (!is_zero_page(oldpa)) {
+                dead[dn++] = oldpa;
+                if (dn == 32) { kfree_phys_many(dead, dn); dn = 0; }
+            }
+        }
+        a = seg_end;
+    }
+    if (dn) kfree_phys_many(dead, dn);
+    if (npages > 0) cow_flush_tlb();
+    return 0;
+}
+
 
 /* Validate that [va, va+len) is entirely covered by resident writable
  * non-COW user pages so that copyout_resident() cannot fail midway. */

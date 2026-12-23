@@ -1285,6 +1285,12 @@ static int sb_write_user(struct sockbuf *sb, uint64 uaddr, int n, int nonblock) 
  * prefix, tail or inline ring bytes are copied.  Validation runs over the
  * entire destination first, so a failure falls back to the ordinary copy
  * path with the socket state untouched.  Requires sb->lock held. */
+static inline int sb_zc_seg_replaceable(const struct zc_seg *sg, uint32 take,
+                                        uint64 dva) {
+    return sg->off == 0 && sg->len == PGSIZE && take == PGSIZE &&
+           (dva & (PGSIZE - 1)) == 0;
+}
+
 static int sb_zc_remap_read_locked(struct sockbuf *sb, pagetable_t pt,
                                    uint64 uaddr, uint32 n) {
     uint32 ztot = sb->zbytes < n ? sb->zbytes : n;
@@ -1296,12 +1302,28 @@ static int sb_zc_remap_read_locked(struct sockbuf *sb, pagetable_t pt,
             struct zc_seg *sg = &sb->zq[zi];
             uint32 take = sg->len < zleft ? sg->len : zleft;
             uint64 dva = uaddr + done;
-            if (sg->off == 0 && take == PGSIZE &&
-                (dva & (PGSIZE - 1)) == 0) {
-                if (!user_zc_check_replace(pt, dva)) return 1;
-            } else if (user_copyout_check(pt, dva, take) != 0) {
-                return 1;
+            if (sb_zc_seg_replaceable(sg, take, dva)) {
+                /* Validate a whole run of consecutive full-page segments in
+                 * one range call (one VMA lookup instead of one per page). */
+                uint64 run_va = dva;
+                uint64 np = 0;
+                while (zleft > 0) {
+                    struct zc_seg *s2 = &sb->zq[zi];
+                    uint32 t2 = s2->len < zleft ? s2->len : zleft;
+                    uint64 d2 = uaddr + done;
+                    if (!sb_zc_seg_replaceable(s2, t2, d2)) break;
+                    np++;
+                    done += PGSIZE;
+                    zleft -= PGSIZE;
+                    if (zleft) {
+                        zi++;
+                        if (zi == ZC_Q) zi = 0;
+                    }
+                }
+                if (!user_zc_check_replace_range(pt, run_va, np)) return 1;
+                continue;
             }
+            if (user_copyout_check(pt, dva, take) != 0) return 1;
             done += take;
             zleft -= take;
             if (zleft) {
@@ -1313,22 +1335,33 @@ static int sb_zc_remap_read_locked(struct sockbuf *sb, pagetable_t pt,
     if (itot && user_copyout_check(pt, uaddr + done, itot) != 0)
         return 1;
 
-    uint64 pas[32];
-    int pn = 0;
+    uint64 rpas[32];
+    int rn = 0;
+    uint64 run_va = 0;
+    uint64 freepas[32];
+    int fn = 0;
     done = 0;
     zleft = ztot;
     while (zleft > 0) {
         struct zc_seg *sg = &sb->zq[sb->zh];
         uint32 take = sg->len < zleft ? sg->len : zleft;
         uint64 dva = uaddr + done;
-        if (sg->off == 0 && take == PGSIZE &&
-            (dva & (PGSIZE - 1)) == 0) {
-            user_zc_do_replace(pt, dva, sg->pa);
+        if (sb_zc_seg_replaceable(sg, take, dva)) {
+            if (rn == 0) run_va = dva;
+            rpas[rn++] = sg->pa;
+            if (rn == 32) {
+                user_zc_do_replace_range(pt, run_va, rn, rpas);
+                rn = 0;
+            }
             /* This segment's page reference now belongs to the PTE. */
         } else {
+            if (rn) {
+                user_zc_do_replace_range(pt, run_va, rn, rpas);
+                rn = 0;
+            }
             (void)copyout_resident(pt, dva, (const char *)zc_kva(sg), take);
-            pas[pn++] = sg->pa;
-            if (pn == 32) { kfree_phys_many(pas, pn); pn = 0; }
+            freepas[fn++] = sg->pa;
+            if (fn == 32) { kfree_phys_many(freepas, fn); fn = 0; }
         }
         if (take == sg->len) {
             sb->zh++;
@@ -1341,7 +1374,8 @@ static int sb_zc_remap_read_locked(struct sockbuf *sb, pagetable_t pt,
         done += take;
         zleft -= take;
     }
-    if (pn) kfree_phys_many(pas, pn);
+    if (rn) user_zc_do_replace_range(pt, run_va, rn, rpas);
+    if (fn) kfree_phys_many(freepas, fn);
     sb->zbytes -= ztot;
     if (itot) {
         uint32 pos = sb->r & (sb->cap - 1);
@@ -1778,46 +1812,80 @@ static int udp_copyout_pkt_remap(pagetable_t pt, uint64 uaddr,
     uint32 n0 = (uint32)pkt->inl < copy ? (uint32)pkt->inl : copy;
     if (n0 && user_copyout_check(pt, uaddr, n0) != 0) return 1;
     uint32 roff = n0, rrem = copy - n0;
-    for (int i = 0; i < pkt->znseg && rrem > 0; i++) {
+    /* Validation pass: batch consecutive replaceable pages into range
+     * checks (one VMA lookup per run). */
+    for (int i = 0; i < pkt->znseg && rrem > 0; ) {
         struct zc_seg *sg = &pkt->zseg[i];
         uint32 take = sg->len < rrem ? sg->len : rrem;
         uint64 dva = uaddr + roff;
-        if (sg->off == 0 && take == PGSIZE &&
-            (dva & (PGSIZE - 1)) == 0) {
-            if (!user_zc_check_replace(pt, dva)) return 1;
-        } else if (user_copyout_check(pt, dva, take) != 0) {
-            return 1;
+        if (sb_zc_seg_replaceable(sg, take, dva)) {
+            uint64 run_va = dva;
+            uint64 np = 0;
+            int j = i;
+            uint32 rr = rrem;
+            while (j < pkt->znseg && rr > 0) {
+                struct zc_seg *s2 = &pkt->zseg[j];
+                uint32 t2 = s2->len < rr ? s2->len : rr;
+                uint64 d2 = uaddr + roff + (uint64)(rrem - rr);
+                if (!sb_zc_seg_replaceable(s2, t2, d2)) break;
+                np++;
+                rr -= PGSIZE;
+                j++;
+            }
+            if (!user_zc_check_replace_range(pt, run_va, np)) return 1;
+            uint32 adv = (uint32)np * PGSIZE;
+            roff += adv;
+            rrem -= adv;
+            i = j;
+            continue;
         }
+        if (user_copyout_check(pt, dva, take) != 0) return 1;
         roff += take;
         rrem -= take;
+        i++;
     }
-    int remapped[ZC_MAX_SEGS];
-    for (int i = 0; i < ZC_MAX_SEGS; i++) remapped[i] = 0;
+    /* Commit pass. */
+    uint64 rpas[32];
+    int rn = 0;
+    uint64 run_va = 0;
+    uint64 freepas[32];
+    int fn = 0;
     uint32 off = 0;
     if (n0) {
         (void)copyout_resident(pt, uaddr, pkt->data, n0);
         off += n0;
     }
     uint32 rem = copy - off;
-    for (int i = 0; i < pkt->znseg && rem > 0; i++) {
+    int i = 0;
+    for (; i < pkt->znseg && rem > 0; i++) {
         struct zc_seg *sg = &pkt->zseg[i];
         uint32 take = sg->len < rem ? sg->len : rem;
         uint64 dva = uaddr + off;
-        if (sg->off == 0 && take == PGSIZE &&
-            (dva & (PGSIZE - 1)) == 0) {
-            user_zc_do_replace(pt, dva, sg->pa);
-            remapped[i] = 1;
+        if (sb_zc_seg_replaceable(sg, take, dva)) {
+            if (rn == 0) run_va = dva;
+            rpas[rn++] = sg->pa;
+            if (rn == 32) {
+                user_zc_do_replace_range(pt, run_va, rn, rpas);
+                rn = 0;
+            }
         } else {
+            if (rn) {
+                user_zc_do_replace_range(pt, run_va, rn, rpas);
+                rn = 0;
+            }
             (void)copyout_resident(pt, dva, (const char *)zc_kva(sg), take);
+            freepas[fn++] = sg->pa;
+            if (fn == 32) { kfree_phys_many(freepas, fn); fn = 0; }
         }
         off += take;
         rem -= take;
     }
-    struct zc_seg tmp[ZC_MAX_SEGS];
-    int k = 0;
-    for (int i = 0; i < pkt->znseg; i++)
-        if (!remapped[i]) tmp[k++] = pkt->zseg[i];
-    if (k) zc_release_pages(tmp, k);
+    if (rn) user_zc_do_replace_range(pt, run_va, rn, rpas);
+    for (; i < pkt->znseg; i++) {
+        freepas[fn++] = pkt->zseg[i].pa;
+        if (fn == 32) { kfree_phys_many(freepas, fn); fn = 0; }
+    }
+    if (fn) kfree_phys_many(freepas, fn);
     pkt->zc = 0;
     pkt->znseg = 0;
     return 0;

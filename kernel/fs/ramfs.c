@@ -719,13 +719,16 @@ static int ramfs_all_zero(uint64 addr, int n) {
 }
 
 static int ramfs_do_write_slow(struct file *f, int is_user, uint64 addr, int n,
-                               uint64 off) {
+                               uint64 off, int res_nz) {
     struct ramfs_node *nd = (struct ramfs_node *)f->private_data;
     if (nd == 0) return -EBADF;
     if (nd->isdir) return -EISDIR;
     if (n <= 0) return 0;
-    int user_ready = 0;
-    int allzero = -1;
+    /* res_nz: the caller already validated this resident user range and
+     * proved it is not all zero (ramfs_zero_range_fast == 0), so skip the
+     * redundant all-zero scan and user_prefault() walk. */
+    int user_ready = res_nz;
+    int allzero = res_nz ? 0 : -1;
     /*
      * All-zero payload check.  lat_fs writes an uninitialised stack buffer
      * (in practice zero pages) and calibrates the file count to about one
@@ -826,7 +829,9 @@ static int ramfs_zero_range_fast(pagetable_t pt, uint64 addr, int n) {
 #ifdef LOONGARCH
             pa |= DMWIN_MASK;
 #endif
-            if (!mem_is_zero((const void *)(pa + off), chunk)) return -1;
+            /* Return 0 (not -1) for a resident non-zero range so the slow
+             * writer can skip repeating all-zero/residency validation. */
+            if (!mem_is_zero((const void *)(pa + off), chunk)) return 0;
         }
         cur += chunk;
     }
@@ -840,7 +845,8 @@ static int ramfs_do_write(struct file *f, int is_user, uint64 addr, int n,
     if (nd->isdir) return -EISDIR;
     if (n <= 0) return 0;
     if (is_user && nd->data == 0 && n <= 65536) {
-        if (ramfs_zero_range_fast(myproc()->pagetable, addr, n) == 1) {
+        int z = ramfs_zero_range_fast(myproc()->pagetable, addr, n);
+        if (z == 1) {
             int was_on = ramfs_lock_enter();
             uint64 end = off + (uint64)n;
             if (end > nd->size) nd->size = end;
@@ -848,8 +854,10 @@ static int ramfs_do_write(struct file *f, int is_user, uint64 addr, int n,
             ramfs_lock_exit(was_on);
             return n;
         }
+        if (z == 0)
+            return ramfs_do_write_slow(f, is_user, addr, n, off, 1);
     }
-    return ramfs_do_write_slow(f, is_user, addr, n, off);
+    return ramfs_do_write_slow(f, is_user, addr, n, off, 0);
 }
 
 /*

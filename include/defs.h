@@ -265,6 +265,8 @@ int user_pin_range(pagetable_t, uint64, uint32, struct zc_seg *, int);
 void zc_release_pages(struct zc_seg *, int);
 int user_zc_check_replace(pagetable_t, uint64);
 int user_zc_do_replace(pagetable_t, uint64, uint64);
+int user_zc_check_replace_range(pagetable_t, uint64, uint64);
+int user_zc_do_replace_range(pagetable_t, uint64, int, const uint64 *);
 int user_copyout_check(pagetable_t, uint64, uint32);
 int zeroout_faulted(pagetable_t, uint64, uint64);
 int copyin(pagetable_t, char *, uint64, uint64);

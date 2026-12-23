@@ -18,6 +18,7 @@ struct proc;
  * a 64 KiB write needed 16 fill/drain round trips, which is what kept
  * lmbench bw_pipe at ~14-28 MB/s against a 127 MB/s baseline. */
 #define PIPESIZE (256 * 1024)
+#define PIPE_ZC_Q 64
 
 struct pipe {
     struct spinlock lock;
@@ -42,6 +43,13 @@ struct pipe {
      * default), but F_SETPIPE_SZ can shrink it down to one page; the ring
      * checks and EPOLLOUT accounting use this value, exactly like Linux. */
     uint cap;
+    /* Zero-copy pipe: nread/nwrite stay as total stream byte counters (used
+     * by poll/blocking), while ring_r/ring_w track only bytes stored in the
+     * inline ring.  zc segments are always older than any ring byte. */
+    uint ring_r, ring_w;
+    uint zc_bytes;
+    int zq_head, zq_tail, zq_n;
+    struct zc_seg zq[PIPE_ZC_Q];
 };
 
 // Functions exported from pipe.c
