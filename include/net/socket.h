@@ -30,6 +30,8 @@
 #define UDPQ_N 384
 #define UDPQ_MAX 192
 #define UDPQ_DATA 32768
+#define ZC_Q 260
+#define ZC_MAX_SEGS 9
 #define BIND_MAX 256
 #define EPHEMERAL_BASE 40000
 
@@ -75,6 +77,11 @@ struct sockbuf {
     struct proc *wwaitp;  /* the last writer, for O(1) wakeup */
     struct proc *rwaitp0; /* the first (direct) reader */
     struct proc *wwaitp0; /* the first (direct) writer */
+    /* Zero-copy byte queue: pinned user-page references, always ordered
+     * before any inline bytes in the data ring.  Only network rings have
+     * a descriptor array (zq != 0). */
+    struct zc_seg *zq;
+    uint32 zh, zt, zn, zbytes;
 };
 
 struct udp_pkt {
@@ -84,6 +91,13 @@ struct udp_pkt {
     uint16 pad16;
     uint32 pad32;
     char data[UDPQ_DATA];
+    /* Zero-copy datagrams: data[0..inl) holds the eagerly copied first
+     * (possibly partial) page and zseg[] holds pinned references for the
+     * rest.  zc == 0 keeps the traditional all-inline layout. */
+    int zc;
+    int znseg;
+    int inl;
+    struct zc_seg zseg[ZC_MAX_SEGS];
     struct udp_pkt *next;
     /* AF_UNIX datagram sender: recvfrom() needs its bound pathname to
      * reply.  NULL for IPv4/IPv6 packets. */

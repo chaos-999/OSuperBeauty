@@ -251,14 +251,25 @@ int fdalloc(struct file *f) {
     struct proc *p = myproc();
     uint64 limit = p->rlim_nofile_cur > NOFILE ? NOFILE : p->rlim_nofile_cur;
 
-    for (fd = 0; fd < limit; fd++) {
-        if (p->ofile[fd] == 0) {
-            p->ofile[fd] = f;
-            fd_open_mark(p->files, fd);
-            p->files->cloexec[fd] = 0;
-            p->files->eventfd[fd] = 0;
-            return fd;
-        }
+    /* Lowest-free-fd fast path: almost every process has 0/1/2 open and the
+     * next open reuses fd 3.  Keep the same lowest-available-fd semantics
+     * and fall back to the loop for higher descriptors or tiny limits. */
+    if (limit >= 4) {
+        if (p->ofile[0] == 0) fd = 0;
+        else if (p->ofile[1] == 0) fd = 1;
+        else if (p->ofile[2] == 0) fd = 2;
+        else if (p->ofile[3] == 0) fd = 3;
+        else goto scan;
+done:
+        p->ofile[fd] = f;
+        fd_open_mark(p->files, fd);
+        p->files->cloexec[fd] = 0;
+        p->files->eventfd[fd] = 0;
+        return fd;
+    }
+scan:
+    for (fd = (limit >= 4 ? 4 : 0); fd < limit; fd++) {
+        if (p->ofile[fd] == 0) goto done;
     }
     return -1;
 }
@@ -454,18 +465,6 @@ uint64 sys_write(void) {
         if (!(f->f_flags & (O_WRONLY | O_RDWR))) return -EBADF;
         return (uint64)n;
     }
-    if (f->f_type == FD_PIPE)
-        return pipewrite(f->f_pipe, p, n, (f->f_flags & O_NONBLOCK) != 0);
-    if (f->f_type == FD_RAMFS) {
-        if (!(f->f_flags & (O_WRONLY | O_RDWR))) return -EBADF;
-        if (f->f_extfile && ext4_is_dir_handle(f->f_extfile)) return -EISDIR;
-        return ramfs_write_file(f, 1, p, n);
-    }
-    if (f->f_type == FD_SOCKET) {
-        if (!(f->f_flags & (O_WRONLY | O_RDWR))) return -EBADF;
-        if (f->f_extfile && ext4_is_dir_handle(f->f_extfile)) return -EISDIR;
-        return socket_write(f->f_socket, p, n);
-    }
     if (f->f_type == FD_REG) {
         if (!(f->f_flags & (O_WRONLY | O_RDWR))) return -EBADF;
         if (f->f_ext4_dir) return -EISDIR;
@@ -480,6 +479,18 @@ uint64 sys_write(void) {
             inotify_hook_modify(f);
         }
         return r;
+    }
+    if (f->f_type == FD_PIPE)
+        return pipewrite(f->f_pipe, p, n, (f->f_flags & O_NONBLOCK) != 0);
+    if (f->f_type == FD_RAMFS) {
+        if (!(f->f_flags & (O_WRONLY | O_RDWR))) return -EBADF;
+        if (f->f_extfile && ext4_is_dir_handle(f->f_extfile)) return -EISDIR;
+        return ramfs_write_file(f, 1, p, n);
+    }
+    if (f->f_type == FD_SOCKET) {
+        if (!(f->f_flags & (O_WRONLY | O_RDWR))) return -EBADF;
+        if (f->f_extfile && ext4_is_dir_handle(f->f_extfile)) return -EISDIR;
+        return socket_write(f->f_socket, p, n);
     }
     return get_fops()->write(f, p, n);
 }
@@ -3332,51 +3343,24 @@ uint64 sys_utimensat(void) {
     return rc;
 }
 
-uint64 sys_readv(void) {
-    struct file *f;
-    uint64 iov_addr;
-    int iovcnt;
-    struct proc *p = myproc();
-
-    int fd = (int)p->trapframe->a0;
-    if (fd < 0 || fd >= NOFILE || (f = p->ofile[fd]) == 0) return -EBADF;
-    iov_addr = p->trapframe->a1;
-    iovcnt = (int)p->trapframe->a2;
-
-    /* Linux: readv(fd, iov, 0) is a successful no-op; only a negative count
-     * is EINVAL.  LTP readv01 expects 0 here (it used to get -EPERM). */
-    if (iovcnt < 0 || iovcnt > 1024) return -EINVAL;
-    if (iovcnt == 0) return 0;
-
+static __attribute__((noinline)) uint64
+sys_readv_slow(struct file *f, struct proc *p, uint64 iov_addr, int iovcnt,
+               void *kp0)
+{
     // Use the iovec structure from file.h
     struct iovec iov[64];  // Limit stack usage
     int actual_iovcnt = iovcnt > 64 ? 64 : iovcnt;
 
     int copied = -1;
     int rv_tried = 0;
-    if (actual_iovcnt <= 16) {
-        void *kp = uvm_qptr_inline(p->pagetable, iov_addr,
-                                   sizeof(struct iovec) * actual_iovcnt, 0);
-        if (kp) {
-            /* a95: try the coalesced fast path straight from the user iovec
-             * words, avoiding the kernel-stack iov copy on every musl fread. */
-            if (f->f_type == FD_REG && !(f->f_flags & O_WRONLY) &&
-                !f->f_ext4_dir && !(fano_active || in_nwatch)) {
-                int served = 0;
-                rv_tried = 1;
-                if (vfs_ext_readv_fast(f, 1, (struct iovec *)kp,
-                                       actual_iovcnt, &served)) {
-                    if (served < 0) return (int64)served;
-                    return (uint64)served;
-                }
-            }
-            const uint64 *kw = (const uint64 *)kp;
-            for (int i = 0; i < actual_iovcnt; i++) {
-                iov[i].iov_base = (void *)kw[2 * i];
-                iov[i].iov_len = (int)(uint32)kw[2 * i + 1];
-            }
-            copied = 0;
+    if (kp0) {
+        rv_tried = 1;
+        const uint64 *kw = (const uint64 *)kp0;
+        for (int i = 0; i < actual_iovcnt; i++) {
+            iov[i].iov_base = (void *)kw[2 * i];
+            iov[i].iov_len = (int)(uint32)kw[2 * i + 1];
         }
+        copied = 0;
     }
     if (copied != 0 &&
         copyin(p->pagetable, (char *)iov, iov_addr, sizeof(struct iovec) * actual_iovcnt) < 0) {
@@ -3391,7 +3375,7 @@ uint64 sys_readv(void) {
     if (!rv_tried && f->f_type == FD_REG && !(f->f_flags & O_WRONLY) &&
         !f->f_ext4_dir && !(fano_active || in_nwatch)) {
         int served = 0;
-        if (vfs_ext_readv_fast(f, 1, (struct iovec *)iov, actual_iovcnt, &served)) {
+        if (vfs_ext_readv_fast(f, p, (struct iovec *)iov, actual_iovcnt, &served)) {
             if (served < 0) return (int64)served;
             return (uint64)served;
         }
@@ -3434,6 +3418,42 @@ uint64 sys_readv(void) {
         }
     }
     return total;
+}
+
+uint64 sys_readv(void) {
+    struct file *f;
+    uint64 iov_addr;
+    int iovcnt;
+    struct proc *p = myproc();
+
+    int fd = (int)p->trapframe->a0;
+    if (fd < 0 || fd >= NOFILE || (f = p->ofile[fd]) == 0) return -EBADF;
+    iov_addr = p->trapframe->a1;
+    iovcnt = (int)p->trapframe->a2;
+
+    /* Linux: readv(fd, iov, 0) is a successful no-op; only a negative count
+     * is EINVAL.  LTP readv01 expects 0 here (it used to get -EPERM). */
+    if (iovcnt < 0 || iovcnt > 1024) return -EINVAL;
+    if (iovcnt == 0) return 0;
+
+    /* a134: keep the hot syscall frame tiny (no iov[64] array) and submit
+     * the regular-file coalesced fast path directly from the user iovec. */
+    int actual_iovcnt = iovcnt > 64 ? 64 : iovcnt;
+    void *kp = 0;
+    if (actual_iovcnt <= 16) {
+        kp = uvm_qptr_inline(p->pagetable, iov_addr,
+                             sizeof(struct iovec) * actual_iovcnt, 0);
+        if (kp && f->f_type == FD_REG && !(f->f_flags & O_WRONLY) &&
+            !f->f_ext4_dir && !(fano_active || in_nwatch)) {
+            int served = 0;
+            if (vfs_ext_readv_fast(f, p, (struct iovec *)kp,
+                                   actual_iovcnt, &served)) {
+                if (served < 0) return (int64)served;
+                return (uint64)served;
+            }
+        }
+    }
+    return sys_readv_slow(f, p, iov_addr, iovcnt, kp);
 }
 
 uint64 sys_lseek(void) {

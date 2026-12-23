@@ -261,6 +261,8 @@ int copyout_resident(pagetable_t, uint64, const char *, uint);
 int user_all_zero_resident(pagetable_t, uint64, int);
 void *uvm_quick_userptr_slow(pagetable_t, uint64, uint64, int);
 int copyout_faulted(pagetable_t, uint64, char *, uint64);
+int user_pin_range(pagetable_t, uint64, uint32, struct zc_seg *, int);
+void zc_release_pages(struct zc_seg *, int);
 int zeroout_faulted(pagetable_t, uint64, uint64);
 int copyin(pagetable_t, char *, uint64, uint64);
 int copyinstr(pagetable_t, char *, uint64, uint64);

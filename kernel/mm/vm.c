@@ -2157,6 +2157,107 @@ int copyout_resident(pagetable_t pagetable, uint64 dstva, const char *src, uint 
     return copyout_resident_slow(pagetable, dstva, src, len);
 }
 
+/* Zero-copy socket support: pin a resident user range by reference.
+ *
+ * Every page in [uva, uva+len) must already be present, user-accessible,
+ * non-zero-page, and writable (or already COW).  Writable pages are turned
+ * into COW mappings (read-only + PTE_COW, TLB invalidated) and get one extra
+ * page reference owned by the caller's zc_seg array.  If the user process
+ * later writes to those virtual addresses, cow_break() copies the page and
+ * leaves the pinned snapshot intact, so the bytes observed by the peer are
+ * exactly those present at pin time (POSIX write/send snapshot semantics).
+ * On any validation failure the page table is left untouched and -1 is
+ * returned so the caller can fall back to its ordinary copy path. */
+int user_pin_range(pagetable_t pt, uint64 uva, uint32 len,
+                   struct zc_seg *segs, int max_segs) {
+    if (len == 0) return 0;
+    uint64 end = uva + len;
+    if (end < uva || uva >= MAXVA || end > MAXVA || uva_shadowed(uva, len))
+        return -1;
+    /* Only private anonymous mappings may be COW-pinned; file/shared/shm
+     * mappings rely on their own write-back/visibility rules and are copied
+     * through the normal path instead. */
+    struct proc *cp = myproc();
+    if (!cp || pt != cp->pagetable) return -1;
+    struct vma *v = findvma(cp, uva);
+    int anon = 0;
+    /* MAP_PRIVATE mappings (anonymous or file-backed) have private physical
+     * pages once faulted, so COW-pinning preserves their snapshot semantics.
+     * MAP_SHARED / shmat mappings are excluded. */
+    if (v && v->shm == 0 && !(v->flags & MAP_SHARED) &&
+        (v->prot & (PROT_READ | PROT_WRITE)) != 0 &&
+        !(v->prot & PROT_EXEC) &&
+        uva >= v->addr && end <= v->addr + v->length)
+        anon = 1;
+    if (!anon && v == 0) {
+        if (uva >= USTACK && end <= USTACK_TOP) {
+            anon = 1;
+        } else {
+            struct proc *owner = proc_vma_owner(cp);
+            if (owner->heap_start != 0 && uva >= owner->heap_start &&
+                end <= owner->sz)
+                anon = 1;
+        }
+    }
+    if (!anon) return -1;
+#ifdef LOONGARCH
+    if (cp->lamm && cp->lamm->dblock) {
+        struct la_dblock *db = cp->lamm->dblock;
+        if (uva < db->va + LA_DBLOCK_SIZE && end > db->va) return -1;
+    }
+#endif
+    uint64 va0 = PGROUNDDOWN(uva);
+    uint64 va_last = PGROUNDDOWN(end - 1);
+    int npages = (int)((va_last - va0) / PGSIZE) + 1;
+    if (npages > max_segs) return -1;
+    for (uint64 va = va0; va <= va_last; va += PGSIZE) {
+        pte_t *tbl = vm_leaf_pt_inl(pt, va);
+        if (!tbl) return -1;
+        pte_t p = tbl[PX(0, va)];
+        if (!(p & PTE_V) || !(p & PTE_U)) return -1;
+        if (!(p & PTE_COW) && !(p & PTE_W)) return -1;
+        if (is_zero_page(PTE2PA(p))) return -1;
+#ifdef LOONGARCH
+        if (!(p & PTE_P)) return -1;
+#endif
+    }
+    uint64 pasbuf[32];
+    int pn = 0;
+    int si = 0;
+    uint64 cur = uva;
+    for (uint64 va = va0; va <= va_last; va += PGSIZE) {
+        pte_t *tbl = vm_leaf_pt_inl(pt, va);
+        pte_t p = tbl[PX(0, va)];
+        uint64 pa = PTE2PA(p);
+        if ((p & PTE_COW) == 0 || (p & COW_WRITE_BITS)) {
+            tbl[PX(0, va)] = (p & ~COW_WRITE_BITS) | PTE_COW;
+            cow_flush_tlb_va(pt, va);
+        }
+        pasbuf[pn++] = pa;
+        if (pn == 32) { page_ref_inc_many(pasbuf, pn); pn = 0; }
+        uint32 off = (uint32)(cur - va);
+        uint32 seglen = PGSIZE - off;
+        if (seglen > (uint32)(end - cur)) seglen = (uint32)(end - cur);
+        segs[si].pa = pa;
+        segs[si].off = off;
+        segs[si].len = seglen;
+        si++;
+        cur += seglen;
+    }
+    if (pn) page_ref_inc_many(pasbuf, pn);
+    return si;
+}
+
+void zc_release_pages(struct zc_seg *segs, int n) {
+    uint64 pas[32];
+    int k = 0;
+    for (int i = 0; i < n; i++) {
+        pas[k++] = segs[i].pa;
+        if (k == 32) { kfree_phys_many(pas, k); k = 0; }
+    }
+    if (k) kfree_phys_many(pas, k);
+}
+
 /* v2265: check whether a resident user range is all zero through the direct
  * map; returns 1 all-zero, 0 nonzero, -1 if not resident/fallback. */
 int user_all_zero_resident(pagetable_t pagetable, uint64 addr, int n) {

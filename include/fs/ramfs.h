@@ -38,11 +38,10 @@ struct linux_dirent64;
  */
 static inline const char *uvm_user_str64_quick(pagetable_t pt, uint64 va) {
     if (va > MAXVA - 64) return 0;
-    uint64 end = va + 64;
     if ((va & (PGSIZE - 1)) > PGSIZE - 64) return 0;
 #ifdef RISCV
-    if ((va < PHYSTOP && end > KERNBASE) ||
-        (va < KDEV_TOP && end > KDEV_BASE)) return 0;
+    /* Shadow windows form [KERNBASE, KDEV_TOP). */
+    if (va < KDEV_TOP && va + 64 > KERNBASE) return 0;
     pte_t r = pt[PX(2, va)];
     if ((r & PTE_V) == 0 || PTE_FLAGS(r) != PTE_V) return 0;
     pagetable_t l1 = (pagetable_t)PTE2PA(r);
@@ -61,7 +60,7 @@ static inline const char *uvm_user_str64_quick(pagetable_t pt, uint64 va) {
     pte_t *leaf = (pte_t *)(PTE2PA(r) | DMWIN_MASK);
 #endif
     pte_t lp = leaf[PX(0, va)];
-    if ((lp & PTE_V) == 0 || (lp & PTE_U) == 0) return 0;
+    if ((lp & (PTE_V | PTE_U)) != (PTE_V | PTE_U)) return 0;
     uint64 pa = PTE2PA(lp);
 #ifdef LOONGARCH
     pa |= DMWIN_MASK;
@@ -91,6 +90,7 @@ static inline int ramfs_user_prefix_ok(const char *up) {
            *(const uint32 *)(up + 4) == 0x706d742fu && up[8] == '/';
 }
 
+void ramfs_boot_init(void);
 int ramfs_is_path(const char *path);
 
 /* v21.45: one-pass path split for the syscall fast paths.  Fills the name

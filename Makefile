@@ -111,6 +111,10 @@ CFLAGS_COMMON += $(A39_CFLAGS)
 # initcode linkage working; RV kernel is linked through the gcc driver and
 # suppresses the default build-id note so _entry stays at 0x80200000.
 LTO_FLAGS_RV = -flto -ffat-lto-objects
+# A133: LA LTO works when kernel/util/string.c (hand-tuned memset/memmove)
+# stays non-LTO; -fno-lto is pinned on string-la.o below.  -flto=8 at link
+# parallelizes LTRANS without changing codegen.
+LTO_FLAGS_LA = -flto -ffat-lto-objects
 
 # RISC-V specific CFLAGS
 CFLAGS_RV = $(CFLAGS_COMMON) $(LTO_FLAGS_RV)
@@ -120,7 +124,7 @@ CFLAGS_RV += -D TRAP_PROF2=$(TRAP_PROF2) -D FAST_MYPROC=$(FAST_MYPROC)
 CFLAGS_LA += -D FAST_MYPROC=$(FAST_MYPROC)
 
 # LoongArch specific CFLAGS  
-CFLAGS_LA = $(CFLAGS_COMMON)
+CFLAGS_LA = $(CFLAGS_COMMON) $(LTO_FLAGS_LA)
 CFLAGS_LA += -D LOONGARCH
 CFLAGS_LA += -fno-tree-vectorize -fno-tree-slp-vectorize
 # B87: LA user-visible clock is the real 100 MHz QEMU stable counter.
@@ -157,6 +161,7 @@ LDFLAGS_RV = $(LDFLAGS) -static -nostdlib
 LDFLAGS_LA = $(LDFLAGS) -static -nostdlib
 # gcc-driver RV LTO link flags (LA stays plain ld / non-LTO)
 LDFLAGS_LTO_RV = -static -nostdlib -Wl,-z,max-page-size=4096 -Wl,--build-id=none -mcmodel=medany -mno-relax -Wl,--no-relax
+LDFLAGS_LTO_LA = -static -nostdlib -Wl,-z,max-page-size=4096 -Wl,--build-id=none
 
 ULIB_C_SOURCES = $U/ulib.c $U/printf.c $U/umalloc.c
 ULIB_S_SOURCES_RV = $U/usys-rv.S
@@ -172,7 +177,7 @@ kernel-rv: $U/initcode-rv $(OBJS_RV) $K/rv/kernel.ld
 
 # LoongArch kernel build
 kernel-la: $U/initcode-la $(OBJS_LA) $K/la/kernel.ld
-	$(LD_LA) $(LDFLAGS_LA) -T $K/la/kernel.ld -o kernel-la $(OBJS_LA) 
+	$(CC_LA) $(LDFLAGS_LTO_LA) -flto=8 -ffat-lto-objects -T $K/la/kernel.ld -o kernel-la $(OBJS_LA) 
 	$(OBJDUMP_LA) -S kernel-la > kernel-la.asm
 	$(OBJDUMP_LA) -t kernel-la | sed '1,/SYMBOL TABLE/d; s/ .* / /; /^$$/d' > kernel-la.sym
 
@@ -474,6 +479,8 @@ $(patsubst %.c,%-rv.o,$(O3_C)): CFLAGS_RV += -O3 $(A39_CFLAGS)
 # v2280: LA O3 subset (string/socket/ramfs only)
 O3_LA = kernel/util/string.c kernel/net/socket.c kernel/fs/ramfs.c
 $(patsubst %.c,%-la.o,$(O3_LA)): CFLAGS_LA += -O3 $(A39_CFLAGS)
+# A133: keep hand-tuned string.c (LA memset/memmove) out of LTO.
+kernel/util/string-la.o: CFLAGS_LA += -fno-lto
 
 # RISC-V object file compilation rules
 %-rv.o: %.c

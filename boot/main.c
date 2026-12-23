@@ -8,6 +8,7 @@
 #include "fs/vfs/inode.h"
 #include "fs/vfs_ext4_ext.h"
 #include "fs/vfs/loopdev.h"
+#include "fs/ramfs.h"
 #include "lib/sbi.h"
 
 volatile static int started = 0;
@@ -75,6 +76,7 @@ void main() {
         binit();          // buffer cache
         fileinit();       // file table
         inodeinit();      // inode table
+        ramfs_boot_init(); // /var/tmp ramfs pools
 
         vfs_ext4_init();     // 初始化lwext4
         virtio_disk_init();  // emulated hard disk
@@ -117,6 +119,7 @@ void main() {
         binit();          // buffer cache
         fileinit();       // file table
         inodeinit();      // inode table
+        ramfs_boot_init(); // /var/tmp ramfs pools
 
         vfs_ext4_init();     // 初始化lwext4
         virtio_disk_init();  // emulated hard disk

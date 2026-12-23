@@ -45,7 +45,6 @@ struct ramfs_node {
     uint64 cap;
     uint64 ino;
     uint64 nhash;   /* 64-bit name fingerprint, avoids strcmp on misses */
-    uint64 nkey;    /* first 8 name bytes (masked by len) for call-free compare */
     uint64 atime;
     uint64 mtime;
     uint64 ctime;
@@ -58,33 +57,28 @@ struct ramfs_node {
     uint8 pad;
     int refs;
     uint8 nlen;
-    char name[RAMFS_NAMELEN];
+    uint8 nshift;   /* (7 - ((len-1)&7)) * 8, mask shift for last word */
+    char name[RAMFS_NAMELEN] __attribute__((aligned(8)));
 };
 
 static struct ramfs_node ramfs_nodes[RAMFS_MAX_NODES];
 static struct ramfs_node *ramfs_free;
 static struct ramfs_node *ramfs_buckets[RAMFS_BUCKETS];
 static struct spinlock ramfs_lock;
-static int ramfs_inited;
 static uint64 ramfs_next_ino = 100;
 static uint64 ramfs_data_bytes;
 #define RAMFS_DATA_LIMIT ((uint64)192 * 1024 * 1024)
 
-static void ramfs_init_slow(void) {
+/* Initialise once during boot (main.c) so the hot paths carry no lazy-init
+ * check.  ramfs_buckets[] is static BSS and already zero. */
+void ramfs_boot_init(void) {
     initlock(&ramfs_lock, "ramfs");
     ramfs_free = 0;
     for (int i = RAMFS_MAX_NODES - 1; i >= 0; i--) {
-        ramfs_nodes[i].used = 0;
         ramfs_nodes[i].data = 0;
         ramfs_nodes[i].next = ramfs_free;
         ramfs_free = &ramfs_nodes[i];
     }
-    for (int i = 0; i < RAMFS_BUCKETS; i++) ramfs_buckets[i] = 0;
-    ramfs_inited = 1;
-}
-
-static inline __attribute__((always_inline)) void ramfs_init(void) {
-    if (__builtin_expect(!ramfs_inited, 0)) ramfs_init_slow();
 }
 
 /* Parse "/var/tmp/<relative path>".  The relative remainder may contain
@@ -149,6 +143,9 @@ struct ramfs_prefix_cache {
     uint32 plen;
     uint32 ph;
     uint32 pad;
+    uint64 m0;
+    uint64 m1;
+    uint64 m2;
     char bytes[RAMFS_NAMELEN] __attribute__((aligned(8)));
 } __attribute__((aligned(8)));
 static struct ramfs_prefix_cache ramfs_pc;
@@ -212,13 +209,11 @@ ramfs_small_word(const char *p, uint64 *word_out, int *len_out) {
     return 0;
 }
 
-/* Compare the part of two names after the first 8 bytes (nkey checked by
- * the caller).  Always inlined: the len>8 compare was an out-of-line call
- * on every create/open/unlink hit, and its call boundary forced the caller
- * to spill all of its live name/lock state. */
+/* Compare bytes after offset 24 (the first three words are checked against
+ * the node's stored keys nkey/nkey2/nkey3). */
 static __attribute__((always_inline)) inline int
 ramfs_name_eq_rest(const char *a, const char *b, int len) {
-    int i = 8;
+    int i = 24;
     uint64 diff = 0;
 #pragma GCC unroll 1
     while (i + 8 <= len) {
@@ -226,12 +221,40 @@ ramfs_name_eq_rest(const char *a, const char *b, int len) {
         i += 8;
     }
     if (i < len) {
-        uint64 mask = (1ULL << ((len - i) * 8)) - 1;
+        uint64 mask = (~0ULL) >> ((8 - (len - i)) * 8);
         diff |= (*(const uint64 *)(a + i) ^ *(const uint64 *)(b + i)) & mask;
     }
     return diff == 0;
 }
 
+/* Full name compare against a node.  ramfs_copy_name() stores the name
+ * bytes with only the masked tail word, so the node's name array itself is a
+ * word-wise key: compare up to three words directly, then the rest loop. */
+static __attribute__((always_inline)) inline int
+ramfs_name_eq_node(const struct ramfs_node *nd, const char *name, int len,
+                   uint64 h) {
+    if (nd->nhash != h || nd->nlen != (uint8)len) return 0;
+    const uint64 *a = (const uint64 *)(const void *)nd->name;
+    uint64 w0 = *(const uint64 *)name;
+    if (len <= 16) {
+        if (len <= 8) {
+            if (len < 8) w0 &= (~0ULL) >> ((8 - len) * 8);
+            return a[0] == w0;
+        }
+        uint64 w1 = *(const uint64 *)(name + 8);
+        if (len < 16) w1 &= (~0ULL) >> ((16 - len) * 8);
+        return a[0] == w0 && a[1] == w1;
+    }
+    uint64 w1 = *(const uint64 *)(name + 8);
+    if (a[0] != w0 || a[1] != w1) return 0;
+    uint64 w2 = *(const uint64 *)(name + 16);
+    if (len <= 24) {
+        uint64 m = (~0ULL) >> nd->nshift;
+        return a[2] == (w2 & m);
+    }
+    if (a[2] != w2) return 0;
+    return ramfs_name_eq_rest(nd->name, name, len);
+}
 static __attribute__((noinline)) int
 ramfs_hash_slow(const char *n, const char **name, int *len, uint64 *hash) {
     int l = 0;
@@ -263,6 +286,14 @@ ramfs_hash_slow(const char *n, const char **name, int *len, uint64 *hash) {
         pc->seq = s;
         pc->plen = (uint32)last_slash;
         pc->ph = ph;
+        pc->m0 = last_slash >= 8 ? ~0ULL
+                : ((~0ULL) >> ((8 - last_slash) * 8));
+        pc->m1 = last_slash <= 8 ? 0ULL
+                : (last_slash >= 16 ? ~0ULL
+                   : ((~0ULL) >> ((16 - last_slash) * 8)));
+        pc->m2 = last_slash <= 16 ? 0ULL
+                : (last_slash >= 24 ? ~0ULL
+                   : ((~0ULL) >> ((24 - last_slash) * 8)));
         for (int i = 0; i < last_slash; i++) pc->bytes[i] = n[i];
         __asm__ volatile("" ::: "memory");
         pc->seq = s + 1u;
@@ -287,23 +318,37 @@ ramfs_try_parse_fast(const char *n, const char **name, int *len, uint64 *hash) {
         uint32 plen = pc->plen;
         if (plen > 0 && plen < RAMFS_NAMELEN) {
             const char *cb = (const char *)pc->bytes;
-            int ok = 1;
-            uint32 i = 0;
+            uint64 diff;
+            /* lat_fs uses a 15-18 byte relative directory prefix.  For
+             * 17..24 bytes the first two words need no mask; a single m2
+             * load and 3+3 word compare replace the generic 3-mask path. */
+            if (plen - 17u <= 7u) {
+                diff = (*(const uint64 *)n ^ *(const uint64 *)cb) |
+                       (*(const uint64 *)(n + 8) ^ *(const uint64 *)(cb + 8));
+                diff |= (*(const uint64 *)(n + 16) ^
+                         *(const uint64 *)(cb + 16)) & pc->m2;
+            } else {
+                diff = ((*(const uint64 *)n ^ *(const uint64 *)cb) &
+                        pc->m0);
+                diff |= ((*(const uint64 *)(n + 8) ^
+                          *(const uint64 *)(cb + 8)) & pc->m1);
+                diff |= ((*(const uint64 *)(n + 16) ^
+                          *(const uint64 *)(cb + 16)) & pc->m2);
+                if (plen > 24) {
+                    uint32 i = 24;
 #pragma GCC unroll 1
-            while (i + 8 <= plen) {
-                if (*(const uint64 *)(n + i) != *(const uint64 *)(cb + i)) {
-                    ok = 0;
-                    break;
+                    while (i + 8 <= plen) {
+                        diff |= *(const uint64 *)(n + i) ^ *(const uint64 *)(cb + i);
+                        i += 8;
+                    }
+                    if (i < plen) {
+                        uint64 m = (~0ULL) >> ((8 - (plen - i)) * 8);
+                        diff |= (*(const uint64 *)(n + i) ^
+                                 *(const uint64 *)(cb + i)) & m;
+                    }
                 }
-                i += 8;
             }
-            if (ok && i < plen) {
-                uint32 rem = plen - i;
-                uint64 mask = (~0ULL) >> ((8 - rem) * 8);
-                if (((*(const uint64 *)(n + i) ^ *(const uint64 *)(cb + i)) & mask) != 0)
-                    ok = 0;
-            }
-            if (ok) {
+            if (diff == 0) {
                 __asm__ volatile("" ::: "memory");
                 if (pc->seq == s1) {
                     uint32 ph = pc->ph;
@@ -336,7 +381,6 @@ ramfs_try_parse_fast(const char *n, const char **name, int *len, uint64 *hash) {
     }
     return -1;
 }
-
 static inline int
 ramfs_hash_name(const char *n, const char **name, int *len, uint64 *hash) {
     if (ramfs_try_parse_fast(n, name, len, hash) == 0) return 0;
@@ -384,19 +428,14 @@ ramfs_free_data_later(char *d) {
 
 static __attribute__((always_inline)) inline int
 ramfs_unlink_prepared(const char *name, int len, uint64 h, int want_dir) {
-    ramfs_init();
     int was_on = ramfs_lock_enter();
     uint32 b = (uint32)((h >> 32) ^ h) & (RAMFS_BUCKETS - 1);
     struct ramfs_node **pp = &ramfs_buckets[b];
-    uint64 nk = *(const uint64 *)name;
-    if (len <= 8) nk &= (~0ULL) >> ((8 - len) * 8);
     struct ramfs_node *nd = *pp;
     while (nd != 0) {
         /* Nodes in a bucket chain are always live: both detach paths unlink
          * the node from its chain, and free nodes are never re-bucketed. */
-        if (nd->nhash == h && nd->nlen == (uint8)len && nd->nkey == nk) {
-            if (len <= 8 || ramfs_name_eq_rest(nd->name, name, len)) break;
-        }
+        if (ramfs_name_eq_node(nd, name, len, h)) break;
         pp = &nd->next;
         nd = *pp;
     }
@@ -418,7 +457,6 @@ ramfs_unlink_prepared(const char *name, int len, uint64 h, int want_dir) {
             if (ramfs_data_bytes >= cap) ramfs_data_bytes -= cap;
             else ramfs_data_bytes = 0;
         }
-        nd->used = 0;
         nd->next = ramfs_free;
         ramfs_free = nd;
         if (d != 0) {
@@ -483,11 +521,8 @@ static uint32 ramfs_bucket(uint64 h) {
  * the FNV sum here walked the name a second time. */
 static __attribute__((always_inline)) inline struct ramfs_node *
 ramfs_find_bucket_h(const char *name, int len, uint64 h64, uint32 h) {
-    uint64 nk = *(const uint64 *)name;
-    if (len <= 8) nk &= (~0ULL) >> ((8 - len) * 8);
     for (struct ramfs_node *n = ramfs_buckets[h]; n != 0; n = n->next) {
-        if (n->nhash != h64 || n->nlen != (uint8)len || n->nkey != nk) continue;
-        if (len <= 8 || ramfs_name_eq_rest(n->name, name, len)) return n;
+        if (ramfs_name_eq_node(n, name, len, h64)) return n;
     }
     return 0;
 }
@@ -520,7 +555,6 @@ static __attribute__((always_inline)) inline void ramfs_free_node(struct ramfs_n
     }
     /* Only `used' and the free-list link matter: ramfs_alloc_node_h()
      * initialises every other field before the node becomes visible. */
-    n->used = 0;
     n->next = ramfs_free;
     ramfs_free = n;
 }
@@ -547,20 +581,13 @@ static struct ramfs_node *ramfs_alloc_node_h(const char *name, int len, int isdi
     struct ramfs_node *n = ramfs_free;
     if (n == 0) return 0;
     ramfs_free = n->next;
-    n->next = 0;
     n->data = 0;
     n->size = 0;
     n->cap = 0;
     ramfs_copy_name(n->name, name, len);
     n->nlen = (uint8)len;
+    n->nshift = (uint8)((7 - ((len - 1) & 7)) * 8);
     n->nhash = nhash;
-    if (len <= 8) {
-        uint64 mask = (~0ULL) >> ((8 - len) * 8);
-        n->nkey = *(const uint64 *)name & mask;
-    } else {
-        n->nkey = *(const uint64 *)name;
-    }
-    n->used = 1;
     n->isdir = (uint8)(isdir != 0);
     n->unlinked = 0;
     n->mode = (uint16)(mode & 07777);
@@ -847,7 +874,6 @@ static int ramfs_open_inner(struct file *f, const char *name, int len,
     int flags = f->f_flags;
     int wr = (flags & (O_WRONLY | O_RDWR)) != 0;
     int rd = !(flags & O_WRONLY);
-    ramfs_init();
     int was_on = ramfs_lock_enter();
     uint32 hbucket = ramfs_bucket(hash);
     struct ramfs_node *nd = ramfs_find_bucket_h(name, len, hash, hbucket);
@@ -964,7 +990,6 @@ uint64 ramfs_open_at_user(struct proc *p, const char *up, int flags, int omode) 
 static void ramfs_close_node(void *private_data) {
     struct ramfs_node *nd = (struct ramfs_node *)private_data;
     if (nd == 0) return;
-    ramfs_init();
     int was_on = ramfs_lock_enter();
     if (nd->refs > 0) nd->refs--;
     if (nd->refs == 0 && nd->unlinked) ramfs_free_node(nd);
@@ -1182,7 +1207,6 @@ int ramfs_getdents_file(struct file *f, struct linux_dirent64 *dirp, int count) 
 
 int ramfs_stat_prepared(const char *name, int len, uint64 hash,
                         struct kstat *st) {
-    ramfs_init();
     int was_on = ramfs_lock_enter();
     struct ramfs_node *nd = ramfs_find_h(name, len, hash);
     if (nd == 0) {
@@ -1207,7 +1231,6 @@ int ramfs_is_dir_path(const char *path) {
     int len;
     uint64 h;
     if (ramfs_split(path, &name, &len, &h) != 0) return -ENOENT;
-    ramfs_init();
     int was_on = ramfs_lock_enter();
     struct ramfs_node *nd = ramfs_find_h(name, len, h);
     int r;
@@ -1223,7 +1246,6 @@ int ramfs_mkdir_path(const char *path, uint64 mode) {
     uint64 h;
     struct proc *p = myproc();
     if (ramfs_split(path, &name, &len, &h) != 0) return -ENOENT;
-    ramfs_init();
     int was_on = ramfs_lock_enter();
     struct ramfs_node *nd = ramfs_find_h(name, len, h);
     if (nd != 0) {
@@ -1254,7 +1276,6 @@ int ramfs_unlink_at(const char *path, int want_dir) {
     int len;
     uint64 h;
     if (ramfs_split(path, &name, &len, &h) != 0) return -ENOENT;
-    ramfs_init();
     int was_on = ramfs_lock_enter();
     struct ramfs_node *nd = ramfs_find_h(name, len, h);
     if (nd == 0) {
@@ -1280,7 +1301,6 @@ int ramfs_unlink_path(const char *path) {
     int len;
     uint64 h;
     if (ramfs_split(path, &name, &len, &h) != 0) return -ENOENT;
-    ramfs_init();
     int was_on = ramfs_lock_enter();
     struct ramfs_node *nd = ramfs_find_h(name, len, h);
     if (nd == 0) {
@@ -1299,7 +1319,6 @@ int ramfs_lstat_ino_path(const char *path, uint32_t *ino, int *isdir,
     int len;
     uint64 h;
     if (ramfs_split(path, &name, &len, &h) != 0) return -ENOENT;
-    ramfs_init();
     int was_on = ramfs_lock_enter();
     struct ramfs_node *nd = ramfs_find_h(name, len, h);
     if (nd == 0) {
@@ -1319,7 +1338,6 @@ int ramfs_rename_path(const char *oldpath, const char *newpath) {
     uint64 oh, nh;
     if (ramfs_split(oldpath, &oname, &olen, &oh) != 0) return -ENOENT;
     if (ramfs_split(newpath, &nname, &nlen, &nh) != 0) return -EXDEV;
-    ramfs_init();
     int was_on = ramfs_lock_enter();
     struct ramfs_node *od = ramfs_find_h(oname, olen, oh);
     if (od == 0) {
@@ -1345,16 +1363,10 @@ int ramfs_rename_path(const char *oldpath, const char *newpath) {
     }
     ramfs_detach(od);
     od->unlinked = 0;
-    memmove(od->name, nname, nlen);
-    od->name[nlen] = 0;
+    ramfs_copy_name(od->name, nname, nlen);
     od->nlen = (uint8)nlen;
+    od->nshift = (uint8)((7 - ((nlen - 1) & 7)) * 8);
     od->nhash = nh;
-    if (nlen <= 8) {
-        uint64 mask = (~0ULL) >> ((8 - nlen) * 8);
-        od->nkey = *(const uint64 *)nname & mask;
-    } else {
-        od->nkey = *(const uint64 *)nname;
-    }
     uint32 h = ramfs_bucket(nh);
     od->next = ramfs_buckets[h];
     ramfs_buckets[h] = od;
@@ -1368,7 +1380,6 @@ int ramfs_utimens_path(const char *path, const struct timespec *ts) {
     int len;
     uint64 h;
     if (ramfs_split(path, &name, &len, &h) != 0) return -ENOENT;
-    ramfs_init();
     int was_on = ramfs_lock_enter();
     struct ramfs_node *nd = ramfs_find_h(name, len, h);
     if (nd == 0) {

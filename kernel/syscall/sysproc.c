@@ -3012,7 +3012,7 @@ uint64 sys_writev(void) {
         !(fano_active || in_nwatch) &&
         p->rlim_fsize_cur == (uint64)-1) {
         int served = 0;
-        if (vfs_ext_writev_fast(f, 1, kp0, iovcnt, &served)) {
+        if (vfs_ext_writev_fast(f, p, kp0, iovcnt, &served)) {
             if (served < 0) return (int64_t)served;
             return (uint64_t)served;
         }
@@ -4078,7 +4078,8 @@ mprot_walk:
                         zero_page_unshare(p->pagetable, va + i * PGSIZE);
                     *pte &= ~(PTE_R | PTE_W | PTE_X);
                     if (prot & PROT_READ) *pte |= PTE_R;
-                    if (prot & PROT_WRITE) *pte |= PTE_W;
+                    if ((prot & PROT_WRITE) && !(*pte & PTE_COW))
+                        *pte |= PTE_W;
                     if (prot & PROT_EXEC) *pte |= PTE_X | PTE_R;
                     *pte |= PTE_U;
                     changed = 1;
@@ -4094,7 +4095,8 @@ mprot_walk:
             *pte &= ~(PTE_R | PTE_W | PTE_X);
 
             if (prot & PROT_READ) *pte |= PTE_R;
-            if (prot & PROT_WRITE) *pte |= PTE_W;
+            if ((prot & PROT_WRITE) && !(*pte & PTE_COW))
+                *pte |= PTE_W;
             /* Keep PROT_EXEC mappings readable, as LTP mmap03 expects. */
             if (prot & PROT_EXEC) *pte |= PTE_X | PTE_R;
 

@@ -12,6 +12,7 @@
 #include "types.h"
 #include "platform.h"
 #include "param.h"
+#include "memlayout.h"
 #include "defs.h"
 #include "lock/lock.h"
 #include "proc/proc.h"
@@ -129,6 +130,7 @@ struct unix_bind {
 static struct socket sock_pool[SOCK_MAX];
 static struct sockbuf sb_pool[SOCKBUF_N];
 static char sb_data[SOCKBUF_N][SOCKBUF_SIZE];
+static struct zc_seg zc_pool[SOCKBUF_N][ZC_Q];
 static int sb_used[SOCKBUF_N];
 static struct sockbuf unixbuf_pool[UNIXBUF_N];
 static char unixbuf_data[UNIXBUF_N][UNIXBUF_SIZE];
@@ -338,6 +340,13 @@ static void sb_init_ring(struct sockbuf *sb, char *data, uint32 cap) {
     sb->wwait = 0;
     sb->rwaitp = 0;
     sb->wwaitp = 0;
+    sb->rwaitp0 = 0;
+    sb->wwaitp0 = 0;
+    sb->zq = 0;
+    sb->zh = 0;
+    sb->zt = 0;
+    sb->zn = 0;
+    sb->zbytes = 0;
     initlock(&sb->lock, "sockbuf");
 }
 
@@ -354,6 +363,7 @@ static struct sockbuf *sb_alloc(void) {
     release(&socklock);
     if (!sb) return 0;
     sb_init_ring(sb, sb_data[sb - sb_pool], SOCKBUF_SIZE);
+    sb->zq = zc_pool[sb - sb_pool];
     return sb;
 }
 
@@ -374,6 +384,37 @@ static struct sockbuf *sb_alloc_unix(void) {
     return sb;
 }
 
+/* ---------------- zero-copy pinned page references ---------------- */
+
+static inline uint64 zc_kva(const struct zc_seg *sg) {
+    uint64 pa = sg->pa;
+#ifdef LOONGARCH
+    pa |= DMWIN_MASK;
+#endif
+    return pa + sg->off;
+}
+
+static inline uint32 sb_used_locked(struct sockbuf *sb) {
+    return (sb->w - sb->r) + sb->zbytes;
+}
+
+/* Release every pinned page still queued in sb.  sb->lock held. */
+static void sb_drop_all_zc_locked(struct sockbuf *sb) {
+    uint64 pas[32];
+    int k = 0;
+    while (sb->zn > 0) {
+        struct zc_seg *sg = &sb->zq[sb->zh];
+        pas[k++] = sg->pa;
+        if (k == 32) { kfree_phys_many(pas, k); k = 0; }
+        sb->zh++;
+        if (sb->zh == ZC_Q) sb->zh = 0;
+        sb->zn--;
+    }
+    if (k) kfree_phys_many(pas, k);
+    sb->zh = sb->zt = sb->zn = 0;
+    sb->zbytes = 0;
+}
+
 /* v21.75: derive the pool index from the address instead of scanning both
  * pools (SOCKBUF_N + UNIXBUF_N = 552 comparisons) on every free.  netperf
  * TCP_CRR frees two rings per transaction, where the scan was 5-6 us of a
@@ -392,6 +433,11 @@ static void sb_free(struct sockbuf *sb) {
     else if (a >= ubase && a < ubase + sizeof(unixbuf_pool) &&
              (a - ubase) % sizeof(struct sockbuf) == 0)
         ui = (int)((a - ubase) / sizeof(struct sockbuf));
+    if (sb->zq) {
+        acquire(&sb->lock);
+        sb_drop_all_zc_locked(sb);
+        release(&sb->lock);
+    }
     acquire(&socklock);
     if (si >= 0 && si < SOCKBUF_N) sb_used[si] = 0;
     else if (ui >= 0 && ui < UNIXBUF_N) unixbuf_used[ui] = 0;
@@ -412,12 +458,24 @@ static struct udp_pkt *udp_alloc(void) {
         p->len = 0;
         p->next = 0;
         p->src_sock = 0;
+        p->zc = 0;
+        p->znseg = 0;
+        p->inl = 0;
     }
     return p;
 }
 
+static void udp_clear_zc(struct udp_pkt *p) {
+    if (p && p->zc) {
+        zc_release_pages(p->zseg, p->znseg);
+        p->zc = 0;
+        p->znseg = 0;
+    }
+}
+
 static void udp_free(struct udp_pkt *p) {
     if (!p) return;
+    udp_clear_zc(p);
     acquire(&socklock);
     int i = (int)(p - udp_pool);
     if (i >= 0 && i < UDPQ_N && udp_used[i]) {
@@ -445,6 +503,9 @@ static struct udp_pkt *udp_send_pkt(struct socket *s) {
         pkt->len = 0;
         pkt->next = 0;
         pkt->src_sock = 0;
+        pkt->zc = 0;
+        pkt->znseg = 0;
+        pkt->inl = 0;
         return pkt;
     }
     return udp_alloc();
@@ -452,6 +513,7 @@ static struct udp_pkt *udp_send_pkt(struct socket *s) {
 
 static void udp_free_owned(struct socket *s, struct udp_pkt *p) {
     if (!p) return;
+    udp_clear_zc(p);
     push_off();
     if (!s->pkt_spare) {
         s->pkt_spare = p;
@@ -782,7 +844,7 @@ static int sb_write(struct sockbuf *sb, const char *p, int n, int nonblock) {
             release(&sb->lock);
             return total > 0 ? total : -EPIPE;
         }
-        while (sb->w - sb->r == sb->cap) {
+        while (sb_used_locked(sb) == sb->cap) {
             if (sb->closed || nonblock) {
                 release(&sb->lock);
                 return total > 0 ? total : (sb->closed ? -EPIPE : -EAGAIN);
@@ -803,8 +865,8 @@ static int sb_write(struct sockbuf *sb, const char *p, int n, int nonblock) {
                 return total > 0 ? total : -EINTR;
             }
         }
-        int was_empty = (sb->w == sb->r);
-        uint32 space = sb->cap - (sb->w - sb->r);
+        int was_empty = (sb_used_locked(sb) == 0);
+        uint32 space = sb->cap - sb_used_locked(sb);
         uint32 chunk = (uint32)n < space ? (uint32)n : space;
         uint32 pos = sb->w & (sb->cap - 1);
         uint32 first = sb->cap - pos;
@@ -827,13 +889,142 @@ static int sb_write(struct sockbuf *sb, const char *p, int n, int nonblock) {
     return total;
 }
 
+static void sb_zc_advance_locked(struct sockbuf *sb, uint32 n) {
+    uint64 pas[32];
+    int pn = 0;
+    while (n > 0 && sb->zn > 0) {
+        struct zc_seg *sg = &sb->zq[sb->zh];
+        uint32 take = sg->len < n ? sg->len : n;
+        if (take < sg->len) {
+            sg->off += take;
+            sg->len -= take;
+        } else {
+            pas[pn++] = sg->pa;
+            if (pn == 32) { kfree_phys_many(pas, pn); pn = 0; }
+            sb->zh++;
+            if (sb->zh == ZC_Q) sb->zh = 0;
+            sb->zn--;
+        }
+        sb->zbytes -= take;
+        n -= take;
+    }
+    if (pn) kfree_phys_many(pas, pn);
+}
+
+/* Consume n bytes from the head of the stream: zero-copy segments are
+ * always older than inline ring bytes. */
+static void sb_consume_locked(struct sockbuf *sb, uint32 n) {
+    uint32 zp = sb->zbytes < n ? sb->zbytes : n;
+    if (zp) sb_zc_advance_locked(sb, zp);
+    if (n > zp) sb->r += n - zp;
+}
+
+static void sb_copy_kbuf_locked(struct sockbuf *sb, char *dst, uint32 n) {
+    uint32 done = 0;
+    if (sb->zbytes) {
+        uint32 zleft = sb->zbytes < n ? sb->zbytes : n;
+        uint32 zi = sb->zh;
+        while (zleft > 0) {
+            struct zc_seg *sg = &sb->zq[zi];
+            uint32 take = sg->len < zleft ? sg->len : zleft;
+            memmove(dst + done, (const char *)zc_kva(sg), take);
+            done += take;
+            zleft -= take;
+            if (zleft) {
+                zi++;
+                if (zi == ZC_Q) zi = 0;
+            }
+        }
+    }
+    uint32 rem = n - done;
+    if (rem > 0) {
+        uint32 pos = sb->r & (sb->cap - 1);
+        uint32 first = sb->cap - pos;
+        if (first > rem) first = rem;
+        memmove(dst + done, sb->data + pos, first);
+        if (rem > first) memmove(dst + done + first, sb->data, rem - first);
+    }
+}
+
+static int sb_copyout_stream_resident(struct sockbuf *sb, pagetable_t pt,
+                                      uint64 uaddr, uint32 n) {
+    uint32 done = 0;
+    if (sb->zbytes) {
+        uint32 zleft = sb->zbytes < n ? sb->zbytes : n;
+        uint32 zi = sb->zh;
+        while (zleft > 0) {
+            struct zc_seg *sg = &sb->zq[zi];
+            uint32 take = sg->len < zleft ? sg->len : zleft;
+            if (copyout_resident(pt, uaddr + done,
+                                 (const char *)zc_kva(sg), take) < 0)
+                return -1;
+            done += take;
+            zleft -= take;
+            if (zleft) {
+                zi++;
+                if (zi == ZC_Q) zi = 0;
+            }
+        }
+    }
+    uint32 rem = n - done;
+    if (rem > 0) {
+        uint32 pos = sb->r & (sb->cap - 1);
+        uint32 first = sb->cap - pos;
+        if (first > rem) first = rem;
+        if (copyout_resident(pt, uaddr + done, sb->data + pos, first) < 0)
+            return -1;
+        done += first;
+        rem -= first;
+        if (rem > 0 &&
+            copyout_resident(pt, uaddr + done, sb->data, rem) < 0)
+            return -1;
+    }
+    return 0;
+}
+
+static int sb_copyout_stream_faulted(struct sockbuf *sb, pagetable_t pt,
+                                     uint64 uaddr, uint32 n) {
+    uint32 done = 0;
+    if (sb->zbytes) {
+        uint32 zleft = sb->zbytes < n ? sb->zbytes : n;
+        uint32 zi = sb->zh;
+        while (zleft > 0) {
+            struct zc_seg *sg = &sb->zq[zi];
+            uint32 take = sg->len < zleft ? sg->len : zleft;
+            if (copyout_faulted(pt, uaddr + done,
+                                (char *)zc_kva(sg), take) < 0)
+                return -1;
+            done += take;
+            zleft -= take;
+            if (zleft) {
+                zi++;
+                if (zi == ZC_Q) zi = 0;
+            }
+        }
+    }
+    uint32 rem = n - done;
+    if (rem > 0) {
+        uint32 pos = sb->r & (sb->cap - 1);
+        uint32 first = sb->cap - pos;
+        if (first > rem) first = rem;
+        if (copyout_faulted(pt, uaddr + done, sb->data + pos, first) < 0)
+            return -1;
+        done += first;
+        rem -= first;
+        if (rem > 0 &&
+            copyout_faulted(pt, uaddr + done, sb->data, rem) < 0)
+            return -1;
+    }
+    return 0;
+}
+
 static int sb_read_flags(struct sockbuf *sb, char *p, int n, int nonblock,
                          int peek, int waitall) {
     struct proc *cur = myproc();
     int total = 0;
     while (n > 0) {
         acquire(&sb->lock);
-        while (sb->r == sb->w) {
+        while (sb_used_locked(sb) == 0) {
             if (sb->closed) {
                 release(&sb->lock);
                 return total > 0 ? total : 0;
@@ -842,9 +1033,6 @@ static int sb_read_flags(struct sockbuf *sb, char *p, int n, int nonblock,
                 release(&sb->lock);
                 return total > 0 ? total : -EAGAIN;
             }
-            /* A blocked recv() must return EINTR on a caught signal, not
-             * silently re-sleep.  netserver's timed TCP_CRR loop exits its
-             * accept()/recv() with EINTR after the test alarm fires. */
             if (sock_interruptible(cur)) {
                 release(&sb->lock);
                 ns.tcp_read_eintr++;
@@ -858,24 +1046,18 @@ static int sb_read_flags(struct sockbuf *sb, char *p, int n, int nonblock,
                 return total > 0 ? total : -EINTR;
             }
         }
-        int was_full = (sb->w - sb->r == sb->cap);
-        uint32 avail = sb->w - sb->r;
+        int was_full = (sb_used_locked(sb) == sb->cap);
+        uint32 avail = sb_used_locked(sb);
         uint32 chunk = (uint32)n < avail ? (uint32)n : avail;
-        uint32 pos = sb->r & (sb->cap - 1);
-        uint32 first = sb->cap - pos;
-        if (first > chunk) first = chunk;
-        memmove(p, sb->data + pos, first);
-        if (chunk > first) memmove(p + first, sb->data, chunk - first);
-        if (!peek) sb->r += chunk;
+        sb_copy_kbuf_locked(sb, p, chunk);
+        if (!peek) sb_consume_locked(sb, chunk);
         if (was_full && !peek) sb_poll_notify();
-        int drained = (sb->r == sb->w);
-        if (!peek) sb_wake_writers(sb);   /* v21.46: same critical section */
+        int drained = (sb_used_locked(sb) == 0);
+        if (!peek) sb_wake_writers(sb);
         release(&sb->lock);
         total += (int)chunk;
         p += chunk;
         n -= (int)chunk;
-        /* A stream read returns as soon as some data is available unless
-         * the caller asked for MSG_WAITALL. */
         if (!waitall || drained || peek) break;
     }
     return total;
@@ -908,8 +1090,8 @@ static int sb_write_user(struct sockbuf *sb, uint64 uaddr, int n, int nonblock) 
             release(&sb->lock);
             return -EPIPE;
         }
-        if (sb->cap - (sb->w - sb->r) >= (uint32)n) {
-            int was_empty = (sb->w == sb->r);
+        if (sb->cap - sb_used_locked(sb) >= (uint32)n) {
+            int was_empty = (sb_used_locked(sb) == 0);
             uint32 pos = sb->w & (sb->cap - 1);
             uint32 first = sb->cap - pos;
             if (first > (uint32)n) first = (uint32)n;
@@ -964,14 +1146,47 @@ static int sb_write_user(struct sockbuf *sb, uint64 uaddr, int n, int nonblock) 
                 release(&sb->lock);
                 return total > 0 ? total : -EPIPE;
             }
-            if (sb->w - sb->r == sb->cap) {
+            if (n >= 4096 && sb->zq && sb->r == sb->w && sb->zn < ZC_Q) {
+                uint32 used = sb_used_locked(sb);
+                if (used < sb->cap) {
+                    uint32 space = sb->cap - used;
+                    uint32 chunk = (uint32)n < space ? (uint32)n : space;
+                    uint32 slots = ZC_Q - sb->zn;
+                    uint32 maxc = (slots > 1) ? (slots - 1) * PGSIZE : 0;
+                    if (maxc > 131072) maxc = 131072;
+                    if (chunk > maxc) chunk = maxc;
+                    if (chunk >= 4096) {
+                        struct zc_seg segs[34];
+                        int ns = user_pin_range(p->pagetable,
+                                                uaddr + (uint64)total,
+                                                chunk, segs, 34);
+                        if (ns > 0) {
+                            int was_empty = (used == 0);
+                            for (int i = 0; i < ns; i++) {
+                                sb->zq[sb->zt] = segs[i];
+                                sb->zt++;
+                                if (sb->zt == ZC_Q) sb->zt = 0;
+                            }
+                            sb->zn += (uint32)ns;
+                            sb->zbytes += chunk;
+                            if (was_empty) sb_poll_notify();
+                            sb_wake_readers(sb);
+                            release(&sb->lock);
+                            total += (int)chunk;
+                            n -= (int)chunk;
+                            continue;
+                        }
+                    }
+                }
+            }
+            if (sb_used_locked(sb) == sb->cap) {
                 if (nonblock) {
                     release(&sb->lock);
                     return total > 0 ? total : -EAGAIN;
                 }
             } else {
-                int was_empty = (sb->w == sb->r);
-                uint32 space = sb->cap - (sb->w - sb->r);
+                int was_empty = (sb_used_locked(sb) == 0);
+                uint32 space = sb->cap - sb_used_locked(sb);
                 uint32 chunk = (uint32)n < space ? (uint32)n : space;
                 uint32 pos = sb->w & (sb->cap - 1);
                 uint32 first = sb->cap - pos;
@@ -1018,7 +1233,7 @@ static int sb_write_user(struct sockbuf *sb, uint64 uaddr, int n, int nonblock) 
             release(&sb->lock);
             return total > 0 ? total : -EPIPE;
         }
-        while (sb->w - sb->r == sb->cap) {
+        while (sb_used_locked(sb) == sb->cap) {
             if (sb->closed || nonblock) {
                 release(&sb->lock);
                 return total > 0 ? total : (sb->closed ? -EPIPE : -EAGAIN);
@@ -1036,8 +1251,8 @@ static int sb_write_user(struct sockbuf *sb, uint64 uaddr, int n, int nonblock) 
                 return total > 0 ? total : -EINTR;
             }
         }
-        int was_empty = (sb->w == sb->r);
-        uint32 space = sb->cap - (sb->w - sb->r);
+        int was_empty = (sb_used_locked(sb) == 0);
+        uint32 space = sb->cap - sb_used_locked(sb);
         uint32 chunk = (uint32)n < space ? (uint32)n : space;
         if ((uint64)chunk > wrem) chunk = (uint32)wrem;
         uint32 pos = sb->w & (sb->cap - 1);
@@ -1068,6 +1283,8 @@ static int sb_read_user_flags(struct sockbuf *sb, uint64 uaddr, int n,
                               int nonblock, int peek, int waitall) {
     struct proc *p = myproc();
     int total = 0;
+    int prefaulted = 0;
+    uint64 pf_end = 0;
     if (n <= 0) return 0;
     if (n <= 1024 && !peek && !waitall) {
         /*
@@ -1076,21 +1293,13 @@ static int sb_read_user_flags(struct sockbuf *sb, uint64 uaddr, int n,
          * Saves the redundant user_prefault walk and one lock round trip
          * for the writer wakeup.  A faulting destination consumes the bytes,
          * which is what Linux does for a partially copied recv().
-         *
-         * v21.75: a *blocking* small read used to release the lock and drop
-         * into the generic loop below, paying a second acquire, a
-         * user_prefault walk and a copyout under the lock.  netperf RR
-         * always blocks here (the response has not arrived yet), so sleep
-         * in this same critical section and lift the bytes once they are
-         * there.  sleep() releases/reacquires sb->lock, so the flag checks
-         * below are unchanged.
          */
         char tmp[1024];
         char *dp = (char *)uvm_quick_userptr(p->pagetable, uaddr, (uint64)n, 1);
         if (!dp &&
             user_prefault(p->pagetable, uaddr, (uint64)n) != 0) return -EFAULT;
         acquire(&sb->lock);
-        while (sb->r == sb->w) {
+        while (sb_used_locked(sb) == 0) {
             if (sb->closed) {
                 release(&sb->lock);
                 return 0;
@@ -1116,16 +1325,12 @@ static int sb_read_user_flags(struct sockbuf *sb, uint64 uaddr, int n,
                 return -EINTR;
             }
         }
-        {
-            /* After a sleep the cached direct-map pointer was cleared above;
-             * revalidate it against the current page table once.  A mapping
-             * that changed while sleeping falls back to copyout_resident()
-             * below, which reports EFAULT / breaks COW as before. */
+        if (sb->zbytes == 0) {
             if (!dp)
                 dp = (char *)uvm_quick_userptr(p->pagetable, uaddr,
                                                (uint64)n, 1);
-            int was_full = (sb->w - sb->r == sb->cap);
-            uint32 avail = sb->w - sb->r;
+            int was_full = (sb_used_locked(sb) == sb->cap);
+            uint32 avail = sb_used_locked(sb);
             uint32 chunk = (uint32)n < avail ? (uint32)n : avail;
             uint32 pos = sb->r & (sb->cap - 1);
             uint32 first = sb->cap - pos;
@@ -1165,9 +1370,9 @@ static int sb_read_user_flags(struct sockbuf *sb, uint64 uaddr, int n,
             if (copyout(p->pagetable, uaddr, tmp, chunk) < 0) return -EFAULT;
             return (int)chunk;
         }
+        /* Zero-copy data is queued: use the general path below. */
+        release(&sb->lock);
     }
-    int prefaulted = 0;
-    uint64 pf_end = 0;
     while (n > 0) {
         /*
          * Resident one-shot fast path for large stream reads and for
@@ -1179,7 +1384,7 @@ static int sb_read_user_flags(struct sockbuf *sb, uint64 uaddr, int n,
          */
         if (!prefaulted) {
             acquire(&sb->lock);
-            if (sb->r == sb->w) {
+            if (sb_used_locked(sb) == 0) {
                 if (sb->closed) {
                     release(&sb->lock);
                     return total > 0 ? total : 0;
@@ -1189,23 +1394,17 @@ static int sb_read_user_flags(struct sockbuf *sb, uint64 uaddr, int n,
                     return total > 0 ? total : -EAGAIN;
                 }
             } else {
-                int was_full = (sb->w - sb->r == sb->cap);
-                uint32 avail = sb->w - sb->r;
+                int was_full = (sb_used_locked(sb) == sb->cap);
+                uint32 avail = sb_used_locked(sb);
                 uint32 chunk = (uint32)n < avail ? (uint32)n : avail;
-                uint32 pos = sb->r & (sb->cap - 1);
-                uint32 first = sb->cap - pos;
-                if (first > chunk) first = chunk;
-                int ok = copyout_resident(p->pagetable,
-                                          uaddr + (uint64)total,
-                                          sb->data + pos, first) == 0;
-                if (ok && chunk > first)
-                    ok = copyout_resident(p->pagetable,
-                                          uaddr + (uint64)total + first,
-                                          sb->data, chunk - first) == 0;
-                if (ok) {
-                    if (!peek) sb->r += chunk;
-                    if (was_full && !peek) sb_poll_notify();
-                    int drained = (sb->r == sb->w);
+                if (sb_copyout_stream_resident(sb, p->pagetable,
+                                               uaddr + (uint64)total,
+                                               chunk) == 0) {
+                    if (!peek) {
+                        sb_consume_locked(sb, chunk);
+                        if (was_full) sb_poll_notify();
+                    }
+                    int drained = (sb_used_locked(sb) == 0);
                     if (!peek) sb_wake_writers(sb);
                     release(&sb->lock);
                     total += (int)chunk;
@@ -1231,7 +1430,7 @@ static int sb_read_user_flags(struct sockbuf *sb, uint64 uaddr, int n,
         }
         uint64 wrem = pf_end - cur;
         acquire(&sb->lock);
-        while (sb->r == sb->w) {
+        while (sb_used_locked(sb) == 0) {
             if (sb->closed) {
                 release(&sb->lock);
                 return total > 0 ? total : 0;
@@ -1253,32 +1452,24 @@ static int sb_read_user_flags(struct sockbuf *sb, uint64 uaddr, int n,
                 return total > 0 ? total : -EINTR;
             }
         }
-        int was_full = (sb->w - sb->r == sb->cap);
-        uint32 avail = sb->w - sb->r;
+        int was_full = (sb_used_locked(sb) == sb->cap);
+        uint32 avail = sb_used_locked(sb);
         uint32 chunk = (uint32)n < avail ? (uint32)n : avail;
         if ((uint64)chunk > wrem) chunk = (uint32)wrem;
-        uint32 pos = sb->r & (sb->cap - 1);
-        uint32 first = sb->cap - pos;
-        if (first > chunk) first = chunk;
-        if (copyout_faulted(p->pagetable, uaddr + total, sb->data + pos, first) < 0) {
+        if (sb_copyout_stream_faulted(sb, p->pagetable,
+                                      uaddr + (uint64)total, chunk) < 0) {
             release(&sb->lock);
             return total > 0 ? total : -EFAULT;
         }
-        if (chunk > first &&
-            copyout_faulted(p->pagetable, uaddr + total + first, sb->data,
-                    chunk - first) < 0) {
-            release(&sb->lock);
-            return total > 0 ? total : -EFAULT;
+        if (!peek) {
+            sb_consume_locked(sb, chunk);
+            if (was_full) sb_poll_notify();
         }
-        if (!peek) sb->r += chunk;
-        if (was_full && !peek) sb_poll_notify();
-        int drained = (sb->r == sb->w);
-        if (!peek) sb_wake_writers(sb);   /* v21.46: same critical section */
+        int drained = (sb_used_locked(sb) == 0);
+        if (!peek) sb_wake_writers(sb);
         release(&sb->lock);
         total += (int)chunk;
         n -= (int)chunk;
-        /* A stream read returns as soon as some data is available unless
-         * the caller asked for MSG_WAITALL. */
         if (!waitall || drained || peek) break;
     }
     return total;
@@ -1394,11 +1585,59 @@ static int udp_send(struct socket *s, uint32 daddr, uint16 dport, uint64 uaddr,
     struct proc *p = myproc();
     struct udp_pkt *pkt = udp_send_pkt(s);
     if (!pkt) { ns.udp_drop_pool++; yield(); return n; }
-    if (n > 0 &&
-        copyin_resident(p->pagetable, pkt->data, uaddr, (uint)n) < 0 &&
-        copyin(p->pagetable, pkt->data, uaddr, n) < 0) {
-        udp_free(pkt);
-        return -EFAULT;
+    if (n > 0) {
+        int copied = 0;
+        if (n >= 8192) {
+            uint64 uva = uaddr;
+            uint32 p0 = (uint32)(PGSIZE - (uva & (PGSIZE - 1)));
+            if (p0 > (uint32)n) p0 = (uint32)n;
+            if (copyin_resident(p->pagetable, pkt->data, uva, p0) == 0 ||
+                copyin(p->pagetable, pkt->data, uva, p0) == 0) {
+                uint32 rem = (uint32)n - p0;
+                if (rem == 0) {
+                    pkt->inl = (int)p0;
+                    pkt->zc = 0;
+                    pkt->znseg = 0;
+                    copied = 1;
+                } else {
+                    struct zc_seg segs[ZC_MAX_SEGS];
+                    int ns = user_pin_range(p->pagetable, uva + p0, rem,
+                                            segs, ZC_MAX_SEGS);
+                    if (ns > 0) {
+                        memmove(pkt->zseg, segs,
+                                (uint64)ns * sizeof(struct zc_seg));
+                        pkt->inl = (int)p0;
+                        pkt->znseg = ns;
+                        pkt->zc = 1;
+                        copied = 1;
+                    } else if (
+                        copyin_resident(p->pagetable, pkt->data + p0,
+                                        uva + p0, rem) == 0 ||
+                        copyin(p->pagetable, pkt->data + p0,
+                               uva + p0, (int)rem) == 0) {
+                        pkt->inl = n;
+                        pkt->zc = 0;
+                        pkt->znseg = 0;
+                        copied = 1;
+                    }
+                }
+            }
+        } else if (
+            copyin_resident(p->pagetable, pkt->data, uaddr, (uint)n) == 0 ||
+            copyin(p->pagetable, pkt->data, uaddr, n) == 0) {
+            pkt->inl = n;
+            pkt->zc = 0;
+            pkt->znseg = 0;
+            copied = 1;
+        }
+        if (!copied) {
+            udp_free(pkt);
+            return -EFAULT;
+        }
+    } else {
+        pkt->inl = 0;
+        pkt->zc = 0;
+        pkt->znseg = 0;
     }
     uint32 src_addr = s->bound ? s->laddr : INADDR_LOOPBACK;
     uint16 src_port = s->bound ? s->lport : 0;
@@ -1436,6 +1675,52 @@ static int recv_addr_check(uint64 addr, uint64 addrlen_ptr) {
     if (copyin(myproc()->pagetable, (char *)&alen, addrlen_ptr, sizeof(alen)) < 0)
         return -EFAULT;
     if (alen < 0) return -EINVAL;
+    return 0;
+}
+
+static int udp_copyout_pkt(pagetable_t pt, uint64 uaddr,
+                           struct udp_pkt *pkt, uint32 copy) {
+    if (!pkt->zc) {
+        if (copyout_resident(pt, uaddr, pkt->data, copy) == 0) return 0;
+        return copyout(pt, uaddr, pkt->data, (int)copy) < 0 ? -1 : 0;
+    }
+    uint32 off = 0, rem = copy;
+    uint32 n0 = (uint32)pkt->inl < rem ? (uint32)pkt->inl : rem;
+    int ok = 1;
+    if (n0 > 0) {
+        if (copyout_resident(pt, uaddr, pkt->data, n0) < 0) ok = 0;
+        off += n0;
+        rem -= n0;
+    }
+    if (ok) {
+        for (int i = 0; i < pkt->znseg && rem > 0; i++) {
+            struct zc_seg *sg = &pkt->zseg[i];
+            uint32 take = sg->len < rem ? sg->len : rem;
+            if (copyout_resident(pt, uaddr + off,
+                                 (const char *)zc_kva(sg), take) < 0) {
+                ok = 0;
+                break;
+            }
+            off += take;
+            rem -= take;
+        }
+    }
+    if (ok) return 0;
+    off = 0;
+    rem = copy;
+    if (n0 > 0) {
+        if (copyout(pt, uaddr, pkt->data, (int)n0) < 0) return -1;
+        off += n0;
+        rem -= n0;
+    }
+    for (int i = 0; i < pkt->znseg && rem > 0; i++) {
+        struct zc_seg *sg = &pkt->zseg[i];
+        uint32 take = sg->len < rem ? sg->len : rem;
+        if (copyout(pt, uaddr + off, (char *)zc_kva(sg), (int)take) < 0)
+            return -1;
+        off += take;
+        rem -= take;
+    }
     return 0;
 }
 
@@ -1508,8 +1793,7 @@ static int udp_recv_ex(struct socket *s, uint64 uaddr, int n, int nonblock,
     ns.udp_recv++;
     int trunc = (n < plen) ? MSG_TRUNC : 0;
     if (copy > 0 &&
-        copyout_resident(p->pagetable, uaddr, pkt->data, (uint)copy) < 0 &&
-        copyout(p->pagetable, uaddr, pkt->data, copy) < 0) {
+        udp_copyout_pkt(p->pagetable, uaddr, pkt, (uint32)copy) < 0) {
         if (!peek) udp_free_owned(s, pkt);
         return -EFAULT;
     }
@@ -1616,6 +1900,7 @@ int socket_write_flags(struct socket *s, uint64 addr, int n, int flags) {
         if (!s->wpend) {
             s->wpend = sb_alloc();
             if (!s->wpend) return -ENOMEM;
+            s->wpend->zq = 0;   /* MSG_MORE staging is read by kernel sb_read */
         }
         return sb_write_user(s->wpend, addr, n, s->nonblock);
     }
@@ -2118,7 +2403,7 @@ int socket_poll_ex(struct socket *s, short events, int *closed) {
             release(&s->lock);
         } else if (s->rx) {
             acquire(&s->rx->lock);
-            if (s->rx->r != s->rx->w || s->rx->closed) rev |= POLLIN;
+            if (sb_used_locked(s->rx) > 0 || s->rx->closed) rev |= POLLIN;
             if (closed && s->rx->closed) *closed = 1;
             release(&s->rx->lock);
         }
@@ -2135,7 +2420,7 @@ int socket_poll_ex(struct socket *s, short events, int *closed) {
             rev |= POLLOUT;
         } else if (s->tx) {
             acquire(&s->tx->lock);
-            if (s->tx->w - s->tx->r < s->tx->cap) rev |= POLLOUT;
+            if (sb_used_locked(s->tx) < s->tx->cap) rev |= POLLOUT;
             release(&s->tx->lock);
         }
     }

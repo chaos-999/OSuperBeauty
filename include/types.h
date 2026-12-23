@@ -40,6 +40,13 @@ typedef short int16_t;
 
 typedef uint64 pde_t;
 
+/* Zero-copy stream/datagram segment: reference to one pinned user page. */
+struct zc_seg {
+    uint64 pa;
+    uint32 off;
+    uint32 len;
+};
+
 #ifndef NULL
 #define NULL ((void *)0)
 #endif
