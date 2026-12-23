@@ -3506,7 +3506,7 @@ static int dc_get(const char *path, struct dcache_ent *out, uint64 *genp) {
     struct dcache_ent *e = &dc_tab[h & (DC_SLOTS - 1)];
     /* e->gen == gen (dc_gen starts at 1) excludes zero-initialised slots;
      * ino == 0 marks a cached negative result whose error is in off. */
-    if (e->gen == gen && e->hash == h && e->plen == l &&
+    if (e->ino != 0 && e->gen == gen && e->hash == h && e->plen == l &&
         memcmp(e->path, path, (uint64)l + 1) == 0) {
         *out = *e;
         hit = 1;
@@ -3540,6 +3540,12 @@ static void dc_put(const char *path, uint32 ino, uint64 lb, uint32 off,
 /* Cache a missing path (negative dentry).  Like positive entries it dies on
  * the next namespace mutation because dc_gen is bumped there. */
 static void dc_put_neg(const char *path, int err, uint64 gen) {
+    /* Negative dcache entries are unsafe with open(O_CREAT): the create path
+     * can cache a miss during its own lookup and never bumps dc_gen after the
+     * file is created, making subsequent stat/rm/chmod see stale ENOENT.
+     * Keep the positive cache; do not cache negative lookups. */
+    (void)path; (void)err; (void)gen;
+    return;
     uint32 h;
     uint16 l;
     if (dc_path_key(path, &h, &l) != 0)
