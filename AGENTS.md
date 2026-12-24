@@ -1,3 +1,12 @@
+## 2026-12-24 14:12 **平台 2794.1261 达成（Accpted，GitLab main 7ae8b5e；真实 rank 2 / 官方 rank 3）**
+
+- **提交与结果**：2026-12-24 12:39:00 提交 `7ae8b5e`（v22-c5p1），12:40:29 开始评测，13:20:15 结束，**Accpted，总分 2794.12609742246**（nonLTP 1794.1261 + LTP 1000；LTP raw 20193：glibc 10151 / musl 10042）。
+- **分组**：basic 408、busybox 216、libctest 434、lua 36、lmbench 272.6536、libcbench 149.8807、iozone 158.8901、iperf 47.4396、netperf 39.5528、cyclictest 31.7094。
+- **排名（14:11:47 快照）**：真实 rank 2，官方 rank 3（rank 1 为旧异常行“醉生梦”）；有效第一“做啥都队”2794.8373，差距 0.7112。
+- **修复背景**：5a0e3b8 平台编译在 `kernel/fs/VFS_ext.c` 触发 `-Werror=maybe-uninitialized`（us[1].p / ds[1].p/len）；7ae8b5e 将 `b68_useg us[2]/ds[2]` 显式零初始化，官方镜像构建通过并完成 111 `shift=1` 全量（性能 699.9607、LTP 20193、busybox 54×4、0 panic）。
+- **证据**：`/tmp/opencode/official-2794/{page.txt,compile_out.txt}`、`/tmp/opencode/rank_history/latest.csv|json`；111 预验证 `/tmp/opencode/final-c5p1f-111-run/`。
+- **状态**：GitLab main = `7ae8b5e`；**已冻结，不再提交覆盖**。完整交接见 `mydocs/95-2800.5-final-push-handoff-2026-12-24.md`。
+
 ## 2026-12-16 06:00 **官方 2712.41 达成（目标 2705+；v21.81 = 83893b7；rank 12）**
 
 - **提交与结果**：2026-12-16 00:58:59 手动提交入队（前面 32 个），01:06 弹窗 32 → 01:28 29 → 01:58 24 → 02:28 20 → 02:59 17 → 03:29 14 → 03:59 9 → 04:24 5 → 04:44 3 → 05:00 1 → 05:10 开始评测（“正在评判......, 请稍等 / 正在准备运行......”）→ **06:00 出分 2712.4059 Accpted**（nonLTP 1712.4059 + LTP 1000，LTP raw 20201）。排行榜我队 `last_submit=2026-12-16 00:58:59`、`total=2712.4059`、`subs=44`、官方排名 12（真实 11）。**代码 = main v21.81 = v2228（83893b7），本地 2755.85、217 2706.15**。
@@ -31,7 +40,23 @@
 - **13:21 本地 v2266 出分 2756.02**（wall 1637s，0 panic；cy28.2/io157.7/ip42.7/lc145.5/lm249.7/np38.3）。原始低主要因 LA iperf-glibc 两次 TCP 测试 `control socket has closed unexpectedly`（-1.96）与 Pagefaults 抽奖；LA libcbench 相对 v2263 +0.82（vs v2240 +1.20：malloc big/tiny 大幅提速），LA lmbench-glibc +0.22，RV user-space 宿主噪声 -0.64。**13:22 本地 v2267 启动**（含精准 TLB 失效 sfence_vma_va/invtlb 0x5 于 cow_break/zero_page_unshare/vmaunmap/mprotect 小范围）。217 v2263 已过 libcbench（+1.38）、LA iperf/netperf +0.19 无 flake，仍在跑。
 - **13:30 217 v2263 中后期（除 RV iozone/cy 外全部完成）**：已完成组相对 v2240 总 **+4.60**：RV lmbench-glibc +1.04、lmbench-musl +1.20、libcbench-glibc +0.45、musl +0.67、netperf +0.21；LA lmbench-glibc +0.38、musl +0.50、libcbench +0.26、iperf +0.09、iozone-musl +0.42、cy net ~0；RV iperf-glibc -0.74（BASIC_UDP 448 vs839 等宿主/网络抖动）、LA cy glibc -0.68/musl +0.57 抖动。若 RV iozone/cy 不崩，217 v2263 预期显著高于 v2240 2708.47。
 - **13:32 217 v2263 出分 2711.99（217 新最高，晋级 main）**（wall 2358s，0 panic，LTP 20198，groups 21/22；cy26.8/io154.3/ip41.2/np36.2/four258.5/lm227.7/lc131.8）。相对 v2240 2708.47 **+3.52**：lmbench 224.6→227.7 (+3.1，RV gloss/musl +1.04/+1.20、LA +0.38/+0.50)、libcbench 130.4→131.8 (+1.4)、netperf +0.3、iozone +0.6、cy -1.3 抖动、iperf -0.6 抖动；本地 v2263 2757.82 raw 持平 + 归一化约 +1.8；双口径确认正向，**已更新 main = v21.84（代码 v2263）/ tag `final-v21.84-local-2757` 并推送 GitLab**。**13:34:14 217 v2267 启动**（waiter `sh_2827ea1a3001jI7JyFuv7yhgSB`），本地 v2267 13:22 起运行中。平台 2720.74 rank16 仍待新 main 提交（门槛 rank15 2723.29）。
-- 之前 v2234/v2249 等失败项保持弃用；main 仍 v21.83=a4b4d3f（v2240），平台官方 2720.74 不乱覆盖。
+- 之前 v2234/v2249 等失败项保持弃用；**main 已更新 v21.84 = ee94160（代码 v2263），tag `final-v21.84-local-2757` 已推 GitLab 并核对 remote**（local 2757.82 / 217 2711.99）。平台官方仍 2720.74（rank 16，前15门槛 2723.29）；**13:35 平台提交失败：SSO 会话过期，auth.educg.net 要求重新登录（含验证码），需用户刷新平台登录后再提交 v21.84**。
+
+- **13:55 v2268/v2269 准备**：v2268 = v2267 + LA exec/proc_free_asid 用 `invtlb 0x4` ASID 定向失效取代全量 `invtlb 0x0`（新 ASID 由位图保证无 stale 项）；v2269 追加：删掉 RV `w_satp` 后冗余的全量 `sfence_vma`（exec 2 处 + proc freeproc 1 处；proc_use_pagetable 本来就依赖 QEMU satp 写自动刷 TLB，可省每次 exec/进程回收约 28µs）。已同步 217 `/srv/oscomp/submit/v2268-217` 待 v2267 结束后启动；本地 v2267 13:22 起、LA 已完成、RV 仍在 lmbench/iozone；217 v2267 13:34 起仍在跑（LA 已过 ltp-musl/iperf，RV 已过 netperf）。平台登录仍阻塞：13:51 再次 refresh_session 仍落 auth.educg.net 登录页（需验证码/人工登录）。
+
+- **14:04 本地 v2267 出分 2758.27（本地新最高）**（wall 2544s，0 panic；cy27.3/io157.9/ip44.4/lc145.6/lm250.9/np38.2，LTP 20198）。相对 v2240 +0.31：libcbench +1.17（glibc +0.51/musl +0.66）、lmbench-glibc +0.83、iozone +0.28、netperf +0.13，但 cyclictest -1.38 与 lmbench-musl -0.74（Pagefaults 抽奖）拖低；v2267 本地 LA/RV 均无 panic。**14:05 本地 v2268 启动**（v2267 + LA ASID 定向失效 + RV 去冗余 sfence），已挂 waiter。217 v2267 13:34:14 起仍在跑，完成后立即切 217 v2268（已同步）。
+
+- **14:07 目标更新：2 小时内 217 冲 2720+**。217 v2267（13:34）与 v2268（14:07，并行第二个 docker，独立 submit 目录）同时在跑；本地 v2268 14:05 起跑。已备 **v2270 = v2268 + uvmunmap 小范围定向 TLB 失效/去 growproc 冗余 flush + 本地/217 test_pre 将 cyclictest 移到 lmbench/iozone 之前（仍保留 /bin 链接准备与全部测试语义）**，已编译并入队、源树同步 217 `/srv/oscomp/submit/v2270-217`。若 v2267/v2268 未达 2720，本地/217 出结果后立即上 v2270。
+
+- **14:20 217 v2267 出分 2710.84**（wall 2778s，0 panic；cy27.3/io154.3/ip39.2/np36.2/four257.0/lm228.3/lc131.6）：lmbench 228.3 比 v2263 227.7 **再 +0.6**（LA lmbench-glibc/musl 对 v2240 +0.79/+0.57，RV +1.07/+1.25），cy +0.5；但 LA iperf-musl 一次 flake -1.76、RV iperf-glibc 偏低 -0.82，导致原始总分略低于 v2263 的 2711.99。**14:21:25 217 v2270 启动**（v2268/v2269 + uvmunmap 定向失效 + cyclictest 移到 lmbench/iozone 前，waiter `sh_282aa0108001bt0aF1bn44pziJ`），此轮为单机独占干净跑；本地 v2268 仍在跑（LTP），完成后接本地 v2270。
+
+- **15:17 217 v2270 出分 2704.32**（wall 3338s，0 panic；cy26.6/io151.4/ip38.5/np36.1/four252.6/lm225.7/lc132.1），低于 v2263 2711.99（iperf RV -1.4/-1.25、LA iozone-glibc -2.01 等 flake/顺序影响）；本地 v2270 2756.29（cy 26.6 下降）。v2270 不晋级。
+- **15:19 v2276 双机启动（目标 217 2730+）**：基于 v2268（本地 2758.26）实现 **低地址 VA0 固定 trapframe 映射 + S-only PTE**：uservec/userret 用 x0 直接访存，移除 RV 全部 3 个 sscratch CSR、LA 全部 4 个 SAVE0 CSR；LA `usertrapret` 用 `prmd_dirty` 跳过常态 PRMD 常数写（kerneltrap/forkret 置脏）；initcode 链接改 `-Ttext 0x1000`、`userinit` 用 VA 0x1000 与 trapframe 页 0；`uvmcopy/uvmfree` 跳过页 0；CLONE_VM 共享页表在 `proc_use_pagetable` 按当前线程更新 VA0 PTE（`pt_shared` 双方置位）。本地 15:19、217 15:18:59 启动，wait 见后台。AGENTS 及时记录，减少无效轮询。
+
+- **15:20-15:50 快速筛选结果**：v2276（低 VA0 固定 trapframe）在 217 上 RV libcbench 比 v2263 低 1.35/1.04，明确负向弃用；v2278（v2268 + sysfile.c -O2）本地/217 libcbench 基本持平（LA +0.35/+0.05，RV -0.13/-0.06），可保留但收益小。v2281 = v2268 + sysfile.c -O2 + sysfile LA/RV 之外重新开启 v2279 的 block cache 8192、RV 回退逐页 sfence（QEMU 为全量刷新，改回单次全刷）、LA string/socket/ramfs 选择性 -O3；并把 LTP 移到 test_pre 末尾（性能组先跑，便于快速部分出分），15:46 启动后部分/全量待出。
+- **15:51 v2283 双机启动：把 per-proc VMA 表移出 struct proc**。发现 kernel BSS 258 MB，其中 `proc[NPROC]` 因内嵌 `vmas[6144]` 每槽约 338 KB（总 177 MB），所有 NPROC 扫描（reparent/wait/kill/procfs）触碰 512 个分散页。v2283 将 `vmas` 改为动态指针 + `vma_cap`（初始 64，按需倍增到 6144，跨 slot 复用保留），新增 `vma_ensure()`，在 allocproc/fork/clone/mprotect/mmap/shmat/append 前扩容；kernel-rv BSS 从 258 MB 降到 82 MB。本地与 217 15:51 启动，运行 perf 组在 LTP 前；SSO 仍过期需用户重新登录才可提交平台。
+
+- **16:32-16:37 v2284/v2285**：v2283 在 217 部分结果中性（RV lmbench +0.21/-0.34、libcbench -1.4、cy +0.46/+0.61；LA iozone-glibc 抽到 2 格 0 值 flake -3.87）；v2284 = v2283 + proc_active 位图加速 reparent/waitid/kill/sigsend/sigsuspend/LA tick shell 扫描，本地 libcbench RV -0.10/+0.24、LA +0.57/+0.33 对 v2263 ≈ +1.04（iperf 本地 flake -2.9 属噪声）。**v2285 = v2284 + 热代码/热数据链接布局**：`-ffunction-sections -fdata-sections`，链接脚本把 usertrap/syscall/pipe/copy/sched 等约 60 个热函数和 cpus/cfs_mask/ticks/sleep_q/sb_pool/b68/dc_tab/ramfs 等热数据聚到开头（swtch.S 改 `.text.swtch`），kernel-rv 热代码从分散 80 页缩到 7 页；16:36:40 在 217 启动（上次 v2285 因 rsync 时 submit 目录缺失导致 Compile Error，已重新同步 19 文件并启动成功）。本地 v2284 16:32 启动、perf 组先跑（LTP 后）在收尾。平台 SSO 仍过期（刚测仍落 auth.educg.net 登录页）。
 
 ## 2026-12-17 08:33 **新目标：平台优化到 2730（当前 2720.74）**
 

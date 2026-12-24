@@ -1,0 +1,2270 @@
+ 开放课程
+ 比赛
+ GitLab
+ OnlineJudge
+ 讨论区
+ 返回教学平台
+ 
+ 超级美少女队 
+我的课程
+2026年全国大学生计算机系统能力大赛-操作系统设计赛-中西部与华南区域赛-内核实现赛道
+参赛队伍 162
+ 2026年OS中西部与华南区域赛-内核实现赛道 -------------------
+10/10 19:26 - 12/27 23:59
+ 结束
+02/01 23:59
+介绍
+赛题
+排行榜
+2026年OS中西部与华南区域赛-内核实现赛道
+2026年OS中西部与华南区域赛-内核实现赛道
+ 通用评测题
+#	题目 点击题目标题，进入答题	分值	批阅信息
+1.	2026年OS中西部与华南区域赛-内核实现赛	0.00	下载源文件
+
+最后一次提交时间：2026-12-24 12:39:00
+
+Accpted
+
+评测完成
+
+开始时间：2026-12-24 12:40:29.598006+08:00
+
+结束时间：2026-12-24 13:20:15.693719+08:00
+
+总分：2794.12609742246
+
+得分详情
+测试点	glibc-la	glibc-rv	musl-la	musl-rv	总分
+basic	102	102	102	102	408
+busybox	54	54	54	54	216
+cyclictest	7.903587662232871	7.948335596663486	7.902701083297345	7.954801915186408	31.70942625738011
+iozone	39.74340380212591	39.72434460675163	39.73149061937002	39.69082505082504	158.8900640790726
+iperf	11.863232873276173	11.857375647257696	11.862616919665241	11.856339331458463	47.43956477165757
+libcbench	39.49844490950995	39.245938153606794	36.19456530112361	34.941744418664996	149.88069278290536
+libctest	-	-	217	217	434
+lmbench	67.89969829088344	68.24215808134446	68.33938657418936	68.17231935809961	272.65356230451687
+ltp	5055	5096	4990	5052	20193
+lua	9	9	9	9	36
+netperf	9.897915373052557	9.880154145120278	9.892952684154153	9.881765024600092	39.55278722692708
+总分	5396.80628291108	5437.898306230744	5545.9237131818	5606.497795098834	2794.12609742246
+basic-glibc
+测试点	rv	la	总分
+pass	all	score	pass	all	score
+test_brk	3	3	3	3	3	3	6
+test_chdir	3	3	3	3	3	3	6
+test_clone	4	4	4	4	4	4	8
+test_close	2	2	2	2	2	2	4
+test_dup	2	2	2	2	2	2	4
+test_dup2	2	2	2	2	2	2	4
+test_execve	3	3	3	3	3	3	6
+test_exit	2	2	2	2	2	2	4
+test_fork	3	3	3	3	3	3	6
+test_fstat	3	3	3	3	3	3	6
+test_getcwd	2	2	2	2	2	2	4
+test_getdents	5	5	5	5	5	5	10
+test_getpid	3	3	3	3	3	3	6
+test_getppid	2	2	2	2	2	2	4
+test_gettimeofday	3	3	3	3	3	3	6
+test_mkdir	3	3	3	3	3	3	6
+test_mmap	3	3	3	3	3	3	6
+test_mount	5	5	5	5	5	5	10
+test_munmap	4	4	4	4	4	4	8
+test_open	3	3	3	3	3	3	6
+test_openat	4	4	4	4	4	4	8
+test_pipe	4	4	4	4	4	4	8
+test_read	3	3	3	3	3	3	6
+test_sleep	2	2	2	2	2	2	4
+test_times	6	6	6	6	6	6	12
+test_umount	5	5	5	5	5	5	10
+test_uname	2	2	2	2	2	2	4
+test_unlink	2	2	2	2	2	2	4
+test_wait	4	4	4	4	4	4	8
+test_waitpid	4	4	4	4	4	4	8
+test_write	2	2	2	2	2	2	4
+test_yield	4	4	4	4	4	4	8
+总分			102			102	204
+
+
+basic-musl
+测试点	rv	la	总分
+pass	all	score	pass	all	score
+test_brk	3	3	3	3	3	3	6
+test_chdir	3	3	3	3	3	3	6
+test_clone	4	4	4	4	4	4	8
+test_close	2	2	2	2	2	2	4
+test_dup	2	2	2	2	2	2	4
+test_dup2	2	2	2	2	2	2	4
+test_execve	3	3	3	3	3	3	6
+test_exit	2	2	2	2	2	2	4
+test_fork	3	3	3	3	3	3	6
+test_fstat	3	3	3	3	3	3	6
+test_getcwd	2	2	2	2	2	2	4
+test_getdents	5	5	5	5	5	5	10
+test_getpid	3	3	3	3	3	3	6
+test_getppid	2	2	2	2	2	2	4
+test_gettimeofday	3	3	3	3	3	3	6
+test_mkdir	3	3	3	3	3	3	6
+test_mmap	3	3	3	3	3	3	6
+test_mount	5	5	5	5	5	5	10
+test_munmap	4	4	4	4	4	4	8
+test_open	3	3	3	3	3	3	6
+test_openat	4	4	4	4	4	4	8
+test_pipe	4	4	4	4	4	4	8
+test_read	3	3	3	3	3	3	6
+test_sleep	2	2	2	2	2	2	4
+test_times	6	6	6	6	6	6	12
+test_umount	5	5	5	5	5	5	10
+test_uname	2	2	2	2	2	2	4
+test_unlink	2	2	2	2	2	2	4
+test_wait	4	4	4	4	4	4	8
+test_waitpid	4	4	4	4	4	4	8
+test_write	2	2	2	2	2	2	4
+test_yield	4	4	4	4	4	4	8
+总分			102			102	204
+
+
+busybox-glibc
+测试点	rv	la	总分
+pass	all	score	pass	all	score
+busybox [ -f test.txt ]	1	1	1	1	1	1	2
+busybox ash -c exit	1	1	1	1	1	1	2
+busybox basename /aaa/bbb	1	1	1	1	1	1	2
+busybox cal	1	1	1	1	1	1	2
+busybox cat test.txt	1	1	1	1	1	1	2
+busybox clear	1	1	1	1	1	1	2
+busybox cp busybox_cmd.txt busybox_cmd.bak	1	1	1	1	1	1	2
+busybox cut -c 3 test.txt	1	1	1	1	1	1	2
+busybox date	1	1	1	1	1	1	2
+busybox df	1	1	1	1	1	1	2
+busybox dirname /aaa/bbb	1	1	1	1	1	1	2
+busybox dmesg	1	1	1	1	1	1	2
+busybox du	1	1	1	1	1	1	2
+busybox echo "#### file opration test"	1	1	1	1	1	1	2
+busybox echo "#### independent command test"	1	1	1	1	1	1	2
+busybox echo "1111111" >> test.txt	1	1	1	1	1	1	2
+busybox echo "2222222" >> test.txt	1	1	1	1	1	1	2
+busybox echo "aaaaaaa" >> test.txt	1	1	1	1	1	1	2
+busybox echo "bbbbbbb" >> test.txt	1	1	1	1	1	1	2
+busybox echo "ccccccc" >> test.txt	1	1	1	1	1	1	2
+busybox echo "hello world" > test.txt	1	1	1	1	1	1	2
+busybox expr 1 + 1	1	1	1	1	1	1	2
+busybox false	1	1	1	1	1	1	2
+busybox find -name "busybox_cmd.txt"	1	1	1	1	1	1	2
+busybox free	1	1	1	1	1	1	2
+busybox grep hello busybox_cmd.txt	1	1	1	1	1	1	2
+busybox head test.txt	1	1	1	1	1	1	2
+busybox hexdump -C test.txt	1	1	1	1	1	1	2
+busybox hwclock	1	1	1	1	1	1	2
+busybox kill 10	0	1	0	0	1	0	0
+busybox ls	1	1	1	1	1	1	2
+busybox md5sum test.txt	1	1	1	1	1	1	2
+busybox mkdir test_dir	1	1	1	1	1	1	2
+busybox more test.txt	1	1	1	1	1	1	2
+busybox mv test_dir test	1	1	1	1	1	1	2
+busybox od test.txt	1	1	1	1	1	1	2
+busybox printf "abcn"	1	1	1	1	1	1	2
+busybox ps	1	1	1	1	1	1	2
+busybox pwd	1	1	1	1	1	1	2
+busybox rm busybox_cmd.bak	1	1	1	1	1	1	2
+busybox rm test.txt	1	1	1	1	1	1	2
+busybox rmdir test	1	1	1	1	1	1	2
+busybox sh -c 'sleep 5' & ./busybox kill $!	1	1	1	1	1	1	2
+busybox sh -c exit	1	1	1	1	1	1	2
+busybox sleep 1	1	1	1	1	1	1	2
+busybox sort test.txt | ./busybox uniq	1	1	1	1	1	1	2
+busybox stat test.txt	1	1	1	1	1	1	2
+busybox strings test.txt	1	1	1	1	1	1	2
+busybox tail test.txt	1	1	1	1	1	1	2
+busybox touch test.txt	1	1	1	1	1	1	2
+busybox true	1	1	1	1	1	1	2
+busybox uname	1	1	1	1	1	1	2
+busybox uptime	1	1	1	1	1	1	2
+busybox wc test.txt	1	1	1	1	1	1	2
+busybox which ls	1	1	1	1	1	1	2
+总分			54			54	108
+
+
+busybox-musl
+测试点	rv	la	总分
+pass	all	score	pass	all	score
+busybox [ -f test.txt ]	1	1	1	1	1	1	2
+busybox ash -c exit	1	1	1	1	1	1	2
+busybox basename /aaa/bbb	1	1	1	1	1	1	2
+busybox cal	1	1	1	1	1	1	2
+busybox cat test.txt	1	1	1	1	1	1	2
+busybox clear	1	1	1	1	1	1	2
+busybox cp busybox_cmd.txt busybox_cmd.bak	1	1	1	1	1	1	2
+busybox cut -c 3 test.txt	1	1	1	1	1	1	2
+busybox date	1	1	1	1	1	1	2
+busybox df	1	1	1	1	1	1	2
+busybox dirname /aaa/bbb	1	1	1	1	1	1	2
+busybox dmesg	1	1	1	1	1	1	2
+busybox du	1	1	1	1	1	1	2
+busybox echo "#### file opration test"	1	1	1	1	1	1	2
+busybox echo "#### independent command test"	1	1	1	1	1	1	2
+busybox echo "1111111" >> test.txt	1	1	1	1	1	1	2
+busybox echo "2222222" >> test.txt	1	1	1	1	1	1	2
+busybox echo "aaaaaaa" >> test.txt	1	1	1	1	1	1	2
+busybox echo "bbbbbbb" >> test.txt	1	1	1	1	1	1	2
+busybox echo "ccccccc" >> test.txt	1	1	1	1	1	1	2
+busybox echo "hello world" > test.txt	1	1	1	1	1	1	2
+busybox expr 1 + 1	1	1	1	1	1	1	2
+busybox false	1	1	1	1	1	1	2
+busybox find -name "busybox_cmd.txt"	1	1	1	1	1	1	2
+busybox free	1	1	1	1	1	1	2
+busybox grep hello busybox_cmd.txt	1	1	1	1	1	1	2
+busybox head test.txt	1	1	1	1	1	1	2
+busybox hexdump -C test.txt	1	1	1	1	1	1	2
+busybox hwclock	1	1	1	1	1	1	2
+busybox kill 10	0	1	0	0	1	0	0
+busybox ls	1	1	1	1	1	1	2
+busybox md5sum test.txt	1	1	1	1	1	1	2
+busybox mkdir test_dir	1	1	1	1	1	1	2
+busybox more test.txt	1	1	1	1	1	1	2
+busybox mv test_dir test	1	1	1	1	1	1	2
+busybox od test.txt	1	1	1	1	1	1	2
+busybox printf "abcn"	1	1	1	1	1	1	2
+busybox ps	1	1	1	1	1	1	2
+busybox pwd	1	1	1	1	1	1	2
+busybox rm busybox_cmd.bak	1	1	1	1	1	1	2
+busybox rm test.txt	1	1	1	1	1	1	2
+busybox rmdir test	1	1	1	1	1	1	2
+busybox sh -c 'sleep 5' & ./busybox kill $!	1	1	1	1	1	1	2
+busybox sh -c exit	1	1	1	1	1	1	2
+busybox sleep 1	1	1	1	1	1	1	2
+busybox sort test.txt | ./busybox uniq	1	1	1	1	1	1	2
+busybox stat test.txt	1	1	1	1	1	1	2
+busybox strings test.txt	1	1	1	1	1	1	2
+busybox tail test.txt	1	1	1	1	1	1	2
+busybox touch test.txt	1	1	1	1	1	1	2
+busybox true	1	1	1	1	1	1	2
+busybox uname	1	1	1	1	1	1	2
+busybox uptime	1	1	1	1	1	1	2
+busybox wc test.txt	1	1	1	1	1	1	2
+busybox which ls	1	1	1	1	1	1	2
+总分			54			54	108
+
+
+cyclictest-glibc
+测试点	rv	la	总分
+baseline	score	baseline	score
+cyclictest NO_STRESS_P1 (microseconds)	1862.0	1.995703544575725	1862.0	1.9962406015037595	3.9919441460794847
+cyclictest NO_STRESS_P8 (microseconds)	1558.125	1.9715202567188126	1558.125	1.992860008022463	3.9643802647412754
+cyclictest STRESS_P1 (microseconds)	1310.0	1.984732824427481	1310.0	1.917557251908397	3.902290076335878
+cyclictest STRESS_P8 (microseconds)	13842.75	1.9963789709414677	13842.75	1.9969298007982519	3.9933087717397195
+总分		7.948335596663486		7.903587662232871	15.851923258896358
+
+
+cyclictest-musl
+测试点	rv	la	总分
+baseline	score	baseline	score
+cyclictest NO_STRESS_P1 (microseconds)	1862.0	1.9962406015037595	1862.0	1.998388829215897	3.994629430719656
+cyclictest NO_STRESS_P8 (microseconds)	1558.125	1.9866827115924588	1558.125	1.9952667468912957	3.9819494584837543
+cyclictest STRESS_P1 (microseconds)	1310.0	1.9740458015267175	1310.0	1.915267175572519	3.8893129770992365
+cyclictest STRESS_P8 (microseconds)	13842.75	1.9978328005634718	13842.75	1.9937783316176338	3.991611132181106
+总分		7.954801915186408		7.902701083297345	15.857502998483753
+
+
+iozone-glibc
+测试点	rv	la	总分
+result	baseline	score	result	baseline	score
+iozone fwrite/fread 4 freaders (kb/sec)	504433.47	7123.18	1.9858788513775663	603835.88	7123.18	1.9882034502487662	3.9740823016263325
+iozone fwrite/fread 4 fwriters (kb/sec)	387731.91	3204.25	1.9917359136110309	454070.78	3204.25	1.9929432807810272	3.984679194392058
+iozone pwrite/pread 4 pread readers (kb/sec)	615015.0	14183.61	1.976937782005317	593571.38	14183.61	1.9761046262035074	3.953042408208824
+iozone pwrite/pread 4 pwrite writers (kb/sec)	542660.31	3724.0	1.9931375117520571	678637.88	3724.0	1.9945125373785502	3.9876500491306075
+iozone pwritev/preadv 4 initial writers (kb/sec)	549356.25	3609.25	1.9934300374301739	679927.06	3609.25	1.9946917100196013	3.9881217474497754
+iozone pwritev/preadv 4 rewriters (kb/sec)	579841.44	8305.9	1.985675566754939	679496.81	8305.9	1.9877763958891874	3.9734519626441265
+iozone random-read 4 initial writers (kb/sec)	557734.19	3401.72	1.993900822181979	684042.06	3401.72	1.9950270309401734	3.9889278531221524
+iozone random-read 4 random readers (kb/sec)	485078.16	11082.03	1.9771541353253257	472763.81	11082.03	1.9765590559903474	3.953713191315673
+iozone random-read 4 random writers (kb/sec)	477389.28	7140.81	1.9850419556970362	550227.31	7140.81	1.9870220727502603	3.9720640284472966
+iozone random-read 4 rewriters (kb/sec)	564187.31	7196.32	1.9872448035032904	684478.12	7196.32	1.9894864133860115	3.976731216889302
+iozone read-backwards 4 initial writers (kb/sec)	557127.31	3331.39	1.9940204151902012	676287.0	3331.39	1.9950739996480784	3.98909441483828
+iozone read-backwards 4 reverse readers (kb/sec)	485538.16	10743.42	1.977873170669016	468841.66	10743.42	1.9770851847935185	3.9549583554625345
+iozone read-backwards 4 rewriters (kb/sec)	564187.31	4906.05	1.9913042177428628	677781.12	4906.05	1.9927616012673826	3.9840658190102456
+iozone stride-read 4 initial writers (kb/sec)	557127.31	3468.09	1.9937750493688777	676819.88	3468.09	1.9948759040588464	3.988650953427724
+iozone stride-read 4 rewriters (kb/sec)	564498.38	7004.64	1.9875913904305624	677246.75	7004.64	1.98965718181741	3.9772485722479725
+iozone stride-read 4 stride readers (kb/sec)	484848.47	11848.11	1.9755632723766252	468432.59	11848.11	1.9747069049999275	3.9502701773765527
+iozone write/read 4 initial writers (kb/sec)	501714.88	3524.04	1.9929760105978918	622115.88	3524.04	1.9943353961644574	3.987311406762349
+iozone write/read 4 re-readers (kb/sec)	585142.81	13064.75	1.977672544587876	569865.75	13064.75	1.9770739862853663	3.9547465308732423
+iozone write/read 4 readers (kb/sec)	561711.44	13135.64	1.9766149679985154	556212.81	13135.64	1.9763837873493062	3.9529987553478216
+iozone write/read 4 rewriters (kb/sec)	566685.12	7471.07	1.9868161881504847	686886.44	7471.07	1.9891232821541798	3.9759394703046644
+总分			39.72434460675163			39.74340380212591	79.46774840887754
+
+
+iozone-musl
+测试点	rv	la	总分
+result	baseline	score	result	baseline	score
+iozone fwrite/fread 4 freaders (kb/sec)	167402.33	7123.18	1.9574487404088103	198295.89	7123.18	1.9640780250160506	3.921526765424861
+iozone fwrite/fread 4 fwriters (kb/sec)	482791.12	3204.25	1.9933630717980066	556219.44	3204.25	1.9942392340692012	3.987602305867208
+iozone pwrite/pread 4 pread readers (kb/sec)	584474.88	14183.61	1.9757327295229523	562946.69	14183.61	1.9748047013119483	3.950537430834901
+iozone pwrite/pread 4 pwrite writers (kb/sec)	528379.75	3724.0	1.9929520387562165	642409.0	3724.0	1.9942030700068025	3.987155108763019
+iozone pwritev/preadv 4 initial writers (kb/sec)	553214.5	3609.25	1.9934758579176792	650158.75	3609.25	1.9944486634994916	3.987924521417171
+iozone pwritev/preadv 4 rewriters (kb/sec)	569521.69	8305.9	1.9854160075975333	654731.44	8305.9	1.9873140352019754	3.9727300427995087
+iozone random-read 4 initial writers (kb/sec)	553513.5	3401.72	1.9938543143030838	645242.62	3401.72	1.9947279985937694	3.9885823128968534
+iozone random-read 4 random readers (kb/sec)	463768.09	11082.03	1.9761043714758382	542660.31	11082.03	1.9795783295815388	3.955682701057377
+iozone random-read 4 random writers (kb/sec)	469940.31	7140.81	1.984804857450939	536406.5	7140.81	1.9866876892804244	3.9714925467313633
+iozone random-read 4 rewriters (kb/sec)	569521.69	7196.32	1.9873642740454713	650158.75	7196.32	1.9889314417440356	3.976295715789507
+iozone read-backwards 4 initial writers (kb/sec)	554112.56	3331.39	1.9939878821732537	644836.25	3331.39	1.9948337426749814	3.988821624848235
+iozone read-backwards 4 reverse readers (kb/sec)	463348.41	10743.42	1.976813517068074	540369.38	10743.42	1.9801183775438942	3.9569318946119685
+iozone read-backwards 4 rewriters (kb/sec)	569521.69	4906.05	1.991385666101672	649746.19	4906.05	1.9924492823882507	3.983834948489923
+iozone stride-read 4 initial writers (kb/sec)	553513.5	3468.09	1.9937344075618753	645242.62	3468.09	1.994625138060471	3.9883595456223464
+iozone stride-read 4 rewriters (kb/sec)	569521.69	7004.64	1.987700837170925	649746.19	7004.64	1.9892194212019927	3.9769202583729175
+iozone stride-read 4 stride readers (kb/sec)	462929.47	11848.11	1.9744062308238877	538380.62	11848.11	1.9779930600027913	3.952399290826679
+iozone write/read 4 initial writers (kb/sec)	499512.19	3524.04	1.992945037037034	589861.75	3524.04	1.9940256509258314	3.9869706879628657
+iozone write/read 4 re-readers (kb/sec)	558647.0	13064.75	1.9766135860391267	673241.25	13064.75	1.9805942520604611	3.957207838099588
+iozone write/read 4 readers (kb/sec)	543524.44	13135.64	1.9758324759048553	660645.12	13135.64	1.9801169499291844	3.9559494258340395
+iozone write/read 4 rewriters (kb/sec)	569838.62	7471.07	1.986889147667808	649746.19	7471.07	1.988501556276921	3.975390703944729
+总分			39.69082505082504			39.73149061937002	79.42231567019505
+
+
+iperf-glibc
+测试点	rv	la	总分
+baseline	score	baseline	score
+iperf BASIC_TCP (Mbits/sec)	796.0	1.9846374752964426	796.0	1.9836348684210527	3.968272343717495
+iperf BASIC_UDP (Mbits/sec)	393.0	1.9666270380434783	393.0	1.968797637195122	3.9354246752386004
+iperf PARALLEL_TCP (Mbits/sec)	1310.72	1.9798107255520505	1310.72	1.9793214862681745	3.959132211820225
+iperf PARALLEL_UDP (Mbits/sec)	442.0	1.9747578581871346	442.0	1.9790465716019416	3.953804429789076
+iperf REVERSE_TCP (Mbits/sec)	792.0	1.9844691265060241	792.0	1.9834381691648821	3.9679072956709063
+iperf REVERSE_UDP (Mbits/sec)	381.0	1.9670734236725664	381.0	1.968994140625	3.9360675642975664
+总分		11.857375647257696		11.863232873276173	23.72060852053387
+
+
+iperf-musl
+测试点	rv	la	总分
+baseline	score	baseline	score
+iperf BASIC_TCP (Mbits/sec)	796.0	1.984390687751004	796.0	1.9837034853249476	3.9680941730759516
+iperf BASIC_UDP (Mbits/sec)	393.0	1.966334292763158	393.0	1.9685418801229508	3.934876172886109
+iperf PARALLEL_TCP (Mbits/sec)	1310.72	1.979714738510301	1310.72	1.9792880258899677	3.9590027644002688
+iperf PARALLEL_UDP (Mbits/sec)	442.0	1.9749046148255813	442.0	1.9788411458333333	3.9537457606589146
+iperf REVERSE_TCP (Mbits/sec)	792.0	1.9842155612244898	792.0	1.9835087953091683	3.967724356533658
+iperf REVERSE_UDP (Mbits/sec)	381.0	1.9667794363839286	381.0	1.968733587184874	3.9355130235688023
+总分		11.856339331458463		11.862616919665241	23.718956251123707
+
+
+libcbench-glibc
+测试点	rv	la	总分
+baseline	score	baseline	score
+libc-bench b_malloc_big1 (0) (seconds)	0.118578071	1.9571548098467548	0.118578071	1.9542022403113641	3.911357050158119
+libc-bench b_malloc_big2 (0) (seconds)	0.107088632	1.966029073935691	0.107088632	1.9629024115276774	3.9289314854633686
+libc-bench b_malloc_bubble (0) (seconds)	0.36015349	1.9266945879102824	0.36015349	1.9266617685698395	3.8533563564801216
+libc-bench b_malloc_sparse (0) (seconds)	0.384919462	1.9307600611787201	0.384919462	1.9302177918974646	3.860977853076185
+libc-bench b_malloc_thread_local (0) (seconds)	0.096989785	1.0998010769897055	0.096989785	1.1251951945248666	2.224996271514572
+libc-bench b_malloc_thread_stress (0) (seconds)	0.09632549	1.0932026403395403	0.09632549	1.1189422446748	2.2121448850143404
+libc-bench b_malloc_tiny1 (0) (seconds)	0.014186324	1.4656402884919308	0.014186324	1.5185179754811746	2.9841582639731055
+libc-bench b_malloc_tiny2 (0) (seconds)	0.010810043	1.4834988167947158	0.010810043	1.5459453769055314	3.029444193700247
+libc-bench b_pthread_create_serial1 (0) (seconds)	0.892420718	1.9706559927713376	0.892420718	1.9998610856992678	3.970517078470605
+libc-bench b_pthread_createjoin_serial1 (0) (seconds)	1.284791557	1.9691927458704495	1.284791557	1.9998744543431024	3.969067200213552
+libc-bench b_pthread_createjoin_serial2 (0) (seconds)	1.006433722	1.9469966090822224	1.006433722	1.9463599054563476	3.89335651453857
+libc-bench b_pthread_uselesslock (0) (seconds)	0.080551368	1.0	0.080551368	1.0	2.0
+libc-bench b_regex_compile ("(a|b|c)*d*b") (seconds)	0.088259223	1.3762068356300847	0.088259223	1.421994458301542	2.7982012939316268
+libc-bench b_regex_search ("(a|b|c)*d*b") (seconds)	0.083251251	1.796078740005961	0.083251251	1.7984175637192528	3.594496303725214
+libc-bench b_regex_search ("a{25}b") (seconds)	0.286712251	1.0	0.286712251	1.0	2.0
+libc-bench b_stdio_putcgetc (0) (seconds)	0.767822967	1.2802175452508964	0.767822967	1.2867002244802608	2.566917769731157
+libc-bench b_stdio_putcgetc_unlocked (0) (seconds)	0.765147171	1.6308276228338823	0.765147171	1.637148838128554	3.267976460962436
+libc-bench b_string_memset (0) (seconds)	0.025313365	1.3793278767955188	0.025313365	1.3792907422620422	2.758618619057561
+libc-bench b_string_strchr (0) (seconds)	0.012811332	1.0	0.012811332	1.0	2.0
+libc-bench b_string_strlen (0) (seconds)	0.013459429	1.0	0.013459429	1.0	2.0
+libc-bench b_string_strstr ("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaac") (seconds)	0.013963025	1.0	0.013963025	1.0	2.0
+libc-bench b_string_strstr ("aaaaaaaaaaaaaaaaaaaaaaaaac") (seconds)	0.011749838	1.0	0.011749838	1.0	2.0
+libc-bench b_string_strstr ("aaaaaaaaaaaaaacccccccccccc") (seconds)	0.011944437	1.0	0.011944437	1.0	2.0
+libc-bench b_string_strstr ("abcdefghijklmnopqrstuvwxyz") (seconds)	0.011402239	1.0	0.011402239	1.0	2.0
+libc-bench b_string_strstr ("azbycxdwevfugthsirjqkplomn") (seconds)	0.020868089	1.0	0.020868089	1.0	2.0
+libc-bench b_utf8_bigbuf (0) (seconds)	0.036977802	1.9803125128962507	0.036977802	1.959781817210228	3.9400943301064784
+libc-bench b_utf8_onebyone (0) (seconds)	0.109599811	1.9933403169828459	0.109599811	1.9864308160166444	3.97977113299949
+总分		39.245938153606794		39.49844490950995	78.74438306311674
+
+
+libcbench-musl
+测试点	rv	la	总分
+baseline	score	baseline	score
+libc-bench b_malloc_big1 (0) (seconds)	0.118578071	1.9373889291891078	0.118578071	1.903526512924974	3.840915442114082
+libc-bench b_malloc_big2 (0) (seconds)	0.107088632	1.9403195289673698	0.107088632	1.9064843782858296	3.846803907253199
+libc-bench b_malloc_bubble (0) (seconds)	0.36015349	1.8574610508425171	0.36015349	1.9075416151041602	3.7650026659466773
+libc-bench b_malloc_sparse (0) (seconds)	0.384919462	1.8674837075398385	0.384919462	1.9152504271140232	3.782734134653862
+libc-bench b_malloc_thread_local (0) (seconds)	0.096989785	1.0	0.096989785	1.0	2.0
+libc-bench b_malloc_thread_stress (0) (seconds)	0.09632549	1.0	0.09632549	1.0	2.0
+libc-bench b_malloc_tiny1 (0) (seconds)	0.014186324	1.0599044544590974	0.014186324	1.5964761554860865	2.6563806099451837
+libc-bench b_malloc_tiny2 (0) (seconds)	0.010810043	1.2900213255395931	0.010810043	1.6304445782500587	2.920465903789652
+libc-bench b_pthread_create_serial1 (0) (seconds)	0.892420718	1.9563991520869197	0.892420718	1.999907778922721	3.9563069310096406
+libc-bench b_pthread_createjoin_serial1 (0) (seconds)	1.284791557	1.9673566503675273	1.284791557	1.9998696208742288	3.9672262712417563
+libc-bench b_pthread_createjoin_serial2 (0) (seconds)	1.006433722	1.962059697359783	1.006433722	1.9619758965111465	3.9240355938709293
+libc-bench b_pthread_uselesslock (0) (seconds)	0.080551368	1.0	0.080551368	1.0	2.0
+libc-bench b_regex_compile ("(a|b|c)*d*b") (seconds)	0.088259223	1.0	0.088259223	1.0	2.0
+libc-bench b_regex_search ("(a|b|c)*d*b") (seconds)	0.083251251	1.0	0.083251251	1.0	2.0
+libc-bench b_regex_search ("a{25}b") (seconds)	0.286712251	1.0	0.286712251	1.0	2.0
+libc-bench b_stdio_putcgetc (0) (seconds)	0.767822967	1.5154125156560991	0.767822967	1.5204633413889532	3.0358758570450526
+libc-bench b_stdio_putcgetc_unlocked (0) (seconds)	0.765147171	1.5790581051498132	0.765147171	1.5972079468094904	3.1762660519593036
+libc-bench b_string_memset (0) (seconds)	0.025313365	1.0088793015073263	0.025313365	1.2554170494519397	2.264296350959266
+libc-bench b_string_strchr (0) (seconds)	0.012811332	1.0	0.012811332	1.0	2.0
+libc-bench b_string_strlen (0) (seconds)	0.013459429	1.0	0.013459429	1.0	2.0
+libc-bench b_string_strstr ("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaac") (seconds)	0.013963025	1.0	0.013963025	1.0	2.0
+libc-bench b_string_strstr ("aaaaaaaaaaaaaaaaaaaaaaaaac") (seconds)	0.011749838	1.0	0.011749838	1.0	2.0
+libc-bench b_string_strstr ("aaaaaaaaaaaaaacccccccccccc") (seconds)	0.011944437	1.0	0.011944437	1.0	2.0
+libc-bench b_string_strstr ("abcdefghijklmnopqrstuvwxyz") (seconds)	0.011402239	1.0	0.011402239	1.0	2.0
+libc-bench b_string_strstr ("azbycxdwevfugthsirjqkplomn") (seconds)	0.020868089	1.0	0.020868089	1.0	2.0
+libc-bench b_utf8_bigbuf (0) (seconds)	0.036977802	1.0	0.036977802	1.0	2.0
+libc-bench b_utf8_onebyone (0) (seconds)	0.109599811	1.0	0.109599811	1.0	2.0
+总分		34.941744418664996		36.19456530112361	71.13630971978861
+
+
+libctest-musl
+测试点	rv	la	总分
+pass	score	pass	score
+libctest dynamic argv	1	1	1	1	2
+libctest dynamic basename	1	1	1	1	2
+libctest dynamic clocale_mbfuncs	1	1	1	1	2
+libctest dynamic clock_gettime	1	1	1	1	2
+libctest dynamic crypt	0	0	0	0	0
+libctest dynamic daemon_failure	1	1	1	1	2
+libctest dynamic dirname	1	1	1	1	2
+libctest dynamic dlopen	1	1	1	1	2
+libctest dynamic dn_expand_empty	1	1	1	1	2
+libctest dynamic dn_expand_ptr_0	1	1	1	1	2
+libctest dynamic env	1	1	1	1	2
+libctest dynamic fdopen	1	1	1	1	2
+libctest dynamic fflush_exit	1	1	1	1	2
+libctest dynamic fgets_eof	1	1	1	1	2
+libctest dynamic fgetwc_buffering	1	1	1	1	2
+libctest dynamic fnmatch	1	1	1	1	2
+libctest dynamic fpclassify_invalid_ld80	1	1	1	1	2
+libctest dynamic fscanf	1	1	1	1	2
+libctest dynamic ftello_unflushed_append	1	1	1	1	2
+libctest dynamic fwscanf	1	1	1	1	2
+libctest dynamic getpwnam_r_crash	1	1	1	1	2
+libctest dynamic getpwnam_r_errno	1	1	1	1	2
+libctest dynamic iconv_open	1	1	1	1	2
+libctest dynamic iconv_roundtrips	1	1	1	1	2
+libctest dynamic inet_ntop_v4mapped	1	1	1	1	2
+libctest dynamic inet_pton	1	1	1	1	2
+libctest dynamic inet_pton_empty_last_field	1	1	1	1	2
+libctest dynamic iswspace_null	1	1	1	1	2
+libctest dynamic lrand48_signextend	1	1	1	1	2
+libctest dynamic lseek_large	1	1	1	1	2
+libctest dynamic malloc_0	1	1	1	1	2
+libctest dynamic mbc	1	1	1	1	2
+libctest dynamic mbsrtowcs_overflow	1	1	1	1	2
+libctest dynamic memmem_oob	1	1	1	1	2
+libctest dynamic memmem_oob_read	1	1	1	1	2
+libctest dynamic memstream	1	1	1	1	2
+libctest dynamic mkdtemp_failure	1	1	1	1	2
+libctest dynamic mkstemp_failure	1	1	1	1	2
+libctest dynamic printf_1e9_oob	1	1	1	1	2
+libctest dynamic printf_fmt_g_round	1	1	1	1	2
+libctest dynamic printf_fmt_g_zeros	1	1	1	1	2
+libctest dynamic printf_fmt_n	1	1	1	1	2
+libctest dynamic pthread_cancel	1	1	1	1	2
+libctest dynamic pthread_cancel_points	1	1	1	1	2
+libctest dynamic pthread_cond	1	1	1	1	2
+libctest dynamic pthread_cond_smasher	1	1	1	1	2
+libctest dynamic pthread_condattr_setclock	1	1	1	1	2
+libctest dynamic pthread_exit_cancel	1	1	1	1	2
+libctest dynamic pthread_once_deadlock	1	1	1	1	2
+libctest dynamic pthread_robust_detach	1	1	1	1	2
+libctest dynamic pthread_rwlock_ebusy	1	1	1	1	2
+libctest dynamic pthread_tsd	1	1	1	1	2
+libctest dynamic putenv_doublefree	1	1	1	1	2
+libctest dynamic qsort	1	1	1	1	2
+libctest dynamic random	1	1	1	1	2
+libctest dynamic regex_backref_0	1	1	1	1	2
+libctest dynamic regex_bracket_icase	1	1	1	1	2
+libctest dynamic regex_ere_backref	1	1	1	1	2
+libctest dynamic regex_escaped_high_byte	1	1	1	1	2
+libctest dynamic regex_negated_range	1	1	1	1	2
+libctest dynamic regexec_nosub	1	1	1	1	2
+libctest dynamic rewind_clear_error	1	1	1	1	2
+libctest dynamic rlimit_open_files	1	1	1	1	2
+libctest dynamic scanf_bytes_consumed	1	1	1	1	2
+libctest dynamic scanf_match_literal_eof	1	1	1	1	2
+libctest dynamic scanf_nullbyte_char	1	1	1	1	2
+libctest dynamic search_hsearch	1	1	1	1	2
+libctest dynamic search_insque	1	1	1	1	2
+libctest dynamic search_lsearch	1	1	1	1	2
+libctest dynamic search_tsearch	1	1	1	1	2
+libctest dynamic sem_init	1	1	1	1	2
+libctest dynamic setjmp	1	1	1	1	2
+libctest dynamic setvbuf_unget	1	1	1	1	2
+libctest dynamic sigprocmask_internal	1	1	1	1	2
+libctest dynamic snprintf	1	1	1	1	2
+libctest dynamic socket	1	1	1	1	2
+libctest dynamic sscanf	1	1	1	1	2
+libctest dynamic sscanf_eof	1	1	1	1	2
+libctest dynamic sscanf_long	1	1	1	1	2
+libctest dynamic stat	1	1	1	1	2
+libctest dynamic statvfs	1	1	1	1	2
+libctest dynamic strftime	1	1	1	1	2
+libctest dynamic string	1	1	1	1	2
+libctest dynamic string_memcpy	1	1	1	1	2
+libctest dynamic string_memmem	1	1	1	1	2
+libctest dynamic string_memset	1	1	1	1	2
+libctest dynamic string_strchr	1	1	1	1	2
+libctest dynamic string_strcspn	1	1	1	1	2
+libctest dynamic string_strstr	1	1	1	1	2
+libctest dynamic strptime	1	1	1	1	2
+libctest dynamic strtod	1	1	1	1	2
+libctest dynamic strtod_simple	1	1	1	1	2
+libctest dynamic strtof	1	1	1	1	2
+libctest dynamic strtol	1	1	1	1	2
+libctest dynamic strtold	1	1	1	1	2
+libctest dynamic strverscmp	1	1	1	1	2
+libctest dynamic swprintf	1	1	1	1	2
+libctest dynamic syscall_sign_extend	1	1	1	1	2
+libctest dynamic tgmath	1	1	1	1	2
+libctest dynamic time	1	1	1	1	2
+libctest dynamic tls_get_new_dtv	1	1	1	1	2
+libctest dynamic tls_init	1	1	1	1	2
+libctest dynamic tls_local_exec	1	1	1	1	2
+libctest dynamic udiv	1	1	1	1	2
+libctest dynamic ungetc	1	1	1	1	2
+libctest dynamic uselocale_0	1	1	1	1	2
+libctest dynamic utime	1	1	1	1	2
+libctest dynamic wcsncpy_read_overflow	1	1	1	1	2
+libctest dynamic wcsstr	1	1	1	1	2
+libctest dynamic wcsstr_false_negative	1	1	1	1	2
+libctest dynamic wcstol	1	1	1	1	2
+libctest static argv	1	1	1	1	2
+libctest static basename	1	1	1	1	2
+libctest static clocale_mbfuncs	1	1	1	1	2
+libctest static clock_gettime	1	1	1	1	2
+libctest static crypt	0	0	0	0	0
+libctest static daemon_failure	1	1	1	1	2
+libctest static dirname	1	1	1	1	2
+libctest static dn_expand_empty	1	1	1	1	2
+libctest static dn_expand_ptr_0	1	1	1	1	2
+libctest static env	1	1	1	1	2
+libctest static fdopen	1	1	1	1	2
+libctest static fflush_exit	1	1	1	1	2
+libctest static fgets_eof	1	1	1	1	2
+libctest static fgetwc_buffering	1	1	1	1	2
+libctest static fnmatch	1	1	1	1	2
+libctest static fpclassify_invalid_ld80	1	1	1	1	2
+libctest static fscanf	1	1	1	1	2
+libctest static ftello_unflushed_append	1	1	1	1	2
+libctest static fwscanf	1	1	1	1	2
+libctest static getpwnam_r_crash	1	1	1	1	2
+libctest static getpwnam_r_errno	1	1	1	1	2
+libctest static iconv_open	1	1	1	1	2
+libctest static iconv_roundtrips	1	1	1	1	2
+libctest static inet_ntop_v4mapped	1	1	1	1	2
+libctest static inet_pton	1	1	1	1	2
+libctest static inet_pton_empty_last_field	1	1	1	1	2
+libctest static iswspace_null	1	1	1	1	2
+libctest static lrand48_signextend	1	1	1	1	2
+libctest static lseek_large	1	1	1	1	2
+libctest static malloc_0	1	1	1	1	2
+libctest static mbc	1	1	1	1	2
+libctest static mbsrtowcs_overflow	1	1	1	1	2
+libctest static memmem_oob	1	1	1	1	2
+libctest static memmem_oob_read	1	1	1	1	2
+libctest static memstream	1	1	1	1	2
+libctest static mkdtemp_failure	1	1	1	1	2
+libctest static mkstemp_failure	1	1	1	1	2
+libctest static pleval	0	0	0	0	0
+libctest static printf_1e9_oob	1	1	1	1	2
+libctest static printf_fmt_g_round	1	1	1	1	2
+libctest static printf_fmt_g_zeros	1	1	1	1	2
+libctest static printf_fmt_n	1	1	1	1	2
+libctest static pthread_cancel	1	1	1	1	2
+libctest static pthread_cancel_points	1	1	1	1	2
+libctest static pthread_cancel_sem_wait	1	1	1	1	2
+libctest static pthread_cond	1	1	1	1	2
+libctest static pthread_cond_smasher	1	1	1	1	2
+libctest static pthread_condattr_setclock	1	1	1	1	2
+libctest static pthread_exit_cancel	1	1	1	1	2
+libctest static pthread_once_deadlock	1	1	1	1	2
+libctest static pthread_robust_detach	1	1	1	1	2
+libctest static pthread_rwlock_ebusy	1	1	1	1	2
+libctest static pthread_tsd	1	1	1	1	2
+libctest static putenv_doublefree	1	1	1	1	2
+libctest static qsort	1	1	1	1	2
+libctest static random	1	1	1	1	2
+libctest static regex_backref_0	1	1	1	1	2
+libctest static regex_bracket_icase	1	1	1	1	2
+libctest static regex_ere_backref	1	1	1	1	2
+libctest static regex_escaped_high_byte	1	1	1	1	2
+libctest static regex_negated_range	1	1	1	1	2
+libctest static regexec_nosub	1	1	1	1	2
+libctest static rewind_clear_error	1	1	1	1	2
+libctest static rlimit_open_files	1	1	1	1	2
+libctest static scanf_bytes_consumed	1	1	1	1	2
+libctest static scanf_match_literal_eof	1	1	1	1	2
+libctest static scanf_nullbyte_char	1	1	1	1	2
+libctest static search_hsearch	1	1	1	1	2
+libctest static search_insque	1	1	1	1	2
+libctest static search_lsearch	1	1	1	1	2
+libctest static search_tsearch	1	1	1	1	2
+libctest static setjmp	1	1	1	1	2
+libctest static setvbuf_unget	1	1	1	1	2
+libctest static sigprocmask_internal	1	1	1	1	2
+libctest static snprintf	1	1	1	1	2
+libctest static socket	1	1	1	1	2
+libctest static sscanf	1	1	1	1	2
+libctest static sscanf_eof	1	1	1	1	2
+libctest static sscanf_long	1	1	1	1	2
+libctest static stat	1	1	1	1	2
+libctest static statvfs	1	1	1	1	2
+libctest static strftime	1	1	1	1	2
+libctest static string	1	1	1	1	2
+libctest static string_memcpy	1	1	1	1	2
+libctest static string_memmem	1	1	1	1	2
+libctest static string_memset	1	1	1	1	2
+libctest static string_strchr	1	1	1	1	2
+libctest static string_strcspn	1	1	1	1	2
+libctest static string_strstr	1	1	1	1	2
+libctest static strptime	1	1	1	1	2
+libctest static strtod	1	1	1	1	2
+libctest static strtod_simple	1	1	1	1	2
+libctest static strtof	1	1	1	1	2
+libctest static strtol	1	1	1	1	2
+libctest static strtold	1	1	1	1	2
+libctest static strverscmp	1	1	1	1	2
+libctest static swprintf	1	1	1	1	2
+libctest static syscall_sign_extend	1	1	1	1	2
+libctest static tgmath	1	1	1	1	2
+libctest static time	1	1	1	1	2
+libctest static tls_align	1	1	1	1	2
+libctest static udiv	1	1	1	1	2
+libctest static ungetc	1	1	1	1	2
+libctest static uselocale_0	1	1	1	1	2
+libctest static utime	1	1	1	1	2
+libctest static wcsncpy_read_overflow	1	1	1	1	2
+libctest static wcsstr	1	1	1	1	2
+libctest static wcsstr_false_negative	1	1	1	1	2
+libctest static wcstol	1	1	1	1	2
+总分		217		217	434
+
+
+lmbench-glibc
+测试点	rv	la	总分
+baseline	score	baseline	score
+lmbench Pagefaults on /var/tmp/XXX:(microseconds)	978.2374643	1.9998409384166131	978.2374643	1.999795755113363	3.9996366935299763
+lmbench Pipe bandwidth:(MB/sec)	127.244	1.9117598923731987	127.244	1.95680098318469	3.868560875557889
+lmbench Pipe latency:(microseconds)	141.9106	1.9692151255790618	141.9106	1.9694885371494448	3.9387036627285066
+lmbench Process fork+/bin/sh -c:(microseconds)	920010.2	1.9945348432006516	920010.2	1.9987113186353804	3.9932461618360318
+lmbench Process fork+execve:(microseconds)	2004.3333	1.9380453340769221	2004.3333	1.6324837790201858	3.570529113097108
+lmbench Process fork+exit:(microseconds)	4409.188	1.9763786665481262	4409.188	1.837271624616596	3.8136502911647225
+lmbench Select on 100 fd's:(microseconds)	56.05561	1.9550428583330017	56.05561	1.9580291785246828	3.9130720368576846
+lmbench Signal handler installation:(microseconds)	18.84948	1.9433989690962297	18.84948	1.8941827572962224	3.837581726392452
+lmbench Signal handler overhead:(microseconds)	25.89064	1.9603370175476542	25.89064	1.9623531901876508	3.9226902077353047
+lmbench Simple fstat:(microseconds)	29.54674	1.9775135937162611	29.54674	1.9631634488271803	3.9406770425434416
+lmbench Simple open/close:(microseconds)	501.2352	1.9969804594729181	501.2352	1.9972049050026814	3.9941853644756
+lmbench Simple read:(microseconds)	16.8192	1.9715563165905632	16.8192	1.97156226217656	3.9431185787671232
+lmbench Simple stat:(microseconds)	425.2565	1.997246602932583	425.2565	1.9963403263677333	3.9935869293003163
+lmbench Simple syscall:(microseconds)	9.25013	1.972086878779001	9.25013	1.972097689437878	3.944184568216879
+lmbench Simple write:(microseconds)	16.87553	1.9785310446545976	16.87553	1.978542896134225	3.9570739407888227
+lmbench bw_file_rd io_only	71703.7	1.0	71703.7	1.0	2.0
+lmbench bw_file_rd open2close	2637.494	1.0	2637.494	1.0	2.0
+lmbench bw_mmap_rd mmap_only	1037.403	1.4768728442624603	1037.403	1.4770600718826086	2.953932916145069
+lmbench bw_mmap_rd open2close	187.0208	1.8980157267343578	187.0208	1.895707880707546	3.793723607441904
+lmbench context switch 16:(microseconds)	40.77077	1.9703218752061833	40.77077	1.9779253617236074	3.9482472369297907
+lmbench context switch 24:(microseconds)	43.86385	1.9724146421255773	43.86385	1.9790260088888687	3.9514406510144457
+lmbench context switch 2:(microseconds)	41.24	1.970659553831232	41.24	1.9803588748787584	3.9510184287099905
+lmbench context switch 32:(microseconds)	47.74923	1.9746592772281355	47.74923	1.9805232461340214	3.955182523362157
+lmbench context switch 4:(microseconds)	41.58071	1.970418975529759	41.58071	1.9795578286181261	3.949976804147885
+lmbench context switch 64:(microseconds)	8703.026	1.9998609678978323	8703.026	1.9998919915900515	3.999752959487884
+lmbench context switch 8:(microseconds)	41.04231	1.9702745776248949	41.04231	1.979533315741731	3.949807893366626
+lmbench context switch 96:(microseconds)	2952.14	1.9995901278394657	2952.14	1.9996578753040168	3.9992480031434825
+lmbench fs latency 0k create	24573	1.9582981193169668	24573	1.9619830747095317	3.9202811940264986
+lmbench fs latency 0k remove	30703	1.97689818890469	30703	1.980051704567973	3.956949893472663
+lmbench fs latency 10k create	11723	1.9594254564333304	11723	1.9667808636465391	3.92620632007987
+lmbench fs latency 10k remove	23688	1.9821828692891426	23688	1.9846181119005086	3.9668009811896514
+lmbench fs latency 1k create	15130	1.9551969203435002	15130	1.9611306785047258	3.916327598848226
+lmbench fs latency 1k remove	255558	1.8097425444193143	255558	1.834082228493854	3.6438247729131685
+lmbench fs latency 4k create	13265	1.9556431657370625	13265	1.9644885983370008	3.920131764074063
+lmbench fs latency 4k remove	126595	1.9057846491381485	126595	1.9178098111433781	3.8235944602815266
+lmbench lat_mmap:(microseconds)	4109.0	1.9934290581650036	4109.0	1.991482112436116	3.9849111706011193
+总分		68.24215808134446		67.89969829088344	136.14185637222786
+
+
+lmbench-musl
+测试点	rv	la	总分
+baseline	score	baseline	score
+lmbench Pagefaults on /var/tmp/XXX:(microseconds)	978.2374643	1.999841040641281	978.2374643	1.9998004574480903	3.999641498089371
+lmbench Pipe bandwidth:(MB/sec)	127.244	1.9116496090875006	127.244	1.9490589982665232	3.8607086073540238
+lmbench Pipe latency:(microseconds)	141.9106	1.968397709543896	141.9106	1.9696428596595321	3.9380405692034284
+lmbench Process fork+/bin/sh -c:(microseconds)	920010.2	1.994523973755943	920010.2	1.9988041436931896	3.9933281174491326
+lmbench Process fork+execve:(microseconds)	2004.3333	1.9211137688527153	2004.3333	1.9479712281385535	3.869084996991269
+lmbench Process fork+exit:(microseconds)	4409.188	1.9835033570807141	4409.188	1.9778532691280117	3.961356626208726
+lmbench Select on 100 fd's:(microseconds)	56.05561	1.952206389333735	56.05561	1.955806385837207	3.908012775170942
+lmbench Signal handler installation:(microseconds)	18.84948	1.9535000435025263	18.84948	1.9572242841712344	3.9107243276737607
+lmbench Signal handler overhead:(microseconds)	25.89064	1.960889340703822	25.89064	1.9628977885444314	3.9237871292482533
+lmbench Simple fstat:(microseconds)	29.54674	1.9702708319090363	29.54674	1.9611293834785157	3.9314002153875522
+lmbench Simple open/close:(microseconds)	501.2352	1.9967294794938584	501.2352	1.9969291861385632	3.9936586656324216
+lmbench Simple read:(microseconds)	16.8192	1.9698974980974124	16.8192	1.9698974980974124	3.939794996194825
+lmbench Simple stat:(microseconds)	425.2565	1.9963393857589478	425.2565	1.9960242818157983	3.992363667574746
+lmbench Simple syscall:(microseconds)	9.25013	1.9718706656014564	9.25013	1.9718706656014564	3.943741331202913
+lmbench Simple write:(microseconds)	16.87553	1.9768777632465468	16.87553	1.9768777632465468	3.9537555264930937
+lmbench bw_file_rd io_only	71703.7	1.0	71703.7	1.0	2.0
+lmbench bw_file_rd open2close	2637.494	1.0	2637.494	1.0	2.0
+lmbench bw_mmap_rd mmap_only	1037.403	1.4769677933287622	1037.403	1.4769677933287622	2.9539355866575243
+lmbench bw_mmap_rd open2close	187.0208	1.8979439354335264	187.0208	1.8958205862364776	3.793764521670004
+lmbench context switch 16:(microseconds)	40.77077	1.9690955064130504	40.77077	1.9722840652751958	3.9413795716882465
+lmbench context switch 24:(microseconds)	43.86385	1.9715027294685714	43.86385	1.9726426202898286	3.9441453497584
+lmbench context switch 2:(microseconds)	41.24	1.969447138700291	41.24	1.9818137730358876	3.9512609117361785
+lmbench context switch 32:(microseconds)	47.74923	1.9738215673844375	47.74923	1.974449849767211	3.9482714171516484
+lmbench context switch 4:(microseconds)	41.58071	1.9692164948602369	41.58071	1.9810008054215524	3.950217300281789
+lmbench context switch 64:(microseconds)	8703.026	1.9998563717952813	8703.026	1.9998586698465568	3.999715041641838
+lmbench context switch 8:(microseconds)	41.04231	1.9692999736125965	41.04231	1.9809952217601787	3.9502951953727754
+lmbench context switch 96:(microseconds)	2952.14	1.9995765783465553	2952.14	1.9995833530930105	3.999159931439566
+lmbench fs latency 0k create	24573	1.955315887381416	24573	1.9582851642671257	3.9136010516485418
+lmbench fs latency 0k remove	30703	1.974222662530382	30703	1.9772825815120478	3.95150524404243
+lmbench fs latency 10k create	11723	1.959952447160665	11723	1.9653489636907506	3.9253014108514157
+lmbench fs latency 10k remove	23688	1.9799238754853128	23688	1.9824443604508972	3.96236823593621
+lmbench fs latency 1k create	15130	1.952755364592441	15130	1.9585228316323033	3.9112781962247443
+lmbench fs latency 1k remove	255558	1.7834087205030218	255558	1.8108761145971244	3.5942848351001464
+lmbench fs latency 4k create	13265	1.9562645688606368	13265	1.9628728805494757	3.9191374494101128
+lmbench fs latency 4k remove	126595	1.8927078274680504	126595	1.9062834748143547	3.7989913022824053
+lmbench lat_mmap:(microseconds)	4109.0	1.9934290581650036	4109.0	1.9902652713555609	3.9836943295205645
+总分		68.17231935809961		68.33938657418936	136.511705932289
+
+
+ltp-glibc
+测试点	rv	la	总分
+pass	all	score	pass	all	score
+abort01	2	2	2	2	2	2	4
+abs01	3	3	3	3	3	3	6
+accept01	5	5	5	5	5	5	10
+accept02	1	1	1	1	1	1	2
+accept03	21	23	21	22	23	22	43
+accept4_01	8	9	8	8	9	8	16
+access01	199	199	199	199	199	199	398
+access02	16	16	16	16	16	16	32
+access03	8	8	8	8	8	8	16
+add_key01	8	8	8	8	8	8	16
+add_key02	9	9	9	9	9	9	18
+add_key03	1	1	1	1	1	1	2
+add_key04	1	1	1	1	1	1	2
+alarm02	6	6	6	6	6	6	12
+alarm03	2	2	2	2	2	2	4
+alarm05	3	3	3	3	3	3	6
+alarm06	2	2	2	-	-	-	2
+alarm07	2	2	2	-	-	-	2
+asapi_01	10	12	10	10	12	10	20
+atof01	4	4	4	4	4	4	8
+bind01	7	7	7	7	7	7	14
+bind02	1	1	1	1	1	1	2
+bind03	2	2	2	2	2	2	4
+bind04	16	16	16	16	16	16	32
+bind05	14	14	14	14	14	14	28
+brk01	0	1	0	2	2	2	2
+brk02	2	2	2	2	2	2	4
+chdir04	3	3	3	3	3	3	6
+chmod01	32	32	32	32	32	32	64
+chmod03	4	4	4	4	4	4	8
+chmod06	4	9	4	4	9	4	8
+chown01	1	1	1	1	1	1	2
+chown02	2	2	2	2	2	2	4
+chown03	1	1	1	1	1	1	2
+chown05	6	6	6	6	6	6	12
+clock_getres01	44	44	44	44	44	44	88
+clock_gettime02	10	10	10	10	10	10	20
+clock_gettime04	6	6	6	-	-	-	6
+clock_nanosleep01	12	14	12	12	14	12	24
+clock_nanosleep04	4	4	4	4	4	4	8
+clone01	2	2	2	2	2	2	4
+clone02	2	2	2	2	2	2	4
+clone04	1	1	1	1	1	1	2
+clone05	1	1	1	1	1	1	2
+clone06	1	1	1	1	1	1	2
+clone07	1	1	1	1	1	1	2
+clone08	5	5	5	5	5	5	10
+close01	3	3	3	3	3	3	6
+close02	1	1	1	1	1	1	2
+confstr01	34	34	34	34	34	34	68
+connect01	7	7	7	7	7	7	14
+creat01	6	6	6	6	6	6	12
+creat03	1	1	1	1	1	1	2
+creat04	2	2	2	2	2	2	4
+creat06	4	8	4	4	8	4	8
+creat08	9	9	9	9	9	9	18
+diotest1	1	1	1	1	1	1	2
+diotest2	3	3	3	3	3	3	6
+diotest3	3	3	3	3	3	3	6
+diotest4	14	21	14	13	23	13	27
+diotest5	3	3	3	3	3	3	6
+dup01	2	2	2	2	2	2	4
+dup02	2	2	2	2	2	2	4
+dup03	1	1	1	1	1	1	2
+dup04	2	2	2	2	2	2	4
+dup06	1	1	1	1	1	1	2
+dup07	3	3	3	3	3	3	6
+dup202	6	6	6	6	6	6	12
+dup203	4	4	4	4	4	4	8
+dup204	4	4	4	4	4	4	8
+dup206	1	1	1	1	1	1	2
+dup207	2	2	2	2	2	2	4
+dup3_01	2	2	2	2	2	2	4
+epoll-ltp	33	33	33	33	33	33	66
+epoll_create01	2	3	2	2	3	2	4
+epoll_create02	2	3	2	2	3	2	4
+epoll_create1_01	2	2	2	2	2	2	4
+epoll_create1_02	2	2	2	2	2	2	4
+epoll_ctl01	3	3	3	3	3	3	6
+epoll_ctl02	9	9	9	9	9	9	18
+epoll_ctl03	256	256	256	256	256	256	512
+epoll_ctl04	1	1	1	1	1	1	2
+epoll_ctl05	1	1	1	1	1	1	2
+epoll_pwait01	4	4	4	4	4	4	8
+epoll_pwait02	2	2	2	2	2	2	4
+epoll_pwait03	14	14	14	14	14	14	28
+epoll_pwait04	2	2	2	2	2	2	4
+epoll_pwait05	3	3	3	3	3	3	6
+epoll_wait01	3	3	3	3	3	3	6
+epoll_wait02	7	7	7	7	7	7	14
+epoll_wait03	5	5	5	5	5	5	10
+epoll_wait04	1	1	1	1	1	1	2
+epoll_wait05	1	1	1	1	1	1	2
+epoll_wait06	7	9	7	7	9	7	14
+epoll_wait07	5	5	5	5	5	5	10
+eventfd01	4	4	4	4	4	4	8
+eventfd02	5	5	5	5	5	5	10
+eventfd03	3	3	3	3	3	3	6
+eventfd04	3	3	3	3	3	3	6
+eventfd05	2	2	2	2	2	2	4
+eventfd2_01	2	2	2	2	2	2	4
+eventfd2_02	2	2	2	2	2	2	4
+eventfd2_03	2	2	2	2	2	2	4
+execl01	1	2	1	1	2	1	2
+execle01	1	2	1	1	2	1	2
+execlp01	1	2	1	1	2	1	2
+execv01	1	2	1	1	2	1	2
+execve01	1	2	1	1	2	1	2
+execve03	6	6	6	6	6	6	12
+execvp01	1	2	1	1	2	1	2
+exit01	1	1	1	1	1	1	2
+exit02	1	1	1	1	1	1	2
+exit_group01	1	1	1	1	1	1	2
+faccessat01	3	3	3	3	3	3	6
+faccessat02	2	2	2	2	2	2	4
+faccessat201	7	7	7	7	7	7	14
+faccessat202	0	1	0	0	1	0	0
+fallocate01	4	4	4	4	4	4	8
+fallocate02	8	8	8	8	8	8	16
+fanotify01	78	84	78	78	84	78	156
+fanotify02	8	8	8	8	8	8	16
+fanotify04	9	9	9	9	9	9	18
+fanotify06	9	10	9	9	10	9	18
+fanotify08	2	2	2	2	2	2	4
+fanotify11	2	2	2	2	2	2	4
+fchdir01	1	1	1	1	1	1	2
+fchdir02	1	1	1	1	1	1	2
+fchmod01	8	8	8	8	8	8	16
+fchmod03	1	1	1	1	1	1	2
+fchmod04	1	1	1	1	1	1	2
+fchmodat01	6	6	6	6	6	6	12
+fchmodat02	6	6	6	6	6	6	12
+fchown01	1	1	1	1	1	1	2
+fchown02	2	2	2	2	2	2	4
+fchown03	1	1	1	1	1	1	2
+fchown05	6	6	6	6	6	6	12
+fchownat01	5	5	5	5	5	5	10
+fchownat02	1	1	1	1	1	1	2
+fcntl02	6	6	6	6	6	6	12
+fcntl02_64	6	6	6	6	6	6	12
+fcntl03	1	1	1	1	1	1	2
+fcntl03_64	1	1	1	1	1	1	2
+fcntl04	1	1	1	1	1	1	2
+fcntl04_64	1	1	1	1	1	1	2
+fcntl05	6	6	6	6	6	6	12
+fcntl05_64	6	6	6	6	6	6	12
+fcntl08	1	1	1	1	1	1	2
+fcntl08_64	1	1	1	1	1	1	2
+fcntl09	4	4	4	4	4	4	8
+fcntl09_64	4	4	4	4	4	4	8
+fcntl10	4	4	4	4	4	4	8
+fcntl10_64	4	4	4	4	4	4	8
+fcntl12	1	1	1	1	1	1	2
+fcntl12_64	1	1	1	1	1	1	2
+fcntl13	4	4	4	4	4	4	8
+fcntl13_64	4	4	4	4	4	4	8
+fcntl14	96	96	96	96	96	96	192
+fcntl14_64	96	96	96	96	96	96	192
+fcntl15	12	12	12	12	12	12	24
+fcntl15_64	12	12	12	12	12	12	24
+fcntl18	3	3	3	3	3	3	6
+fcntl18_64	3	3	3	3	3	3	6
+fcntl22	2	2	2	2	2	2	4
+fcntl22_64	2	2	2	2	2	2	4
+fcntl23	1	1	1	1	1	1	2
+fcntl23_64	1	1	1	1	1	1	2
+fcntl29	3	3	3	3	3	3	6
+fcntl29_64	3	3	3	3	3	3	6
+fcntl33_64	7	14	7	7	14	7	14
+fcntl36	7	7	7	7	7	7	14
+fcntl36_64	7	7	7	7	7	7	14
+fdatasync01	1	1	1	1	1	1	2
+fgetxattr02	13	13	13	13	13	13	26
+fgetxattr03	1	1	1	1	1	1	2
+flistxattr01	1	1	1	1	1	1	2
+flistxattr02	2	2	2	2	2	2	4
+flistxattr03	2	2	2	2	2	2	4
+flock01	3	3	3	3	3	3	6
+flock02	2	3	2	2	3	2	4
+flock03	3	3	3	3	3	3	6
+flock04	6	6	6	6	6	6	12
+flock06	4	4	4	4	4	4	8
+fork01	2	2	2	2	2	2	4
+fork03	1	1	1	1	1	1	2
+fork04	3	3	3	3	3	3	6
+fork08	1	1	1	1	1	1	2
+fork09	1	1	1	-	-	-	1
+fork10	2	2	2	2	2	2	4
+fpathconf01	9	9	9	9	9	9	18
+fptest01	1	1	1	1	1	1	2
+fptest02	1	1	1	1	1	1	2
+fstat02	6	6	6	6	6	6	12
+fstat02_64	6	6	6	6	6	6	12
+fstat03	2	2	2	2	2	2	4
+fstat03_64	2	2	2	2	2	2	4
+fstatat01	6	6	6	6	6	6	12
+fstatfs02	2	2	2	2	2	2	4
+fstatfs02_64	2	2	2	2	2	2	4
+ftruncate01	2	2	2	2	2	2	4
+ftruncate01_64	2	2	2	2	2	2	4
+ftruncate03	4	4	4	4	4	4	8
+ftruncate03_64	4	4	4	4	4	4	8
+futex_cmp_requeue02	3	3	3	3	3	3	6
+futex_wait01	4	4	4	4	4	4	8
+futex_wait02	1	1	1	1	1	1	2
+futex_wait03	1	1	1	1	1	1	2
+futex_wait04	1	1	1	1	1	1	2
+futex_wake01	6	6	6	6	6	6	12
+futex_wake02	11	11	11	11	11	11	22
+futex_wake03	11	11	11	11	11	11	22
+get_robust_list01	5	5	5	5	5	5	10
+getcwd01	5	5	5	5	5	5	10
+getcwd02	3	3	3	3	3	3	6
+getdents01	2	4	2	2	4	2	4
+getdents02	8	10	8	8	10	8	16
+getdomainname01	1	1	1	1	1	1	2
+getegid02	1	1	1	1	1	1	2
+getegid02_16	1	1	1	1	1	1	2
+geteuid01	1	1	1	1	1	1	2
+geteuid02	1	2	1	1	2	1	2
+getgid01	1	1	1	1	1	1	2
+getgid03	1	1	1	1	1	1	2
+getgroups01	4	4	4	4	4	4	8
+getgroups03	1	1	1	1	1	1	2
+gethostname01	1	1	1	1	1	1	2
+getitimer01	30	30	30	30	30	30	60
+getitimer02	3	3	3	3	3	3	6
+getpagesize01	1	1	1	1	1	1	2
+getpeername01	7	7	7	7	7	7	14
+getpgid01	8	8	8	8	8	8	16
+getpgid02	2	2	2	2	2	2	4
+getpgrp01	2	2	2	2	2	2	4
+getpid01	100	100	100	100	100	100	200
+getpid02	2	2	2	2	2	2	4
+getppid01	1	1	1	1	1	1	2
+getppid02	1	1	1	1	1	1	2
+getrandom01	4	4	4	4	4	4	8
+getrandom02	4	4	4	4	4	4	8
+getrandom03	9	9	9	9	9	9	18
+getrandom04	1	1	1	1	1	1	2
+getrandom05	2	2	2	2	2	2	4
+getresgid01	1	1	1	1	1	1	2
+getresgid02	1	1	1	1	1	1	2
+getresgid03	1	1	1	1	1	1	2
+getresuid01	1	1	1	1	1	1	2
+getresuid02	1	1	1	1	1	1	2
+getresuid03	1	1	1	1	1	1	2
+getrlimit01	16	16	16	16	16	16	32
+getrlimit02	2	2	2	2	2	2	4
+getrusage01	2	2	2	2	2	2	4
+getrusage02	3	4	3	3	4	3	6
+getsockname01	6	6	6	6	6	6	12
+getsockopt01	9	9	9	9	9	9	18
+getsockopt02	1	1	1	1	1	1	2
+gettid01	0	1	0	0	1	0	0
+gettid02	11	11	11	11	11	11	22
+gettimeofday01	3	3	3	3	3	3	6
+getuid01	1	1	1	1	1	1	2
+getuid03	1	2	1	1	2	1	2
+getxattr01	4	4	4	4	4	4	8
+growfiles	1	1	1	1	1	1	2
+inode01	3	3	3	-	-	-	3
+inotify01	7	7	7	7	7	7	14
+inotify02	9	9	9	9	9	9	18
+inotify04	5	5	5	5	5	5	10
+inotify10	10	10	10	10	10	10	20
+inotify_init1_01	4	4	4	4	4	4	8
+inotify_init1_02	4	4	4	4	4	4	8
+io_cancel01	1	1	1	1	1	1	2
+io_destroy02	1	1	1	1	1	1	2
+io_getevents01	1	1	1	1	1	1	2
+io_setup02	5	5	5	5	5	5	10
+io_submit02	2	2	2	2	2	2	4
+io_submit03	7	7	7	7	7	7	14
+keyctl01	2	2	2	2	2	2	4
+keyctl02	1	1	1	-	-	-	1
+keyctl03	1	1	1	1	1	1	2
+keyctl04	1	1	1	1	1	1	2
+keyctl05	1	3	1	1	3	1	2
+keyctl06	1	1	1	1	1	1	2
+keyctl07	2	2	2	2	2	2	4
+keyctl08	1	1	1	1	1	1	2
+kill03	3	3	3	3	3	3	6
+kill07	1	1	1	1	1	1	2
+kill09	1	1	1	1	1	1	2
+kill11	24	24	24	24	24	24	48
+kill12	1	1	1	1	1	1	2
+lchown01	6	6	6	6	6	6	12
+lgetxattr01	2	2	2	2	2	2	4
+lgetxattr02	3	3	3	3	3	3	6
+link02	2	2	2	2	2	2	4
+link04	8	13	8	8	13	8	16
+linkat01	22	22	22	22	22	22	44
+listen01	3	3	3	3	3	3	6
+listxattr01	1	1	1	1	1	1	2
+listxattr02	4	4	4	4	4	4	8
+listxattr03	2	2	2	2	2	2	4
+llistxattr01	1	1	1	1	1	1	2
+llistxattr02	4	4	4	4	4	4	8
+llistxattr03	2	2	2	2	2	2	4
+llseek01	5	5	5	5	5	5	10
+llseek02	2	2	2	2	2	2	4
+llseek03	18	18	18	18	18	18	36
+lseek01	4	4	4	4	4	4	8
+lseek02	15	15	15	15	15	15	30
+lseek07	2	2	2	2	2	2	4
+lseek11	15	15	15	15	15	15	30
+lstat01	1	1	1	1	1	1	2
+lstat01_64	1	1	1	1	1	1	2
+lstat02	5	6	5	4	6	4	9
+madvise05	1	1	1	1	1	1	2
+madvise10	12	12	12	12	12	12	24
+mallopt01	5	5	5	5	5	5	10
+mem02	5	5	5	-	-	-	5
+membarrier01	12	12	12	12	12	12	24
+memcmp01	2	2	2	2	2	2	4
+memcpy01	2	2	2	2	2	2	4
+memfd_create01	157	157	157	157	157	157	314
+memfd_create02	14	14	14	14	14	14	28
+memset01	1	1	1	1	1	1	2
+mesgq_nstest	1	1	1	1	1	1	2
+mincore01	4	4	4	4	4	4	8
+mincore02	2	2	2	2	2	2	4
+mincore03	1	2	1	1	2	1	2
+mincore04	1	1	1	1	1	1	2
+mkdirat01	5	5	5	5	5	5	10
+mknod01	7	7	7	7	7	7	14
+mknod02	2	2	2	2	2	2	4
+mknod03	1	1	1	1	1	1	2
+mknod04	1	1	1	1	1	1	2
+mknod05	1	1	1	1	1	1	2
+mknod06	6	6	6	6	6	6	12
+mknodat01	5	5	5	5	5	5	10
+mlock01	2	4	2	2	4	2	4
+mlock03	1	1	1	1	1	1	2
+mlock04	1	1	1	1	1	1	2
+mlockall01	3	3	3	3	3	3	6
+mmap01	1	1	1	1	1	1	2
+mmap02	1	1	1	1	1	1	2
+mmap03	1	1	1	1	1	1	2
+mmap04	14	14	14	14	14	14	28
+mmap05	1	1	1	1	1	1	2
+mmap06	8	8	8	8	8	8	16
+mmap09	3	3	3	3	3	3	6
+mmap15	1	1	1	1	1	1	2
+mmap19	1	1	1	1	1	1	2
+mount01	4	4	4	4	4	4	8
+mount02	12	12	12	12	12	12	24
+mount03	36	38	36	36	38	36	72
+mount04	1	1	1	-	-	-	1
+mount05	4	4	4	4	4	4	8
+mount06	4	4	4	4	4	4	8
+mprotect01	3	3	3	3	3	3	6
+mprotect02	2	2	2	2	2	2	4
+mprotect03	1	1	1	1	1	1	2
+mprotect04	2	2	2	2	2	2	4
+mprotect05	1	1	1	1	1	1	2
+mq_notify01	6	7	6	6	7	6	12
+mq_notify02	2	2	2	2	2	2	4
+mq_open01	10	10	10	10	10	10	20
+mq_timedreceive01	30	30	30	30	30	30	60
+mq_timedsend01	34	34	34	34	34	34	68
+mq_unlink01	4	4	4	4	4	4	8
+mremap06	3	3	3	3	3	3	6
+msgctl01	14	14	14	14	14	14	28
+msgctl02	2	2	2	2	2	2	4
+msgctl03	2	2	2	2	2	2	4
+msgctl04	12	14	12	12	14	12	24
+msgctl06	10	10	10	10	10	10	20
+msgctl12	3	3	3	3	3	3	6
+msgget01	1	1	1	1	1	1	2
+msgget02	6	6	6	6	6	6	12
+msgget04	2	2	2	2	2	2	4
+msgget05	1	1	1	1	1	1	2
+msgrcv01	4	4	4	4	4	4	8
+msgrcv02	8	8	8	8	8	8	16
+msgrcv03	3	3	3	3	3	3	6
+msgrcv05	1	1	1	1	1	1	2
+msgrcv06	1	1	1	1	1	1	2
+msgrcv07	15	15	15	15	15	15	30
+msgrcv08	1	1	1	1	1	1	2
+msgsnd01	3	3	3	3	3	3	6
+msgsnd02	6	6	6	6	6	6	12
+msgsnd05	2	2	2	2	2	2	4
+msgsnd06	1	1	1	1	1	1	2
+msync02	1	1	1	1	1	1	2
+munlock01	0	1	0	0	1	0	0
+munmap01	1	1	1	1	1	1	2
+munmap02	1	1	1	1	1	1	2
+munmap03	3	3	3	3	3	3	6
+name_to_handle_at01	27	27	27	27	27	27	54
+name_to_handle_at02	9	9	9	9	9	9	18
+nanosleep02	2	2	2	2	2	2	4
+nanosleep04	3	3	3	3	3	3	6
+newuname01	1	1	1	1	1	1	2
+nextafter01	3	3	3	3	3	3	6
+nftw01	31	31	31	31	31	31	62
+nftw6401	31	31	31	31	31	31	62
+open01	2	2	2	2	2	2	4
+open02	1	2	1	1	2	1	2
+open03	1	1	1	1	1	1	2
+open08	3	6	3	3	6	3	6
+open09	2	2	2	2	2	2	4
+open10	9	9	9	9	9	9	18
+open11	28	28	28	28	28	28	56
+open_by_handle_at01	9	9	9	9	9	9	18
+open_by_handle_at02	7	7	7	7	7	7	14
+openat01	5	5	5	5	5	5	10
+openat02	1	3	1	1	3	1	2
+openat201	16	16	16	16	16	16	32
+openat202	9	9	9	9	9	9	18
+openat203	9	9	9	9	9	9	18
+page02	1	1	1	1	1	1	2
+pathconf01	17	17	17	17	17	17	34
+pathconf02	5	6	5	5	6	5	10
+pause01	1	1	1	-	-	-	1
+pause02	1	1	1	-	-	-	1
+pause03	1	1	1	-	-	-	1
+personality01	18	18	18	18	18	18	36
+personality02	1	1	1	1	1	1	2
+pipe01	1	1	1	1	1	1	2
+pipe02	1	1	1	1	1	1	2
+pipe03	0	2	0	0	2	0	0
+pipe04	2	2	2	2	2	2	4
+pipe05	1	1	1	1	1	1	2
+pipe08	1	1	1	1	1	1	2
+pipe09	1	1	1	1	1	1	2
+pipe10	1	1	1	1	1	1	2
+pipe11	70	70	70	70	70	70	140
+pipe13	4	4	4	-	-	-	4
+pipe14	1	1	1	1	1	1	2
+pipe2_01	7	7	7	7	7	7	14
+pipe2_04	2	2	2	2	2	2	4
+poll01	2	2	2	2	2	2	4
+ppoll01	20	20	20	20	20	20	40
+prctl01	2	2	2	2	2	2	4
+prctl02	16	18	16	16	18	16	32
+prctl03	6	6	6	6	6	6	12
+prctl05	8	8	8	8	8	8	16
+pread01	1	1	1	1	1	1	2
+pread01_64	1	1	1	1	1	1	2
+preadv01	3	3	3	3	3	3	6
+preadv01_64	3	3	3	3	3	3	6
+preadv02	8	8	8	8	8	8	16
+preadv02_64	8	8	8	8	8	8	16
+preadv201	6	6	6	6	6	6	12
+preadv201_64	6	6	6	6	6	6	12
+preadv202	8	8	8	8	8	8	16
+preadv202_64	8	8	8	8	8	8	16
+proc01	1	1	1	1	1	1	2
+process_vm_readv01	25	25	25	25	25	25	50
+process_vm_readv02	1	1	1	1	1	1	2
+process_vm_readv03	32	32	32	32	32	32	64
+process_vm_writev01	25	25	25	25	25	25	50
+process_vm_writev02	2	2	2	2	2	2	4
+pselect02	3	3	3	3	3	3	6
+pselect02_64	3	3	3	3	3	3	6
+pselect03	1	1	1	1	1	1	2
+pselect03_64	1	1	1	1	1	1	2
+pth_str02	1	1	1	1	1	1	2
+ptrace05	63	63	63	63	63	63	126
+ptrace06	0	0	0	0	0	0	0
+pwrite01	1	1	1	1	1	1	2
+pwrite01_64	1	1	1	1	1	1	2
+pwrite02	5	5	5	5	5	5	10
+pwrite02_64	5	5	5	5	5	5	10
+pwrite03	1	1	1	1	1	1	2
+pwrite03_64	1	1	1	1	1	1	2
+pwrite04	1	2	1	1	2	1	2
+pwrite04_64	1	2	1	1	2	1	2
+pwritev01	3	3	3	3	3	3	6
+pwritev01_64	3	3	3	3	3	3	6
+pwritev02	7	7	7	7	7	7	14
+pwritev02_64	7	7	7	7	7	7	14
+pwritev201	6	6	6	6	6	6	12
+pwritev201_64	6	6	6	6	6	6	12
+pwritev202	7	7	7	7	7	7	14
+pwritev202_64	7	7	7	7	7	7	14
+read01	1	1	1	1	1	1	2
+read02	5	5	5	5	5	5	10
+read04	1	1	1	1	1	1	2
+readdir01	1	1	1	1	1	1	2
+readlink01	2	2	2	2	2	2	4
+readlink03	7	8	7	7	8	7	14
+readlinkat02	6	6	6	6	6	6	12
+readv01	10	10	10	10	10	10	20
+recv01	5	5	5	5	5	5	10
+recvfrom01	7	7	7	7	7	7	14
+recvmmsg01	10	10	10	10	10	10	20
+recvmsg01	10	10	10	10	10	10	20
+recvmsg02	1	1	1	1	1	1	2
+removexattr01	1	1	1	1	1	1	2
+removexattr02	3	3	3	3	3	3	6
+request_key01	1	1	1	1	1	1	2
+request_key02	3	3	3	3	3	3	6
+request_key03	2	4	2	-	-	-	2
+request_key04	1	1	1	1	1	1	2
+request_key05	1	1	1	1	1	1	2
+rmdir01	1	1	1	1	1	1	2
+rt_sigaction01	155	155	155	155	155	155	310
+rt_sigaction02	155	155	155	155	155	155	310
+rt_sigaction03	155	155	155	155	155	155	310
+rt_sigprocmask02	2	2	2	2	2	2	4
+rt_sigsuspend01	2	2	2	2	2	2	4
+sbrk01	3	3	3	3	3	3	6
+sched_getaffinity01	3	4	3	3	4	3	6
+sched_getparam01	4	4	4	4	4	4	8
+sched_getparam03	6	6	6	6	6	6	12
+sched_getscheduler01	6	6	6	6	6	6	12
+sched_getscheduler02	2	2	2	2	2	2	4
+sched_setaffinity01	0	1	0	0	1	0	0
+sched_setparam01	2	2	2	2	2	2	4
+sched_setparam02	6	6	6	6	6	6	12
+sched_setparam03	2	2	2	2	2	2	4
+sched_setparam04	8	8	8	8	8	8	16
+sched_setscheduler01	8	8	8	8	8	8	16
+sched_setscheduler04	8	8	8	8	8	8	16
+sched_yield01	1	1	1	1	1	1	2
+select01	5	6	5	5	6	5	10
+select03	16	40	16	16	40	16	32
+semctl01	13	13	13	13	13	13	26
+semctl03	6	8	6	6	8	6	12
+semctl04	2	2	2	2	2	2	4
+semctl05	3	3	3	3	3	3	6
+semctl07	16	16	16	16	16	16	32
+semctl09	16	16	16	16	16	16	32
+semget01	3	3	3	3	3	3	6
+semget02	6	6	6	6	6	6	12
+semop01	4	4	4	4	4	4	8
+semop02	23	26	23	23	26	23	46
+semop03	8	8	8	8	8	8	16
+send01	6	6	6	6	6	6	12
+send02	4	4	4	4	4	4	8
+sendfile02	2	2	2	2	2	2	4
+sendfile02_64	2	2	2	2	2	2	4
+sendfile03	4	4	4	4	4	4	8
+sendfile03_64	4	4	4	4	4	4	8
+sendfile06	1	1	1	1	1	1	2
+sendfile06_64	1	1	1	1	1	1	2
+sendfile08	1	1	1	1	1	1	2
+sendfile08_64	1	1	1	1	1	1	2
+sendmmsg01	4	4	4	4	4	4	8
+sendmmsg02	4	4	4	4	4	4	8
+sendmsg01	15	15	15	15	15	15	30
+sendto01	10	10	10	10	10	10	20
+sendto02	1	1	1	1	1	1	2
+set_robust_list01	2	2	2	2	2	2	4
+set_tid_address01	1	1	1	1	1	1	2
+setegid01	4	4	4	4	4	4	8
+setegid02	1	1	1	1	1	1	2
+setfsgid01	2	2	2	2	2	2	4
+setfsgid02	4	4	4	4	4	4	8
+setfsuid01	2	2	2	2	2	2	4
+setfsuid02	1	1	1	1	1	1	2
+setfsuid03	1	1	1	1	1	1	2
+setgid01	1	1	1	1	1	1	2
+setgid02	1	1	1	1	1	1	2
+setgid03	2	2	2	2	2	2	4
+setgroups01	1	1	1	1	1	1	2
+setgroups02	3	3	3	3	3	3	6
+setgroups03	2	3	2	2	3	2	4
+setitimer01	18	18	18	18	18	18	36
+setitimer02	3	3	3	3	3	3	6
+setpgid01	2	2	2	2	2	2	4
+setpgid02	2	3	2	2	3	2	4
+setpgrp01	1	1	1	1	1	1	2
+setpgrp02	2	2	2	2	2	2	4
+setregid01	5	5	5	5	5	5	10
+setregid02	12	12	12	12	12	12	24
+setregid03	22	22	22	22	22	22	44
+setregid04	9	9	9	9	9	9	18
+setresgid01	5	5	5	5	5	5	10
+setresgid02	6	6	6	6	6	6	12
+setresgid03	4	4	4	4	4	4	8
+setresgid04	1	1	1	1	1	1	2
+setresuid01	9	9	9	9	9	9	18
+setresuid02	4	4	4	4	4	4	8
+setresuid03	3	3	3	3	3	3	6
+setresuid04	3	3	3	3	3	3	6
+setresuid05	2	2	2	2	2	2	4
+setreuid01	7	7	7	7	7	7	14
+setreuid02	7	7	7	7	7	7	14
+setreuid03	14	14	14	14	14	14	28
+setreuid04	3	3	3	3	3	3	6
+setreuid05	14	14	14	14	14	14	28
+setreuid06	3	3	3	3	3	3	6
+setreuid07	3	3	3	3	3	3	6
+setrlimit01	3	4	3	3	4	3	6
+setrlimit02	2	2	2	2	2	2	4
+setrlimit03	2	2	2	2	2	2	4
+setrlimit05	1	1	1	1	1	1	2
+setsid01	1	3	1	1	3	1	2
+setsockopt01	8	8	8	8	8	8	16
+setsockopt03	1	2	1	1	2	1	2
+setsockopt04	1	1	1	1	1	1	2
+settimeofday02	3	3	3	3	3	3	6
+setuid01	1	1	1	1	1	1	2
+setuid03	1	1	1	1	1	1	2
+setuid04	2	2	2	2	2	2	4
+setxattr02	7	7	7	7	7	7	14
+shmat02	0	1	0	0	1	0	0
+shmat04	1	1	1	1	1	1	2
+shmctl02	20	22	20	20	22	20	40
+shmctl07	4	4	4	4	4	4	8
+shmctl08	6	6	6	6	6	6	12
+shmdt01	2	2	2	2	2	2	4
+shmdt02	2	2	2	2	2	2	4
+shmget05	2	2	2	2	2	2	4
+shmget06	1	1	1	1	1	1	2
+shmt02	3	3	3	3	3	3	6
+shmt03	4	4	4	4	4	4	8
+shmt04	2	2	2	2	2	2	4
+shmt05	1	2	1	1	2	1	2
+shmt06	2	2	2	2	2	2	4
+shmt07	3	3	3	3	3	3	6
+shmt08	2	2	2	2	2	2	4
+shmt10	1	1	1	1	1	1	2
+sigaction01	4	4	4	4	4	4	8
+sigaction02	3	3	3	3	3	3	6
+sigaltstack02	2	2	2	2	2	2	4
+sighold02	1	1	1	1	1	1	2
+signal01	6	6	6	-	-	-	6
+signal02	3	3	3	3	3	3	6
+signal03	30	30	30	30	30	30	60
+signal04	28	28	28	28	28	28	56
+signal05	30	30	30	30	30	30	60
+signalfd01	2	2	2	2	2	2	4
+signalfd4_01	1	1	1	1	1	1	2
+signalfd4_02	1	1	1	1	1	1	2
+sigrelse01	1	1	1	1	1	1	2
+sigwait01	3	3	3	3	3	3	6
+socket01	9	9	9	9	9	9	18
+socket02	4	4	4	4	4	4	8
+socketpair01	10	10	10	10	10	10	20
+socketpair02	4	4	4	4	4	4	8
+sockioctl01	8	8	8	8	8	8	16
+splice03	7	7	7	7	7	7	14
+stack_space	1	1	1	-	-	-	1
+stat01	12	12	12	12	12	12	24
+stat01_64	12	12	12	12	12	12	24
+stat02	2	2	2	2	2	2	4
+stat02_64	2	2	2	2	2	2	4
+statfs02	6	6	6	6	6	6	12
+statfs02_64	6	6	6	6	6	6	12
+statvfs02	5	5	5	5	5	5	10
+statx01	8	11	8	8	11	8	16
+statx02	5	5	5	5	5	5	10
+statx03	6	7	6	6	7	6	12
+stream01	1	1	1	1	1	1	2
+stream02	2	2	2	2	2	2	4
+stream03	2	2	2	2	2	2	4
+stream04	1	1	1	1	1	1	2
+stream05	5	5	5	5	5	5	10
+string01	1	1	1	1	1	1	2
+symlink01	5	5	5	5	5	5	10
+symlink02	1	1	1	1	1	1	2
+symlink03	6	6	6	6	6	6	12
+symlink04	2	2	2	2	2	2	4
+symlinkat01	10	10	10	10	10	10	20
+syscall01	3	3	3	3	3	3	6
+sysconf01	46	56	46	46	56	46	92
+sysinfo01	1	1	1	1	1	1	2
+sysinfo02	1	1	1	1	1	1	2
+tgkill01	1	1	1	1	1	1	2
+tgkill03	6	6	6	6	6	6	12
+thp01	1	15	1	1	15	1	2
+time01	2	2	2	2	2	2	4
+timerfd01	12	12	12	12	12	12	24
+timerfd02	6	6	6	6	6	6	12
+timerfd_create01	2	2	2	2	2	2	4
+timerfd_gettime01	3	3	3	3	3	3	6
+timerfd_settime01	4	4	4	4	4	4	8
+timerfd_settime02	1	1	1	-	-	-	1
+times01	1	1	1	1	1	1	2
+times03	12	12	12	12	12	12	24
+tkill01	2	2	2	2	2	2	4
+tkill02	2	2	2	2	2	2	4
+truncate02	2	2	2	2	2	2	4
+truncate02_64	2	2	2	2	2	2	4
+truncate03	8	8	8	8	8	8	16
+truncate03_64	8	8	8	8	8	8	16
+ulimit01	3	3	3	3	3	3	6
+umount01	1	1	1	-	-	-	1
+umount02	5	5	5	5	5	5	10
+uname01	2	2	2	2	2	2	4
+uname02	1	1	1	1	1	1	2
+uname04	2	2	2	2	2	2	4
+unlink05	2	2	2	2	2	2	4
+unlink07	5	6	5	5	6	5	10
+unlink08	2	4	2	2	4	2	4
+unlinkat01	7	7	7	7	7	7	14
+utime07	5	5	5	5	5	5	10
+utsname01	1	1	1	1	1	1	2
+utsname04	2	2	2	2	2	2	4
+vfork01	1	1	1	1	1	1	2
+vma01	1	1	1	1	1	1	2
+wait01	1	1	1	1	1	1	2
+wait02	1	1	1	1	1	1	2
+wait401	3	3	3	3	3	3	6
+wait402	1	1	1	1	1	1	2
+waitid01	5	5	5	5	5	5	10
+waitid02	1	1	1	1	1	1	2
+waitid03	1	1	1	1	1	1	2
+waitid04	2	2	2	2	2	2	4
+waitid05	6	6	6	6	6	6	12
+waitid06	6	6	6	6	6	6	12
+waitid07	5	5	5	5	5	5	10
+waitid08	10	10	10	10	10	10	20
+waitid09	1	1	1	1	1	1	2
+waitid10	5	5	5	5	5	5	10
+waitid11	5	5	5	5	5	5	10
+waitpid01	146	146	146	146	146	146	292
+waitpid03	2	2	2	-	-	-	2
+waitpid04	4	4	4	4	4	4	8
+waitpid06	1	1	1	1	1	1	2
+waitpid07	1	1	1	1	1	1	2
+waitpid08	1	1	1	1	1	1	2
+waitpid09	4	4	4	4	4	4	8
+waitpid10	1	1	1	-	-	-	1
+waitpid11	1	1	1	1	1	1	2
+waitpid12	1	1	1	1	1	1	2
+waitpid13	1	1	1	1	1	1	2
+write02	2	2	2	2	2	2	4
+write03	1	1	1	1	1	1	2
+write05	3	3	3	3	3	3	6
+writev01	6	6	6	6	6	6	12
+writev02	1	1	1	1	1	1	2
+writev05	1	1	1	1	1	1	2
+writev06	1	1	1	1	1	1	2
+writev07	8	8	8	8	8	8	16
+总分			5096			5055	10151
+
+
+ltp-musl
+测试点	rv	la	总分
+pass	all	score	pass	all	score
+abort01	2	2	2	2	2	2	4
+abs01	3	3	3	3	3	3	6
+accept01	5	5	5	5	5	5	10
+accept02	1	1	1	1	1	1	2
+accept03	21	23	21	22	23	22	43
+accept4_01	8	9	8	8	9	8	16
+access01	199	199	199	199	199	199	398
+access02	16	16	16	16	16	16	32
+access03	8	8	8	8	8	8	16
+add_key01	8	8	8	8	8	8	16
+add_key02	9	9	9	9	9	9	18
+add_key03	1	1	1	1	1	1	2
+add_key04	1	1	1	1	1	1	2
+alarm02	6	6	6	6	6	6	12
+alarm03	2	2	2	2	2	2	4
+alarm05	3	3	3	3	3	3	6
+alarm06	2	2	2	-	-	-	2
+alarm07	2	2	2	-	-	-	2
+asapi_01	9	12	9	9	12	9	18
+atof01	0	4	0	4	4	4	4
+bind01	7	7	7	7	7	7	14
+bind02	1	1	1	1	1	1	2
+bind03	2	2	2	2	2	2	4
+bind04	16	16	16	16	16	16	32
+bind05	14	14	14	14	14	14	28
+brk01	0	2	0	1	2	1	1
+brk02	1	2	1	1	2	1	2
+chdir04	3	3	3	3	3	3	6
+chmod01	32	32	32	32	32	32	64
+chmod03	4	4	4	4	4	4	8
+chmod06	4	9	4	4	9	4	8
+chown01	1	1	1	1	1	1	2
+chown02	2	2	2	2	2	2	4
+chown03	1	1	1	1	1	1	2
+chown05	6	6	6	6	6	6	12
+clock_getres01	44	44	44	44	44	44	88
+clock_gettime02	10	10	10	10	10	10	20
+clock_gettime04	6	6	6	-	-	-	6
+clock_nanosleep01	12	14	12	12	14	12	24
+clock_nanosleep04	4	4	4	4	4	4	8
+clone01	2	2	2	2	2	2	4
+clone02	2	2	2	2	2	2	4
+clone04	0	1	0	1	1	1	1
+clone05	1	1	1	1	1	1	2
+clone06	1	1	1	1	1	1	2
+clone07	1	1	1	1	1	1	2
+clone08	5	5	5	3	4	3	8
+close01	3	3	3	3	3	3	6
+close02	1	1	1	1	1	1	2
+confstr01	32	32	32	36	36	36	68
+connect01	7	7	7	7	7	7	14
+creat01	6	6	6	6	6	6	12
+creat03	1	1	1	1	1	1	2
+creat04	2	2	2	2	2	2	4
+creat06	4	8	4	4	8	4	8
+creat08	9	9	9	9	9	9	18
+diotest1	1	1	1	1	1	1	2
+diotest2	3	3	3	3	3	3	6
+diotest3	3	3	3	3	3	3	6
+diotest4	11	18	11	11	18	11	22
+diotest5	3	3	3	3	3	3	6
+dup01	2	2	2	2	2	2	4
+dup02	2	2	2	2	2	2	4
+dup03	1	1	1	1	1	1	2
+dup04	2	2	2	2	2	2	4
+dup06	1	1	1	1	1	1	2
+dup07	3	3	3	3	3	3	6
+dup202	6	6	6	6	6	6	12
+dup203	4	4	4	4	4	4	8
+dup204	4	4	4	4	4	4	8
+dup206	1	1	1	1	1	1	2
+dup207	2	2	2	2	2	2	4
+dup3_01	2	2	2	2	2	2	4
+epoll-ltp	32	33	32	33	33	33	65
+epoll_create01	2	3	2	2	3	2	4
+epoll_create02	0	3	0	2	3	2	2
+epoll_create1_01	2	2	2	2	2	2	4
+epoll_create1_02	2	2	2	2	2	2	4
+epoll_ctl01	3	3	3	3	3	3	6
+epoll_ctl02	9	9	9	9	9	9	18
+epoll_ctl03	256	256	256	256	256	256	512
+epoll_ctl04	1	1	1	1	1	1	2
+epoll_ctl05	1	1	1	1	1	1	2
+epoll_pwait01	4	4	4	4	4	4	8
+epoll_pwait02	2	2	2	2	2	2	4
+epoll_pwait03	14	14	14	14	14	14	28
+epoll_pwait04	2	2	2	2	2	2	4
+epoll_pwait05	3	3	3	3	3	3	6
+epoll_wait01	3	3	3	3	3	3	6
+epoll_wait02	7	7	7	7	7	7	14
+epoll_wait03	5	5	5	5	5	5	10
+epoll_wait04	1	1	1	1	1	1	2
+epoll_wait05	1	1	1	1	1	1	2
+epoll_wait06	7	9	7	7	9	7	14
+epoll_wait07	5	5	5	5	5	5	10
+eventfd01	4	4	4	4	4	4	8
+eventfd02	5	5	5	5	5	5	10
+eventfd03	3	3	3	3	3	3	6
+eventfd04	3	3	3	3	3	3	6
+eventfd05	2	2	2	2	2	2	4
+eventfd2_01	2	2	2	2	2	2	4
+eventfd2_02	2	2	2	2	2	2	4
+eventfd2_03	2	2	2	2	2	2	4
+execl01	1	2	1	1	2	1	2
+execle01	1	2	1	1	2	1	2
+execlp01	1	2	1	1	2	1	2
+execv01	1	2	1	1	2	1	2
+execve01	1	2	1	1	2	1	2
+execve03	6	6	6	6	6	6	12
+execvp01	1	2	1	1	2	1	2
+exit01	1	1	1	1	1	1	2
+exit02	1	1	1	1	1	1	2
+exit_group01	1	1	1	1	1	1	2
+faccessat01	3	3	3	3	3	3	6
+faccessat02	2	2	2	2	2	2	4
+faccessat201	7	7	7	7	7	7	14
+faccessat202	6	6	6	6	6	6	12
+fallocate01	4	4	4	4	4	4	8
+fallocate02	8	8	8	8	8	8	16
+fanotify01	78	84	78	78	84	78	156
+fanotify02	8	8	8	8	8	8	16
+fanotify04	9	9	9	9	9	9	18
+fanotify06	9	10	9	9	10	9	18
+fanotify08	2	2	2	2	2	2	4
+fanotify11	2	2	2	2	2	2	4
+fchdir01	1	1	1	1	1	1	2
+fchdir02	1	1	1	1	1	1	2
+fchmod01	8	8	8	8	8	8	16
+fchmod03	1	1	1	1	1	1	2
+fchmod04	1	1	1	1	1	1	2
+fchmodat01	6	6	6	6	6	6	12
+fchmodat02	6	6	6	6	6	6	12
+fchown01	1	1	1	1	1	1	2
+fchown02	2	2	2	2	2	2	4
+fchown03	1	1	1	1	1	1	2
+fchown05	6	6	6	6	6	6	12
+fchownat01	5	5	5	5	5	5	10
+fchownat02	1	1	1	1	1	1	2
+fcntl02	6	6	6	6	6	6	12
+fcntl02_64	6	6	6	6	6	6	12
+fcntl03	1	1	1	1	1	1	2
+fcntl03_64	1	1	1	1	1	1	2
+fcntl04	1	1	1	1	1	1	2
+fcntl04_64	1	1	1	1	1	1	2
+fcntl05	6	6	6	6	6	6	12
+fcntl05_64	6	6	6	6	6	6	12
+fcntl08	1	1	1	1	1	1	2
+fcntl08_64	1	1	1	1	1	1	2
+fcntl09	4	4	4	4	4	4	8
+fcntl09_64	4	4	4	4	4	4	8
+fcntl10	4	4	4	4	4	4	8
+fcntl10_64	4	4	4	4	4	4	8
+fcntl12	1	1	1	1	1	1	2
+fcntl12_64	1	1	1	1	1	1	2
+fcntl13	4	4	4	4	4	4	8
+fcntl13_64	4	4	4	4	4	4	8
+fcntl14	96	96	96	96	96	96	192
+fcntl14_64	96	96	96	96	96	96	192
+fcntl15	12	12	12	12	12	12	24
+fcntl15_64	12	12	12	12	12	12	24
+fcntl18	3	3	3	3	3	3	6
+fcntl18_64	3	3	3	3	3	3	6
+fcntl22	2	2	2	2	2	2	4
+fcntl22_64	2	2	2	2	2	2	4
+fcntl23	1	1	1	1	1	1	2
+fcntl23_64	1	1	1	1	1	1	2
+fcntl29	3	3	3	3	3	3	6
+fcntl29_64	3	3	3	3	3	3	6
+fcntl33_64	7	14	7	7	14	7	14
+fcntl36	7	7	7	7	7	7	14
+fcntl36_64	7	7	7	7	7	7	14
+fdatasync01	1	1	1	1	1	1	2
+fgetxattr02	13	13	13	13	13	13	26
+fgetxattr03	1	1	1	1	1	1	2
+flistxattr01	1	1	1	1	1	1	2
+flistxattr02	2	2	2	2	2	2	4
+flistxattr03	2	2	2	2	2	2	4
+flock01	3	3	3	3	3	3	6
+flock02	2	3	2	2	3	2	4
+flock03	3	3	3	3	3	3	6
+flock04	6	6	6	6	6	6	12
+flock06	4	4	4	4	4	4	8
+fork01	2	2	2	2	2	2	4
+fork03	1	1	1	1	1	1	2
+fork04	3	3	3	3	3	3	6
+fork08	1	1	1	1	1	1	2
+fork09	1	1	1	-	-	-	1
+fork10	2	2	2	2	2	2	4
+fpathconf01	9	9	9	9	9	9	18
+fptest01	0	1	0	1	1	1	1
+fptest02	0	1	0	1	1	1	1
+fstat02	6	6	6	6	6	6	12
+fstat02_64	6	6	6	6	6	6	12
+fstat03	2	2	2	2	2	2	4
+fstat03_64	2	2	2	2	2	2	4
+fstatat01	6	6	6	6	6	6	12
+fstatfs02	2	2	2	2	2	2	4
+fstatfs02_64	2	2	2	2	2	2	4
+ftruncate01	2	2	2	2	2	2	4
+ftruncate01_64	2	2	2	2	2	2	4
+ftruncate03	4	4	4	4	4	4	8
+ftruncate03_64	4	4	4	4	4	4	8
+futex_cmp_requeue02	3	3	3	3	3	3	6
+futex_wait01	4	4	4	4	4	4	8
+futex_wait02	1	1	1	1	1	1	2
+futex_wait03	1	1	1	1	1	1	2
+futex_wait04	1	1	1	1	1	1	2
+futex_wake01	6	6	6	6	6	6	12
+futex_wake02	11	11	11	11	11	11	22
+futex_wake03	11	11	11	11	11	11	22
+get_robust_list01	5	5	5	5	5	5	10
+getcwd01	5	5	5	5	5	5	10
+getcwd02	0	1	0	3	3	3	3
+getdents01	3	4	3	2	4	2	5
+getdents02	12	13	12	8	10	8	20
+getdomainname01	1	1	1	1	1	1	2
+getegid02	1	1	1	1	1	1	2
+getegid02_16	1	1	1	1	1	1	2
+geteuid01	1	1	1	1	1	1	2
+geteuid02	1	2	1	1	2	1	2
+getgid01	1	1	1	1	1	1	2
+getgid03	1	1	1	1	1	1	2
+getgroups01	4	4	4	4	4	4	8
+getgroups03	1	1	1	1	1	1	2
+gethostname01	1	1	1	1	1	1	2
+getitimer01	30	30	30	30	30	30	60
+getitimer02	3	3	3	3	3	3	6
+getpagesize01	1	1	1	1	1	1	2
+getpeername01	7	7	7	7	7	7	14
+getpgid01	8	8	8	8	8	8	16
+getpgid02	2	2	2	2	2	2	4
+getpgrp01	2	2	2	2	2	2	4
+getpid01	100	100	100	100	100	100	200
+getpid02	2	2	2	2	2	2	4
+getppid01	1	1	1	1	1	1	2
+getppid02	1	1	1	1	1	1	2
+getrandom01	4	4	4	4	4	4	8
+getrandom02	4	4	4	4	4	4	8
+getrandom03	9	9	9	9	9	9	18
+getrandom04	1	1	1	1	1	1	2
+getrandom05	2	2	2	2	2	2	4
+getresgid01	1	1	1	1	1	1	2
+getresgid02	1	1	1	1	1	1	2
+getresgid03	1	1	1	1	1	1	2
+getresuid01	1	1	1	1	1	1	2
+getresuid02	1	1	1	1	1	1	2
+getresuid03	1	1	1	1	1	1	2
+getrlimit01	16	16	16	16	16	16	32
+getrlimit02	2	2	2	2	2	2	4
+getrusage01	2	2	2	2	2	2	4
+getrusage02	3	4	3	3	4	3	6
+getsockname01	6	6	6	6	6	6	12
+getsockopt01	9	9	9	9	9	9	18
+getsockopt02	1	1	1	1	1	1	2
+gettid01	0	1	0	0	1	0	0
+gettid02	11	11	11	11	11	11	22
+gettimeofday01	3	3	3	3	3	3	6
+getuid01	1	1	1	1	1	1	2
+getuid03	1	2	1	1	2	1	2
+getxattr01	4	4	4	4	4	4	8
+growfiles	1	1	1	1	1	1	2
+inode01	3	3	3	-	-	-	3
+inotify01	7	7	7	7	7	7	14
+inotify02	9	9	9	9	9	9	18
+inotify04	5	5	5	5	5	5	10
+inotify10	10	10	10	10	10	10	20
+inotify_init1_01	4	4	4	4	4	4	8
+inotify_init1_02	4	4	4	4	4	4	8
+io_cancel01	1	1	1	1	1	1	2
+io_destroy02	1	1	1	1	1	1	2
+io_getevents01	1	1	1	1	1	1	2
+io_setup02	5	5	5	5	5	5	10
+io_submit02	2	2	2	2	2	2	4
+io_submit03	7	7	7	7	7	7	14
+keyctl01	2	2	2	2	2	2	4
+keyctl02	1	1	1	-	-	-	1
+keyctl03	1	1	1	1	1	1	2
+keyctl04	1	1	1	1	1	1	2
+keyctl05	1	3	1	1	3	1	2
+keyctl06	1	1	1	1	1	1	2
+keyctl07	2	2	2	2	2	2	4
+keyctl08	1	1	1	1	1	1	2
+kill03	3	3	3	3	3	3	6
+kill07	1	1	1	1	1	1	2
+kill09	1	1	1	1	1	1	2
+kill11	24	24	24	24	24	24	48
+kill12	1	1	1	1	1	1	2
+lchown01	6	6	6	6	6	6	12
+lgetxattr01	2	2	2	2	2	2	4
+lgetxattr02	3	3	3	3	3	3	6
+link02	2	2	2	2	2	2	4
+link04	8	14	8	8	14	8	16
+linkat01	22	22	22	22	22	22	44
+listen01	3	3	3	3	3	3	6
+listxattr01	1	1	1	1	1	1	2
+listxattr02	4	4	4	4	4	4	8
+listxattr03	2	2	2	2	2	2	4
+llistxattr01	1	1	1	1	1	1	2
+llistxattr02	4	4	4	4	4	4	8
+llistxattr03	2	2	2	2	2	2	4
+llseek01	5	5	5	5	5	5	10
+llseek02	2	2	2	2	2	2	4
+llseek03	18	18	18	18	18	18	36
+lseek01	4	4	4	4	4	4	8
+lseek02	15	15	15	15	15	15	30
+lseek07	2	2	2	2	2	2	4
+lseek11	15	15	15	15	15	15	30
+lstat01	1	1	1	1	1	1	2
+lstat01_64	1	1	1	1	1	1	2
+lstat02	5	6	5	4	6	4	9
+madvise05	1	1	1	1	1	1	2
+madvise10	12	12	12	12	12	12	24
+mallopt01	0	1	0	0	1	0	0
+mem02	5	5	5	-	-	-	5
+membarrier01	12	12	12	12	12	12	24
+memcmp01	2	2	2	2	2	2	4
+memcpy01	2	2	2	2	2	2	4
+memfd_create01	157	157	157	157	157	157	314
+memfd_create02	14	14	14	14	14	14	28
+memset01	1	1	1	1	1	1	2
+mesgq_nstest	1	1	1	1	1	1	2
+mincore01	4	4	4	4	4	4	8
+mincore02	2	2	2	2	2	2	4
+mincore03	1	2	1	1	2	1	2
+mincore04	1	1	1	1	1	1	2
+mkdirat01	5	5	5	5	5	5	10
+mknod01	7	7	7	7	7	7	14
+mknod02	2	2	2	2	2	2	4
+mknod03	1	1	1	1	1	1	2
+mknod04	1	1	1	1	1	1	2
+mknod05	1	1	1	1	1	1	2
+mknod06	6	6	6	6	6	6	12
+mknodat01	5	5	5	5	5	5	10
+mlock01	2	4	2	3	4	3	5
+mlock03	1	1	1	1	1	1	2
+mlock04	1	1	1	1	1	1	2
+mlockall01	3	3	3	3	3	3	6
+mmap01	1	1	1	1	1	1	2
+mmap02	1	1	1	1	1	1	2
+mmap03	1	1	1	1	1	1	2
+mmap04	14	14	14	14	14	14	28
+mmap05	1	1	1	1	1	1	2
+mmap06	8	8	8	8	8	8	16
+mmap09	3	3	3	3	3	3	6
+mmap15	1	1	1	1	1	1	2
+mmap19	1	1	1	1	1	1	2
+mount01	4	4	4	4	4	4	8
+mount02	12	12	12	12	12	12	24
+mount03	36	38	36	36	38	36	72
+mount04	1	1	1	-	-	-	1
+mount05	4	4	4	4	4	4	8
+mount06	4	4	4	4	4	4	8
+mprotect01	3	3	3	3	3	3	6
+mprotect02	2	2	2	2	2	2	4
+mprotect03	1	1	1	1	1	1	2
+mprotect04	2	2	2	2	2	2	4
+mprotect05	1	1	1	1	1	1	2
+mq_notify01	6	7	6	6	7	6	12
+mq_notify02	2	2	2	2	2	2	4
+mq_open01	10	10	10	10	10	10	20
+mq_timedreceive01	30	30	30	30	30	30	60
+mq_timedsend01	34	34	34	34	34	34	68
+mq_unlink01	4	4	4	4	4	4	8
+mremap06	3	3	3	3	3	3	6
+msgctl01	14	14	14	14	14	14	28
+msgctl02	2	2	2	2	2	2	4
+msgctl03	2	2	2	2	2	2	4
+msgctl04	12	14	12	12	14	12	24
+msgctl06	10	10	10	10	10	10	20
+msgctl12	3	3	3	3	3	3	6
+msgget01	1	1	1	1	1	1	2
+msgget02	6	6	6	6	6	6	12
+msgget04	2	2	2	2	2	2	4
+msgget05	1	1	1	1	1	1	2
+msgrcv01	4	4	4	4	4	4	8
+msgrcv02	8	8	8	8	8	8	16
+msgrcv03	3	3	3	3	3	3	6
+msgrcv05	1	1	1	1	1	1	2
+msgrcv06	1	1	1	1	1	1	2
+msgrcv07	15	15	15	15	15	15	30
+msgrcv08	1	1	1	1	1	1	2
+msgsnd01	3	3	3	3	3	3	6
+msgsnd02	6	6	6	6	6	6	12
+msgsnd05	2	2	2	2	2	2	4
+msgsnd06	1	1	1	1	1	1	2
+msync02	1	1	1	1	1	1	2
+munlock01	0	1	0	0	1	0	0
+munmap01	1	1	1	1	1	1	2
+munmap02	1	1	1	1	1	1	2
+munmap03	3	3	3	3	3	3	6
+name_to_handle_at01	27	27	27	27	27	27	54
+name_to_handle_at02	9	9	9	9	9	9	18
+nanosleep02	2	2	2	2	2	2	4
+nanosleep04	3	3	3	3	3	3	6
+newuname01	1	1	1	1	1	1	2
+nextafter01	3	3	3	3	3	3	6
+nftw01	2	3	2	2	3	2	4
+nftw6401	2	3	2	2	3	2	4
+open01	2	2	2	2	2	2	4
+open02	1	2	1	1	2	1	2
+open03	1	1	1	1	1	1	2
+open08	3	6	3	3	6	3	6
+open09	2	2	2	2	2	2	4
+open10	9	9	9	9	9	9	18
+open11	28	28	28	28	28	28	56
+open_by_handle_at01	9	9	9	9	9	9	18
+open_by_handle_at02	7	7	7	7	7	7	14
+openat01	5	5	5	5	5	5	10
+openat02	1	3	1	1	3	1	2
+openat201	16	16	16	16	16	16	32
+openat202	9	9	9	9	9	9	18
+openat203	9	9	9	9	9	9	18
+page02	1	1	1	1	1	1	2
+pathconf01	17	17	17	17	17	17	34
+pathconf02	1	6	1	1	6	1	2
+pause01	1	1	1	-	-	-	1
+pause02	1	1	1	-	-	-	1
+pause03	1	1	1	-	-	-	1
+personality01	18	18	18	18	18	18	36
+personality02	1	1	1	1	1	1	2
+pipe01	1	1	1	1	1	1	2
+pipe02	1	1	1	1	1	1	2
+pipe03	0	2	0	0	2	0	0
+pipe04	2	2	2	2	2	2	4
+pipe05	1	1	1	1	1	1	2
+pipe08	1	1	1	1	1	1	2
+pipe09	1	1	1	1	1	1	2
+pipe10	1	1	1	1	1	1	2
+pipe11	70	70	70	70	70	70	140
+pipe13	4	4	4	-	-	-	4
+pipe14	1	1	1	1	1	1	2
+pipe2_01	7	7	7	7	7	7	14
+pipe2_04	2	2	2	2	2	2	4
+poll01	2	2	2	2	2	2	4
+ppoll01	20	20	20	20	20	20	40
+prctl01	2	2	2	2	2	2	4
+prctl02	16	18	16	16	18	16	32
+prctl03	6	6	6	6	6	6	12
+prctl05	8	8	8	8	8	8	16
+pread01	1	1	1	1	1	1	2
+pread01_64	1	1	1	1	1	1	2
+preadv01	3	3	3	3	3	3	6
+preadv01_64	3	3	3	3	3	3	6
+preadv02	8	8	8	8	8	8	16
+preadv02_64	8	8	8	8	8	8	16
+preadv201	6	6	6	6	6	6	12
+preadv201_64	6	6	6	6	6	6	12
+preadv202	8	8	8	8	8	8	16
+preadv202_64	8	8	8	8	8	8	16
+proc01	1	1	1	1	1	1	2
+process_vm_readv01	25	25	25	25	25	25	50
+process_vm_readv02	1	1	1	1	1	1	2
+process_vm_readv03	32	32	32	32	32	32	64
+process_vm_writev01	25	25	25	25	25	25	50
+process_vm_writev02	2	2	2	2	2	2	4
+pselect02	3	3	3	3	3	3	6
+pselect02_64	3	3	3	3	3	3	6
+pselect03	1	1	1	1	1	1	2
+pselect03_64	1	1	1	1	1	1	2
+pth_str02	1	1	1	1	1	1	2
+ptrace05	62	62	62	62	62	62	124
+ptrace06	64	64	64	64	64	64	128
+pwrite01	1	1	1	1	1	1	2
+pwrite01_64	1	1	1	1	1	1	2
+pwrite02	5	5	5	5	5	5	10
+pwrite02_64	5	5	5	5	5	5	10
+pwrite03	1	1	1	1	1	1	2
+pwrite03_64	1	1	1	1	1	1	2
+pwrite04	1	2	1	1	2	1	2
+pwrite04_64	1	2	1	1	2	1	2
+pwritev01	3	3	3	3	3	3	6
+pwritev01_64	3	3	3	3	3	3	6
+pwritev02	7	7	7	7	7	7	14
+pwritev02_64	7	7	7	7	7	7	14
+pwritev201	6	6	6	6	6	6	12
+pwritev201_64	6	6	6	6	6	6	12
+pwritev202	7	7	7	7	7	7	14
+pwritev202_64	7	7	7	7	7	7	14
+read01	1	1	1	1	1	1	2
+read02	5	5	5	5	5	5	10
+read04	1	1	1	1	1	1	2
+readdir01	1	1	1	1	1	1	2
+readlink01	2	2	2	2	2	2	4
+readlink03	7	8	7	6	8	6	13
+readlinkat02	6	6	6	5	6	5	11
+readv01	10	10	10	10	10	10	20
+recv01	5	5	5	5	5	5	10
+recvfrom01	7	7	7	7	7	7	14
+recvmmsg01	1	2	1	1	2	1	2
+recvmsg01	10	10	10	10	10	10	20
+recvmsg02	1	1	1	1	1	1	2
+removexattr01	1	1	1	1	1	1	2
+removexattr02	3	3	3	3	3	3	6
+request_key01	1	1	1	1	1	1	2
+request_key02	3	3	3	3	3	3	6
+request_key03	2	4	2	-	-	-	2
+request_key04	1	1	1	1	1	1	2
+request_key05	1	1	1	1	1	1	2
+rmdir01	1	1	1	1	1	1	2
+rt_sigaction01	150	150	150	150	150	150	300
+rt_sigaction02	150	150	150	150	150	150	300
+rt_sigaction03	150	150	150	150	150	150	300
+rt_sigprocmask02	2	2	2	2	2	2	4
+rt_sigsuspend01	2	2	2	2	2	2	4
+sbrk01	1	3	1	1	3	1	2
+sched_getaffinity01	3	4	3	3	4	3	6
+sched_getparam01	4	4	4	2	4	2	6
+sched_getparam03	6	6	6	3	4	3	9
+sched_getscheduler01	6	6	6	3	4	3	9
+sched_getscheduler02	2	2	2	1	2	1	3
+sched_setaffinity01	1	3	1	1	3	1	2
+sched_setparam01	2	2	2	1	2	1	3
+sched_setparam02	6	6	6	3	4	3	9
+sched_setparam03	2	2	2	1	2	1	3
+sched_setparam04	8	8	8	4	5	4	12
+sched_setscheduler01	8	8	8	4	5	4	12
+sched_setscheduler04	8	8	8	0	5	0	8
+sched_yield01	1	1	1	1	1	1	2
+select01	5	6	5	5	6	5	10
+select03	16	40	16	16	40	16	32
+semctl01	13	13	13	13	13	13	26
+semctl03	6	8	6	6	8	6	12
+semctl04	2	2	2	2	2	2	4
+semctl05	3	3	3	3	3	3	6
+semctl07	16	16	16	16	16	16	32
+semctl09	16	16	16	16	16	16	32
+semget01	3	3	3	3	3	3	6
+semget02	6	6	6	6	6	6	12
+semop01	4	4	4	4	4	4	8
+semop02	23	26	23	23	26	23	46
+semop03	8	8	8	8	8	8	16
+send01	6	6	6	6	6	6	12
+send02	4	4	4	4	4	4	8
+sendfile02	2	2	2	2	2	2	4
+sendfile02_64	2	2	2	2	2	2	4
+sendfile03	4	4	4	4	4	4	8
+sendfile03_64	4	4	4	4	4	4	8
+sendfile06	1	1	1	1	1	1	2
+sendfile06_64	1	1	1	1	1	1	2
+sendfile08	1	1	1	1	1	1	2
+sendfile08_64	1	1	1	1	1	1	2
+sendmmsg01	4	4	4	4	4	4	8
+sendmmsg02	4	4	4	4	4	4	8
+sendmsg01	14	16	14	14	16	14	28
+sendto01	10	10	10	10	10	10	20
+sendto02	1	1	1	1	1	1	2
+set_robust_list01	2	2	2	2	2	2	4
+set_tid_address01	1	1	1	1	1	1	2
+setegid01	4	4	4	4	4	4	8
+setegid02	1	1	1	1	1	1	2
+setfsgid01	2	2	2	2	2	2	4
+setfsgid02	4	4	4	4	4	4	8
+setfsuid01	2	2	2	2	2	2	4
+setfsuid02	1	1	1	1	1	1	2
+setfsuid03	1	1	1	1	1	1	2
+setgid01	1	1	1	1	1	1	2
+setgid02	1	1	1	1	1	1	2
+setgid03	2	2	2	2	2	2	4
+setgroups01	1	1	1	1	1	1	2
+setgroups02	3	3	3	3	3	3	6
+setgroups03	3	3	3	3	3	3	6
+setitimer01	18	18	18	18	18	18	36
+setitimer02	3	3	3	3	3	3	6
+setpgid01	2	2	2	2	2	2	4
+setpgid02	2	3	2	2	3	2	4
+setpgrp01	1	1	1	1	1	1	2
+setpgrp02	2	2	2	2	2	2	4
+setregid01	5	5	5	5	5	5	10
+setregid02	12	12	12	12	12	12	24
+setregid03	22	22	22	22	22	22	44
+setregid04	9	9	9	9	9	9	18
+setresgid01	5	5	5	5	5	5	10
+setresgid02	6	6	6	6	6	6	12
+setresgid03	4	4	4	4	4	4	8
+setresgid04	1	1	1	1	1	1	2
+setresuid01	9	9	9	9	9	9	18
+setresuid02	4	4	4	4	4	4	8
+setresuid03	3	3	3	3	3	3	6
+setresuid04	3	3	3	3	3	3	6
+setresuid05	2	2	2	2	2	2	4
+setreuid01	7	7	7	7	7	7	14
+setreuid02	7	7	7	7	7	7	14
+setreuid03	14	14	14	14	14	14	28
+setreuid04	3	3	3	3	3	3	6
+setreuid05	14	14	14	14	14	14	28
+setreuid06	3	3	3	3	3	3	6
+setreuid07	3	3	3	3	3	3	6
+setrlimit01	3	4	3	3	4	3	6
+setrlimit02	2	2	2	2	2	2	4
+setrlimit03	2	2	2	2	2	2	4
+setrlimit05	1	1	1	1	1	1	2
+setsid01	1	3	1	1	3	1	2
+setsockopt01	8	8	8	8	8	8	16
+setsockopt03	1	2	1	1	2	1	2
+setsockopt04	1	1	1	1	1	1	2
+settimeofday02	3	3	3	3	3	3	6
+setuid01	1	1	1	1	1	1	2
+setuid03	1	1	1	1	1	1	2
+setuid04	2	2	2	2	2	2	4
+setxattr02	7	7	7	7	7	7	14
+shmat02	3	3	3	3	3	3	6
+shmat04	1	1	1	1	1	1	2
+shmctl02	20	22	20	20	22	20	40
+shmctl07	4	4	4	4	4	4	8
+shmctl08	6	6	6	6	6	6	12
+shmdt01	2	2	2	2	2	2	4
+shmdt02	2	2	2	2	2	2	4
+shmget05	2	2	2	2	2	2	4
+shmget06	1	1	1	1	1	1	2
+shmt02	3	3	3	3	3	3	6
+shmt03	4	4	4	4	4	4	8
+shmt04	2	2	2	2	2	2	4
+shmt05	1	2	1	1	2	1	2
+shmt06	2	2	2	2	2	2	4
+shmt07	2	2	2	2	2	2	4
+shmt08	2	2	2	2	2	2	4
+shmt10	1	1	1	1	1	1	2
+sigaction01	4	4	4	4	4	4	8
+sigaction02	3	3	3	3	3	3	6
+sigaltstack02	2	2	2	2	2	2	4
+sighold02	1	1	1	1	1	1	2
+signal01	6	6	6	-	-	-	6
+signal02	3	3	3	3	3	3	6
+signal03	31	31	31	31	31	31	62
+signal04	28	28	28	28	28	28	56
+signal05	31	31	31	31	31	31	62
+signalfd01	2	2	2	2	2	2	4
+signalfd4_01	1	1	1	1	1	1	2
+signalfd4_02	1	1	1	1	1	1	2
+sigrelse01	0	2	0	0	2	0	0
+sigwait01	3	3	3	3	3	3	6
+socket01	9	9	9	9	9	9	18
+socket02	4	4	4	4	4	4	8
+socketpair01	10	10	10	10	10	10	20
+socketpair02	4	4	4	4	4	4	8
+sockioctl01	8	8	8	8	8	8	16
+splice03	7	7	7	7	7	7	14
+stack_space	1	1	1	-	-	-	1
+stat01	12	12	12	12	12	12	24
+stat01_64	12	12	12	12	12	12	24
+stat02	2	2	2	2	2	2	4
+stat02_64	2	2	2	2	2	2	4
+statfs02	6	6	6	6	6	6	12
+statfs02_64	6	6	6	6	6	6	12
+statvfs02	5	5	5	5	5	5	10
+statx01	8	11	8	8	11	8	16
+statx02	5	5	5	5	5	5	10
+statx03	6	7	6	6	7	6	12
+stream01	1	1	1	1	1	1	2
+stream02	2	2	2	2	2	2	4
+stream03	2	2	2	2	2	2	4
+stream04	1	1	1	1	1	1	2
+stream05	5	5	5	5	5	5	10
+string01	1	1	1	1	1	1	2
+symlink01	5	5	5	5	5	5	10
+symlink02	1	1	1	1	1	1	2
+symlink03	6	6	6	6	6	6	12
+symlink04	2	2	2	2	2	2	4
+symlinkat01	10	10	10	10	10	10	20
+syscall01	3	3	3	3	3	3	6
+sysconf01	37	56	37	37	56	37	74
+sysinfo01	1	1	1	1	1	1	2
+sysinfo02	1	1	1	1	1	1	2
+tgkill01	1	1	1	1	1	1	2
+tgkill03	6	6	6	6	6	6	12
+thp01	1	15	1	1	15	1	2
+time01	2	2	2	2	2	2	4
+timerfd01	12	12	12	12	12	12	24
+timerfd02	6	6	6	6	6	6	12
+timerfd_create01	2	2	2	2	2	2	4
+timerfd_gettime01	3	3	3	3	3	3	6
+timerfd_settime01	4	4	4	4	4	4	8
+timerfd_settime02	1	1	1	-	-	-	1
+times01	1	1	1	1	1	1	2
+times03	12	12	12	12	12	12	24
+tkill01	2	2	2	2	2	2	4
+tkill02	2	2	2	2	2	2	4
+truncate02	2	2	2	2	2	2	4
+truncate02_64	2	2	2	2	2	2	4
+truncate03	8	8	8	8	8	8	16
+truncate03_64	8	8	8	8	8	8	16
+ulimit01	3	3	3	3	3	3	6
+umount01	1	1	1	-	-	-	1
+umount02	5	5	5	5	5	5	10
+uname01	2	2	2	2	2	2	4
+uname02	1	1	1	1	1	1	2
+uname04	2	2	2	2	2	2	4
+unlink05	2	2	2	2	2	2	4
+unlink07	5	6	5	5	6	5	10
+unlink08	2	4	2	2	4	2	4
+unlinkat01	7	7	7	7	7	7	14
+utime07	5	5	5	5	5	5	10
+utsname01	1	1	1	1	1	1	2
+utsname04	2	2	2	2	2	2	4
+vfork01	1	1	1	1	1	1	2
+vma01	1	1	1	1	1	1	2
+wait01	1	1	1	1	1	1	2
+wait02	1	1	1	1	1	1	2
+wait401	3	3	3	3	3	3	6
+wait402	1	1	1	1	1	1	2
+waitid01	5	5	5	5	5	5	10
+waitid02	1	1	1	1	1	1	2
+waitid03	1	1	1	1	1	1	2
+waitid04	2	2	2	2	2	2	4
+waitid05	6	6	6	6	6	6	12
+waitid06	6	6	6	6	6	6	12
+waitid07	5	5	5	5	5	5	10
+waitid08	10	10	10	10	10	10	20
+waitid09	1	1	1	1	1	1	2
+waitid10	5	5	5	5	5	5	10
+waitid11	5	5	5	5	5	5	10
+waitpid01	146	146	146	146	146	146	292
+waitpid03	2	2	2	-	-	-	2
+waitpid04	4	4	4	4	4	4	8
+waitpid06	1	1	1	1	1	1	2
+waitpid07	1	1	1	1	1	1	2
+waitpid08	1	1	1	1	1	1	2
+waitpid09	4	4	4	4	4	4	8
+waitpid10	1	1	1	-	-	-	1
+waitpid11	1	1	1	1	1	1	2
+waitpid12	1	1	1	1	1	1	2
+waitpid13	1	1	1	1	1	1	2
+write02	2	2	2	2	2	2	4
+write03	1	1	1	1	1	1	2
+write05	3	3	3	3	3	3	6
+writev01	6	6	6	6	6	6	12
+writev02	1	1	1	1	1	1	2
+writev05	1	1	1	1	1	1	2
+writev06	1	1	1	1	1	1	2
+writev07	8	8	8	8	8	8	16
+总分			5052			4990	10042
+
+
+lua-glibc
+测试点	rv	la	总分
+pass	all	score	pass	all	score
+lua date.lua	1	1	1	1	1	1	2
+lua file_io.lua	1	1	1	1	1	1	2
+lua max_min.lua	1	1	1	1	1	1	2
+lua random.lua	1	1	1	1	1	1	2
+lua remove.lua	1	1	1	1	1	1	2
+lua round_num.lua	1	1	1	1	1	1	2
+lua sin30.lua	1	1	1	1	1	1	2
+lua sort.lua	1	1	1	1	1	1	2
+lua strings.lua	1	1	1	1	1	1	2
+总分			9			9	18
+
+
+lua-musl
+测试点	rv	la	总分
+pass	all	score	pass	all	score
+lua date.lua	1	1	1	1	1	1	2
+lua file_io.lua	1	1	1	1	1	1	2
+lua max_min.lua	1	1	1	1	1	1	2
+lua random.lua	1	1	1	1	1	1	2
+lua remove.lua	1	1	1	1	1	1	2
+lua round_num.lua	1	1	1	1	1	1	2
+lua sin30.lua	1	1	1	1	1	1	2
+lua sort.lua	1	1	1	1	1	1	2
+lua strings.lua	1	1	1	1	1	1	2
+总分			9			9	18
+
+
+netperf-glibc
+测试点	rv	la	总分
+baseline	score	baseline	score
+netperf TCP_CRR (Trans. Rate/sec)	390.53	1.9877735631205105	390.53	1.9887021062516381	3.9764756693721486
+netperf TCP_RR (Trans. Rate/sec)	2017.98	1.9815780500930464	2017.98	1.9847741289817593	3.9663521790748058
+netperf TCP_STREAM (Throughput 10^6bits/sec)	79.75	1.9599091105603677	79.75	1.9665235258807776	3.9264326364411453
+netperf UDP_RR (Trans. Rate/sec)	2070.62	1.9720068272074356	2070.62	1.9759001648423975	3.947906992049833
+netperf UDP_STREAM (Trans. Rate/sec)	27.5	1.9788865941389184	27.5	1.9820154470959852	3.9609020412349034
+总分		9.880154145120278		9.897915373052557	19.778069518172835
+
+
+netperf-musl
+测试点	rv	la	总分
+baseline	score	baseline	score
+netperf TCP_CRR (Trans. Rate/sec)	390.53	1.987581710361591	390.53	1.9878718521256014	3.9754535624871923
+netperf TCP_RR (Trans. Rate/sec)	2017.98	1.9812671097128864	2017.98	1.9822568803628846	3.963523990075771
+netperf TCP_STREAM (Throughput 10^6bits/sec)	79.75	1.9616687895027758	79.75	1.967547265017783	3.929216054520559
+netperf UDP_RR (Trans. Rate/sec)	2070.62	1.9720798014295176	2070.62	1.9734152122166102	3.945495013646128
+netperf UDP_STREAM (Trans. Rate/sec)	27.5	1.9791676135933216	27.5	1.9818614744312748	3.9610290880245964
+总分		9.881765024600092		9.892952684154153	19.774717708754245
+
+下载Riscv输出 下载LoongArch输出
+
+
+START TIME▼
+编译输出▼
+QEMU CMD▼
+
+点击查看/隐藏评测结果
+
+
+
+计算机专业课程一体化支撑平台
+
+北京航空航天大学教学成果转化平台
+©阔思格睿网络科技（北京）有限责任公司 | 郑州云海科技有限公司
+
+
+快速导航
+
+忘记密码
+系统能力培养-编译系统赛官网
+系统能力培养-操作系统赛官网
+系统能力培养-数据库系统赛官网
+
+公众号与微博
+
+ 
