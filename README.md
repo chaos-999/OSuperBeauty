@@ -13,16 +13,16 @@ OSuperBeauty 是一个面向 **RISC-V 64** 与 **LoongArch 64** 双架构的宏�
 
 | 材料 | 文件 |
 |---|---|
-| 设计文档 | [`docs/OSuperBeauty_设计文档_v2.pdf`](docs/OSuperBeauty_设计文档_v2.pdf) / [`.docx`](docs/OSuperBeauty_设计文档_v2.docx) / [`.md`](docs/OSuperBeauty_设计文档_v2.md) |
-| 软件工程规范与代码注释说明 | [`docs/OSuperBeauty_软件工程规范与代码注释说明_v2.pdf`](docs/OSuperBeauty_软件工程规范与代码注释说明_v2.pdf) / [`.docx`](docs/OSuperBeauty_软件工程规范与代码注释说明_v2.docx) / [`.md`](docs/OSuperBeauty_软件工程规范与代码注释说明_v2.md) |
-| AI 工具使用说明 | [`docs/OSuperBeauty_AI工具使用说明_v2.pdf`](docs/OSuperBeauty_AI工具使用说明_v2.pdf) / [`.docx`](docs/OSuperBeauty_AI工具使用说明_v2.docx) / [`.md`](docs/OSuperBeauty_AI工具使用说明_v2.md) |
+| 设计文档 | [`docs/OSuperBeauty_设计文档.pdf`](docs/OSuperBeauty_设计文档.pdf) / [`.docx`](docs/OSuperBeauty_设计文档.docx) / [`.md`](docs/OSuperBeauty_设计文档.md) |
+| 软件工程规范与代码注释说明 | [`docs/OSuperBeauty_软件工程规范与代码注释说明.pdf`](docs/OSuperBeauty_软件工程规范与代码注释说明.pdf) / [`.docx`](docs/OSuperBeauty_软件工程规范与代码注释说明.docx) / [`.md`](docs/OSuperBeauty_软件工程规范与代码注释说明.md) |
+| AI 工具使用说明 | [`docs/OSuperBeauty_AI工具使用说明.pdf`](docs/OSuperBeauty_AI工具使用说明.pdf) / [`.docx`](docs/OSuperBeauty_AI工具使用说明.docx) / [`.md`](docs/OSuperBeauty_AI工具使用说明.md) |
 | 评测记录 | [`docs/评测记录.md`](docs/评测记录.md) |
 
 ## 演示视频
 
 > 演示视频：待上传并补充百度网盘分享链接（当前未提供链接）。
 
-历史材料（初赛及 v2318 历史版）：[`pre.pptx`](pre.pptx)、[`OSuperBeauty_开发总结报告.md`](OSuperBeauty_开发总结报告.md)、[`docs/OSuperBeauty_设计文档_v2318.md`](docs/OSuperBeauty_设计文档_v2318.md)。旧版 `*_v2318.*`、`docs/02_*.md`、`docs/03_*.md` 保留为历史记录，不作为最终交付口径。
+历史材料（初赛与旧版交付留档）：统一归档于 [`mydocs/archive/`](mydocs/archive/)，其中 `mydocs/archive/prelim/` 保存初赛 PPT 与开发总结报告，`mydocs/archive/legacy-delivery-2026-12-21/` 保存旧版交付文档；`mydocs/references/` 保存参考资料。历史材料不作为最终交付口径。
 
 ## 项目简介
 
@@ -145,4 +145,4 @@ qemu-system-loongarch64 -machine virt -kernel kernel-la \
 
 ## AI 工具使用
 
-AI 工具仅用于研发辅助（代码走读、故障定位、实验数据整理、文档审校与交付检查），**不参与内核运行时**。实际使用的工具名称与版本（OpenAI Codex CLI v0.169.0、Aider v0.86.2、OpenCode v2.2.7 等）、使用环节、主要提示词及人工验证流程见 [`docs/OSuperBeauty_AI工具使用说明_v2.md`](docs/OSuperBeauty_AI工具使用说明_v2.md)。
+AI 工具仅用于研发辅助（代码走读、故障定位、实验数据整理、文档审校与交付检查），**不参与内核运行时**。实际使用的工具名称与版本（OpenAI Codex CLI v0.169.0、Aider v0.86.2、OpenCode v2.2.7 等）、使用环节、主要提示词及人工验证流程见 [`docs/OSuperBeauty_AI工具使用说明.md`](docs/OSuperBeauty_AI工具使用说明.md)。

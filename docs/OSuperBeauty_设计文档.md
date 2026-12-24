@@ -369,9 +369,9 @@ TABLE: 表 5-2 测试环境配置、负载与得分
 
 ## 5.5 评测记录与证据索引
 
-平台提交历史完整记录见 `mydocs/97-platform-submission-history-2026-12-24.csv`（共 43 条记录，含提交时间、状态、总分、nonLTP、LTP raw、版本/commit 与备注）。下表按关键里程碑节选：
+平台提交历史完整记录见 `docs/evidence/platform_submission_history.csv`（共 43 条记录，含提交时间、状态、总分、nonLTP、LTP raw、版本/commit 与备注）。下表按关键里程碑节选：
 
-TABLE: 表 5-3 平台提交历史关键节点（节选自 mydocs/97-platform-submission-history-2026-12-24.csv）
+TABLE: 表 5-3 平台提交历史关键节点（节选自 docs/evidence/platform_submission_history.csv）
 | 提交时间 | 评测状态 | 总分 | 版本/commit | 关键说明 |
 |---|---|---:|---|---|
 | 2026-12-08 00:09:10 | Accpted | 2631.8981 | 早期版本（commit 未记录） | 早期平台记录，版本归属无法从现有记录确认 |

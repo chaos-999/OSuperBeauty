@@ -31,3 +31,13 @@ usys-la.S
 *.log
 /share/
 kernel-rv
+# final archived serial evidence (override os_serial_out_*.txt ignore)
+!docs/evidence/final-c5p1f-111-run/os_serial_out_*.txt
+!docs/evidence/final-ic-prof-111-run/os_serial_out_*.txt
+# AI/editor/temporary artifacts
+.aider*
+/recordings/
+/mu-lmb.*
+/busybox_debug/
+__pycache__/
+

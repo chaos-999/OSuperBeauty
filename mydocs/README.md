@@ -77,3 +77,11 @@
 | 根目录 `MISDIAGNOSIS-REPORT.md` | ❌ **结论错误** | 该报告认为 `CONFIG_BLOCK_DEV_CACHE_SIZE` 16→512 是止血方案，并怀疑 journal `end_write`；这两点都已被推翻 | `39-ext4-concurrent-lru-corruption.md` |
 
 > 说明：`⚠️` 表示文档中部分结论仍有效、但关键根因已被后续文档修正；`❌` 表示该文档的核心方向已被证明错误，不应再作为排查依据。
+
+## 归档与参考资料（2026-12-24 整理）
+
+- `mydocs/archive/legacy-delivery-2026-12-21/`：旧版正式交付文档留档（仅历史参考，正式文档以 `docs/` 标准名为准）。
+- `mydocs/archive/prelim/`：初赛 PPT 与开发总结报告。
+- `mydocs/archive/busybox-debug/`：busybox 调试分析；`mydocs/archive/scripts/`、`mydocs/archive/scratch/`、`mydocs/archive/aider/`：历史脚本与记录。
+- `mydocs/references/`：xv6 原始 README、LoongArch ABI 与例外表等参考资料。
+

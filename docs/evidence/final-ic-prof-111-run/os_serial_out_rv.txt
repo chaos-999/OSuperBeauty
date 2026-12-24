@@ -1,0 +1,5287 @@
+qemu-system-riscv64 -machine virt -kernel kernel-rv -m 1G -nographic -smp 1 -bios default -drive file=sdcard-rv.img,if=none,format=raw,id=x0 -device virtio-blk-device,drive=x0,bus=virtio-mmio-bus.0 -no-reboot -device virtio-net-device,netdev=net -netdev user,id=net -icount shift=1,align=off,sleep=off -rtc base=utc,clock=vm 
+
+OpenSBI v1.5.1
+   ____                    _____ ____ _____
+  / __ \                  / ____|  _ \_   _|
+ | |  | |_ __   ___ _ __ | (___ | |_) || |
+ | |  | | '_ \ / _ \ '_ \ \___ \|  _ < | |
+ | |__| | |_) |  __/ | | |____) | |_) || |_
+  \____/| .__/ \___|_| |_|_____/|____/_____|
+        | |
+        |_|
+
+Platform Name             : riscv-virtio,qemu
+Platform Features         : medeleg
+Platform HART Count       : 1
+Platform IPI Device       : aclint-mswi
+Platform Timer Device     : aclint-mtimer @ 10000000Hz
+Platform Console Device   : uart8250
+Platform HSM Device       : ---
+Platform PMU Device       : ---
+Platform Reboot Device    : syscon-reboot
+Platform Shutdown Device  : syscon-poweroff
+Platform Suspend Device   : ---
+Platform CPPC Device      : ---
+Firmware Base             : 0x80000000
+Firmware Size             : 327 KB
+Firmware RW Offset        : 0x40000
+Firmware RW Size          : 71 KB
+Firmware Heap Offset      : 0x49000
+Firmware Heap Size        : 35 KB (total), 2 KB (reserved), 11 KB (used), 21 KB (free)
+Firmware Scratch Size     : 4096 B (total), 416 B (used), 3680 B (free)
+Runtime SBI Version       : 2.0
+
+Domain0 Name              : root
+Domain0 Boot HART         : 0
+Domain0 HARTs             : 0*
+Domain0 Region00          : 0x0000000000100000-0x0000000000100fff M: (I,R,W) S/U: (R,W)
+Domain0 Region01          : 0x0000000010000000-0x0000000010000fff M: (I,R,W) S/U: (R,W)
+Domain0 Region02          : 0x0000000002000000-0x000000000200ffff M: (I,R,W) S/U: ()
+Domain0 Region03          : 0x0000000080040000-0x000000008005ffff M: (R,W) S/U: ()
+Domain0 Region04          : 0x0000000080000000-0x000000008003ffff M: (R,X) S/U: ()
+Domain0 Region05          : 0x000000000c400000-0x000000000c5fffff M: (I,R,W) S/U: (R,W)
+Domain0 Region06          : 0x000000000c000000-0x000000000c3fffff M: (I,R,W) S/U: (R,W)
+Domain0 Region07          : 0x0000000000000000-0xffffffffffffffff M: () S/U: (R,W,X)
+Domain0 Next Address      : 0x0000000080200000
+Domain0 Next Arg1         : 0x00000000bfe00000
+Domain0 Next Mode         : S-mode
+Domain0 SysReset          : yes
+Domain0 SysSuspend        : yes
+
+Boot HART ID              : 0
+Boot HART Domain          : root
+Boot HART Priv Version    : v1.12
+Boot HART Base ISA        : rv64imafdch
+Boot HART ISA Extensions  : sstc,zicntr,zihpm,zicboz,zicbom,sdtrig,svadu
+Boot HART PMP Count       : 16
+Boot HART PMP Granularity : 2 bits
+Boot HART PMP Address Bits: 54
+Boot HART MHPM Info       : 16 (0x0007fff8)
+Boot HART Debug Triggers  : 2 triggers
+Boot HART MIDELEG         : 0x0000000000001666
+Boot HART MEDELEG         : 0x0000000000f0b509
+Hello OpenSBI hartid=0
+
+
+[1m[91m _____   ____                                   __                                __ 
+[0m[1m[91m/\  __`\/\  _`\                                /\ \                              /\ \__ 
+[0m[1m[91m\ \ \/\ \ \,\L\_\  __  __  _____      __   _ __\ \ \____     __     __     __  __\ \ ,_\  __  __ 
+[0m[1m[91m \ \ \ \ \/_\__ \ /\ \/\ \/\ '__`\  /'__`\/\`'__\ \ '__`\  /'__`\ /'__`\  /\ \/\ \\ \ \/ /\ \/\ \ 
+[0m[1m[91m  \ \ \_\ \/\ \L\ \ \ \_\ \ \ \L\ \/\  __/\ \ \/ \ \ \L\ \/\  __//\ \L\.\_\ \ \_\ \\ \ \_\ \ \_\ \ 
+[0m[1m[91m   \ \_____\ `\____\ \____/\ \ ,__/\ \____\\ \_\  \ \_,__/\ \____\ \__/.\_\\ \____/ \ \__\\/`____ \ 
+[0m[1m[91m    \/_____/\/_____/\/___/  \ \ \/  \/____/ \/_/   \/___/  \/____/\/__/\/_/ \/___/   \/__/ `/___/> \ 
+[0m[1m[91m                             \ \_\                                                            /\___/ 
+[0m[1m[91m                              \/_/                                                            \/__/ 
+[0m[1m[91m                                                                                                   
+[0m[1m[91m                                                                                                   
+[0m
+buddy_init: memory range [0x0000000085324000, 0x00000000c0000000), size=940 MB, level=18, managing=1024 MB
+kvminithart come here
+kvminithart finish first sfence_vma
+Current stack pointer: 8531c8f0
+etext: 802c0000, PHYSTOP: c0000000
+kvminithart finish w_satp
+kvminithart finish second sfence_vma
+init_fs_table finished
+inodeinit: NINODE=1024, all i_valid=0
+sz: 28607
+fs_init done
+vfs_ext4_blockdev_init: dev=1 name=virtio_disk ph_bsize=4096, ph_bcnt=1048576
+ext4_device_register ok for 'virtio_disk'
+[IRQ] UART0_IRQ received
+fs_mount done: 0
+
+===== OSuperbeauty Auto Test Runner =====
+
+#### OS COMP TEST GROUP START libcbench-glibc ####
+b_malloc_sparse (0)
+
+@@P 324021 90517 921 1656 11657 10 0 7 35 55 5 326 412@@
+  time: 0.026919000, virt: 0, res: 0, dirty: 0
+
+@@P 559 0 0 559 0 0 0 0 0 0 0 0 0@@
+
+
+@@P 16 0 0 16 0 0 0 0 0 0 0 0 0@@
+b_malloc_bubble (0)
+
+@@P 281997 45768 740 883 16281 0 0 7 0 37 0 306 349@@
+  time: 0.026383900, virt: 0, res: 0, dirty: 0
+
+@@P 559 0 0 559 0 0 0 0 0 0 0 0 0@@
+
+
+@@P 16 0 0 16 0 0 0 0 0 0 0 0 0@@
+b_malloc_tiny1 (0)
+
+@@P 94117 1705 10 880 16428 0 0 7 0 21 0 13 55@@
+  time: 0.007580000, virt: 0, res: 0, dirty: 0
+
+@@P 559 0 0 559 0 0 0 0 0 0 0 0 0@@
+
+
+@@P 16 0 0 16 0 0 0 0 0 0 0 0 0@@
+b_malloc_tiny2 (0)
+
+@@P 58700 1702 10 881 983 0 0 8 0 20 0 13 55@@
+  time: 0.005584800, virt: 0, res: 0, dirty: 0
+
+@@P 559 0 0 559 0 0 0 0 0 0 0 0 0@@
+
+
+@@P 16 0 0 16 0 0 0 0 0 0 0 0 0@@
+b_malloc_big1 (0)
+
+@@P 55650 18938 9291 869 982 0 0 7 0 21 0 510 2033@@
+  time: 0.005281000, virt: 0, res: 0, dirty: 0
+
+@@P 559 0 0 559 0 0 0 0 0 0 0 0 0@@
+
+
+@@P 16 0 0 16 0 0 0 0 0 0 0 0 0@@
+b_malloc_big2 (0)
+
+@@P 43301 19003 1261 869 1932 0 0 7 0 3 0 509 2038@@
+  time: 0.003809800, virt: 0, res: 0, dirty: 0
+
+@@P 559 0 0 559 0 0 0 0 0 0 0 0 0@@
+
+
+@@P 16 0 0 16 0 0 0 0 0 0 0 0 0@@
+b_malloc_thread_stress (0)
+
+@@P 884594 1368 241 975 8733 77 0 80 0 153 4 46 58@@
+  time: 0.087409400, virt: 0, res: 0, dirty: 0
+
+@@P 557 0 0 557 0 0 0 0 0 0 0 0 0@@
+
+
+@@P 16 0 0 16 0 0 0 0 0 0 0 0 0@@
+b_malloc_thread_local (0)
+
+@@P 875989 1413 242 966 1077 83 0 37 0 148 3 40 62@@
+  time: 0.087315200, virt: 0, res: 0, dirty: 0
+
+@@P 556 0 0 556 0 0 0 0 0 0 0 0 0@@
+
+
+@@P 15 0 0 15 0 0 0 0 0 0 0 0 0@@
+b_string_strstr ("abcdefghijklmnopqrstuvwxyz")
+
+@@P 500766 1095 95 1215 960 0 0 8 0 88 0 11 37@@
+  time: 0.049760300, virt: 0, res: 0, dirty: 0
+
+@@P 559 0 0 559 0 0 0 0 0 0 0 0 0@@
+
+
+@@P 16 0 0 16 0 0 0 0 0 0 0 0 0@@
+b_string_strstr ("azbycxdwevfugthsirjqkplomn")
+
+@@P 500548 1096 95 1216 743 0 0 8 0 89 0 11 37@@
+  time: 0.049760300, virt: 0, res: 0, dirty: 0
+
+@@P 559 0 0 559 0 0 0 0 0 0 0 0 0@@
+
+
+@@P 16 0 0 16 0 0 0 0 0 0 0 0 0@@
+b_string_strstr ("aaaaaaaaaaaaaacccccccccccc")
+
+@@P 860860 1096 95 1215 742 0 0 8 0 139 0 11 40@@
+  time: 0.085791600, virt: 0, res: 0, dirty: 0
+
+@@P 559 0 0 559 0 0 0 0 0 0 0 0 0@@
+
+
+@@P 16 0 0 16 0 0 0 0 0 0 0 0 0@@
+b_string_strstr ("aaaaaaaaaaaaaaaaaaaaaaaaac")
+
+@@P 500853 1098 95 1215 744 0 0 8 0 89 0 11 37@@
+  time: 0.049790900, virt: 0, res: 0, dirty: 0
+
+@@P 559 0 0 559 0 0 0 0 0 0 0 0 0@@
+
+
+@@P 16 0 0 16 0 0 0 0 0 0 0 0 0@@
+b_string_strstr ("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaac")
+
+@@P 567350 1174 117 1300 742 0 0 8 0 105 0 11 39@@
+  time: 0.056432100, virt: 0, res: 0, dirty: 0
+
+@@P 559 0 0 559 0 0 0 0 0 0 0 0 0@@
+
+
+@@P 16 0 0 16 0 0 0 0 0 0 0 0 0@@
+b_string_memset (0)
+
+@@P 159765 1339 171 894 743 0 0 7 0 38 0 11 35@@
+  time: 0.015714300, virt: 0, res: 0, dirty: 0
+
+@@P 559 0 0 559 0 0 0 0 0 0 0 0 0@@
+
+
+@@P 15 0 0 15 0 0 0 0 0 0 0 0 0@@
+b_string_strchr (0)
+
+@@P 1380258 1300 172 894 743 0 0 8 0 234 0 11 46@@
+  time: 0.137767600, virt: 0, res: 0, dirty: 0
+
+@@P 559 0 0 559 0 0 0 0 0 0 0 0 0@@
+
+
+@@P 16 0 0 16 0 0 0 0 0 0 0 0 0@@
+b_string_strlen (0)
+
+@@P 1005154 1299 172 893 744 0 0 7 0 168 0 11 42@@
+  time: 0.100257300, virt: 0, res: 0, dirty: 0
+
+@@P 559 0 0 559 0 0 0 0 0 0 0 0 0@@
+
+
+@@P 16 0 0 16 0 0 0 0 0 0 0 0 0@@
+b_pthread_createjoin_serial1 (0)
+
+@@P 400065 987 3773 1049 151107 42864 0 37742 0 70 4432 22512 2538@@
+  time: 0.039736000, virt: 0, res: 0, dirty: 0
+
+@@P 559 0 0 559 0 0 0 0 0 0 0 0 0@@
+
+
+@@P 16 0 0 16 0 0 0 0 0 0 0 0 0@@
+b_pthread_createjoin_serial2 (0)
+
+@@P 543177 60640 78673 1045 146478 49627 0 822 0 86 4473 26971 7149@@
+  time: 0.054045200, virt: 0, res: 0, dirty: 0
+
+@@P 556 0 0 556 0 0 0 0 0 0 0 0 0@@
+
+
+@@P 16 0 0 16 0 0 0 0 0 0 0 0 0@@
+b_pthread_create_serial1 (0)
+
+@@P 346293 30521 21632 998 147064 33517 0 8 0 47 1820 14293 3862@@
+  time: 0.027185100, virt: 0, res: 0, dirty: 0
+
+@@P 556 0 0 556 0 0 0 0 0 0 0 0 0@@
+
+
+@@P 15 0 0 15 0 0 0 0 0 0 0 0 0@@
+b_pthread_uselesslock (0)
+
+@@P 1520295 950 16 965 16501 65 0 23 0 250 1 364 49@@
+  time: 0.150081400, virt: 0, res: 0, dirty: 0
+
+@@P 560 0 0 560 0 0 0 0 0 0 0 0 0@@
+
+
+@@P 15 0 0 15 0 0 0 0 0 0 0 0 0@@
+b_utf8_bigbuf (0)
+
+@@P 10028 1002 0 5926 772 0 0 8 0 20 0 27 34@@
+  time: 0.000754400, virt: 0, res: 0, dirty: 0
+
+@@P 559 0 0 559 0 0 0 0 0 0 0 0 0@@
+
+
+@@P 15 0 0 15 0 0 0 0 0 0 0 0 0@@
+b_utf8_onebyone (0)
+
+@@P 10025 1005 0 5947 765 0 0 8 0 3 0 27 33@@
+  time: 0.000752400, virt: 0, res: 0, dirty: 0
+
+@@P 559 0 0 559 0 0 0 0 0 0 0 0 0@@
+
+
+@@P 16 0 0 16 0 0 0 0 0 0 0 0 0@@
+b_stdio_putcgetc (0)
+
+@@P 5532772 852 0 115755 766 0 0 12 2 929 0 2460 85@@
+  time: 0.553047300, virt: 0, res: 0, dirty: 0
+
+@@P 559 0 0 559 0 0 0 0 0 0 0 0 0@@
+
+
+@@P 16 0 0 16 0 0 0 0 0 0 0 0 0@@
+b_stdio_putcgetc_unlocked (0)
+
+@@P 2826051 847 0 109529 751 0 0 10 3 480 0 2460 58@@
+  time: 0.282365900, virt: 0, res: 0, dirty: 0
+
+@@P 559 0 0 559 0 0 0 0 0 0 0 0 0@@
+
+
+@@P 16 0 0 16 0 0 0 0 0 0 0 0 0@@
+b_regex_compile ("(a|b|c)*d*b")
+
+@@P 553284 1195 0 1017 746 0 0 8 0 106 0 9 46@@
+  time: 0.055056000, virt: 0, res: 0, dirty: 0
+
+@@P 559 0 0 559 0 0 0 0 0 0 0 0 0@@
+
+
+@@P 16 0 0 16 0 0 0 0 0 0 0 0 0@@
+b_regex_search ("(a|b|c)*d*b")
+
+@@P 172553 2037 0 1005 759 0 0 8 0 38 0 9 113@@
+  time: 0.016982100, virt: 0, res: 0, dirty: 0
+
+@@P 559 0 0 559 0 0 0 0 0 0 0 0 0@@
+
+
+@@P 15 0 0 15 0 0 0 0 0 0 0 0 0@@
+b_regex_search ("a{25}b")
+
+@@P 5343472 2069 0 947 849 0 0 8 0 894 0 9 163@@
+  time: 0.534071100, virt: 0, res: 0, dirty: 0
+
+@@P 559 0 0 559 0 0 0 0 0 0 0 0 0@@
+
+
+@@P 15 0 0 15 0 0 0 0 0 0 0 0 0@@
+#### OS COMP TEST GROUP END libcbench-glibc ####
+
+@@P 6853 1906 124 1616 2222 10 0 0 27 3 4 24 73@@
+cleanup libcbench-glibc: sent=0 reaped=0
+#### OS COMP TEST GROUP START libcbench-musl ####
+b_malloc_sparse (0)
+
+@@P 9865 3654 0 255 5582 39 0 0 4 4 0 21 32@@
+  time: 0.052307200, virt: 0, res: 0, dirty: 0
+
+@@P 524261 92502 25030 999 0 0 0 7 0 85 0 9982 9872@@
+
+
+@@P 16 0 0 16 0 0 0 0 0 0 0 0 0@@
+b_malloc_bubble (0)
+
+@@P 16909 199 0 246 16373 15 0 0 4 16 0 9 9@@
+  time: 0.052690500, virt: 0, res: 0, dirty: 0
+
+@@P 528110 93018 24808 1014 0 0 0 8 0 83 0 9857 9872@@
+
+
+@@P 15 0 0 15 0 0 0 0 0 0 0 0 0@@
+b_malloc_tiny1 (0)
+
+@@P 16894 164 0 235 16420 16 0 0 4 3 0 9 7@@
+  time: 0.013361000, virt: 0, res: 0, dirty: 0
+
+@@P 134817 1752 399 1017 0 0 0 8 0 20 0 164 181@@
+
+
+@@P 16 0 0 16 0 0 0 0 0 0 0 0 0@@
+b_malloc_tiny2 (0)
+
+@@P 1312 164 0 235 838 16 0 0 5 4 0 9 7@@
+  time: 0.007699200, virt: 0, res: 0, dirty: 0
+
+@@P 78198 1737 409 1017 0 0 0 7 0 20 0 162 181@@
+
+
+@@P 16 0 0 16 0 0 0 0 0 0 0 0 0@@
+b_malloc_big1 (0)
+
+@@P 1301 166 0 223 838 16 0 0 4 4 0 9 7@@
+  time: 0.007789500, virt: 0, res: 0, dirty: 0
+
+@@P 79102 31801 4049 1017 0 0 0 8 0 20 0 1619 3529@@
+
+
+@@P 16 0 0 16 0 0 0 0 0 0 0 0 0@@
+b_malloc_big2 (0)
+
+@@P 11024 165 0 223 10562 17 0 0 4 3 0 9 7@@
+  time: 0.006757400, virt: 0, res: 0, dirty: 0
+
+@@P 68780 31823 4029 1017 0 0 0 7 0 21 0 1609 3529@@
+
+
+@@P 15 0 0 15 0 0 0 0 0 0 0 0 0@@
+b_malloc_thread_stress (0)
+
+@@P 11133 164 0 330 10563 15 0 0 4 3 0 9 7@@
+  time: 0.166918400, virt: 0, res: 0, dirty: 0
+
+@@P 1670390 231 78 1018 102 44 0 13548 0 279 0 3838 34@@
+
+
+@@P 16 0 0 16 0 0 0 0 0 0 0 0 0@@
+b_malloc_thread_local (0)
+
+@@P 1177 164 0 317 620 17 0 0 4 4 0 9 7@@
+  time: 0.162287900, virt: 0, res: 0, dirty: 0
+
+@@P 1624085 338 89 1018 104 44 0 21676 0 270 0 6219 44@@
+
+
+@@P 15 0 0 15 0 0 0 0 0 0 0 0 0@@
+b_string_strstr ("abcdefghijklmnopqrstuvwxyz")
+
+@@P 1444 164 0 568 633 15 0 0 5 3 0 9 7@@
+  time: 0.076754200, virt: 0, res: 0, dirty: 0
+
+@@P 768748 378 96 1017 0 0 0 8 0 132 0 6 16@@
+
+
+@@P 15 0 0 15 0 0 0 0 0 0 0 0 0@@
+b_string_strstr ("azbycxdwevfugthsirjqkplomn")
+
+@@P 1416 164 0 567 606 16 0 0 4 3 0 9 7@@
+  time: 0.111747400, virt: 0, res: 0, dirty: 0
+
+@@P 1118679 378 94 1018 0 0 0 7 0 186 0 6 19@@
+
+
+@@P 16 0 0 16 0 0 0 0 0 0 0 0 0@@
+b_string_strstr ("aaaaaaaaaaaaaacccccccccccc")
+
+@@P 1416 164 0 567 608 16 0 0 4 3 0 9 7@@
+  time: 0.076752500, virt: 0, res: 0, dirty: 0
+
+@@P 768732 377 95 1018 0 0 0 8 0 122 0 6 15@@
+
+
+@@P 16 0 0 16 0 0 0 0 0 0 0 0 0@@
+b_string_strstr ("aaaaaaaaaaaaaaaaaaaaaaaaac")
+
+@@P 1430 164 0 566 605 17 0 0 5 16 0 9 8@@
+  time: 0.076785100, virt: 0, res: 0, dirty: 0
+
+@@P 769058 376 95 1018 0 0 0 7 0 121 0 6 15@@
+
+
+@@P 16 0 0 16 0 0 0 0 0 0 0 0 0@@
+b_string_strstr ("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaac")
+
+@@P 1501 166 0 649 607 16 0 0 4 3 0 9 7@@
+  time: 0.093548000, virt: 0, res: 0, dirty: 0
+
+@@P 936687 454 118 1018 0 0 0 7 0 163 0 6 19@@
+
+
+@@P 15 0 0 15 0 0 0 0 0 0 0 0 0@@
+b_string_memset (0)
+
+@@P 1092 164 0 247 606 16 0 0 5 3 0 9 7@@
+  time: 0.025087900, virt: 0, res: 0, dirty: 0
+
+@@P 252085 625 172 1017 0 0 0 8 0 36 0 6 13@@
+
+
+@@P 16 0 0 16 0 0 0 0 0 0 0 0 0@@
+b_string_strchr (0)
+
+@@P 1091 164 0 246 606 15 0 0 5 3 0 9 7@@
+  time: 0.162871000, virt: 0, res: 0, dirty: 0
+
+@@P 1629915 627 171 1018 0 0 0 8 0 275 0 6 27@@
+
+
+@@P 16 0 0 16 0 0 0 0 0 0 0 0 0@@
+b_string_strlen (0)
+
+@@P 1091 164 0 247 606 15 0 0 4 3 0 9 7@@
+  time: 0.100356000, virt: 0, res: 0, dirty: 0
+
+@@P 1004765 627 171 1018 0 0 0 8 0 190 0 6 22@@
+
+
+@@P 16 0 0 16 0 0 0 0 0 0 0 0 0@@
+b_pthread_createjoin_serial1 (0)
+
+@@P 1248 164 0 402 608 15 0 0 5 3 0 9 7@@
+  time: 0.042410900, virt: 0, res: 0, dirty: 0
+
+@@P 425316 26154 64000 1016 131739 47944 0 47766 0 70 0 27505 2508@@
+
+
+@@P 16 0 0 16 0 0 0 0 0 0 0 0 0@@
+b_pthread_createjoin_serial2 (0)
+
+@@P 1249 165 0 401 606 16 0 0 4 3 0 9 7@@
+  time: 0.038284900, virt: 0, res: 0, dirty: 0
+
+@@P 384058 27667 66465 1019 129107 52272 0 9323 0 65 0 25059 2508@@
+
+
+@@P 15 0 0 15 0 0 0 0 0 0 0 0 0@@
+b_pthread_create_serial1 (0)
+
+@@P 6246 165 0 354 5652 16 0 0 4 3 0 9 7@@
+  time: 0.050641900, virt: 0, res: 0, dirty: 0
+
+@@P 507627 26759 195060 1019 114971 44912 0 39549 0 86 0 21322 2509@@
+
+
+@@P 16 0 0 16 0 0 0 0 0 0 0 0 0@@
+b_pthread_uselesslock (0)
+
+@@P 9900 164 0 317 364 8962 0 0 4 4 0 22 7@@
+  time: 0.136048700, virt: 0, res: 0, dirty: 0
+
+@@P 1361693 115 27 1017 53 23 0 27 0 241 0 16 19@@
+
+
+@@P 15 0 0 15 0 0 0 0 0 0 0 0 0@@
+b_utf8_bigbuf (0)
+
+@@P 1068 163 0 224 606 15 0 0 5 3 0 9 7@@
+  time: 0.355831600, virt: 0, res: 0, dirty: 0
+
+@@P 3559520 739 202 1017 0 0 0 7 0 585 0 8 50@@
+
+
+@@P 16 0 0 16 0 0 0 0 0 0 0 0 0@@
+b_utf8_onebyone (0)
+
+@@P 1121 163 0 246 636 16 0 0 4 3 0 9 7@@
+  time: 0.507166400, virt: 0, res: 0, dirty: 0
+
+@@P 5072869 426 100 1018 0 0 0 7 0 854 0 6 60@@
+
+
+@@P 16 0 0 16 0 0 0 0 0 0 0 0 0@@
+b_stdio_putcgetc (0)
+
+@@P 1104 162 0 258 607 16 0 0 4 4 0 9 7@@
+  time: 0.372356800, virt: 0, res: 0, dirty: 0
+
+@@P 3725219 1093 4 185945 0 0 0 12 5 616 0 9774 43@@
+
+
+@@P 16 0 0 16 0 0 0 0 0 0 0 0 0@@
+b_stdio_putcgetc_unlocked (0)
+
+@@P 1170 130 0 364 602 15 0 0 5 3 0 9 6@@
+  time: 0.322421700, virt: 0, res: 0, dirty: 0
+
+@@P 3225421 151 5 187011 0 0 0 12 4 534 0 9774 38@@
+
+
+@@P 16 0 0 16 0 0 0 0 0 0 0 0 0@@
+b_regex_compile ("(a|b|c)*d*b")
+
+@@P 1195 129 0 389 602 16 0 0 4 4 0 9 6@@
+  time: 0.135873000, virt: 0, res: 0, dirty: 0
+
+@@P 1359933 291 11 1015 0 0 0 8 0 236 0 9 27@@
+
+
+@@P 15 0 0 15 0 0 0 0 0 0 0 0 0@@
+b_regex_search ("(a|b|c)*d*b")
+
+@@P 1229 164 0 377 611 16 0 0 5 3 0 9 7@@
+  time: 0.223511600, virt: 0, res: 0, dirty: 0
+
+@@P 2236319 1004 11 1015 0 0 0 7 0 377 0 9 99@@
+
+
+@@P 16 0 0 16 0 0 0 0 0 0 0 0 0@@
+b_regex_search ("a{25}b")
+
+@@P 1251 166 0 319 691 16 0 0 5 4 0 9 7@@
+  time: 0.598477700, virt: 0, res: 0, dirty: 0
+
+@@P 5985999 1018 10 1015 0 0 0 8 0 1011 0 9 138@@
+
+
+@@P 16 0 0 16 0 0 0 0 0 0 0 0 0@@
+#### OS COMP TEST GROUP END libcbench-musl ####
+
+@@P 4269 994 4 635 1911 23 0 0 0 3 0 19 39@@
+cleanup libcbench-musl: sent=0 reaped=0
+#### OS COMP TEST GROUP START lua-musl ####
+testcase lua date.lua success
+testcase lua file_io.lua success
+testcase lua max_min.lua success
+testcase lua random.lua success
+testcase lua remove.lua success
+testcase lua round_num.lua success
+testcase lua sin30.lua success
+testcase lua sort.lua success
+testcase lua strings.lua success
+#### OS COMP TEST GROUP END lua-musl ####
+cleanup lua-musl: sent=0 reaped=0
+#### OS COMP TEST GROUP START lua-glibc ####
+testcase lua date.lua success
+testcase lua file_io.lua success
+testcase lua max_min.lua success
+testcase lua random.lua success
+testcase lua remove.lua success
+testcase lua round_num.lua success
+testcase lua sin30.lua success
+testcase lua sort.lua success
+testcase lua strings.lua success
+#### OS COMP TEST GROUP END lua-glibc ####
+cleanup lua-glibc: sent=0 reaped=0
+#### OS COMP TEST GROUP START iperf-glibc ####
+====== iperf BASIC_UDP begin ======
+
+@@P 10054265 55953 181 5814 7422 43 39 23 9980427 10 12 57 190@@
+Connecting to host 127.0.0.1, port 5001
+
+@@P 20103817 7467 4109 8431906 1254 21 430 2243477 3986500 3499 2444 943726 1741@@
+[  5] local 127.0.0.1 port 40001 connected to 127.0.0.1 port 5001
+
+@@P 781 0 0 781 0 0 0 0 0 0 0 0 0@@
+[ ID] Interval           Transfer     Bitrate         Total Datagrams
+
+@@P 829 0 0 829 0 0 0 0 0 0 0 0 0@@
+[  5]   0.00-2.00   sec  2.62 GBytes  11.3 Gbits/sec  85955  
+
+@@P 735 0 0 735 0 0 0 0 0 0 0 0 0@@
+- - - - - - - - - - - - - - - - - - - - - - - - -
+
+@@P 592 0 0 592 0 0 0 0 0 0 0 0 0@@
+[ ID] Interval           Transfer     Bitrate         Jitter    Lost/Total Datagrams
+
+@@P 1007 0 0 1007 0 0 0 0 0 0 0 0 0@@
+[  5]   0.00-2.00   sec  2.62 GBytes  11.3 Gbits/sec  0.000 ms  0/85955 (0%)  sender
+
+@@P 1008 0 0 1008 0 0 0 0 0 0 0 0 0@@
+[  5]   0.00-2.01   sec  2.59 GBytes  11.1 Gbits/sec  0.003 ms  781/85787 (0.91%)  receiver
+
+@@P 1091 0 0 1091 0 0 0 0 0 0 0 0 0@@
+
+
+@@P 15 0 0 15 0 0 0 0 0 0 0 0 0@@
+iperf Done.
+
+@@P 141 0 0 141 0 0 0 0 0 0 0 0 0@@
+-----------------------------------------------------------
+
+@@P 1355 0 16 1251 0 16 0 4 0 10 0 9 2@@
+Server listening on 5001 (test #1)
+
+@@P 414 0 0 414 0 0 0 0 0 0 0 0 0@@
+-----------------------------------------------------------
+
+@@P 711 0 0 711 0 0 0 0 0 0 0 0 0@@
+Accepted connection from 127.0.0.1, port 40000
+
+@@P 556 0 0 556 0 0 0 0 0 0 0 0 0@@
+[  5] local ::1 port 5001 connected to ::1 port 40001
+
+@@P 639 0 0 639 0 0 0 0 0 0 0 0 0@@
+[ ID] Interval           Transfer     Bitrate         Jitter    Lost/Total Datagrams
+
+@@P 1007 0 0 1007 0 0 0 0 0 0 0 0 0@@
+[  5]   0.00-1.00   sec  1.29 GBytes  11.1 Gbits/sec  0.007 ms  482/42885 (1.1%)  
+
+@@P 984 0 0 984 0 0 0 0 0 0 0 0 0@@
+[  5]   1.00-2.01   sec  1.30 GBytes  11.1 Gbits/sec  0.003 ms  299/42902 (0.7%)  
+
+@@P 984 0 0 984 0 0 0 0 0 0 0 0 0@@
+- - - - - - - - - - - - - - - - - - - - - - - - -
+
+@@P 592 0 0 592 0 0 0 0 0 0 0 0 0@@
+[ ID] Interval           Transfer     Bitrate         Jitter    Lost/Total Datagrams
+
+@@P 1007 0 0 1007 0 0 0 0 0 0 0 0 0@@
+[  5]   0.00-2.01   sec  2.59 GBytes  11.1 Gbits/sec  0.003 ms  781/85787 (0.91%)  receiver
+
+@@P 1091 0 0 1091 0 0 0 0 0 0 0 0 0@@
+====== iperf BASIC_UDP end: success ======
+
+@@P 2538 372 19 989 507 3 0 0 0 3 3 9 18@@
+
+
+@@P 119 0 0 21 0 0 0 0 0 3 0 1 1@@
+====== iperf BASIC_TCP begin ======
+
+@@P 1066 5 0 431 0 0 0 0 0 3 0 1 2@@
+Connecting to host 127.0.0.1, port 5001
+
+@@P 39907345 8575 12195 13217058 1368 20 1298 2871772 14427761 12644 25 1611674 540@@
+[  5] local 127.0.0.1 port 40003 connected to 127.0.0.1 port 5001
+
+@@P 782 0 0 782 0 0 0 0 0 0 0 0 0@@
+[ ID] Interval           Transfer     Bitrate         Retr  Cwnd
+
+@@P 770 0 0 770 0 0 0 0 0 0 0 0 0@@
+[  5]   0.00-2.00   sec  11.4 GBytes  48.8 Gbits/sec    0   0.00 Bytes       
+
+@@P 925 0 0 925 0 0 0 0 0 0 0 0 0@@
+- - - - - - - - - - - - - - - - - - - - - - - - -
+
+@@P 592 0 0 592 0 0 0 0 0 0 0 0 0@@
+[ ID] Interval           Transfer     Bitrate         Retr
+
+@@P 699 0 0 699 0 0 0 0 0 0 0 0 0@@
+[  5]   0.00-2.00   sec  11.4 GBytes  48.8 Gbits/sec    0             sender
+
+@@P 913 0 0 913 0 0 0 0 0 0 0 0 0@@
+[  5]   0.00-2.00   sec  11.4 GBytes  48.8 Gbits/sec                  receiver
+
+@@P 937 0 0 937 0 0 0 0 0 0 0 0 0@@
+
+
+@@P 16 0 0 16 0 0 0 0 0 0 0 0 0@@
+iperf Done.
+
+@@P 142 0 0 142 0 0 0 0 0 0 0 0 0@@
+-----------------------------------------------------------
+
+@@P 1366 0 35 1251 0 15 0 4 0 4 0 9 1@@
+Server listening on 5001 (test #2)
+
+@@P 413 0 0 413 0 0 0 0 0 0 0 0 0@@
+-----------------------------------------------------------
+
+@@P 710 0 0 710 0 0 0 0 0 0 0 0 0@@
+Accepted connection from 127.0.0.1, port 40002
+
+@@P 556 0 0 556 0 0 0 0 0 0 0 0 0@@
+[  5] local 127.0.0.1 port 5001 connected to 127.0.0.1 port 40003
+
+@@P 782 0 0 782 0 0 0 0 0 0 0 0 0@@
+[ ID] Interval           Transfer     Bitrate
+
+@@P 544 0 0 544 0 0 0 0 0 0 0 0 0@@
+[  5]   0.00-1.00   sec  5.68 GBytes  48.8 Gbits/sec                  
+
+@@P 841 0 0 841 0 0 0 0 0 0 0 0 0@@
+[  5]   1.00-2.00   sec  5.68 GBytes  48.8 Gbits/sec                  
+
+@@P 841 0 0 841 0 0 0 0 0 0 0 0 0@@
+[  5]   2.00-2.00   sec   128 KBytes  9.12 Gbits/sec                  
+
+@@P 842 0 0 842 0 0 0 0 0 0 0 0 0@@
+- - - - - - - - - - - - - - - - - - - - - - - - -
+
+@@P 592 0 0 592 0 0 0 0 0 0 0 0 0@@
+[ ID] Interval           Transfer     Bitrate
+
+@@P 544 0 0 544 0 0 0 0 0 0 0 0 0@@
+[  5]   0.00-2.00   sec  11.4 GBytes  48.8 Gbits/sec                  receiver
+
+@@P 936 0 0 936 0 0 0 0 0 0 0 0 0@@
+====== iperf BASIC_TCP end: success ======
+
+@@P 2217 20 47 1018 507 2 0 0 0 10 3 9 9@@
+
+
+@@P 116 0 0 21 0 0 0 0 0 3 0 1 1@@
+====== iperf PARALLEL_UDP begin ======
+
+@@P 1259 4 0 466 0 0 0 0 0 3 0 1 2@@
+Connecting to host 127.0.0.1, port 5001
+
+@@P 20268851 8102 19309 12894983 1430 20 6372 1439790 1824881 3575 1654 693484 1264@@
+[  5] local 127.0.0.1 port 40005 connected to 127.0.0.1 port 5001
+
+@@P 782 0 0 782 0 0 0 0 0 0 0 0 0@@
+[  7] local 127.0.0.1 port 40006 connected to 127.0.0.1 port 5001
+
+@@P 782 0 0 782 0 0 0 0 0 0 0 0 0@@
+[  9] local 127.0.0.1 port 40007 connected to 127.0.0.1 port 5001
+
+@@P 781 0 0 781 0 0 0 0 0 0 0 0 0@@
+[ 11] local 127.0.0.1 port 40008 connected to 127.0.0.1 port 5001
+
+@@P 781 0 0 781 0 0 0 0 0 0 0 0 0@@
+[ 13] local 127.0.0.1 port 40009 connected to 127.0.0.1 port 5001
+
+@@P 781 0 0 781 0 0 0 0 0 0 0 0 0@@
+[ ID] Interval           Transfer     Bitrate         Total Datagrams
+
+@@P 829 0 0 829 0 0 0 0 0 0 0 0 0@@
+[  5]   0.00-2.00   sec   801 MBytes  3.36 Gbits/sec  25641  
+
+@@P 734 0 0 734 0 0 0 0 0 0 0 0 0@@
+[  7]   0.00-2.00   sec   801 MBytes  3.36 Gbits/sec  25641  
+
+@@P 734 0 0 734 0 0 0 0 0 0 0 0 0@@
+[  9]   0.00-2.00   sec   801 MBytes  3.36 Gbits/sec  25641  
+
+@@P 735 0 0 735 0 0 0 0 0 0 0 0 0@@
+[ 11]   0.00-2.00   sec   801 MBytes  3.36 Gbits/sec  25641  
+
+@@P 735 0 0 735 0 0 0 0 0 0 0 0 0@@
+[ 13]   0.00-2.00   sec   801 MBytes  3.36 Gbits/sec  25641  
+
+@@P 735 0 0 735 0 0 0 0 0 0 0 0 0@@
+[SUM]   0.00-2.00   sec  3.91 GBytes  16.8 Gbits/sec  128205  
+
+@@P 746 0 0 746 0 0 0 0 0 0 0 0 0@@
+- - - - - - - - - - - - - - - - - - - - - - - - -
+
+@@P 592 0 0 592 0 0 0 0 0 0 0 0 0@@
+[ ID] Interval           Transfer     Bitrate         Jitter    Lost/Total Datagrams
+
+@@P 1007 0 0 1007 0 0 0 0 0 0 0 0 0@@
+[  5]   0.00-2.00   sec   801 MBytes  3.36 Gbits/sec  0.000 ms  0/25641 (0%)  sender
+
+@@P 1007 0 0 1007 0 0 0 0 0 0 0 0 0@@
+[  5]   0.00-2.01   sec   797 MBytes  3.33 Gbits/sec  0.011 ms  139/25639 (0.54%)  receiver
+
+@@P 1090 0 0 1090 0 0 0 0 0 0 0 0 0@@
+[  7]   0.00-2.00   sec   801 MBytes  3.36 Gbits/sec  0.000 ms  0/25641 (0%)  sender
+
+@@P 1007 0 0 1007 0 0 0 0 0 0 0 0 0@@
+[  7]   0.00-2.01   sec   798 MBytes  3.34 Gbits/sec  0.011 ms  95/25639 (0.37%)  receiver
+
+@@P 1078 0 0 1078 0 0 0 0 0 0 0 0 0@@
+[  9]   0.00-2.00   sec   801 MBytes  3.36 Gbits/sec  0.000 ms  0/25641 (0%)  sender
+
+@@P 1007 0 0 1007 0 0 0 0 0 0 0 0 0@@
+[  9]   0.00-2.01   sec   798 MBytes  3.34 Gbits/sec  0.011 ms  93/25639 (0.36%)  receiver
+
+@@P 1078 0 0 1078 0 0 0 0 0 0 0 0 0@@
+[ 11]   0.00-2.00   sec   801 MBytes  3.36 Gbits/sec  0.000 ms  0/25641 (0%)  sender
+
+@@P 1007 0 0 1007 0 0 0 0 0 0 0 0 0@@
+[ 11]   0.00-2.01   sec   798 MBytes  3.34 Gbits/sec  0.011 ms  98/25639 (0.38%)  receiver
+
+@@P 1079 0 0 1079 0 0 0 0 0 0 0 0 0@@
+[ 13]   0.00-2.00   sec   801 MBytes  3.36 Gbits/sec  0.000 ms  0/25641 (0%)  sender
+
+@@P 1008 0 0 1008 0 0 0 0 0 0 0 0 0@@
+[ 13]   0.00-2.01   sec   798 MBytes  3.34 Gbits/sec  0.011 ms  97/25639 (0.38%)  receiver
+
+@@P 1078 0 0 1078 0 0 0 0 0 0 0 0 0@@
+[SUM]   0.00-2.00   sec  3.91 GBytes  16.8 Gbits/sec  0.000 ms  0/128205 (0%)  sender
+
+@@P 1019 0 0 1019 0 0 0 0 0 0 0 0 0@@
+[SUM]   0.00-2.01   sec  3.90 GBytes  16.7 Gbits/sec  0.011 ms  522/128195 (0.41%)  receiver
+
+@@P 1102 0 0 1102 0 0 0 0 0 0 0 0 0@@
+
+
+@@P 16 0 0 16 0 0 0 0 0 0 0 0 0@@
+iperf Done.
+
+@@P 141 0 0 141 0 0 0 0 0 0 0 0 0@@
+-----------------------------------------------------------
+
+@@P 1357 0 17 1253 0 14 0 3 0 9 0 9 2@@
+Server listening on 5001 (test #3)
+
+@@P 413 0 0 413 0 0 0 0 0 0 0 0 0@@
+-----------------------------------------------------------
+
+@@P 710 0 0 710 0 0 0 0 0 0 0 0 0@@
+Accepted connection from 127.0.0.1, port 40004
+
+@@P 557 0 0 557 0 0 0 0 0 0 0 0 0@@
+[  5] local ::1 port 5001 connected to ::1 port 40005
+
+@@P 639 0 0 639 0 0 0 0 0 0 0 0 0@@
+[  6] local ::1 port 5001 connected to ::1 port 40006
+
+@@P 639 0 0 639 0 0 0 0 0 0 0 0 0@@
+[  9] local ::1 port 5001 connected to ::1 port 40007
+
+@@P 639 0 0 639 0 0 0 0 0 0 0 0 0@@
+[ 11] local ::1 port 5001 connected to ::1 port 40008
+
+@@P 639 0 0 639 0 0 0 0 0 0 0 0 0@@
+[ 13] local ::1 port 5001 connected to ::1 port 40009
+
+@@P 640 0 0 640 0 0 0 0 0 0 0 0 0@@
+[ ID] Interval           Transfer     Bitrate         Jitter    Lost/Total Datagrams
+
+@@P 1007 0 0 1007 0 0 0 0 0 0 0 0 0@@
+[  5]   0.00-1.00   sec   397 MBytes  3.33 Gbits/sec  0.041 ms  83/12795 (0.65%)  
+
+@@P 983 0 0 983 0 0 0 0 0 0 0 0 0@@
+[  6]   0.00-1.00   sec   398 MBytes  3.34 Gbits/sec  0.042 ms  61/12793 (0.48%)  
+
+@@P 983 0 0 983 0 0 0 0 0 0 0 0 0@@
+[  9]   0.00-1.00   sec   398 MBytes  3.34 Gbits/sec  0.042 ms  57/12793 (0.45%)  
+
+@@P 984 0 0 984 0 0 0 0 0 0 0 0 0@@
+[ 11]   0.00-1.00   sec   398 MBytes  3.34 Gbits/sec  0.042 ms  56/12793 (0.44%)  
+
+@@P 984 0 0 984 0 0 0 0 0 0 0 0 0@@
+[ 13]   0.00-1.00   sec   398 MBytes  3.34 Gbits/sec  0.042 ms  65/12793 (0.51%)  
+
+@@P 984 0 0 984 0 0 0 0 0 0 0 0 0@@
+[SUM]   0.00-1.00   sec  1.94 GBytes  16.7 Gbits/sec  0.042 ms  322/63967 (0.5%)  
+
+@@P 984 0 0 984 0 0 0 0 0 0 0 0 0@@
+- - - - - - - - - - - - - - - - - - - - - - - - -
+
+@@P 592 0 0 592 0 0 0 0 0 0 0 0 0@@
+[  5]   1.00-2.00   sec   398 MBytes  3.34 Gbits/sec  0.064 ms  56/12808 (0.44%)  
+
+@@P 984 0 0 984 0 0 0 0 0 0 0 0 0@@
+[  6]   1.00-2.00   sec   399 MBytes  3.35 Gbits/sec  0.064 ms  34/12810 (0.27%)  
+
+@@P 984 0 0 984 0 0 0 0 0 0 0 0 0@@
+[  9]   1.00-2.00   sec   399 MBytes  3.35 Gbits/sec  0.064 ms  36/12810 (0.28%)  
+
+@@P 983 0 0 983 0 0 0 0 0 0 0 0 0@@
+[ 11]   1.00-2.00   sec   399 MBytes  3.35 Gbits/sec  0.064 ms  42/12810 (0.33%)  
+
+@@P 983 0 0 983 0 0 0 0 0 0 0 0 0@@
+[ 13]   1.00-2.00   sec   399 MBytes  3.35 Gbits/sec  0.061 ms  32/12811 (0.25%)  
+
+@@P 983 0 0 983 0 0 0 0 0 0 0 0 0@@
+[SUM]   1.00-2.00   sec  1.95 GBytes  16.7 Gbits/sec  0.063 ms  200/64049 (0.31%)  
+
+@@P 996 0 0 996 0 0 0 0 0 0 0 0 0@@
+- - - - - - - - - - - - - - - - - - - - - - - - -
+
+@@P 592 0 0 592 0 0 0 0 0 0 0 0 0@@
+[  5]   2.00-2.01   sec  1.12 MBytes  1.47 Gbits/sec  0.011 ms  0/36 (0%)  
+
+@@P 900 0 0 900 0 0 0 0 0 0 0 0 0@@
+[  6]   2.00-2.01   sec  1.12 MBytes  1.47 Gbits/sec  0.011 ms  0/36 (0%)  
+
+@@P 901 0 0 901 0 0 0 0 0 0 0 0 0@@
+[  9]   2.00-2.01   sec  1.12 MBytes  1.47 Gbits/sec  0.011 ms  0/36 (0%)  
+
+@@P 901 0 0 901 0 0 0 0 0 0 0 0 0@@
+[ 11]   2.00-2.01   sec  1.12 MBytes  1.47 Gbits/sec  0.011 ms  0/36 (0%)  
+
+@@P 901 0 0 901 0 0 0 0 0 0 0 0 0@@
+[ 13]   2.00-2.01   sec  1.09 MBytes  1.43 Gbits/sec  0.011 ms  0/35 (0%)  
+
+@@P 900 0 0 900 0 0 0 0 0 0 0 0 0@@
+[SUM]   2.00-2.01   sec  5.59 MBytes  7.31 Gbits/sec  0.011 ms  0/179 (0%)  
+
+@@P 912 0 0 912 0 0 0 0 0 0 0 0 0@@
+- - - - - - - - - - - - - - - - - - - - - - - - -
+
+@@P 592 0 0 592 0 0 0 0 0 0 0 0 0@@
+[ ID] Interval           Transfer     Bitrate         Jitter    Lost/Total Datagrams
+
+@@P 1007 0 0 1007 0 0 0 0 0 0 0 0 0@@
+[  5]   0.00-2.01   sec   797 MBytes  3.33 Gbits/sec  0.011 ms  139/25639 (0.54%)  receiver
+
+@@P 1090 0 0 1090 0 0 0 0 0 0 0 0 0@@
+[  6]   0.00-2.01   sec   798 MBytes  3.34 Gbits/sec  0.011 ms  95/25639 (0.37%)  receiver
+
+@@P 1079 0 0 1079 0 0 0 0 0 0 0 0 0@@
+[  9]   0.00-2.01   sec   798 MBytes  3.34 Gbits/sec  0.011 ms  93/25639 (0.36%)  receiver
+
+@@P 1079 0 0 1079 0 0 0 0 0 0 0 0 0@@
+[ 11]   0.00-2.01   sec   798 MBytes  3.34 Gbits/sec  0.011 ms  98/25639 (0.38%)  receiver
+
+@@P 1078 0 0 1078 0 0 0 0 0 0 0 0 0@@
+[ 13]   0.00-2.01   sec   798 MBytes  3.34 Gbits/sec  0.011 ms  97/25639 (0.38%)  receiver
+
+@@P 1078 0 0 1078 0 0 0 0 0 0 0 0 0@@
+[SUM]   0.00-2.01   sec  3.90 GBytes  16.7 Gbits/sec  0.011 ms  522/128195 (0.41%)  receiver
+
+@@P 1102 0 0 1102 0 0 0 0 0 0 0 0 0@@
+====== iperf PARALLEL_UDP end: success ======
+
+@@P 5883 23 84 4489 506 2 0 0 0 99 4 21 10@@
+
+
+@@P 115 0 0 20 0 0 0 0 0 4 0 1 1@@
+====== iperf PARALLEL_TCP begin ======
+
+@@P 1150 5 0 466 0 0 0 0 0 3 0 1 2@@
+Connecting to host 127.0.0.1, port 5001
+
+@@P 39968197 9060 62693 17143915 1378 21 2306 1606173 14939382 21049 26 1088242 576@@
+[  5] local 127.0.0.1 port 40011 connected to 127.0.0.1 port 5001
+
+@@P 781 0 0 781 0 0 0 0 0 0 0 0 0@@
+[  7] local 127.0.0.1 port 40012 connected to 127.0.0.1 port 5001
+
+@@P 781 0 0 781 0 0 0 0 0 0 0 0 0@@
+[  9] local 127.0.0.1 port 40013 connected to 127.0.0.1 port 5001
+
+@@P 782 0 0 782 0 0 0 0 0 0 0 0 0@@
+[ 11] local 127.0.0.1 port 40014 connected to 127.0.0.1 port 5001
+
+@@P 782 0 0 782 0 0 0 0 0 0 0 0 0@@
+[ 13] local 127.0.0.1 port 40015 connected to 127.0.0.1 port 5001
+
+@@P 782 0 0 782 0 0 0 0 0 0 0 0 0@@
+[ ID] Interval           Transfer     Bitrate         Retr  Cwnd
+
+@@P 770 0 0 770 0 0 0 0 0 0 0 0 0@@
+[  5]   0.00-2.00   sec  2.88 GBytes  12.4 Gbits/sec    0   0.00 Bytes       
+
+@@P 925 0 0 925 0 0 0 0 0 0 0 0 0@@
+[  7]   0.00-2.00   sec  2.88 GBytes  12.4 Gbits/sec    0   0.00 Bytes       
+
+@@P 925 0 0 925 0 0 0 0 0 0 0 0 0@@
+[  9]   0.00-2.00   sec  2.88 GBytes  12.4 Gbits/sec    0   0.00 Bytes       
+
+@@P 924 0 0 924 0 0 0 0 0 0 0 0 0@@
+[ 11]   0.00-2.00   sec  2.88 GBytes  12.4 Gbits/sec    0   0.00 Bytes       
+
+@@P 924 0 0 924 0 0 0 0 0 0 0 0 0@@
+[ 13]   0.00-2.00   sec  2.88 GBytes  12.4 Gbits/sec    0   0.00 Bytes       
+
+@@P 924 0 0 924 0 0 0 0 0 0 0 0 0@@
+[SUM]   0.00-2.00   sec  14.4 GBytes  61.8 Gbits/sec    0             
+
+@@P 841 0 0 841 0 0 0 0 0 0 0 0 0@@
+- - - - - - - - - - - - - - - - - - - - - - - - -
+
+@@P 592 0 0 592 0 0 0 0 0 0 0 0 0@@
+[ ID] Interval           Transfer     Bitrate         Retr
+
+@@P 699 0 0 699 0 0 0 0 0 0 0 0 0@@
+[  5]   0.00-2.00   sec  2.88 GBytes  12.4 Gbits/sec    0             sender
+
+@@P 913 0 0 913 0 0 0 0 0 0 0 0 0@@
+[  5]   0.00-2.00   sec  2.88 GBytes  12.4 Gbits/sec                  receiver
+
+@@P 937 0 0 937 0 0 0 0 0 0 0 0 0@@
+[  7]   0.00-2.00   sec  2.88 GBytes  12.4 Gbits/sec    0             sender
+
+@@P 913 0 0 913 0 0 0 0 0 0 0 0 0@@
+[  7]   0.00-2.00   sec  2.88 GBytes  12.4 Gbits/sec                  receiver
+
+@@P 937 0 0 937 0 0 0 0 0 0 0 0 0@@
+[  9]   0.00-2.00   sec  2.88 GBytes  12.4 Gbits/sec    0             sender
+
+@@P 913 0 0 913 0 0 0 0 0 0 0 0 0@@
+[  9]   0.00-2.00   sec  2.88 GBytes  12.4 Gbits/sec                  receiver
+
+@@P 936 0 0 936 0 0 0 0 0 0 0 0 0@@
+[ 11]   0.00-2.00   sec  2.88 GBytes  12.4 Gbits/sec    0             sender
+
+@@P 912 0 0 912 0 0 0 0 0 0 0 0 0@@
+[ 11]   0.00-2.00   sec  2.88 GBytes  12.4 Gbits/sec                  receiver
+
+@@P 936 0 0 936 0 0 0 0 0 0 0 0 0@@
+[ 13]   0.00-2.00   sec  2.88 GBytes  12.4 Gbits/sec    0             sender
+
+@@P 913 0 0 913 0 0 0 0 0 0 0 0 0@@
+[ 13]   0.00-2.00   sec  2.88 GBytes  12.4 Gbits/sec                  receiver
+
+@@P 937 0 0 937 0 0 0 0 0 0 0 0 0@@
+[SUM]   0.00-2.00   sec  14.4 GBytes  61.8 Gbits/sec    0             sender
+
+@@P 913 0 0 913 0 0 0 0 0 0 0 0 0@@
+[SUM]   0.00-2.00   sec  14.4 GBytes  61.8 Gbits/sec                  receiver
+
+@@P 936 0 0 936 0 0 0 0 0 0 0 0 0@@
+
+
+@@P 15 0 0 15 0 0 0 0 0 0 0 0 0@@
+iperf Done.
+
+@@P 141 0 0 141 0 0 0 0 0 0 0 0 0@@
+-----------------------------------------------------------
+
+@@P 1376 0 35 1253 0 15 0 4 0 9 0 9 2@@
+Server listening on 5001 (test #4)
+
+@@P 414 0 0 414 0 0 0 0 0 0 0 0 0@@
+-----------------------------------------------------------
+
+@@P 710 0 0 710 0 0 0 0 0 0 0 0 0@@
+Accepted connection from 127.0.0.1, port 40010
+
+@@P 556 0 0 556 0 0 0 0 0 0 0 0 0@@
+[  5] local 127.0.0.1 port 5001 connected to 127.0.0.1 port 40011
+
+@@P 782 0 0 782 0 0 0 0 0 0 0 0 0@@
+[  7] local 127.0.0.1 port 5001 connected to 127.0.0.1 port 40012
+
+@@P 782 0 0 782 0 0 0 0 0 0 0 0 0@@
+[ 10] local 127.0.0.1 port 5001 connected to 127.0.0.1 port 40013
+
+@@P 782 0 0 782 0 0 0 0 0 0 0 0 0@@
+[ 12] local 127.0.0.1 port 5001 connected to 127.0.0.1 port 40014
+
+@@P 782 0 0 782 0 0 0 0 0 0 0 0 0@@
+[ 14] local 127.0.0.1 port 5001 connected to 127.0.0.1 port 40015
+
+@@P 781 0 0 781 0 0 0 0 0 0 0 0 0@@
+[ ID] Interval           Transfer     Bitrate
+
+@@P 544 0 0 544 0 0 0 0 0 0 0 0 0@@
+[  5]   0.00-1.00   sec  1.44 GBytes  12.4 Gbits/sec                  
+
+@@P 842 0 0 842 0 0 0 0 0 0 0 0 0@@
+[  7]   0.00-1.00   sec  1.44 GBytes  12.4 Gbits/sec                  
+
+@@P 842 0 0 842 0 0 0 0 0 0 0 0 0@@
+[ 10]   0.00-1.00   sec  1.44 GBytes  12.4 Gbits/sec                  
+
+@@P 842 0 0 842 0 0 0 0 0 0 0 0 0@@
+[ 12]   0.00-1.00   sec  1.44 GBytes  12.4 Gbits/sec                  
+
+@@P 841 0 0 841 0 0 0 0 0 0 0 0 0@@
+[ 14]   0.00-1.00   sec  1.44 GBytes  12.4 Gbits/sec                  
+
+@@P 841 0 0 841 0 0 0 0 0 0 0 0 0@@
+[SUM]   0.00-1.00   sec  7.20 GBytes  61.8 Gbits/sec                  
+
+@@P 841 0 0 841 0 0 0 0 0 0 0 0 0@@
+- - - - - - - - - - - - - - - - - - - - - - - - -
+
+@@P 592 0 0 592 0 0 0 0 0 0 0 0 0@@
+[  5]   1.00-2.00   sec  1.44 GBytes  12.4 Gbits/sec                  
+
+@@P 841 0 0 841 0 0 0 0 0 0 0 0 0@@
+[  7]   1.00-2.00   sec  1.44 GBytes  12.4 Gbits/sec                  
+
+@@P 842 0 0 842 0 0 0 0 0 0 0 0 0@@
+[ 10]   1.00-2.00   sec  1.44 GBytes  12.4 Gbits/sec                  
+
+@@P 842 0 0 842 0 0 0 0 0 0 0 0 0@@
+[ 12]   1.00-2.00   sec  1.44 GBytes  12.4 Gbits/sec                  
+
+@@P 842 0 0 842 0 0 0 0 0 0 0 0 0@@
+[ 14]   1.00-2.00   sec  1.44 GBytes  12.4 Gbits/sec                  
+
+@@P 842 0 0 842 0 0 0 0 0 0 0 0 0@@
+[SUM]   1.00-2.00   sec  7.20 GBytes  61.8 Gbits/sec                  
+
+@@P 841 0 0 841 0 0 0 0 0 0 0 0 0@@
+- - - - - - - - - - - - - - - - - - - - - - - - -
+
+@@P 591 0 0 591 0 0 0 0 0 0 0 0 0@@
+[  5]   2.00-2.00   sec   384 KBytes  5.35 Gbits/sec                  
+
+@@P 841 0 0 841 0 0 0 0 0 0 0 0 0@@
+[  7]   2.00-2.00   sec   384 KBytes  5.36 Gbits/sec                  
+
+@@P 842 0 0 842 0 0 0 0 0 0 0 0 0@@
+[ 10]   2.00-2.00   sec   384 KBytes  5.35 Gbits/sec                  
+
+@@P 841 0 0 841 0 0 0 0 0 0 0 0 0@@
+[ 12]   2.00-2.00   sec   384 KBytes  5.35 Gbits/sec                  
+
+@@P 842 0 0 842 0 0 0 0 0 0 0 0 0@@
+[ 14]   2.00-2.00   sec   384 KBytes  5.36 Gbits/sec                  
+
+@@P 841 0 0 841 0 0 0 0 0 0 0 0 0@@
+[SUM]   2.00-2.00   sec  1.88 MBytes  26.7 Gbits/sec                  
+
+@@P 842 0 0 842 0 0 0 0 0 0 0 0 0@@
+- - - - - - - - - - - - - - - - - - - - - - - - -
+
+@@P 592 0 0 592 0 0 0 0 0 0 0 0 0@@
+[ ID] Interval           Transfer     Bitrate
+
+@@P 544 0 0 544 0 0 0 0 0 0 0 0 0@@
+[  5]   0.00-2.00   sec  2.88 GBytes  12.4 Gbits/sec                  receiver
+
+@@P 936 0 0 936 0 0 0 0 0 0 0 0 0@@
+[  7]   0.00-2.00   sec  2.88 GBytes  12.4 Gbits/sec                  receiver
+
+@@P 937 0 0 937 0 0 0 0 0 0 0 0 0@@
+[ 10]   0.00-2.00   sec  2.88 GBytes  12.4 Gbits/sec                  receiver
+
+@@P 937 0 0 937 0 0 0 0 0 0 0 0 0@@
+[ 12]   0.00-2.00   sec  2.88 GBytes  12.4 Gbits/sec                  receiver
+
+@@P 936 0 0 936 0 0 0 0 0 0 0 0 0@@
+[ 14]   0.00-2.00   sec  2.88 GBytes  12.4 Gbits/sec                  receiver
+
+@@P 936 0 0 936 0 0 0 0 0 0 0 0 0@@
+[SUM]   0.00-2.00   sec  14.4 GBytes  61.8 Gbits/sec                  receiver
+
+@@P 937 0 0 937 0 0 0 0 0 0 0 0 0@@
+====== iperf PARALLEL_TCP end: success ======
+
+@@P 5993 24 190 4488 507 3 0 0 0 99 3 21 10@@
+
+
+@@P 115 0 0 19 0 0 0 0 0 3 0 1 1@@
+====== iperf REVERSE_UDP begin ======
+
+@@P 1257 4 0 454 0 0 0 0 0 4 0 1 2@@
+Connecting to host 127.0.0.1, port 5001
+
+@@P 20180119 8110 4198 8194438 1421 21 1409 2491556 3974507 4581 1868 998728 1383@@
+Reverse mode, remote host 127.0.0.1 is sending
+
+@@P 557 0 0 557 0 0 0 0 0 0 0 0 0@@
+[  5] local 127.0.0.1 port 40017 connected to 127.0.0.1 port 5001
+
+@@P 782 0 0 782 0 0 0 0 0 0 0 0 0@@
+[ ID] Interval           Transfer     Bitrate         Jitter    Lost/Total Datagrams
+
+@@P 1007 0 0 1007 0 0 0 0 0 0 0 0 0@@
+[  5]   0.00-2.00   sec  2.52 GBytes  10.8 Gbits/sec  0.006 ms  409/83090 (0.49%)  
+
+@@P 995 0 0 995 0 0 0 0 0 0 0 0 0@@
+- - - - - - - - - - - - - - - - - - - - - - - - -
+
+@@P 591 0 0 591 0 0 0 0 0 0 0 0 0@@
+[ ID] Interval           Transfer     Bitrate         Jitter    Lost/Total Datagrams
+
+@@P 1007 0 0 1007 0 0 0 0 0 0 0 0 0@@
+[  5]   0.00-2.01   sec  2.54 GBytes  10.9 Gbits/sec  0.000 ms  0/83282 (0%)  sender
+
+@@P 1008 0 0 1008 0 0 0 0 0 0 0 0 0@@
+[  5]   0.00-2.00   sec  2.52 GBytes  10.8 Gbits/sec  0.006 ms  409/83090 (0.49%)  receiver
+
+@@P 1090 0 0 1090 0 0 0 0 0 0 0 0 0@@
+
+
+@@P 16 0 0 16 0 0 0 0 0 0 0 0 0@@
+iperf Done.
+
+@@P 141 0 0 141 0 0 0 0 0 0 0 0 0@@
+-----------------------------------------------------------
+
+@@P 1356 0 16 1252 0 14 0 3 0 9 0 9 2@@
+Server listening on 5001 (test #5)
+
+@@P 413 0 0 413 0 0 0 0 0 0 0 0 0@@
+-----------------------------------------------------------
+
+@@P 710 0 0 710 0 0 0 0 0 0 0 0 0@@
+Accepted connection from 127.0.0.1, port 40016
+
+@@P 556 0 0 556 0 0 0 0 0 0 0 0 0@@
+[  5] local ::1 port 5001 connected to ::1 port 40017
+
+@@P 639 0 0 639 0 0 0 0 0 0 0 0 0@@
+[ ID] Interval           Transfer     Bitrate         Total Datagrams
+
+@@P 829 0 0 829 0 0 0 0 0 0 0 0 0@@
+[  5]   0.00-1.00   sec  1.27 GBytes  10.9 Gbits/sec  41569  
+
+@@P 735 0 0 735 0 0 0 0 0 0 0 0 0@@
+[  5]   1.00-2.00   sec  1.27 GBytes  10.9 Gbits/sec  41521  
+
+@@P 735 0 0 735 0 0 0 0 0 0 0 0 0@@
+[  5]   2.00-2.01   sec  6.00 MBytes  11.8 Gbits/sec  192  
+
+@@P 711 0 0 711 0 0 0 0 0 0 0 0 0@@
+- - - - - - - - - - - - - - - - - - - - - - - - -
+
+@@P 592 0 0 592 0 0 0 0 0 0 0 0 0@@
+[ ID] Interval           Transfer     Bitrate         Jitter    Lost/Total Datagrams
+
+@@P 1007 0 0 1007 0 0 0 0 0 0 0 0 0@@
+[  5]   0.00-2.01   sec  2.54 GBytes  10.9 Gbits/sec  0.000 ms  0/83282 (0%)  sender
+
+@@P 1008 0 0 1008 0 0 0 0 0 0 0 0 0@@
+====== iperf REVERSE_UDP end: success ======
+
+@@P 2127 24 19 865 506 3 0 0 0 99 4 9 10@@
+
+
+@@P 115 0 0 20 0 0 0 0 0 4 0 1 1@@
+====== iperf REVERSE_TCP begin ======
+
+@@P 1119 5 0 453 0 0 0 0 0 3 0 1 2@@
+Connecting to host 127.0.0.1, port 5001
+
+@@P 20182656 9047 12619 12959515 1367 21 1343 1146963 2863393 6738 24 615985 333@@
+Reverse mode, remote host 127.0.0.1 is sending
+
+@@P 556 0 0 556 0 0 0 0 0 0 0 0 0@@
+[  5] local 127.0.0.1 port 40019 connected to 127.0.0.1 port 5001
+
+@@P 782 0 0 782 0 0 0 0 0 0 0 0 0@@
+[ ID] Interval           Transfer     Bitrate         Retr  Cwnd
+
+@@P 770 0 0 770 0 0 0 0 0 0 0 0 0@@
+[  5]   0.00-2.00   sec  11.1 GBytes  47.8 Gbits/sec                  
+
+@@P 842 0 0 842 0 0 0 0 0 0 0 0 0@@
+- - - - - - - - - - - - - - - - - - - - - - - - -
+
+@@P 592 0 0 592 0 0 0 0 0 0 0 0 0@@
+[ ID] Interval           Transfer     Bitrate         Retr
+
+@@P 699 0 0 699 0 0 0 0 0 0 0 0 0@@
+[  5]   0.00-2.00   sec  11.1 GBytes  47.8 Gbits/sec    0             sender
+
+@@P 913 0 0 913 0 0 0 0 0 0 0 0 0@@
+[  5]   0.00-2.00   sec  11.1 GBytes  47.8 Gbits/sec                  receiver
+
+@@P 936 0 0 936 0 0 0 0 0 0 0 0 0@@
+
+
+@@P 15 0 0 15 0 0 0 0 0 0 0 0 0@@
+iperf Done.
+
+@@P 141 0 0 141 0 0 0 0 0 0 0 0 0@@
+-----------------------------------------------------------
+
+@@P 1366 0 35 1251 0 15 0 4 0 3 0 9 1@@
+Server listening on 5001 (test #6)
+
+@@P 414 0 0 414 0 0 0 0 0 0 0 0 0@@
+-----------------------------------------------------------
+
+@@P 710 0 0 710 0 0 0 0 0 0 0 0 0@@
+Accepted connection from 127.0.0.1, port 40018
+
+@@P 557 0 0 557 0 0 0 0 0 0 0 0 0@@
+[  5] local 127.0.0.1 port 5001 connected to 127.0.0.1 port 40019
+
+@@P 781 0 0 781 0 0 0 0 0 0 0 0 0@@
+[ ID] Interval           Transfer     Bitrate         Retr  Cwnd
+
+@@P 770 0 0 770 0 0 0 0 0 0 0 0 0@@
+[  5]   0.00-1.00   sec  5.57 GBytes  47.9 Gbits/sec    0   0.00 Bytes       
+
+@@P 924 0 0 924 0 0 0 0 0 0 0 0 0@@
+[  5]   1.00-2.00   sec  5.57 GBytes  47.8 Gbits/sec    0   0.00 Bytes       
+
+@@P 924 0 0 924 0 0 0 0 0 0 0 0 0@@
+- - - - - - - - - - - - - - - - - - - - - - - - -
+
+@@P 591 0 0 591 0 0 0 0 0 0 0 0 0@@
+[ ID] Interval           Transfer     Bitrate         Retr
+
+@@P 698 0 0 698 0 0 0 0 0 0 0 0 0@@
+[  5]   0.00-2.00   sec  11.1 GBytes  47.8 Gbits/sec    0             sender
+
+@@P 912 0 0 912 0 0 0 0 0 0 0 0 0@@
+====== iperf REVERSE_TCP end: success ======
+
+@@P 2213 22 48 989 506 2 0 0 0 26 3 9 10@@
+
+
+@@P 115 0 0 20 0 0 0 0 0 4 0 1 1@@
+#### OS COMP TEST GROUP END iperf-glibc ####
+
+@@P 5805 1839 125 1561 1294 6 0 0 27 3 2 20 63@@
+cleanup iperf-glibc: sent=1 reaped=1
+#### OS COMP TEST GROUP START iperf-musl ####
+-----------------------------------------------------------
+
+@@P 18216 9183 7 799 5357 60 39 0 4 11 3 38 66@@
+Server listening on 5001 (test #1)
+
+@@P 481 0 0 422 0 0 0 0 0 3 0 1 1@@
+-----------------------------------------------------------
+
+@@P 763 0 0 719 0 0 0 0 0 4 0 1 1@@
+====== iperf BASIC_UDP begin ======
+
+@@P 9913349 3511 0 431 324 4 0 9907581 552 3 2 10 35@@
+Connecting to host 127.0.0.1, port 5001
+
+@@P 5592 1743 7 656 1029 40 90 19 41 4 5 46 61@@
+Accepted connection from 127.0.0.1, port 40020
+
+@@P 2202 325 1 630 0 0 62 7 28 3 2 16 12@@
+[  5] local ::1 port 5001 connected to ::1 port 40021
+
+@@P 16837 35 1986 13730 0 0 232 15 60 10 0 37 3@@
+[  5] local 127.0.0.1 port 40021 connected to 127.0.0.1 port 5001
+
+@@P 16572 584 1913 9271 0 0 45 18 4415 3 1 20 3@@
+[ ID] Interval           Transfer     Bitrate         Jitter    Lost/Total Datagrams
+
+@@P 9985507 626 3 4171136 0 0 0 1110822 2101391 2451 1167 466885 758@@
+[  5]   0.00-1.00   sec  1.29 GBytes  11.1 Gbits/sec  0.005 ms  340/42564 (0.8%)  
+
+@@P 1567 0 0 998 0 0 0 0 0 3 0 1 1@@
+[  5]   1.00-2.00   sec  1.29 GBytes  11.1 Gbits/sec  0.005 ms  252/42634 (0.59%)  
+
+@@P 9997304 0 0 4177581 0 0 0 1112618 2105425 2069 989 467435 652@@
+[  5]   2.00-2.01   sec   448 KBytes   502 Mbits/sec  0.009 ms  0/14 (0%)  
+
+@@P 72983 0 0 7156 0 0 0 7140 35332 35 3 3604 4@@
+- - - - - - - - - - - - - - - - - - - - - - - - -
+
+@@P 641 0 0 602 0 0 0 0 0 4 0 1 1@@
+[ ID] Interval           Transfer     Bitrate         Jitter    Lost/Total Datagrams
+
+@@P 1059 0 0 1019 0 0 0 0 0 3 0 1 1@@
+[  5]   0.00-2.01   sec  2.58 GBytes  11.1 Gbits/sec  0.009 ms  592/85212 (0.69%)  receiver
+
+@@P 2283 500 0 1104 0 0 0 0 0 3 0 1 2@@
+[ ID] Interval           Transfer     Bitrate         Total Datagrams
+
+@@P 7105 565 0 984 0 0 0 12 82 4 6 20 7@@
+[  5]   0.00-2.00   sec  2.60 GBytes  11.2 Gbits/sec  85320  
+
+@@P 1142 0 0 744 0 0 0 0 0 4 0 1 1@@
+- - - - - - - - - - - - - - - - - - - - - - - - -
+
+@@P 627 0 0 599 0 0 0 0 0 3 0 1 1@@
+[ ID] Interval           Transfer     Bitrate         Jitter    Lost/Total Datagrams
+
+@@P 1043 0 0 1015 0 0 0 0 0 3 0 1 1@@
+[  5]   0.00-2.00   sec  2.60 GBytes  11.2 Gbits/sec  0.000 ms  0/85320 (0%)  sender
+
+@@P 1486 0 0 1019 0 0 0 0 0 3 0 1 1@@
+[  5]   0.00-2.01   sec  2.58 GBytes  11.1 Gbits/sec  0.009 ms  592/85212 (0.69%)  receiver
+
+@@P 1668 0 0 1100 0 0 0 0 0 3 0 1 1@@
+
+
+@@P 88 0 0 64 0 0 0 0 0 3 0 3 1@@
+iperf Done.
+
+@@P 211 35 0 149 0 0 0 0 0 3 0 1 2@@
+====== iperf BASIC_UDP end: success ======
+
+@@P 2950 225 35 1526 366 26 0 4 0 9 0 17 11@@
+
+
+@@P 135 0 0 20 0 0 0 0 0 4 0 1 1@@
+====== iperf BASIC_TCP begin ======
+
+@@P 1106 5 0 431 0 0 0 0 0 3 0 1 2@@
+-----------------------------------------------------------
+
+@@P 5870 1886 4 771 1166 41 1039 0 0 4 3 27 50@@
+Server listening on 5001 (test #2)
+
+@@P 480 0 0 421 0 0 0 0 0 3 0 1 1@@
+-----------------------------------------------------------
+
+@@P 762 0 0 718 0 0 0 0 0 3 0 1 1@@
+Connecting to host 127.0.0.1, port 5001
+
+@@P 64366 251 5 602 0 0 32 26 62487 3 4 28 11@@
+Accepted connection from 127.0.0.1, port 40022
+
+@@P 1616 0 0 581 0 0 41 6 31 4 2 10 2@@
+[  5] local 127.0.0.1 port 40023 connected to 127.0.0.1 port 5001
+
+@@P 38659 35 6190 31688 0 0 151 15 55 9 0 26 3@@
+[  5] local 127.0.0.1 port 5001 connected to 127.0.0.1 port 40023
+
+@@P 19790258 0 6165 26632 0 0 35 1929964 11520364 7015 0 1016107 208@@
+[ ID] Interval           Transfer     Bitrate
+
+@@P 10000899 0 0 6527171 0 0 12 411816 1618374 2818 6 265789 104@@
+[  5]   0.00-1.00   sec  5.63 GBytes  48.4 Gbits/sec                  
+
+@@P 1234 0 0 854 0 0 0 0 0 3 0 1 1@@
+[  5]   1.00-2.00   sec  5.63 GBytes  48.4 Gbits/sec                  
+
+@@P 9998479 0 0 6524796 0 0 12 411688 1617807 2806 2 265704 102@@
+- - - - - - - - - - - - - - - - - - - - - - - - -
+
+@@P 1494 0 0 1088 0 0 24 42 109 3 3 33 3@@
+[ ID] Interval           Transfer     Bitrate
+
+@@P 593 0 0 555 0 0 0 0 0 3 0 1 1@@
+[  5]   0.00-2.00   sec  11.3 GBytes  48.4 Gbits/sec                  receiver
+
+@@P 1437 0 0 948 0 0 0 0 0 4 0 1 1@@
+[ ID] Interval           Transfer     Bitrate         Retr  Cwnd
+
+@@P 7389 1167 3 1116 0 0 0 7 59 3 6 19 9@@
+[  5]   0.00-2.00   sec  11.3 GBytes  48.4 Gbits/sec    0   0.00 Bytes       
+
+@@P 1395 0 0 935 0 0 0 0 0 4 0 1 1@@
+- - - - - - - - - - - - - - - - - - - - - - - - -
+
+@@P 628 0 0 600 0 0 0 0 0 4 0 1 1@@
+[ ID] Interval           Transfer     Bitrate         Retr
+
+@@P 733 0 0 705 0 0 0 0 0 3 0 1 1@@
+[  5]   0.00-2.00   sec  11.3 GBytes  48.4 Gbits/sec    0             sender
+
+@@P 1319 0 0 923 0 0 0 0 0 3 0 1 1@@
+[  5]   0.00-2.00   sec  11.3 GBytes  48.4 Gbits/sec                  receiver
+
+@@P 1325 0 0 947 0 0 0 0 0 3 0 1 1@@
+
+
+@@P 88 0 0 64 0 0 0 0 0 4 0 3 1@@
+iperf Done.
+
+@@P 211 35 0 149 0 0 0 0 0 3 0 1 2@@
+====== iperf BASIC_TCP end: success ======
+
+@@P 2733 12 82 1501 366 26 0 4 0 9 0 17 5@@
+
+
+@@P 135 0 0 20 0 0 0 0 0 4 0 1 1@@
+====== iperf PARALLEL_UDP begin ======
+
+@@P 1307 4 0 467 0 0 0 0 0 3 0 1 2@@
+-----------------------------------------------------------
+
+@@P 6518 2418 4 772 1225 41 875 0 0 3 3 27 52@@
+Server listening on 5001 (test #3)
+
+@@P 480 0 0 422 0 0 0 0 0 3 0 1 1@@
+-----------------------------------------------------------
+
+@@P 762 0 0 718 0 0 0 0 0 3 0 1 1@@
+Connecting to host 127.0.0.1, port 5001
+
+@@P 37895 253 4 602 0 0 32 26 35950 3 4 28 11@@
+Accepted connection from 127.0.0.1, port 40024
+
+@@P 1733 0 0 580 0 0 59 8 32 3 2 12 2@@
+[  5] local ::1 port 5001 connected to ::1 port 40025
+
+@@P 16958 35 1988 13872 0 0 239 13 62 10 0 36 3@@
+[  5] local 127.0.0.1 port 40025 connected to 127.0.0.1 port 5001
+
+@@P 15906 0 1915 9248 0 0 46 3 4439 3 0 11 1@@
+[  6] local ::1 port 5001 connected to ::1 port 40026
+
+@@P 16713 0 1967 13741 0 0 241 12 21 10 0 33 2@@
+[  7] local 127.0.0.1 port 40026 connected to 127.0.0.1 port 5001
+
+@@P 16734 0 1959 9488 0 0 44 4 4982 3 0 11 1@@
+[  9] local ::1 port 5001 connected to ::1 port 40027
+
+@@P 16811 0 1966 13832 0 0 238 11 22 9 0 33 2@@
+[  9] local 127.0.0.1 port 40027 connected to 127.0.0.1 port 5001
+
+@@P 16786 0 1963 9529 0 0 46 3 4974 17 0 11 2@@
+[ 11] local ::1 port 5001 connected to ::1 port 40028
+
+@@P 16161 0 1921 13225 0 0 246 11 22 9 0 33 2@@
+[ 11] local 127.0.0.1 port 40028 connected to 127.0.0.1 port 5001
+
+@@P 16792 0 1960 9558 0 0 46 4 4971 3 0 11 1@@
+[ 13] local ::1 port 5001 connected to ::1 port 40029
+
+@@P 16174 0 1921 13228 0 0 252 10 22 9 0 33 2@@
+[ 13] local 127.0.0.1 port 40029 connected to 127.0.0.1 port 5001
+
+@@P 16124 0 1914 9294 0 0 46 18 4544 4 2 20 2@@
+[ ID] Interval           Transfer     Bitrate         Jitter    Lost/Total Datagrams
+
+@@P 9985323 0 0 6410198 0 0 0 720230 917983 1806 938 346707 626@@
+[  5]   0.00-1.00   sec   400 MBytes  3.35 Gbits/sec  0.010 ms  76/12867 (0.59%)  
+
+@@P 1560 0 0 996 0 0 0 0 0 4 0 1 1@@
+[  6]   0.00-1.00   sec   400 MBytes  3.35 Gbits/sec  0.010 ms  68/12865 (0.53%)  
+
+@@P 1552 0 0 997 0 0 0 0 0 4 0 1 1@@
+[  9]   0.00-1.00   sec   400 MBytes  3.36 Gbits/sec  0.010 ms  60/12865 (0.47%)  
+
+@@P 1562 0 0 996 0 0 0 0 0 3 0 1 1@@
+[ 11]   0.00-1.00   sec   401 MBytes  3.36 Gbits/sec  0.010 ms  42/12865 (0.33%)  
+
+@@P 1562 0 0 995 0 0 0 0 0 3 0 1 1@@
+[ 13]   0.00-1.00   sec   400 MBytes  3.35 Gbits/sec  0.010 ms  72/12865 (0.56%)  
+
+@@P 1562 0 0 996 0 0 0 0 0 3 0 1 1@@
+[SUM]   0.00-1.00   sec  1.95 GBytes  16.8 Gbits/sec  0.010 ms  318/64327 (0.49%)  
+
+@@P 1563 0 0 1009 0 0 0 0 0 3 0 1 1@@
+- - - - - - - - - - - - - - - - - - - - - - - - -
+
+@@P 9987278 0 0 6413785 0 0 0 720096 918011 1762 718 346683 505@@
+[  5]   1.00-2.00   sec   400 MBytes  3.36 Gbits/sec  0.013 ms  48/12849 (0.37%)  
+
+@@P 1606 0 0 996 0 0 0 0 0 3 0 1 1@@
+[  6]   1.00-2.00   sec   400 MBytes  3.36 Gbits/sec  0.013 ms  40/12851 (0.31%)  
+
+@@P 1607 0 0 997 0 0 0 0 0 3 0 1 1@@
+[  9]   1.00-2.00   sec   400 MBytes  3.36 Gbits/sec  0.013 ms  36/12851 (0.28%)  
+
+@@P 1606 0 0 995 0 0 0 0 0 4 0 1 1@@
+[ 11]   1.00-2.00   sec   400 MBytes  3.36 Gbits/sec  0.013 ms  42/12852 (0.33%)  
+
+@@P 1598 0 0 996 0 0 0 0 0 3 0 1 1@@
+[ 13]   1.00-2.00   sec   400 MBytes  3.36 Gbits/sec  0.013 ms  34/12850 (0.26%)  
+
+@@P 1607 0 0 997 0 0 0 0 0 3 0 1 1@@
+[SUM]   1.00-2.00   sec  1.95 GBytes  16.8 Gbits/sec  0.013 ms  200/64253 (0.31%)  
+
+@@P 1608 0 0 1008 0 0 0 0 0 4 0 1 1@@
+- - - - - - - - - - - - - - - - - - - - - - - - -
+
+@@P 40106 16 4 2886 0 0 0 2947 23793 44 2 1572 6@@
+[  5]   2.00-2.01   sec   224 KBytes   351 Mbits/sec  0.066 ms  0/7 (0%)  
+
+@@P 1449 0 0 900 0 0 0 0 0 4 0 1 1@@
+[  6]   2.00-2.01   sec   224 KBytes   351 Mbits/sec  0.066 ms  0/7 (0%)  
+
+@@P 1451 0 0 901 0 0 0 0 0 4 0 1 1@@
+[  9]   2.00-2.01   sec   224 KBytes   351 Mbits/sec  0.066 ms  0/7 (0%)  
+
+@@P 1449 0 0 899 0 0 0 0 0 4 0 1 1@@
+[ 11]   2.00-2.01   sec   192 KBytes   301 Mbits/sec  0.069 ms  0/6 (0%)  
+
+@@P 1450 0 0 901 0 0 0 0 0 4 0 1 1@@
+[ 13]   2.00-2.01   sec   256 KBytes   401 Mbits/sec  0.063 ms  0/8 (0%)  
+
+@@P 1450 0 0 900 0 0 0 0 0 3 0 1 1@@
+[SUM]   2.00-2.01   sec  1.09 MBytes  1.76 Gbits/sec  0.066 ms  0/35 (0%)  
+
+@@P 1460 0 0 914 0 0 0 0 0 3 0 1 1@@
+- - - - - - - - - - - - - - - - - - - - - - - - -
+
+@@P 640 0 0 602 0 0 0 0 0 4 0 1 1@@
+[ ID] Interval           Transfer     Bitrate         Jitter    Lost/Total Datagrams
+
+@@P 1059 0 0 1020 0 0 0 0 0 3 0 1 1@@
+[  5]   0.00-2.01   sec   800 MBytes  3.35 Gbits/sec  0.066 ms  124/25723 (0.48%)  receiver
+
+@@P 1780 0 0 1104 0 0 0 0 0 4 0 1 1@@
+[  6]   0.00-2.01   sec   800 MBytes  3.35 Gbits/sec  0.066 ms  108/25723 (0.42%)  receiver
+
+@@P 1778 0 0 1103 0 0 0 0 0 3 0 1 1@@
+[  9]   0.00-2.01   sec   801 MBytes  3.35 Gbits/sec  0.066 ms  96/25723 (0.37%)  receiver
+
+@@P 1765 0 0 1092 0 0 0 0 0 3 0 1 1@@
+[ 11]   0.00-2.01   sec   801 MBytes  3.35 Gbits/sec  0.069 ms  84/25723 (0.33%)  receiver
+
+@@P 1765 0 0 1092 0 0 0 0 0 3 0 1 1@@
+[ 13]   0.00-2.01   sec   801 MBytes  3.35 Gbits/sec  0.063 ms  106/25723 (0.41%)  receiver
+
+@@P 1778 0 0 1103 0 0 0 0 0 3 0 1 1@@
+[SUM]   0.00-2.01   sec  3.91 GBytes  16.7 Gbits/sec  0.066 ms  518/128615 (0.4%)  receiver
+
+@@P 1765 0 0 1103 0 0 0 0 0 3 0 1 1@@
+[ ID] Interval           Transfer     Bitrate         Total Datagrams
+
+@@P 21350 652 9 1116 0 0 0 12 101 4 4 28 10@@
+[  5]   0.00-2.00   sec   804 MBytes  3.37 Gbits/sec  25724  
+
+@@P 1141 0 0 745 0 0 0 0 0 3 0 1 1@@
+[  7]   0.00-2.00   sec   804 MBytes  3.37 Gbits/sec  25724  
+
+@@P 1141 0 0 744 0 0 0 0 0 4 0 1 1@@
+[  9]   0.00-2.00   sec   804 MBytes  3.37 Gbits/sec  25724  
+
+@@P 1142 0 0 745 0 0 0 0 0 3 0 1 1@@
+[ 11]   0.00-2.00   sec   804 MBytes  3.37 Gbits/sec  25724  
+
+@@P 1142 0 0 744 0 0 0 0 0 3 0 1 1@@
+[ 13]   0.00-2.00   sec   804 MBytes  3.37 Gbits/sec  25724  
+
+@@P 1141 0 0 744 0 0 0 0 0 4 0 1 1@@
+[SUM]   0.00-2.00   sec  3.93 GBytes  16.9 Gbits/sec  128620  
+
+@@P 1142 0 0 757 0 0 0 0 0 3 0 1 1@@
+- - - - - - - - - - - - - - - - - - - - - - - - -
+
+@@P 627 0 0 600 0 0 0 0 0 3 0 1 1@@
+[ ID] Interval           Transfer     Bitrate         Jitter    Lost/Total Datagrams
+
+@@P 1043 0 0 1015 0 0 0 0 0 3 0 1 1@@
+[  5]   0.00-2.00   sec   804 MBytes  3.37 Gbits/sec  0.000 ms  0/25724 (0%)  sender
+
+@@P 1483 0 0 1017 0 0 0 0 0 3 0 1 1@@
+[  5]   0.00-2.01   sec   800 MBytes  3.35 Gbits/sec  0.066 ms  124/25723 (0.48%)  receiver
+
+@@P 1666 0 0 1100 0 0 0 0 0 4 0 1 1@@
+[  7]   0.00-2.00   sec   804 MBytes  3.37 Gbits/sec  0.000 ms  0/25724 (0%)  sender
+
+@@P 1482 0 0 1018 0 0 0 0 0 3 0 1 1@@
+[  7]   0.00-2.01   sec   800 MBytes  3.35 Gbits/sec  0.066 ms  108/25723 (0.42%)  receiver
+
+@@P 1667 0 0 1101 0 0 0 0 0 4 0 1 1@@
+[  9]   0.00-2.00   sec   804 MBytes  3.37 Gbits/sec  0.000 ms  0/25724 (0%)  sender
+
+@@P 1482 0 0 1018 0 0 0 0 0 3 0 1 1@@
+[  9]   0.00-2.01   sec   801 MBytes  3.35 Gbits/sec  0.066 ms  96/25723 (0.37%)  receiver
+
+@@P 1654 0 0 1089 0 0 0 0 0 4 0 1 1@@
+[ 11]   0.00-2.00   sec   804 MBytes  3.37 Gbits/sec  0.000 ms  0/25724 (0%)  sender
+
+@@P 1482 0 0 1018 0 0 0 0 0 3 0 1 1@@
+[ 11]   0.00-2.01   sec   801 MBytes  3.35 Gbits/sec  0.069 ms  84/25723 (0.33%)  receiver
+
+@@P 1654 0 0 1089 0 0 0 0 0 4 0 1 1@@
+[ 13]   0.00-2.00   sec   804 MBytes  3.37 Gbits/sec  0.000 ms  0/25724 (0%)  sender
+
+@@P 1482 0 0 1017 0 0 0 0 0 3 0 1 1@@
+[ 13]   0.00-2.01   sec   801 MBytes  3.35 Gbits/sec  0.063 ms  106/25723 (0.41%)  receiver
+
+@@P 1666 0 0 1099 0 0 0 0 0 4 0 1 1@@
+[SUM]   0.00-2.00   sec  3.93 GBytes  16.9 Gbits/sec  0.000 ms  0/128620 (0%)  sender
+
+@@P 1550 0 0 1029 0 0 0 0 0 3 0 1 1@@
+[SUM]   0.00-2.01   sec  3.91 GBytes  16.7 Gbits/sec  0.066 ms  518/128615 (0.4%)  receiver
+
+@@P 1655 0 0 1101 0 0 0 0 0 3 0 1 1@@
+
+
+@@P 88 0 0 64 0 0 0 0 0 3 0 3 1@@
+iperf Done.
+
+@@P 211 35 0 149 0 0 0 0 0 3 0 1 2@@
+====== iperf PARALLEL_UDP end: success ======
+
+@@P 6544 14 102 5181 371 26 0 4 0 9 0 29 5@@
+
+
+@@P 131 0 0 20 0 0 0 0 0 3 0 1 1@@
+====== iperf PARALLEL_TCP begin ======
+
+@@P 1200 4 0 466 0 0 0 0 0 3 0 1 2@@
+-----------------------------------------------------------
+
+@@P 10979 2822 81 4647 1188 37 1040 0 0 4 2 35 50@@
+Server listening on 5001 (test #4)
+
+@@P 481 0 0 422 0 0 0 0 0 4 0 1 1@@
+-----------------------------------------------------------
+
+@@P 762 0 0 718 0 0 0 0 0 4 0 1 1@@
+Connecting to host 127.0.0.1, port 5001
+
+@@P 95112 254 3 603 0 0 32 27 93231 4 3 28 11@@
+Accepted connection from 127.0.0.1, port 40030
+
+@@P 1575 0 0 580 0 0 41 8 32 3 2 10 2@@
+[  5] local 127.0.0.1 port 40031 connected to 127.0.0.1 port 5001
+
+@@P 38745 35 6194 31775 0 0 156 14 55 10 0 26 3@@
+[  7] local 127.0.0.1 port 40032 connected to 127.0.0.1 port 5001
+
+@@P 38493 0 6179 31787 0 0 123 4 0 4 0 16 1@@
+[  9] local 127.0.0.1 port 40033 connected to 127.0.0.1 port 5001
+
+@@P 37858 0 6132 31176 0 0 126 4 0 17 0 16 2@@
+[ 11] local 127.0.0.1 port 40034 connected to 127.0.0.1 port 5001
+
+@@P 37844 0 6133 31176 0 0 124 4 0 4 0 16 1@@
+[ 13] local 127.0.0.1 port 40035 connected to 127.0.0.1 port 5001
+
+@@P 37846 0 6133 31178 0 0 127 4 0 3 0 16 1@@
+[  5] local 127.0.0.1 port 5001 connected to 127.0.0.1 port 40031
+
+@@P 15953846 0 6165 26629 0 0 34 1102891 11239514 6539 0 578778 170@@
+[  7] local 127.0.0.1 port 5001 connected to 127.0.0.1 port 40032
+
+@@P 899474 0 6164 29573 0 0 61 58725 607412 1730 0 31587 19@@
+[ 10] local 127.0.0.1 port 5001 connected to 127.0.0.1 port 40033
+
+@@P 899483 0 6120 29101 0 0 61 58769 607884 1598 0 31611 19@@
+[ 12] local 127.0.0.1 port 5001 connected to 127.0.0.1 port 40034
+
+@@P 899588 0 6168 29609 0 0 62 58729 607459 1738 0 31589 19@@
+[ 14] local 127.0.0.1 port 5001 connected to 127.0.0.1 port 40035
+
+@@P 899470 0 6119 29086 0 0 62 58772 607883 1589 0 31611 19@@
+[ ID] Interval           Transfer     Bitrate
+
+@@P 10001201 0 0 8387659 0 0 62 105445 622041 4117 4 175083 104@@
+[  5]   0.00-1.00   sec  1.44 GBytes  12.4 Gbits/sec                  
+
+@@P 1235 0 0 855 0 0 0 0 0 3 0 1 1@@
+[  7]   0.00-1.00   sec  1.44 GBytes  12.4 Gbits/sec                  
+
+@@P 1224 0 0 853 0 0 0 0 0 3 0 1 1@@
+[ 10]   0.00-1.00   sec  1.43 GBytes  12.3 Gbits/sec                  
+
+@@P 1234 0 0 852 0 0 0 0 0 3 0 1 1@@
+[ 12]   0.00-1.00   sec  1.43 GBytes  12.3 Gbits/sec                  
+
+@@P 1235 0 0 853 0 0 0 0 0 4 0 1 1@@
+[ 14]   0.00-1.00   sec  1.43 GBytes  12.3 Gbits/sec                  
+
+@@P 1236 0 0 854 0 0 0 0 0 4 0 1 1@@
+[SUM]   0.00-1.00   sec  7.17 GBytes  61.6 Gbits/sec                  
+
+@@P 1220 0 0 853 0 0 0 0 0 4 0 1 1@@
+- - - - - - - - - - - - - - - - - - - - - - - - -
+
+@@P 9991928 9 3 8379397 0 0 120 105337 621347 4113 4 174954 104@@
+[  5]   1.00-2.00   sec  1.44 GBytes  12.3 Gbits/sec                  
+
+@@P 1280 0 0 854 0 0 0 0 0 4 0 1 1@@
+[  7]   1.00-2.00   sec  1.44 GBytes  12.3 Gbits/sec                  
+
+@@P 1269 0 0 853 0 0 0 0 0 3 0 1 1@@
+[ 10]   1.00-2.00   sec  1.43 GBytes  12.3 Gbits/sec                  
+
+@@P 1280 0 0 853 0 0 0 0 0 4 0 1 1@@
+[ 12]   1.00-2.00   sec  1.43 GBytes  12.2 Gbits/sec                  
+
+@@P 1280 0 0 853 0 0 0 0 0 3 0 1 1@@
+[ 14]   1.00-2.00   sec  1.43 GBytes  12.2 Gbits/sec                  
+
+@@P 1280 0 0 853 0 0 0 0 0 3 0 1 1@@
+[SUM]   1.00-2.00   sec  7.16 GBytes  61.5 Gbits/sec                  
+
+@@P 1267 0 0 854 0 0 0 0 0 4 0 1 1@@
+- - - - - - - - - - - - - - - - - - - - - - - - -
+
+@@P 640 0 0 601 0 0 0 0 0 4 0 1 1@@
+[ ID] Interval           Transfer     Bitrate
+
+@@P 593 0 0 555 0 0 0 0 0 3 0 1 1@@
+[  5]   0.00-2.00   sec  2.88 GBytes  12.4 Gbits/sec                  receiver
+
+@@P 1436 0 0 948 0 0 0 0 0 4 0 1 1@@
+[  7]   0.00-2.00   sec  2.88 GBytes  12.4 Gbits/sec                  receiver
+
+@@P 1435 0 0 949 0 0 0 0 0 3 0 1 1@@
+[ 10]   0.00-2.00   sec  2.87 GBytes  12.3 Gbits/sec                  receiver
+
+@@P 1435 0 0 949 0 0 0 0 0 3 0 1 1@@
+[ 12]   0.00-2.00   sec  2.85 GBytes  12.3 Gbits/sec                  receiver
+
+@@P 1435 0 0 949 0 0 0 0 0 4 0 1 1@@
+[ 14]   0.00-2.00   sec  2.85 GBytes  12.3 Gbits/sec                  receiver
+
+@@P 1436 0 0 949 0 0 0 0 0 4 0 1 1@@
+[SUM]   0.00-2.00   sec  14.3 GBytes  61.5 Gbits/sec                  receiver
+
+@@P 1421 0 0 948 0 0 0 0 0 3 0 1 1@@
+[ ID] Interval           Transfer     Bitrate         Retr  Cwnd
+
+@@P 20108 1178 6 1973 0 0 0 18 99 3 6 28 10@@
+[  5]   0.00-2.00   sec  2.88 GBytes  12.4 Gbits/sec    0   0.00 Bytes       
+
+@@P 1394 0 0 934 0 0 0 0 0 4 0 1 1@@
+[  7]   0.00-2.00   sec  2.88 GBytes  12.4 Gbits/sec    0   0.00 Bytes       
+
+@@P 1396 0 0 935 0 0 0 0 0 3 0 1 1@@
+[  9]   0.00-2.00   sec  2.87 GBytes  12.3 Gbits/sec    0   0.00 Bytes       
+
+@@P 1395 0 0 934 0 0 0 0 0 3 0 1 1@@
+[ 11]   0.00-2.00   sec  2.85 GBytes  12.3 Gbits/sec    0   0.00 Bytes       
+
+@@P 1396 0 0 935 0 0 0 0 0 3 0 1 1@@
+[ 13]   0.00-2.00   sec  2.85 GBytes  12.3 Gbits/sec    0   0.00 Bytes       
+
+@@P 1395 0 0 934 0 0 0 0 0 3 0 1 1@@
+[SUM]   0.00-2.00   sec  14.3 GBytes  61.5 Gbits/sec    0             
+
+@@P 1232 0 0 852 0 0 0 0 0 3 0 1 1@@
+- - - - - - - - - - - - - - - - - - - - - - - - -
+
+@@P 627 0 0 600 0 0 0 0 0 3 0 1 1@@
+[ ID] Interval           Transfer     Bitrate         Retr
+
+@@P 733 0 0 705 0 0 0 0 0 4 0 1 1@@
+[  5]   0.00-2.00   sec  2.88 GBytes  12.4 Gbits/sec    0             sender
+
+@@P 1319 0 0 924 0 0 0 0 0 3 0 1 1@@
+[  5]   0.00-2.00   sec  2.88 GBytes  12.4 Gbits/sec                  receiver
+
+@@P 1324 0 0 946 0 0 0 0 0 4 0 1 1@@
+[  7]   0.00-2.00   sec  2.88 GBytes  12.4 Gbits/sec    0             sender
+
+@@P 1317 0 0 923 0 0 0 0 0 3 0 1 1@@
+[  7]   0.00-2.00   sec  2.88 GBytes  12.4 Gbits/sec                  receiver
+
+@@P 1325 0 0 947 0 0 0 0 0 3 0 1 1@@
+[  9]   0.00-2.00   sec  2.87 GBytes  12.3 Gbits/sec    0             sender
+
+@@P 1317 0 0 922 0 0 0 0 0 3 0 1 1@@
+[  9]   0.00-2.00   sec  2.87 GBytes  12.3 Gbits/sec                  receiver
+
+@@P 1324 0 0 946 0 0 0 0 0 3 0 1 1@@
+[ 11]   0.00-2.00   sec  2.85 GBytes  12.3 Gbits/sec    0             sender
+
+@@P 1317 0 0 923 0 0 0 0 0 3 0 1 1@@
+[ 11]   0.00-2.00   sec  2.85 GBytes  12.3 Gbits/sec                  receiver
+
+@@P 1325 0 0 947 0 0 0 0 0 4 0 1 1@@
+[ 13]   0.00-2.00   sec  2.85 GBytes  12.3 Gbits/sec    0             sender
+
+@@P 1317 0 0 922 0 0 0 0 0 3 0 1 1@@
+[ 13]   0.00-2.00   sec  2.85 GBytes  12.3 Gbits/sec                  receiver
+
+@@P 1325 0 0 947 0 0 0 0 0 3 0 1 1@@
+[SUM]   0.00-2.00   sec  14.3 GBytes  61.5 Gbits/sec    0             sender
+
+@@P 1303 0 0 922 0 0 0 0 0 3 0 1 1@@
+[SUM]   0.00-2.00   sec  14.3 GBytes  61.5 Gbits/sec                  receiver
+
+@@P 1310 0 0 945 0 0 0 0 0 3 0 1 1@@
+
+
+@@P 88 0 0 64 0 0 0 0 0 4 0 3 1@@
+iperf Done.
+
+@@P 923 35 35 745 0 0 0 3 0 33 0 12 3@@
+-----------------------------------------------------------
+
+@@P 5271 0 188 4714 0 16 40 0 0 10 0 20 2@@
+Server listening on 5001 (test #5)
+
+@@P 480 0 0 421 0 0 0 0 0 3 0 1 1@@
+-----------------------------------------------------------
+
+@@P 762 0 0 718 0 0 0 0 0 3 0 1 1@@
+====== iperf PARALLEL_TCP end: success ======
+
+@@P 6988 14 191 4613 371 11 0 7 978 4 2 15 5@@
+
+
+@@P 135 0 0 21 0 0 0 0 0 3 0 1 1@@
+====== iperf REVERSE_UDP begin ======
+
+@@P 1310 4 0 454 0 0 0 0 0 3 0 1 2@@
+Connecting to host 127.0.0.1, port 5001
+
+@@P 6794 2671 8 654 1212 40 93 22 47 3 4 47 61@@
+Reverse mode, remote host 127.0.0.1 is sending
+
+@@P 610 0 0 566 0 0 0 0 0 3 0 1 1@@
+Accepted connection from 127.0.0.1, port 40036
+
+@@P 1776 0 0 581 0 0 59 8 32 3 2 12 2@@
+[  5] local ::1 port 5001 connected to ::1 port 40037
+
+@@P 16935 35 1985 13859 0 0 236 20 55 10 0 35 3@@
+[  5] local 127.0.0.1 port 40037 connected to 127.0.0.1 port 5001
+
+@@P 40051 0 1960 22508 0 0 45 3111 5460 57 18 1235 20@@
+[ ID] Interval           Transfer     Bitrate         Total Datagrams
+
+@@P 9972561 0 0 4037130 0 0 0 1232059 2062675 2482 1034 493811 679@@
+[  5]   0.00-1.00   sec  1.26 GBytes  10.8 Gbits/sec  41273  
+
+@@P 1143 0 0 743 0 0 0 0 0 3 0 1 1@@
+[  5]   1.00-2.00   sec  1.26 GBytes  10.8 Gbits/sec  41305  
+
+@@P 10009568 0 0 4050175 0 0 0 1236878 2069020 2317 881 495462 601@@
+[  5]   2.00-2.01   sec  6.00 MBytes  14.8 Gbits/sec  192  
+
+@@P 33455 0 0 14130 0 0 0 3630 7121 21 4 1529 4@@
+- - - - - - - - - - - - - - - - - - - - - - - - -
+
+@@P 639 0 0 600 0 0 0 0 0 3 0 1 1@@
+[ ID] Interval           Transfer     Bitrate         Jitter    Lost/Total Datagrams
+
+@@P 1054 0 0 1015 0 0 0 0 0 3 0 1 1@@
+[  5]   0.00-2.01   sec  2.53 GBytes  10.8 Gbits/sec  0.000 ms  0/82770 (0%)  sender
+
+@@P 1483 0 0 1015 0 0 0 0 0 4 0 1 1@@
+[ ID] Interval           Transfer     Bitrate         Jitter    Lost/Total Datagrams
+
+@@P 8569 617 0 1883 0 0 0 38 102 3 6 29 6@@
+[  5]   0.00-2.00   sec  2.51 GBytes  10.8 Gbits/sec  0.006 ms  409/82578 (0.5%)  
+
+@@P 1560 0 0 993 0 0 0 0 0 3 0 1 1@@
+- - - - - - - - - - - - - - - - - - - - - - - - -
+
+@@P 628 0 0 600 0 0 0 0 0 3 0 1 1@@
+[ ID] Interval           Transfer     Bitrate         Jitter    Lost/Total Datagrams
+
+@@P 1043 0 0 1015 0 0 0 0 0 4 0 1 1@@
+[  5]   0.00-2.01   sec  2.53 GBytes  10.8 Gbits/sec  0.000 ms  0/82770 (0%)  sender
+
+@@P 1486 0 0 1017 0 0 0 0 0 4 0 1 1@@
+[  5]   0.00-2.00   sec  2.51 GBytes  10.8 Gbits/sec  0.006 ms  409/82578 (0.5%)  receiver
+
+@@P 1656 0 0 1089 0 0 0 0 0 3 0 1 1@@
+
+
+@@P 88 0 0 64 0 0 0 0 0 3 0 3 1@@
+iperf Done.
+
+@@P 212 35 0 150 0 0 0 0 0 3 0 1 2@@
+====== iperf REVERSE_UDP end: success ======
+
+@@P 2736 13 35 1549 367 25 0 4 0 9 0 17 5@@
+
+
+@@P 135 0 0 20 0 0 0 0 0 3 0 1 1@@
+====== iperf REVERSE_TCP begin ======
+
+@@P 1173 5 0 454 0 0 0 0 0 3 0 1 2@@
+-----------------------------------------------------------
+
+@@P 6812 2816 4 772 1175 37 994 0 0 4 3 27 50@@
+Server listening on 5001 (test #6)
+
+@@P 480 0 0 421 0 0 0 0 0 3 0 1 1@@
+-----------------------------------------------------------
+
+@@P 762 0 0 718 0 0 0 0 0 3 0 1 1@@
+Connecting to host 127.0.0.1, port 5001
+
+@@P 63563 250 4 603 0 0 31 29 61637 3 4 29 11@@
+Reverse mode, remote host 127.0.0.1 is sending
+
+@@P 611 0 0 567 0 0 0 0 0 4 0 1 1@@
+Accepted connection from 127.0.0.1, port 40038
+
+@@P 1617 0 0 579 0 0 42 7 31 4 2 10 2@@
+[  5] local 127.0.0.1 port 40039 connected to 127.0.0.1 port 5001
+
+@@P 38663 35 6191 31691 0 0 154 20 52 9 0 27 3@@
+[  5] local 127.0.0.1 port 5001 connected to 127.0.0.1 port 40039
+
+@@P 38619 0 6166 27176 0 0 33 4 4977 4 0 12 1@@
+[ ID] Interval           Transfer     Bitrate         Retr  Cwnd
+
+@@P 10001734 0 0 6398130 0 0 12 570984 1459677 3080 5 305992 104@@
+[  5]   0.00-1.00   sec  5.52 GBytes  47.4 Gbits/sec    0   0.00 Bytes       
+
+@@P 1398 0 0 938 0 0 0 0 0 3 0 1 1@@
+[  5]   1.00-2.00   sec  5.52 GBytes  47.4 Gbits/sec    0   0.00 Bytes       
+
+@@P 9997612 0 0 6391637 0 0 12 568466 1458057 3125 2 305675 102@@
+- - - - - - - - - - - - - - - - - - - - - - - - -
+
+@@P 2049 0 0 1345 0 0 24 93 263 4 4 52 3@@
+[ ID] Interval           Transfer     Bitrate         Retr
+
+@@P 748 0 0 709 0 0 0 0 0 4 0 1 1@@
+[  5]   0.00-2.00   sec  11.0 GBytes  47.4 Gbits/sec    0             sender
+
+@@P 1319 0 0 924 0 0 0 0 0 3 0 1 1@@
+[ ID] Interval           Transfer     Bitrate         Retr  Cwnd
+
+@@P 7102 1160 0 942 0 0 0 16 58 3 5 20 8@@
+[  5]   0.00-2.00   sec  11.0 GBytes  47.4 Gbits/sec                  
+
+@@P 1228 0 0 851 0 0 0 0 0 3 0 1 1@@
+- - - - - - - - - - - - - - - - - - - - - - - - -
+
+@@P 628 0 0 600 0 0 0 0 0 3 0 1 1@@
+[ ID] Interval           Transfer     Bitrate         Retr
+
+@@P 734 0 0 707 0 0 0 0 0 4 0 1 1@@
+[  5]   0.00-2.00   sec  11.0 GBytes  47.4 Gbits/sec    0             sender
+
+@@P 1317 0 0 922 0 0 0 0 0 3 0 1 1@@
+[  5]   0.00-2.00   sec  11.0 GBytes  47.4 Gbits/sec                  receiver
+
+@@P 1374 0 0 947 0 0 0 0 0 39 2 1 3@@
+
+
+@@P 88 0 0 64 0 0 0 0 0 4 0 3 1@@
+iperf Done.
+
+@@P 212 35 0 149 0 0 0 0 0 3 0 1 2@@
+====== iperf REVERSE_TCP end: success ======
+
+@@P 2773 12 82 1527 366 27 0 4 0 9 0 17 5@@
+
+
+@@P 135 0 0 20 0 0 0 0 0 4 0 1 1@@
+#### OS COMP TEST GROUP END iperf-musl ####
+
+@@P 3287 905 3 590 1074 20 0 0 0 3 0 15 33@@
+cleanup iperf-musl: sent=1 reaped=1
+#### OS COMP TEST GROUP START netperf-glibc ####
+Starting netserver with host '127.0.0.1' port '12865' and family AF_UNSPEC
+
+@@P 181793 31934 112760 18140 11109 19 35 15 53 639 13 67 173@@
+====== netperf UDP_STREAM begin ======
+
+@@P 29855482 134 0 466 401 4 0 0 29853746 4 3 5 12@@
+MIGRATED UDP STREAM TEST from 0.0.0.0 (0.0.0.0) port 0 AF_INET to 127.0.0.1 () port 0 AF_INET
+
+@@P 10101524 31562 35201 5125 18039 35 7749636 60 203 3727 15 327985 254@@
+Socket  Message  Elapsed      Messages                
+
+@@P 651 0 0 651 0 0 0 0 0 0 0 0 0@@
+Size    Size     Time         Okay Errors   Throughput
+
+@@P 651 0 0 651 0 0 0 0 0 0 0 0 0@@
+bytes   bytes    secs            #      #   10^6bits/sec
+
+@@P 675 0 0 675 0 0 0 0 0 0 0 0 0@@
+
+
+@@P 15 0 0 15 0 0 0 0 0 0 0 0 0@@
+ 16000    1000   1.00       164449      0    1321.33
+
+@@P 628 0 0 628 0 0 0 0 0 0 0 0 0@@
+ 16000           1.00       163405           1312.94
+
+@@P 627 0 0 627 0 0 0 0 0 0 0 0 0@@
+
+
+@@P 15 0 0 15 0 0 0 0 0 0 0 0 0@@
+====== netperf UDP_STREAM end: success ======
+
+@@P 2890 116 0 587 1276 3 23 0 41 4 2 11 9@@
+====== netperf TCP_STREAM begin ======
+
+@@P 1112 4 0 465 0 0 0 0 0 3 0 1 2@@
+MIGRATED TCP STREAM TEST from 0.0.0.0 (0.0.0.0) port 0 AF_INET to 127.0.0.1 () port 0 AF_INET
+
+@@P 10103977 17632 35088 4446 3584 35 6882885 56 229 3136 8 480687 257@@
+Recv   Send    Send                          
+
+@@P 545 0 0 545 0 0 0 0 0 0 0 0 0@@
+Socket Socket  Message  Elapsed              
+
+@@P 545 0 0 545 0 0 0 0 0 0 0 0 0@@
+Size   Size    Size     Time     Throughput  
+
+@@P 544 0 0 544 0 0 0 0 0 0 0 0 0@@
+bytes  bytes   bytes    secs.    10^6bits/sec  
+
+@@P 568 0 0 568 0 0 0 0 0 0 0 0 0@@
+
+
+@@P 16 0 0 16 0 0 0 0 0 0 0 0 0@@
+ 16000  16000   1000    1.00     1923.29   
+
+@@P 521 0 0 521 0 0 0 0 0 0 0 0 0@@
+====== netperf TCP_STREAM end: success ======
+
+@@P 2303 20 0 550 1181 3 0 0 0 3 2 4 6@@
+====== netperf UDP_RR begin ======
+
+@@P 1109 4 0 418 0 0 0 0 0 3 0 1 2@@
+MIGRATED UDP REQUEST/RESPONSE TEST from 0.0.0.0 (0.0.0.0) port 0 AF_INET to 127.0.0.1 () port 0 AF_INET : first burst 0
+
+@@P 9975923 16601 35086 4669 3547 35 8098766 63 219 3530 10 296124 247@@
+Local /Remote
+
+@@P 165 0 0 165 0 0 0 0 0 0 0 0 0@@
+Socket Size   Request  Resp.   Elapsed  Trans.
+
+@@P 556 0 0 556 0 0 0 0 0 0 0 0 0@@
+Send   Recv   Size     Size    Time     Rate         
+
+@@P 639 0 0 639 0 0 0 0 0 0 0 0 0@@
+bytes  Bytes  bytes    bytes   secs.    per sec   
+
+@@P 604 0 0 604 0 0 0 0 0 0 0 0 0@@
+
+
+@@P 16 0 0 16 0 0 0 0 0 0 0 0 0@@
+16000  16000  64       64      0.99     74684.36   
+
+@@P 615 0 0 615 0 0 0 0 0 0 0 0 0@@
+16000  16000 
+
+@@P 165 0 0 165 0 0 0 0 0 0 0 0 0@@
+====== netperf UDP_RR end: success ======
+
+@@P 2698 47 0 541 1239 2 24 0 40 3 2 11 7@@
+====== netperf TCP_RR begin ======
+
+@@P 1109 4 0 418 0 0 0 0 0 4 0 1 2@@
+MIGRATED TCP REQUEST/RESPONSE TEST from 0.0.0.0 (0.0.0.0) port 0 AF_INET to 127.0.0.1 () port 0 AF_INET : first burst 0
+
+@@P 9991167 17347 35251 4710 3622 35 7469765 54 248 3806 10 419120 250@@
+Local /Remote
+
+@@P 165 0 0 165 0 0 0 0 0 0 0 0 0@@
+Socket Size   Request  Resp.   Elapsed  Trans.
+
+@@P 556 0 0 556 0 0 0 0 0 0 0 0 0@@
+Send   Recv   Size     Size    Time     Rate         
+
+@@P 639 0 0 639 0 0 0 0 0 0 0 0 0@@
+bytes  Bytes  bytes    bytes   secs.    per sec   
+
+@@P 603 0 0 603 0 0 0 0 0 0 0 0 0@@
+
+
+@@P 15 0 0 15 0 0 0 0 0 0 0 0 0@@
+16000  16000  64       64      0.99     105554.28   
+
+@@P 628 0 0 628 0 0 0 0 0 0 0 0 0@@
+16000  16000 
+
+@@P 165 0 0 165 0 0 0 0 0 0 0 0 0@@
+====== netperf TCP_RR end: success ======
+
+@@P 2238 17 0 502 1176 2 0 0 0 3 1 4 6@@
+====== netperf TCP_CRR begin ======
+
+@@P 1127 4 0 429 0 0 0 0 0 3 0 1 2@@
+MIGRATED TCP Connect/Request/Response TEST from 0.0.0.0 (0.0.0.0) port 0 AF_INET to 127.0.0.1 () port 0 AF_INET
+
+@@P 49992000 17236 35300 2236897 3614 39 5598466 60 40001029 3636 9 495385 247@@
+Local /Remote
+
+@@P 165 0 0 165 0 0 0 0 0 0 0 0 0@@
+Socket Size   Request  Resp.   Elapsed  Trans.
+
+@@P 556 0 0 556 0 0 0 0 0 0 0 0 0@@
+Send   Recv   Size     Size    Time     Rate         
+
+@@P 639 0 0 639 0 0 0 0 0 0 0 0 0@@
+bytes  Bytes  bytes    bytes   secs.    per sec   
+
+@@P 603 0 0 603 0 0 0 0 0 0 0 0 0@@
+
+
+@@P 15 0 0 15 0 0 0 0 0 0 0 0 0@@
+16000  16000  64       64      0.99     31193.79   
+
+@@P 616 0 0 616 0 0 0 0 0 0 0 0 0@@
+16000  16000 
+
+@@P 165 0 0 165 0 0 0 0 0 0 0 0 0@@
+====== netperf TCP_CRR end: success ======
+
+@@P 2220 16 0 514 1141 3 0 0 0 3 1 4 6@@
+#### OS COMP TEST GROUP END netperf-glibc ####
+
+@@P 10882 6622 123 1549 1293 10 0 0 26 3 4 22 66@@
+#### OS COMP TEST GROUP END netperf-glibc ####
+cleanup netperf-glibc: sent=1 reaped=6
+#### OS COMP TEST GROUP START netperf-musl ####
+Starting netserver with host '127.0.0.1' port '12865' and family AF_UNSPEC
+
+@@P 72484 49862 8 979 15297 41 36 14 5 552 7 34 138@@
+====== netperf UDP_STREAM begin ======
+
+@@P 29960941 190 0 466 320 4 0 0 29959222 3 0 5 9@@
+MIGRATED UDP STREAM TEST from 0.0.0.0 (0.0.0.0) port 0 AF_INET to 127.0.0.1 (127.0.0) port 0 AF_INET
+
+@@P 50000 35264 9 1500 7434 20 961 11 5 4 3 47 109@@
+Socket  Message  Elapsed      Messages                
+
+@@P 10052760 14352 22 827 281 50 7895207 51 190 3735 8 333740 157@@
+Size    Size     Time         Okay Errors   Throughput
+
+@@P 651 0 0 651 0 0 0 0 0 0 0 0 0@@
+bytes   bytes    secs            #      #   10^6bits/sec
+
+@@P 711 0 0 686 0 0 0 0 0 3 0 1 1@@
+
+
+@@P 16 0 0 16 0 0 0 0 0 0 0 0 0@@
+ 16000    1000   1.00       167355      0    1341.20
+
+@@P 2182 1308 0 642 0 0 0 0 0 4 0 1 10@@
+ 16000           1.00       166298           1332.73
+
+@@P 815 0 0 638 0 0 0 0 0 3 0 1 1@@
+
+
+@@P 16 0 0 16 0 0 0 0 0 0 0 0 0@@
+====== netperf UDP_STREAM end: success ======
+
+@@P 2825 618 0 588 679 11 23 0 43 4 0 11 8@@
+====== netperf TCP_STREAM begin ======
+
+@@P 1157 0 0 466 0 0 0 0 0 4 0 1 1@@
+MIGRATED TCP STREAM TEST from 0.0.0.0 (0.0.0.0) port 0 AF_INET to 127.0.0.1 (127.0.0) port 0 AF_INET
+
+@@P 35913 24219 9 1500 4393 20 963 11 5 4 2 47 110@@
+Recv   Send    Send                          
+
+@@P 10064170 10098 21 763 273 51 6890593 42 178 3163 6 501113 154@@
+Socket Socket  Message  Elapsed              
+
+@@P 544 0 0 544 0 0 0 0 0 0 0 0 0@@
+Size   Size    Size     Time     Throughput  
+
+@@P 545 0 0 545 0 0 0 0 0 0 0 0 0@@
+bytes  bytes   bytes    secs.    10^6bits/sec  
+
+@@P 604 0 0 580 0 0 0 0 0 3 0 1 1@@
+
+
+@@P 16 0 0 16 0 0 0 0 0 0 0 0 0@@
+ 16000  16000   1000    1.00     2003.44   
+
+@@P 2614 1854 0 535 0 0 0 0 0 4 0 1 10@@
+====== netperf TCP_STREAM end: success ======
+
+@@P 2784 596 0 587 683 11 21 0 43 4 0 11 5@@
+====== netperf UDP_RR begin ======
+
+@@P 1159 0 0 418 0 0 0 0 0 3 0 1 1@@
+MIGRATED UDP REQUEST/RESPONSE TEST from 0.0.0.0 (0.0.0.0) port 0 AF_INET to 127.0.0.1 (127.0.0) port 0 AF_INET : first burst 0
+
+@@P 35769 23531 9 1810 4413 19 964 11 5 3 3 47 108@@
+Local /Remote
+
+@@P 9939734 9919 0 337 272 52 8173952 42 191 3623 8 297852 146@@
+Socket Size   Request  Resp.   Elapsed  Trans.
+
+@@P 556 0 0 556 0 0 0 0 0 0 0 0 0@@
+Send   Recv   Size     Size    Time     Rate         
+
+@@P 639 0 0 639 0 0 0 0 0 0 0 0 0@@
+bytes  Bytes  bytes    bytes   secs.    per sec   
+
+@@P 603 0 0 603 0 0 0 0 0 0 0 0 0@@
+
+
+@@P 15 0 0 15 0 0 0 0 0 0 0 0 0@@
+16000  16000  64       64      0.99     74987.66   
+
+@@P 2731 1860 0 627 0 0 0 0 0 3 0 1 10@@
+16000  16000 
+
+@@P 225 0 0 177 0 0 0 0 0 3 0 1 1@@
+====== netperf UDP_RR end: success ======
+
+@@P 2725 598 0 541 679 12 23 0 42 3 0 11 5@@
+====== netperf TCP_RR begin ======
+
+@@P 1160 0 0 418 0 0 0 0 0 4 0 1 1@@
+MIGRATED TCP REQUEST/RESPONSE TEST from 0.0.0.0 (0.0.0.0) port 0 AF_INET to 127.0.0.1 (127.0.0) port 0 AF_INET : first burst 0
+
+@@P 36300 24047 9 1812 4422 20 963 11 5 3 3 47 109@@
+Local /Remote
+
+@@P 9952118 10035 0 383 273 54 7522325 53 176 3418 6 414058 146@@
+Socket Size   Request  Resp.   Elapsed  Trans.
+
+@@P 556 0 0 556 0 0 0 0 0 0 0 0 0@@
+Send   Recv   Size     Size    Time     Rate         
+
+@@P 640 0 0 640 0 0 0 0 0 0 0 0 0@@
+bytes  Bytes  bytes    bytes   secs.    per sec   
+
+@@P 604 0 0 604 0 0 0 0 0 0 0 0 0@@
+
+
+@@P 15 0 0 15 0 0 0 0 0 0 0 0 0@@
+16000  16000  64       64      0.99     104107.15   
+
+@@P 2776 1888 0 639 0 0 0 0 0 3 0 1 11@@
+16000  16000 
+
+@@P 225 0 0 177 0 0 0 0 0 3 0 1 1@@
+====== netperf TCP_RR end: success ======
+
+@@P 2728 599 0 542 684 11 22 0 43 3 0 11 5@@
+====== netperf TCP_CRR begin ======
+
+@@P 1179 0 0 430 0 0 0 0 0 4 0 1 1@@
+MIGRATED TCP Connect/Request/Response TEST from 0.0.0.0 (0.0.0.0) port 0 AF_INET to 127.0.0.1 (127.0.0) port 0 AF_INET
+
+@@P 36179 24049 9 1716 4419 19 962 12 5 4 3 47 109@@
+Local /Remote
+
+@@P 49953031 10040 0 2204788 273 55 5539446 52 40000666 3711 7 489317 147@@
+Socket Size   Request  Resp.   Elapsed  Trans.
+
+@@P 557 0 0 557 0 0 0 0 0 0 0 0 0@@
+Send   Recv   Size     Size    Time     Rate         
+
+@@P 639 0 0 639 0 0 0 0 0 0 0 0 0@@
+bytes  Bytes  bytes    bytes   secs.    per sec   
+
+@@P 603 0 0 603 0 0 0 0 0 0 0 0 0@@
+
+
+@@P 15 0 0 15 0 0 0 0 0 0 0 0 0@@
+16000  16000  64       64      0.99     30759.94   
+
+@@P 2122 1268 0 627 0 0 0 0 0 3 0 1 9@@
+16000  16000 
+
+@@P 225 0 0 177 0 0 0 0 0 3 0 1 1@@
+====== netperf TCP_CRR end: success ======
+
+@@P 2663 511 0 553 686 11 25 0 42 3 0 11 5@@
+#### OS COMP TEST GROUP END netperf-musl ####
+
+@@P 3779 1047 5 611 1105 25 0 0 0 4 0 17 37@@
+#### OS COMP TEST GROUP END netperf-musl ####
+cleanup netperf-musl: sent=1 reaped=6
+#### OS COMP TEST GROUP START lmbench-glibc ####
+latency measurements
+
+@@P 618 70 0 251 0 0 0 0 0 4 0 1 3@@
+Simple syscall: 0.3724 microseconds
+
+@@P 5577068 66736 55 104048 247164 43 0 357198 71224 1063 110 268713 225@@
+Simple read: 0.5945 microseconds
+
+@@P 5499420 3285 54 448307 5640 43 0 355247 65330 808 107 207549 232@@
+Simple write: 0.4664 microseconds
+
+@@P 5499531 3261 57 370134 5694 45 0 355494 66182 806 103 235817 231@@
+Simple stat: 1.1829 microseconds
+
+@@P 5499484 7499 299 607666 8433 64 0 352094 54574 796 116 154409 379@@
+Simple fstat: 0.7686 microseconds
+
+@@P 5499583 3285 58 525880 5663 44 0 355258 65322 810 110 184387 232@@
+Simple open/close: 1.6515 microseconds
+
+@@P 5499576 3220 55 531915 5186 45 0 352619 56344 799 101 179504 230@@
+Select on 100 fd's: 2.7038 microseconds
+
+@@P 5502065 3475 56 108893 4663 5880 0 349524 579806 799 113 124241 239@@
+Signal handler installation: 1.1610 microseconds
+
+@@P 5497119 3183 54 101621 5530 200518 0 353506 59694 794 110 156616 229@@
+Signal handler overhead: 1.1112 microseconds
+
+@@P 6399479 3601 57 201629 16707 693359 0 374049 133746 1030 121 375696 266@@
+Protection fault: 0.3218 microseconds
+
+@@P 7299524 334620 63 302263 21053 806466 0 392560 202055 1239 145 435913 45472@@
+Pipe latency: 4.6571 microseconds
+
+@@P 116004349 3372 57 86953054 3768 2058 0 341675 16752 25244 1065 9385535 1877@@
+Process fork+exit: 102.5926 microseconds
+
+@@P 5500145 228339 55 101436 488525 1130 0 338768 5472 794 354 93228 9347@@
+Process fork+execve: 231.9583 microseconds
+
+@@P 5504150 437903 56 102153 308267 614 0 338178 3484 802 228 91683 4309@@
+Process fork+/bin/sh -c: 3444.0000 microseconds
+
+@@P 5626085 230264 1791 155577 557332 2472 0 337692 5057 702 182 91065 3445@@
+File /var/tmp/XXX write bandwidth:1528536 KB/sec
+
+@@P 14850 3261 55 7772 1592 16 0 7 47 3 5 158 101@@
+Pagefaults on /var/tmp/XXX: 0.1589 microseconds
+
+@@P 6384292 314601 691953 201486 5586 6748 0 351267 97089 988 120 203869 29122@@
+0.524288 27
+
+@@P 5499302 344944 368662 100858 2961 1754 0 341141 14215 769 107 97836 2952@@
+file system latency
+
+@@P 1078 60 0 241 430 4 0 0 0 4 2 4 9@@
+0k	2968	536709	1277768
+
+@@P 11698192 4477 64 2378764 4009 1626 0 340753 17206 2496 169 436124 369@@
+1k	1679	307228	1291026
+
+@@P 7699965 1781 7 3273892 3400 2251 0 4444 21591 2066 76 406293 189@@
+4k	1500	275078	1278433
+
+@@P 7899881 1650 6 3625343 2962 1714 0 3391 16328 1666 66 392728 188@@
+10k	1463	266485	1278433
+
+@@P 7999971 1791 7 3735688 3114 1844 0 3639 17236 1696 75 391666 190@@
+Bandwidth measurements
+
+@@P 1123 94 0 276 419 4 0 0 0 4 1 4 10@@
+Pipe bandwidth: 1421.41 MB/sec
+
+@@P 246033878 3711 56 238491658 2755 103 0 337711 2370 98242 117 1135661 2658@@
+0.524288 1891.37
+
+@@P 5499028 9172 53 126473 3012 283 0 338064 3164 807 109 92311 244@@
+0.524288 1883.56
+
+@@P 5499509 3571 56 129371 2535 297 0 338073 3211 781 106 92599 242@@
+0.524288 1982.72
+
+@@P 5499667 3523 152 98796 2451 305 0 338116 3316 781 101 89618 245@@
+0.524288 1829.02
+
+@@P 5499469 26440 25785 101909 2391 262 0 338027 2987 798 103 90594 2365@@
+context switch overhead
+
+@@P 1153 64 0 288 429 4 0 0 0 3 1 4 10@@
+
+
+@@P 5497890 3359 55 149816 2801 2158 0 342817 17008 779 103 101530 230@@
+"size=32k ovr=18.24
+
+@@P 236 0 0 236 0 0 0 0 0 0 0 0 0@@
+2 1.18
+
+@@P 898120 984 0 191343 2153 1541 0 3036 11134 212 721 10687 459@@
+4 1.20
+
+@@P 899432 2138 0 192384 3454 873 0 1681 6094 205 401 9609 322@@
+8 1.19
+
+@@P 899405 4300 0 190037 6460 540 0 979 3493 210 236 9123 311@@
+16 1.18
+
+@@P 899428 8705 0 184973 12936 324 0 486 1659 208 118 9060 414@@
+24 1.18
+
+@@P 899406 13124 0 178993 19789 284 0 339 1130 214 81 9527 563@@
+32 1.17
+
+@@P 899439 17542 0 173954 27051 268 0 263 851 213 69 10281 722@@
+64 1.17
+
+@@P 999427 35207 0 170272 59729 348 0 164 457 235 41 16871 1380@@
+96 1.17
+
+@@P 1099441 52791 0 176487 98211 461 0 168 483 265 40 27342 2054@@
+#### OS COMP TEST GROUP END lmbench-glibc ####
+
+@@P 1556 95 0 558 423 3 0 0 0 3 2 4 10@@
+cleanup lmbench-glibc: sent=0 reaped=0
+#### OS COMP TEST GROUP START lmbench-musl ####
+latency measurements
+
+@@P 555 0 0 251 0 0 0 0 0 3 0 1 1@@
+Simple syscall: 0.3742 microseconds
+
+@@P 5490759 24668 5 100564 247915 68 0 346303 55756 858 105 264643 181@@
+Simple read: 0.6224 microseconds
+
+@@P 5499521 1771 4 431748 5200 72 0 350288 70421 812 107 203560 181@@
+Simple write: 0.4943 microseconds
+
+@@P 5499492 1738 5 356384 5206 71 0 350105 70445 804 106 229237 180@@
+Simple stat: 1.5849 microseconds
+
+@@P 5499529 3844 5 508711 7335 120 0 347208 58552 812 97 142095 255@@
+Simple fstat: 0.9825 microseconds
+
+@@P 5499529 1806 4 353274 5056 70 0 352366 66676 817 106 166120 181@@
+Simple open/close: 1.7853 microseconds
+
+@@P 5499607 1808 5 519710 4607 73 0 347050 57969 799 99 173988 182@@
+Select on 100 fd's: 2.8638 microseconds
+
+@@P 5502259 1675 5 108717 4073 5876 0 347478 593141 797 101 122407 178@@
+Signal handler installation: 0.9705 microseconds
+
+@@P 5496902 1815 5 100669 5042 242024 0 348743 64508 789 104 167667 182@@
+Signal handler overhead: 1.1106 microseconds
+
+@@P 6399476 2025 4 200734 16222 668785 0 369304 143218 1014 121 363370 211@@
+Protection fault: 0.3206 microseconds
+
+@@P 7299543 333692 12 301535 20312 781395 0 387898 214994 1237 141 423522 45504@@
+Pipe latency: 4.7651 microseconds
+
+@@P 116509014 1926 5 85141415 3976 4421 0 341056 36130 25529 2173 9223031 2450@@
+Process fork+exit: 70.4872 microseconds
+
+@@P 5500653 165994 4 100046 529357 18276 0 334039 7717 784 468 98795 8079@@
+Process fork+execve: 154.1111 microseconds
+
+@@P 5502107 350224 4 102200 382080 8535 0 333190 4624 781 280 94924 3851@@
+Process fork+/bin/sh -c: 3427.0000 microseconds
+
+@@P 5623421 237471 1805 154056 544483 3004 0 332441 7312 684 187 91720 3515@@
+File /var/tmp/XXX write bandwidth:1517476 KB/sec
+
+@@P 13153 2478 5 6905 1760 37 0 8 13 4 2 154 59@@
+Pagefaults on /var/tmp/XXX: 0.1589 microseconds
+
+@@P 6384660 312756 667477 200357 5019 6901 0 349502 98092 1023 118 197240 29002@@
+0.524288 27
+
+@@P 5499362 344127 369474 100114 2525 1879 0 336007 15517 811 109 98461 2905@@
+file system latency
+
+@@P 924 13 0 242 341 4 0 0 0 4 0 4 4@@
+0k	2756	503195	1135363
+
+@@P 12998436 3517 371 2349194 3862 2258 0 342232 18024 2898 158 398114 458@@
+1k	1595	293468	1148996
+
+@@P 8499967 1739 321 3012041 2779 1998 0 5872 14725 2202 75 354635 291@@
+4k	1526	280000	1135780
+
+@@P 8699919 1746 311 3241760 2948 2222 0 6584 16492 1845 72 353164 292@@
+10k	1481	270404	1134947
+
+@@P 8699742 1734 300 3294800 2635 1853 0 5409 13446 1834 57 349481 284@@
+Bandwidth measurements
+
+@@P 933 12 0 277 332 4 0 0 0 3 0 4 4@@
+Pipe bandwidth: 1419.63 MB/sec
+
+@@P 246343855 2166 8 238509147 2182 137 0 332432 2405 98366 107 1136157 2610@@
+0.524288 1890.01
+
+@@P 5499118 4646 4 126113 2504 316 0 332808 3298 789 103 92822 188@@
+0.524288 1881.53
+
+@@P 5499561 1841 4 128375 1982 314 0 332834 3301 813 102 93111 188@@
+0.524288 1983.44
+
+@@P 5499512 1859 101 98316 1967 334 0 336210 3421 791 103 89118 189@@
+0.524288 1828.06
+
+@@P 5499600 24865 25843 103290 1919 289 0 336111 3066 800 102 90098 2317@@
+context switch overhead
+
+@@P 989 12 0 289 338 3 0 0 0 3 0 4 4@@
+
+
+@@P 5498071 1904 7 149314 2428 2269 0 336793 18519 792 104 101935 186@@
+"size=32k ovr=18.29
+
+@@P 236 0 0 236 0 0 0 0 0 0 0 0 0@@
+2 1.22
+
+@@P 898353 585 5 192766 1716 1580 0 3062 11899 214 725 10687 454@@
+4 1.25
+
+@@P 899401 1115 10 194339 2612 841 0 1596 6268 214 416 9583 297@@
+8 1.23
+
+@@P 899443 2196 20 193499 4674 618 0 888 3331 212 208 9058 255@@
+16 1.22
+
+@@P 899382 4357 43 189143 9418 564 0 485 1756 213 113 9127 322@@
+24 1.22
+
+@@P 899452 6510 62 186363 14563 633 0 343 1191 216 81 9626 423@@
+32 1.22
+
+@@P 899443 8664 85 184353 20077 743 0 265 893 214 63 10412 533@@
+64 1.22
+
+@@P 1099441 17277 162 202501 46133 1286 0 223 713 269 51 18210 1009@@
+96 1.22
+
+@@P 1099341 26405 242 205557 77031 1837 0 168 507 265 40 27729 1577@@
+#### OS COMP TEST GROUP END lmbench-musl ####
+
+@@P 1359 13 0 547 338 4 0 0 0 3 0 4 4@@
+cleanup lmbench-musl: sent=0 reaped=0
+#### OS COMP TEST GROUP START iozone-glibc ####
+iozone automatic measurements
+
+@@P 375 0 0 358 0 0 0 0 0 3 0 1 1@@
+	Iozone: Performance Test of File I/O
+
+@@P 6530545 34907 25723 2636 4915 8 0 140 159 769 5 78 210@@
+	        Version $Revision: 3.506 $
+
+@@P 456 0 0 429 0 0 0 0 0 4 0 1 1@@
+		Compiled for 64 bit mode.
+
+@@P 331 0 0 331 0 0 0 0 0 0 0 0 0@@
+		Build: linux 
+
+@@P 219 0 0 193 0 0 0 0 0 4 0 1 1@@
+
+
+@@P 15 0 0 15 0 0 0 0 0 0 0 0 0@@
+	Contributors:William Norcott, Don Capps, Isom Crawford, Kirby Collins
+
+@@P 872 0 0 844 0 0 0 0 0 4 0 1 1@@
+	             Al Slater, Scott Rhine, Mike Wisner, Ken Goss
+
+@@P 741 0 0 713 0 0 0 0 0 4 0 1 1@@
+	             Steve Landherr, Brad Smith, Mark Kelly, Dr. Alain CYR,
+
+@@P 848 0 0 820 0 0 0 0 0 3 0 1 1@@
+	             Randy Dunlap, Mark Montague, Dan Million, Gavin Brebner,
+
+@@P 873 0 0 845 0 0 0 0 0 3 0 1 1@@
+	             Jean-Marc Zucconi, Jeff Blomberg, Benny Halevy, Dave Boone,
+
+@@P 908 0 0 881 0 0 0 0 0 3 0 1 1@@
+	             Erik Habbinga, Kris Strecker, Walter Wong, Joshua Root,
+
+@@P 860 0 0 832 0 0 0 0 0 3 0 1 1@@
+	             Fabrice Bacchella, Zhenghua Xue, Qin Li, Darren Sawyer,
+
+@@P 860 0 0 832 0 0 0 0 0 3 0 1 1@@
+	             Vangel Bojaxhi, Ben England, Vikentsi Lapa,
+
+@@P 717 0 0 690 0 0 0 0 0 4 0 1 1@@
+	             Alexey Skidanov, Sudhir Kumar.
+
+@@P 563 0 0 536 0 0 0 0 0 4 0 1 1@@
+
+
+@@P 15 0 0 15 0 0 0 0 0 0 0 0 0@@
+	Run began: Thu Jan  1 00:02:49 1970
+
+@@P 469 0 0 442 0 0 0 0 0 3 0 1 1@@
+
+
+@@P 16 0 0 16 0 0 0 0 0 0 0 0 0@@
+	Auto Mode
+
+@@P 159 0 0 133 0 0 0 0 0 4 0 1 1@@
+	Record Size 1 kB
+
+@@P 242 0 0 216 0 0 0 0 0 3 0 1 1@@
+	File size set to 4096 kB
+
+@@P 338 0 0 311 0 0 0 0 0 3 0 1 1@@
+	Setting no_unlink
+
+@@P 255 0 0 229 0 0 0 0 0 3 0 1 1@@
+	Command line used: iozone -a -r 1k -s 4m -w
+
+@@P 778 0 0 569 0 0 0 0 0 4 0 9 1@@
+	Output is in kBytes/sec
+
+@@P 325 0 0 305 0 0 0 0 0 3 0 2 1@@
+	Time Resolution = 0.000001 seconds.
+
+@@P 553 35 0 441 0 0 0 0 0 3 0 1 2@@
+	Processor cache size set to 1024 kBytes.
+
+@@P 533 0 0 500 0 0 0 0 0 4 0 1 1@@
+	Processor cache line size set to 32 bytes.
+
+@@P 557 0 0 524 0 0 0 0 0 3 0 1 1@@
+	File stride size set to 17 * record size.
+
+@@P 546 0 0 513 0 0 0 0 0 3 0 1 1@@
+                                                                    random    random      bkwd     record     stride                                        
+
+@@P 2109 85 0 1862 0 0 0 0 0 3 0 1 4@@
+              kB  reclen    write    rewrite      read    reread      read     write      read    rewrite       read    fwrite  frewrite     fread   freread
+
+@@P 2019 0 0 1861 0 0 0 0 0 3 0 1 1@@
+            4096       1    512128    581818    399453    565667    342389    472106    341760     473690     328468    375641    375573    492012    492071
+
+@@P 2921116 7863 0 2470128 0 0 0 112 0 172 39 82040 69@@
+
+
+@@P 36 0 0 20 0 0 0 0 0 4 0 1 1@@
+iozone test complete.
+
+@@P 275 0 0 263 0 0 0 0 0 4 0 1 1@@
+iozone throughput write/read measurements
+
+@@P 7336 0 0 501 6786 0 0 0 0 3 0 2 1@@
+	Iozone: Performance Test of File I/O
+
+@@P 6520684 27189 25811 2634 2687 8 0 124 160 769 4 74 210@@
+	        Version $Revision: 3.506 $
+
+@@P 457 0 0 430 0 0 0 0 0 3 0 1 1@@
+		Compiled for 64 bit mode.
+
+@@P 330 0 0 330 0 0 0 0 0 0 0 0 0@@
+		Build: linux 
+
+@@P 219 0 0 193 0 0 0 0 0 3 0 1 1@@
+
+
+@@P 16 0 0 16 0 0 0 0 0 0 0 0 0@@
+	Contributors:William Norcott, Don Capps, Isom Crawford, Kirby Collins
+
+@@P 872 0 0 844 0 0 0 0 0 3 0 1 1@@
+	             Al Slater, Scott Rhine, Mike Wisner, Ken Goss
+
+@@P 741 0 0 714 0 0 0 0 0 3 0 1 1@@
+	             Steve Landherr, Brad Smith, Mark Kelly, Dr. Alain CYR,
+
+@@P 848 0 0 820 0 0 0 0 0 3 0 1 1@@
+	             Randy Dunlap, Mark Montague, Dan Million, Gavin Brebner,
+
+@@P 872 0 0 844 0 0 0 0 0 4 0 1 1@@
+	             Jean-Marc Zucconi, Jeff Blomberg, Benny Halevy, Dave Boone,
+
+@@P 907 0 0 879 0 0 0 0 0 3 0 1 1@@
+	             Erik Habbinga, Kris Strecker, Walter Wong, Joshua Root,
+
+@@P 860 0 0 832 0 0 0 0 0 4 0 1 1@@
+	             Fabrice Bacchella, Zhenghua Xue, Qin Li, Darren Sawyer,
+
+@@P 860 0 0 832 0 0 0 0 0 3 0 1 1@@
+	             Vangel Bojaxhi, Ben England, Vikentsi Lapa,
+
+@@P 718 0 0 691 0 0 0 0 0 3 0 1 1@@
+	             Alexey Skidanov, Sudhir Kumar.
+
+@@P 564 0 0 537 0 0 0 0 0 3 0 1 1@@
+
+
+@@P 16 0 0 16 0 0 0 0 0 0 0 0 0@@
+	Run began: Thu Jan  1 00:02:50 1970
+
+@@P 468 0 0 441 0 0 0 0 0 4 0 1 1@@
+
+
+@@P 16 0 0 16 0 0 0 0 0 0 0 0 0@@
+	Record Size 1 kB
+
+@@P 243 0 0 217 0 0 0 0 0 3 0 1 1@@
+	File size set to 1024 kB
+
+@@P 337 0 0 310 0 0 0 0 0 4 0 1 1@@
+	Setting no_unlink
+
+@@P 255 0 0 228 0 0 0 0 0 3 0 1 1@@
+	Command line used: iozone -t 4 -i 0 -i 1 -r 1k -s 1m -w
+
+@@P 1066 0 0 735 0 0 0 0 0 3 0 14 1@@
+	Output is in kBytes/sec
+
+@@P 326 0 0 307 0 0 0 0 0 3 0 2 1@@
+	Time Resolution = 0.000001 seconds.
+
+@@P 566 45 0 441 0 0 0 0 0 4 0 1 3@@
+	Processor cache size set to 1024 kBytes.
+
+@@P 534 0 0 502 0 0 0 0 0 3 0 1 1@@
+	Processor cache line size set to 32 bytes.
+
+@@P 557 0 0 525 0 0 0 0 0 3 0 1 1@@
+	File stride size set to 17 * record size.
+
+@@P 545 0 0 512 0 0 0 0 0 3 0 1 1@@
+	Throughput test with 4 processes
+
+@@P 480 35 0 405 0 0 0 0 0 4 0 1 2@@
+	Each process writes a 1024 kByte file in 1 kByte records
+
+@@P 1591 698 113 690 0 0 0 0 0 3 0 7 8@@
+
+
+@@P 549849 74653 0 314690 41373 0 0 53 90534 29 27 4146 111@@
+	Children see throughput for  4 initial writers 	=  524053.22 kB/sec
+
+@@P 974 23 0 820 0 0 0 0 0 3 0 1 5@@
+	Parent sees throughput for  4 initial writers 	=   23942.58 kB/sec
+
+@@P 921 0 0 808 0 0 0 0 0 3 0 1 1@@
+	Min throughput per process 			=       0.00 kB/sec 
+
+@@P 683 0 0 620 0 0 0 0 0 3 0 1 1@@
+	Max throughput per process 			=  524053.22 kB/sec
+
+@@P 717 0 0 607 0 0 0 0 0 3 0 1 1@@
+	Avg throughput per process 			=  131013.30 kB/sec
+
+@@P 715 0 0 607 0 0 0 0 0 3 0 1 1@@
+	Min xfer 					=       0.00 kB
+
+@@P 425 0 0 371 0 0 0 0 0 3 0 1 1@@
+
+
+@@P 20263767 3316 0 72095 140831 0 0 20000072 40883 10 19 1078 98@@
+	Children see throughput for  4 rewriters 	=  528925.62 kB/sec
+
+@@P 939 59 0 749 0 0 0 0 0 3 0 1 6@@
+	Parent sees throughput for  4 rewriters 	=   51714.56 kB/sec
+
+@@P 875 0 0 737 0 0 0 0 0 16 2 1 3@@
+	Min throughput per process 			=       0.00 kB/sec 
+
+@@P 682 0 0 618 0 0 0 0 0 4 0 1 1@@
+	Max throughput per process 			=  528925.62 kB/sec
+
+@@P 717 0 0 607 0 0 0 0 0 3 0 1 1@@
+	Avg throughput per process 			=  132231.41 kB/sec
+
+@@P 717 0 0 606 0 0 0 0 0 4 0 1 1@@
+	Min xfer 					=       0.00 kB
+
+@@P 425 0 0 370 0 0 0 0 0 3 0 1 1@@
+
+
+@@P 20234764 2231 0 13344 140770 0 0 20000073 71846 4 20 1078 97@@
+	Children see throughput for  4 readers 		=  552319.31 kB/sec
+
+@@P 889 25 0 737 0 0 0 0 0 3 0 1 5@@
+	Parent sees throughput for  4 readers 		=   73526.24 kB/sec
+
+@@P 836 0 0 725 0 0 0 0 0 3 0 1 1@@
+	Min throughput per process 			=       0.00 kB/sec 
+
+@@P 682 0 0 619 0 0 0 0 0 3 0 1 1@@
+	Max throughput per process 			=  552319.31 kB/sec
+
+@@P 717 0 0 607 0 0 0 0 0 4 0 1 1@@
+	Avg throughput per process 			=  138079.83 kB/sec
+
+@@P 717 0 0 607 0 0 0 0 0 3 0 1 1@@
+	Min xfer 					=       0.00 kB
+
+@@P 424 0 0 369 0 0 0 0 0 3 0 1 1@@
+
+
+@@P 20193366 2051 0 13222 140799 0 0 20000073 30730 3 19 1078 93@@
+	Children see throughput for 4 re-readers 	=  555917.44 kB/sec
+
+@@P 899 23 0 749 0 0 0 0 0 3 0 1 5@@
+	Parent sees throughput for 4 re-readers 	=   73594.94 kB/sec
+
+@@P 843 0 0 737 0 0 0 0 0 4 0 1 1@@
+	Min throughput per process 			=       0.00 kB/sec 
+
+@@P 682 0 0 618 0 0 0 0 0 4 0 1 1@@
+	Max throughput per process 			=  555917.44 kB/sec
+
+@@P 718 0 0 606 0 0 0 0 0 3 0 1 1@@
+	Avg throughput per process 			=  138979.36 kB/sec
+
+@@P 718 0 0 607 0 0 0 0 0 4 0 1 1@@
+	Min xfer 					=       0.00 kB
+
+@@P 425 0 0 370 0 0 0 0 0 4 0 1 1@@
+
+
+@@P 40000237 70 0 21 0 0 0 40000113 0 3 0 5 3@@
+
+
+@@P 46 0 0 20 0 0 0 0 0 4 1 1 2@@
+
+
+@@P 36 0 0 20 0 0 0 0 0 3 0 1 1@@
+iozone test complete.
+
+@@P 276 0 0 264 0 0 0 0 0 3 0 1 1@@
+iozone throughput random-read measurements
+
+@@P 7371 25 0 514 6773 0 0 0 0 3 0 2 6@@
+	Iozone: Performance Test of File I/O
+
+@@P 6520402 27246 25919 2639 2203 7 0 155 159 767 5 78 210@@
+	        Version $Revision: 3.506 $
+
+@@P 457 0 0 429 0 0 0 0 0 4 0 1 1@@
+		Compiled for 64 bit mode.
+
+@@P 331 0 0 331 0 0 0 0 0 0 0 0 0@@
+		Build: linux 
+
+@@P 219 0 0 192 0 0 0 0 0 3 0 1 1@@
+
+
+@@P 15 0 0 15 0 0 0 0 0 0 0 0 0@@
+	Contributors:William Norcott, Don Capps, Isom Crawford, Kirby Collins
+
+@@P 872 0 0 843 0 0 0 0 0 3 0 1 1@@
+	             Al Slater, Scott Rhine, Mike Wisner, Ken Goss
+
+@@P 741 0 0 713 0 0 0 0 0 4 0 1 1@@
+	             Steve Landherr, Brad Smith, Mark Kelly, Dr. Alain CYR,
+
+@@P 848 0 0 820 0 0 0 0 0 4 0 1 1@@
+	             Randy Dunlap, Mark Montague, Dan Million, Gavin Brebner,
+
+@@P 872 0 0 844 0 0 0 0 0 3 0 1 1@@
+	             Jean-Marc Zucconi, Jeff Blomberg, Benny Halevy, Dave Boone,
+
+@@P 907 0 0 879 0 0 0 0 0 3 0 1 1@@
+	             Erik Habbinga, Kris Strecker, Walter Wong, Joshua Root,
+
+@@P 861 0 0 833 0 0 0 0 0 3 0 1 1@@
+	             Fabrice Bacchella, Zhenghua Xue, Qin Li, Darren Sawyer,
+
+@@P 860 0 0 832 0 0 0 0 0 3 0 1 1@@
+	             Vangel Bojaxhi, Ben England, Vikentsi Lapa,
+
+@@P 717 0 0 689 0 0 0 0 0 3 0 1 1@@
+	             Alexey Skidanov, Sudhir Kumar.
+
+@@P 563 0 0 535 0 0 0 0 0 4 0 1 1@@
+
+
+@@P 16 0 0 16 0 0 0 0 0 0 0 0 0@@
+	Run began: Thu Jan  1 00:03:01 1970
+
+@@P 469 0 0 442 0 0 0 0 0 3 0 1 1@@
+
+
+@@P 15 0 0 15 0 0 0 0 0 0 0 0 0@@
+	Record Size 1 kB
+
+@@P 243 0 0 216 0 0 0 0 0 3 0 1 1@@
+	File size set to 1024 kB
+
+@@P 337 0 0 311 0 0 0 0 0 3 0 1 1@@
+	Setting no_unlink
+
+@@P 254 0 0 227 0 0 0 0 0 4 0 1 1@@
+	Command line used: iozone -t 4 -i 0 -i 2 -r 1k -s 1m -w
+
+@@P 1067 0 0 735 0 0 0 0 0 3 0 14 1@@
+	Output is in kBytes/sec
+
+@@P 326 0 0 305 0 0 0 0 0 4 0 2 1@@
+	Time Resolution = 0.000001 seconds.
+
+@@P 567 46 0 442 0 0 0 0 0 3 0 1 3@@
+	Processor cache size set to 1024 kBytes.
+
+@@P 533 0 0 500 0 0 0 0 0 4 0 1 1@@
+	Processor cache line size set to 32 bytes.
+
+@@P 557 0 0 524 0 0 0 0 0 4 0 1 1@@
+	File stride size set to 17 * record size.
+
+@@P 546 0 0 513 0 0 0 0 0 3 0 1 1@@
+	Throughput test with 4 processes
+
+@@P 480 35 0 406 0 0 0 0 0 3 0 1 2@@
+	Each process writes a 1024 kByte file in 1 kByte records
+
+@@P 1602 707 113 691 0 0 0 0 0 3 0 7 8@@
+
+
+@@P 463255 61578 0 262749 41420 0 0 54 68651 77 27 4146 114@@
+	Children see throughput for  4 initial writers 	=  520854.50 kB/sec
+
+@@P 970 25 0 820 0 0 0 0 0 4 0 1 5@@
+	Parent sees throughput for  4 initial writers 	=   28198.49 kB/sec
+
+@@P 920 0 0 809 0 0 0 0 0 3 0 1 1@@
+	Min throughput per process 			=       0.00 kB/sec 
+
+@@P 683 0 0 620 0 0 0 0 0 3 0 1 1@@
+	Max throughput per process 			=  520854.50 kB/sec
+
+@@P 714 0 0 608 0 0 0 0 0 3 0 1 1@@
+	Avg throughput per process 			=  130213.62 kB/sec
+
+@@P 716 0 0 608 0 0 0 0 0 3 0 1 1@@
+	Min xfer 					=       0.00 kB
+
+@@P 425 0 0 370 0 0 0 0 0 4 0 1 1@@
+
+
+@@P 20245383 3103 0 89180 140754 0 0 20000087 5638 66 19 1078 98@@
+	Children see throughput for  4 rewriters 	=  529199.00 kB/sec
+
+@@P 935 58 0 749 0 0 0 0 0 4 0 1 6@@
+	Parent sees throughput for  4 rewriters 	=   47621.26 kB/sec
+
+@@P 847 0 0 737 0 0 0 0 0 4 0 1 1@@
+	Min throughput per process 			=       0.00 kB/sec 
+
+@@P 682 0 0 618 0 0 0 0 0 4 0 1 1@@
+	Max throughput per process 			=  529199.00 kB/sec
+
+@@P 714 0 0 607 0 0 0 0 0 3 0 1 1@@
+	Avg throughput per process 			=  132299.75 kB/sec
+
+@@P 715 0 0 606 0 0 0 0 0 4 0 1 1@@
+	Min xfer 					=       0.00 kB
+
+@@P 425 0 0 370 0 0 0 0 0 3 0 1 1@@
+
+
+@@P 40223836 2296 0 15143 140772 0 0 40000118 48966 4 17 2104 102@@
+	Children see throughput for 4 random readers 	=  442906.59 kB/sec
+
+@@P 946 24 0 797 0 0 0 0 0 3 0 1 5@@
+	Parent sees throughput for 4 random readers 	=   70757.32 kB/sec
+
+@@P 891 0 0 785 0 0 0 0 0 3 0 1 1@@
+	Min throughput per process 			=       0.00 kB/sec 
+
+@@P 682 0 0 618 0 0 0 0 0 3 0 1 1@@
+	Max throughput per process 			=  442906.59 kB/sec
+
+@@P 717 0 0 608 0 0 0 0 0 3 0 1 1@@
+	Avg throughput per process 			=  110726.65 kB/sec
+
+@@P 716 0 0 607 0 0 0 0 0 4 0 1 1@@
+	Min xfer 					=       0.00 kB
+
+@@P 425 0 0 370 0 0 0 0 0 4 0 1 1@@
+
+
+@@P 40523278 2497 0 322406 140835 0 0 40000118 15174 87 20 8248 113@@
+	Children see throughput for 4 random writers 	=  431157.91 kB/sec
+
+@@P 946 23 0 797 0 0 0 0 0 3 0 1 5@@
+	Parent sees throughput for 4 random writers 	=   21595.17 kB/sec
+
+@@P 891 0 0 784 0 0 0 0 0 4 0 1 1@@
+	Min throughput per process 			=       0.00 kB/sec 
+
+@@P 682 0 0 618 0 0 0 0 0 4 0 1 1@@
+	Max throughput per process 			=  431157.91 kB/sec
+
+@@P 717 0 0 607 0 0 0 0 0 4 0 1 1@@
+	Avg throughput per process 			=  107789.48 kB/sec
+
+@@P 717 0 0 608 0 0 0 0 0 3 0 1 1@@
+	Min xfer 					=       0.00 kB
+
+@@P 425 0 0 370 0 0 0 0 0 4 0 1 1@@
+
+
+@@P 40000811 689 0 22 0 0 0 40000071 0 3 0 5 2@@
+
+
+@@P 46 0 0 21 0 0 0 0 0 3 2 1 2@@
+
+
+@@P 35 0 0 20 0 0 0 0 0 3 0 1 1@@
+iozone test complete.
+
+@@P 276 0 0 265 0 0 0 0 0 3 0 1 1@@
+iozone throughput read-backwards measurements
+
+@@P 7407 25 0 549 6772 0 0 0 0 4 0 2 6@@
+	Iozone: Performance Test of File I/O
+
+@@P 6520539 27205 26092 2629 2195 7 0 150 160 764 6 78 212@@
+	        Version $Revision: 3.506 $
+
+@@P 457 0 0 430 0 0 0 0 0 4 0 1 1@@
+		Compiled for 64 bit mode.
+
+@@P 331 0 0 331 0 0 0 0 0 0 0 0 0@@
+		Build: linux 
+
+@@P 219 0 0 192 0 0 0 0 0 4 0 1 1@@
+
+
+@@P 15 0 0 15 0 0 0 0 0 0 0 0 0@@
+	Contributors:William Norcott, Don Capps, Isom Crawford, Kirby Collins
+
+@@P 872 0 0 843 0 0 0 0 0 3 0 1 1@@
+	             Al Slater, Scott Rhine, Mike Wisner, Ken Goss
+
+@@P 741 0 0 713 0 0 0 0 0 4 0 1 1@@
+	             Steve Landherr, Brad Smith, Mark Kelly, Dr. Alain CYR,
+
+@@P 848 0 0 820 0 0 0 0 0 4 0 1 1@@
+	             Randy Dunlap, Mark Montague, Dan Million, Gavin Brebner,
+
+@@P 872 0 0 844 0 0 0 0 0 3 0 1 1@@
+	             Jean-Marc Zucconi, Jeff Blomberg, Benny Halevy, Dave Boone,
+
+@@P 907 0 0 879 0 0 0 0 0 3 0 1 1@@
+	             Erik Habbinga, Kris Strecker, Walter Wong, Joshua Root,
+
+@@P 860 0 0 832 0 0 0 0 0 3 0 1 1@@
+	             Fabrice Bacchella, Zhenghua Xue, Qin Li, Darren Sawyer,
+
+@@P 860 0 0 831 0 0 0 0 0 3 0 1 1@@
+	             Vangel Bojaxhi, Ben England, Vikentsi Lapa,
+
+@@P 717 0 0 689 0 0 0 0 0 4 0 1 1@@
+	             Alexey Skidanov, Sudhir Kumar.
+
+@@P 563 0 0 535 0 0 0 0 0 4 0 1 1@@
+
+
+@@P 16 0 0 16 0 0 0 0 0 0 0 0 0@@
+	Run began: Thu Jan  1 00:03:15 1970
+
+@@P 469 0 0 442 0 0 0 0 0 3 0 1 1@@
+
+
+@@P 15 0 0 15 0 0 0 0 0 0 0 0 0@@
+	Record Size 1 kB
+
+@@P 243 0 0 216 0 0 0 0 0 4 0 1 1@@
+	File size set to 1024 kB
+
+@@P 337 0 0 311 0 0 0 0 0 3 0 1 1@@
+	Setting no_unlink
+
+@@P 254 0 0 227 0 0 0 0 0 3 0 1 1@@
+	Command line used: iozone -t 4 -i 0 -i 3 -r 1k -s 1m -w
+
+@@P 1067 0 0 735 0 0 0 0 0 3 0 14 1@@
+	Output is in kBytes/sec
+
+@@P 326 0 0 305 0 0 0 0 0 4 0 2 1@@
+	Time Resolution = 0.000001 seconds.
+
+@@P 566 46 0 441 0 0 0 0 0 3 0 1 3@@
+	Processor cache size set to 1024 kBytes.
+
+@@P 533 0 0 500 0 0 0 0 0 4 0 1 1@@
+	Processor cache line size set to 32 bytes.
+
+@@P 556 0 0 523 0 0 0 0 0 4 0 1 1@@
+	File stride size set to 17 * record size.
+
+@@P 546 0 0 513 0 0 0 0 0 3 0 1 1@@
+	Throughput test with 4 processes
+
+@@P 480 35 0 406 0 0 0 0 0 3 0 1 2@@
+	Each process writes a 1024 kByte file in 1 kByte records
+
+@@P 1590 696 113 690 0 0 0 0 0 3 0 7 8@@
+
+
+@@P 455485 77046 0 275961 41324 0 0 54 32351 21 25 4146 109@@
+	Children see throughput for  4 initial writers 	=  537815.12 kB/sec
+
+@@P 974 23 0 821 0 0 0 0 0 3 0 1 5@@
+	Parent sees throughput for  4 initial writers 	=   26145.13 kB/sec
+
+@@P 919 0 0 808 0 0 0 0 0 4 0 1 1@@
+	Min throughput per process 			=       0.00 kB/sec 
+
+@@P 682 0 0 618 0 0 0 0 0 4 0 1 1@@
+	Max throughput per process 			=  537815.12 kB/sec
+
+@@P 716 0 0 606 0 0 0 0 0 3 0 1 1@@
+	Avg throughput per process 			=  134453.78 kB/sec
+
+@@P 717 0 0 606 0 0 0 0 0 3 0 1 1@@
+	Min xfer 					=       0.00 kB
+
+@@P 425 0 0 370 0 0 0 0 0 4 0 1 1@@
+
+
+@@P 20325066 2649 0 88749 140775 0 0 20000081 86168 78 21 1078 100@@
+	Children see throughput for  4 rewriters 	=  542372.88 kB/sec
+
+@@P 938 58 0 748 0 0 0 0 0 3 0 1 6@@
+	Parent sees throughput for  4 rewriters 	=   47814.72 kB/sec
+
+@@P 848 0 0 737 0 0 0 0 0 4 0 1 1@@
+	Min throughput per process 			=       0.00 kB/sec 
+
+@@P 682 0 0 619 0 0 0 0 0 4 0 1 1@@
+	Max throughput per process 			=  542372.88 kB/sec
+
+@@P 717 0 0 606 0 0 0 0 0 4 0 1 1@@
+	Avg throughput per process 			=  135593.22 kB/sec
+
+@@P 718 0 0 607 0 0 0 0 0 4 0 1 1@@
+	Min xfer 					=       0.00 kB
+
+@@P 425 0 0 370 0 0 0 0 0 4 0 1 1@@
+
+
+@@P 40227925 2122 0 15527 140776 0 0 40000120 60333 3 20 2112 94@@
+	Children see throughput for 4 reverse readers 	=  443866.47 kB/sec
+
+@@P 959 23 0 808 0 0 0 0 0 3 0 1 5@@
+	Parent sees throughput for 4 reverse readers 	=   71125.93 kB/sec
+
+@@P 903 0 0 797 0 0 0 0 0 3 0 1 1@@
+	Min throughput per process 			=       0.00 kB/sec 
+
+@@P 682 0 0 618 0 0 0 0 0 4 0 1 1@@
+	Max throughput per process 			=  443866.47 kB/sec
+
+@@P 718 0 0 607 0 0 0 0 0 4 0 1 1@@
+	Avg throughput per process 			=  110966.62 kB/sec
+
+@@P 716 0 0 607 0 0 0 0 0 4 0 1 1@@
+	Min xfer 					=       0.00 kB
+
+@@P 425 0 0 370 0 0 0 0 0 3 0 1 1@@
+
+
+@@P 40000194 69 0 23 0 0 0 40000069 0 3 0 5 3@@
+
+
+@@P 46 0 0 20 0 0 0 0 0 4 1 1 2@@
+
+
+@@P 36 0 0 21 0 0 0 0 0 3 0 1 1@@
+iozone test complete.
+
+@@P 276 0 0 265 0 0 0 0 0 3 0 1 1@@
+iozone throughput stride-read measurements
+
+@@P 7368 25 0 514 6770 0 0 0 0 3 0 2 6@@
+	Iozone: Performance Test of File I/O
+
+@@P 6514718 21300 26139 2645 2304 7 0 122 161 753 5 70 210@@
+	        Version $Revision: 3.506 $
+
+@@P 457 0 0 430 0 0 0 0 0 3 0 1 1@@
+		Compiled for 64 bit mode.
+
+@@P 330 0 0 330 0 0 0 0 0 0 0 0 0@@
+		Build: linux 
+
+@@P 219 0 0 193 0 0 0 0 0 3 0 1 1@@
+
+
+@@P 16 0 0 16 0 0 0 0 0 0 0 0 0@@
+	Contributors:William Norcott, Don Capps, Isom Crawford, Kirby Collins
+
+@@P 872 0 0 844 0 0 0 0 0 3 0 1 1@@
+	             Al Slater, Scott Rhine, Mike Wisner, Ken Goss
+
+@@P 741 0 0 713 0 0 0 0 0 3 0 1 1@@
+	             Steve Landherr, Brad Smith, Mark Kelly, Dr. Alain CYR,
+
+@@P 848 0 0 820 0 0 0 0 0 4 0 1 1@@
+	             Randy Dunlap, Mark Montague, Dan Million, Gavin Brebner,
+
+@@P 872 0 0 844 0 0 0 0 0 4 0 1 1@@
+	             Jean-Marc Zucconi, Jeff Blomberg, Benny Halevy, Dave Boone,
+
+@@P 907 0 0 879 0 0 0 0 0 4 0 1 1@@
+	             Erik Habbinga, Kris Strecker, Walter Wong, Joshua Root,
+
+@@P 860 0 0 832 0 0 0 0 0 4 0 1 1@@
+	             Fabrice Bacchella, Zhenghua Xue, Qin Li, Darren Sawyer,
+
+@@P 860 0 0 832 0 0 0 0 0 3 0 1 1@@
+	             Vangel Bojaxhi, Ben England, Vikentsi Lapa,
+
+@@P 717 0 0 690 0 0 0 0 0 3 0 1 1@@
+	             Alexey Skidanov, Sudhir Kumar.
+
+@@P 564 0 0 536 0 0 0 0 0 3 0 1 1@@
+
+
+@@P 16 0 0 16 0 0 0 0 0 0 0 0 0@@
+	Run began: Thu Jan  1 00:03:26 1970
+
+@@P 468 0 0 441 0 0 0 0 0 3 0 1 1@@
+
+
+@@P 15 0 0 15 0 0 0 0 0 0 0 0 0@@
+	Record Size 1 kB
+
+@@P 243 0 0 217 0 0 0 0 0 3 0 1 1@@
+	File size set to 1024 kB
+
+@@P 337 0 0 311 0 0 0 0 0 4 0 1 1@@
+	Setting no_unlink
+
+@@P 255 0 0 228 0 0 0 0 0 4 0 1 1@@
+	Command line used: iozone -t 4 -i 0 -i 5 -r 1k -s 1m -w
+
+@@P 1067 0 0 734 0 0 0 0 0 3 0 14 1@@
+	Output is in kBytes/sec
+
+@@P 326 0 0 305 0 0 0 0 0 3 0 2 1@@
+	Time Resolution = 0.000001 seconds.
+
+@@P 566 44 0 441 0 0 0 0 0 3 0 1 3@@
+	Processor cache size set to 1024 kBytes.
+
+@@P 533 0 0 500 0 0 0 0 0 3 0 1 1@@
+	Processor cache line size set to 32 bytes.
+
+@@P 557 0 0 524 0 0 0 0 0 3 0 1 1@@
+	File stride size set to 17 * record size.
+
+@@P 546 0 0 513 0 0 0 0 0 3 0 1 1@@
+	Throughput test with 4 processes
+
+@@P 480 35 0 406 0 0 0 0 0 4 0 1 2@@
+	Each process writes a 1024 kByte file in 1 kByte records
+
+@@P 1118 225 112 690 0 0 0 0 0 3 0 7 8@@
+
+
+@@P 472403 2286 0 325714 41330 0 0 54 74377 36 22 4146 109@@
+	Children see throughput for  4 initial writers 	=  535845.12 kB/sec
+
+@@P 974 23 0 821 0 0 0 0 0 3 0 1 5@@
+	Parent sees throughput for  4 initial writers 	=   27936.16 kB/sec
+
+@@P 919 0 0 808 0 0 0 0 0 4 0 1 1@@
+	Min throughput per process 			=       0.00 kB/sec 
+
+@@P 683 0 0 620 0 0 0 0 0 3 0 1 1@@
+	Max throughput per process 			=  535845.12 kB/sec
+
+@@P 716 0 0 607 0 0 0 0 0 3 0 1 1@@
+	Avg throughput per process 			=  133961.28 kB/sec
+
+@@P 716 0 0 607 0 0 0 0 0 3 0 1 1@@
+	Min xfer 					=       0.00 kB
+
+@@P 425 0 0 370 0 0 0 0 0 4 0 1 1@@
+
+
+@@P 20235553 3292 0 82724 140780 0 0 20000099 2040 68 22 1078 99@@
+	Children see throughput for  4 rewriters 	=  529199.00 kB/sec
+
+@@P 935 58 0 749 0 0 0 0 0 3 0 1 6@@
+	Parent sees throughput for  4 rewriters 	=   49089.17 kB/sec
+
+@@P 848 0 0 737 0 0 0 0 0 3 0 1 1@@
+	Min throughput per process 			=       0.00 kB/sec 
+
+@@P 683 0 0 620 0 0 0 0 0 3 0 1 1@@
+	Max throughput per process 			=  529199.00 kB/sec
+
+@@P 714 0 0 607 0 0 0 0 0 3 0 1 1@@
+	Avg throughput per process 			=  132299.75 kB/sec
+
+@@P 716 0 0 608 0 0 0 0 0 3 0 1 1@@
+	Min xfer 					=       0.00 kB
+
+@@P 425 0 0 371 0 0 0 0 0 3 0 1 1@@
+
+
+@@P 40232767 2183 0 15192 140796 0 0 40000130 65219 3 20 2104 96@@
+	Children see throughput for 4 stride readers 	=  442715.09 kB/sec
+
+@@P 983 57 0 797 0 0 0 0 0 4 0 1 6@@
+	Parent sees throughput for 4 stride readers 	=   71150.64 kB/sec
+
+@@P 890 0 0 784 0 0 0 0 0 3 0 1 1@@
+	Min throughput per process 			=       0.00 kB/sec 
+
+@@P 682 0 0 618 0 0 0 0 0 4 0 1 1@@
+	Max throughput per process 			=  442715.09 kB/sec
+
+@@P 717 0 0 607 0 0 0 0 0 4 0 1 1@@
+	Avg throughput per process 			=  110678.77 kB/sec
+
+@@P 715 0 0 606 0 0 0 0 0 3 0 1 1@@
+	Min xfer 					=       0.00 kB
+
+@@P 425 0 0 370 0 0 0 0 0 3 0 1 1@@
+
+
+@@P 40000150 35 0 23 0 0 0 40000063 0 4 0 5 2@@
+
+
+@@P 46 0 0 21 0 0 0 0 0 3 2 1 2@@
+
+
+@@P 35 0 0 20 0 0 0 0 0 3 0 1 1@@
+iozone test complete.
+
+@@P 276 0 0 265 0 0 0 0 0 3 0 1 1@@
+iozone throughput fwrite/fread measurements
+
+@@P 7379 25 0 525 6769 0 0 0 0 4 0 2 6@@
+	Iozone: Performance Test of File I/O
+
+@@P 6520535 27212 26144 2631 2204 7 0 121 160 767 7 70 211@@
+	        Version $Revision: 3.506 $
+
+@@P 457 0 0 429 0 0 0 0 0 3 0 1 1@@
+		Compiled for 64 bit mode.
+
+@@P 331 0 0 331 0 0 0 0 0 0 0 0 0@@
+		Build: linux 
+
+@@P 219 0 0 192 0 0 0 0 0 3 0 1 1@@
+
+
+@@P 15 0 0 15 0 0 0 0 0 0 0 0 0@@
+	Contributors:William Norcott, Don Capps, Isom Crawford, Kirby Collins
+
+@@P 872 0 0 844 0 0 0 0 0 3 0 1 1@@
+	             Al Slater, Scott Rhine, Mike Wisner, Ken Goss
+
+@@P 741 0 0 713 0 0 0 0 0 4 0 1 1@@
+	             Steve Landherr, Brad Smith, Mark Kelly, Dr. Alain CYR,
+
+@@P 848 0 0 820 0 0 0 0 0 4 0 1 1@@
+	             Randy Dunlap, Mark Montague, Dan Million, Gavin Brebner,
+
+@@P 872 0 0 844 0 0 0 0 0 3 0 1 1@@
+	             Jean-Marc Zucconi, Jeff Blomberg, Benny Halevy, Dave Boone,
+
+@@P 907 0 0 879 0 0 0 0 0 4 0 1 1@@
+	             Erik Habbinga, Kris Strecker, Walter Wong, Joshua Root,
+
+@@P 860 0 0 832 0 0 0 0 0 3 0 1 1@@
+	             Fabrice Bacchella, Zhenghua Xue, Qin Li, Darren Sawyer,
+
+@@P 860 0 0 832 0 0 0 0 0 3 0 1 1@@
+	             Vangel Bojaxhi, Ben England, Vikentsi Lapa,
+
+@@P 717 0 0 689 0 0 0 0 0 3 0 1 1@@
+	             Alexey Skidanov, Sudhir Kumar.
+
+@@P 563 0 0 535 0 0 0 0 0 4 0 1 1@@
+
+
+@@P 16 0 0 16 0 0 0 0 0 0 0 0 0@@
+	Run began: Thu Jan  1 00:03:37 1970
+
+@@P 468 0 0 441 0 0 0 0 0 3 0 1 1@@
+
+
+@@P 15 0 0 15 0 0 0 0 0 0 0 0 0@@
+	Record Size 1 kB
+
+@@P 243 0 0 216 0 0 0 0 0 3 0 1 1@@
+	File size set to 1024 kB
+
+@@P 337 0 0 311 0 0 0 0 0 3 0 1 1@@
+	Setting no_unlink
+
+@@P 255 0 0 228 0 0 0 0 0 4 0 1 1@@
+	Command line used: iozone -t 4 -i 6 -i 7 -r 1k -s 1m -w
+
+@@P 1067 0 0 736 0 0 0 0 0 3 0 14 1@@
+	Output is in kBytes/sec
+
+@@P 326 0 0 305 0 0 0 0 0 4 0 2 1@@
+	Time Resolution = 0.000001 seconds.
+
+@@P 567 46 0 442 0 0 0 0 0 3 0 1 3@@
+	Processor cache size set to 1024 kBytes.
+
+@@P 533 0 0 500 0 0 0 0 0 3 0 1 1@@
+	Processor cache line size set to 32 bytes.
+
+@@P 572 0 0 524 0 0 0 0 0 15 0 1 2@@
+	File stride size set to 17 * record size.
+
+@@P 545 0 0 512 0 0 0 0 0 3 0 1 1@@
+	Throughput test with 4 processes
+
+@@P 480 35 0 405 0 0 0 0 0 4 0 1 2@@
+	Each process writes a 1024 kByte file in 1 kByte records
+
+@@P 1602 698 113 690 0 0 0 0 0 3 1 7 9@@
+
+
+@@P 467456 2287 0 226838 108862 0 0 51 70227 99 25 4153 110@@
+	Children see throughput for  4 fwriters 	= 1479442.81 kB/sec
+
+@@P 892 24 0 737 0 0 0 0 0 4 0 1 5@@
+	Parent sees throughput for  4 fwriters 		=  110119.37 kB/sec
+
+@@P 852 0 0 737 0 0 0 0 0 3 0 1 1@@
+	Min throughput per process 			=  365453.25 kB/sec 
+
+@@P 727 0 0 618 0 0 0 0 0 4 0 1 1@@
+	Max throughput per process 			=  372093.03 kB/sec
+
+@@P 716 0 0 607 0 0 0 0 0 3 0 1 1@@
+	Avg throughput per process 			=  369860.70 kB/sec
+
+@@P 716 0 0 607 0 0 0 0 0 3 0 1 1@@
+	Min xfer 					=    1024.00 kB
+
+@@P 457 0 0 370 0 0 0 0 0 3 0 1 1@@
+
+
+@@P 20240606 3848 0 59983 140759 0 0 20000075 1090 15 21 4158 93@@
+	Children see throughput for  4 freaders 	= 1771535.94 kB/sec
+
+@@P 892 24 0 737 0 0 0 0 0 4 0 1 5@@
+	Parent sees throughput for  4 freaders 		=  190822.27 kB/sec
+
+@@P 855 0 0 738 0 0 0 0 0 3 0 1 1@@
+	Min throughput per process 			=  341105.94 kB/sec 
+
+@@P 728 0 0 619 0 0 0 0 0 3 0 1 1@@
+	Max throughput per process 			=  482336.28 kB/sec
+
+@@P 717 0 0 607 0 0 0 0 0 4 0 1 1@@
+	Avg throughput per process 			=  442883.98 kB/sec
+
+@@P 718 0 0 607 0 0 0 0 0 4 0 1 1@@
+	Min xfer 					=    1024.00 kB
+
+@@P 457 0 0 370 0 0 0 0 0 3 0 1 1@@
+
+
+@@P 40000126 0 0 24 0 0 0 40000075 0 3 0 5 1@@
+
+
+@@P 46 0 0 20 0 0 0 0 0 3 1 1 2@@
+
+
+@@P 36 0 0 21 0 0 0 0 0 3 0 1 1@@
+iozone test complete.
+
+@@P 276 0 0 265 0 0 0 0 0 3 0 1 1@@
+iozone throughput pwrite/pread measurements
+
+@@P 7381 25 0 526 6770 0 0 0 0 3 0 2 6@@
+	Iozone: Performance Test of File I/O
+
+@@P 6520090 27209 26161 2428 2050 7 0 122 71 767 5 70 210@@
+	        Version $Revision: 3.506 $
+
+@@P 457 0 0 429 0 0 0 0 0 3 0 1 1@@
+		Compiled for 64 bit mode.
+
+@@P 331 0 0 331 0 0 0 0 0 0 0 0 0@@
+		Build: linux 
+
+@@P 219 0 0 192 0 0 0 0 0 3 0 1 1@@
+
+
+@@P 15 0 0 15 0 0 0 0 0 0 0 0 0@@
+	Contributors:William Norcott, Don Capps, Isom Crawford, Kirby Collins
+
+@@P 872 0 0 844 0 0 0 0 0 3 0 1 1@@
+	             Al Slater, Scott Rhine, Mike Wisner, Ken Goss
+
+@@P 741 0 0 713 0 0 0 0 0 4 0 1 1@@
+	             Steve Landherr, Brad Smith, Mark Kelly, Dr. Alain CYR,
+
+@@P 848 0 0 820 0 0 0 0 0 4 0 1 1@@
+	             Randy Dunlap, Mark Montague, Dan Million, Gavin Brebner,
+
+@@P 872 0 0 844 0 0 0 0 0 3 0 1 1@@
+	             Jean-Marc Zucconi, Jeff Blomberg, Benny Halevy, Dave Boone,
+
+@@P 907 0 0 879 0 0 0 0 0 4 0 1 1@@
+	             Erik Habbinga, Kris Strecker, Walter Wong, Joshua Root,
+
+@@P 860 0 0 832 0 0 0 0 0 3 0 1 1@@
+	             Fabrice Bacchella, Zhenghua Xue, Qin Li, Darren Sawyer,
+
+@@P 860 0 0 832 0 0 0 0 0 3 0 1 1@@
+	             Vangel Bojaxhi, Ben England, Vikentsi Lapa,
+
+@@P 717 0 0 689 0 0 0 0 0 3 0 1 1@@
+	             Alexey Skidanov, Sudhir Kumar.
+
+@@P 563 0 0 535 0 0 0 0 0 4 0 1 1@@
+
+
+@@P 16 0 0 16 0 0 0 0 0 0 0 0 0@@
+	Run began: Thu Jan  1 00:03:44 1970
+
+@@P 469 0 0 442 0 0 0 0 0 3 0 1 1@@
+
+
+@@P 15 0 0 15 0 0 0 0 0 0 0 0 0@@
+	Record Size 1 kB
+
+@@P 243 0 0 216 0 0 0 0 0 3 0 1 1@@
+	File size set to 1024 kB
+
+@@P 337 0 0 311 0 0 0 0 0 3 0 1 1@@
+	Setting no_unlink
+
+@@P 255 0 0 228 0 0 0 0 0 4 0 1 1@@
+	Command line used: iozone -t 4 -i 9 -i 10 -r 1k -s 1m -w
+
+@@P 1079 0 0 746 0 0 0 0 0 3 0 14 1@@
+	Output is in kBytes/sec
+
+@@P 326 0 0 306 0 0 0 0 0 3 0 2 1@@
+	Time Resolution = 0.000001 seconds.
+
+@@P 566 44 0 441 0 0 0 0 0 3 0 1 3@@
+	Processor cache size set to 1024 kBytes.
+
+@@P 533 0 0 500 0 0 0 0 0 3 0 1 1@@
+	Processor cache line size set to 32 bytes.
+
+@@P 557 0 0 524 0 0 0 0 0 3 0 1 1@@
+	File stride size set to 17 * record size.
+
+@@P 546 0 0 513 0 0 0 0 0 3 0 1 1@@
+	Throughput test with 4 processes
+
+@@P 480 35 0 405 0 0 0 0 0 4 0 1 2@@
+	Each process writes a 1024 kByte file in 1 kByte records
+
+@@P 1590 698 113 690 0 0 0 0 0 3 0 7 8@@
+
+
+@@P 20635114 79402 0 210873 229062 0 0 20000087 93887 104 24 4160 119@@
+	Children see throughput for 4 pwrite writers 	=  517694.66 kB/sec
+
+@@P 947 24 0 796 0 0 0 0 0 3 0 1 5@@
+	Parent sees throughput for 4 pwrite writers 	=   20095.37 kB/sec
+
+@@P 891 0 0 786 0 0 0 0 0 3 0 1 1@@
+	Min throughput per process 			=       0.00 kB/sec 
+
+@@P 683 0 0 620 0 0 0 0 0 3 0 1 1@@
+	Max throughput per process 			=  517694.66 kB/sec
+
+@@P 718 0 0 607 0 0 0 0 0 3 0 1 1@@
+	Avg throughput per process 			=  129423.66 kB/sec
+
+@@P 718 0 0 608 0 0 0 0 0 3 0 1 1@@
+	Min xfer 					=       0.00 kB
+
+@@P 425 0 0 371 0 0 0 0 0 3 0 1 1@@
+
+
+@@P 40227523 2021 0 13258 140765 0 0 40000131 64843 4 20 1080 92@@
+	Children see throughput for 4 pread readers 	=  574635.25 kB/sec
+
+@@P 1455 544 0 785 0 0 0 0 0 3 0 1 6@@
+	Parent sees throughput for 4 pread readers 	=   73924.34 kB/sec
+
+@@P 880 0 0 773 0 0 0 0 0 4 0 1 1@@
+	Min throughput per process 			=       0.00 kB/sec 
+
+@@P 682 0 0 619 0 0 0 0 0 3 0 1 1@@
+	Max throughput per process 			=  574635.25 kB/sec
+
+@@P 715 0 0 607 0 0 0 0 0 3 0 1 1@@
+	Avg throughput per process 			=  143658.81 kB/sec
+
+@@P 717 0 0 607 0 0 0 0 0 4 0 1 1@@
+	Min xfer 					=       0.00 kB
+
+@@P 425 0 0 370 0 0 0 0 0 3 0 1 1@@
+
+
+@@P 40000128 0 0 23 0 0 0 40000079 0 3 0 5 1@@
+
+
+@@P 46 0 0 21 0 0 0 0 0 3 2 1 2@@
+
+
+@@P 35 0 0 20 0 0 0 0 0 3 0 1 1@@
+iozone test complete.
+
+@@P 276 0 0 265 0 0 0 0 0 3 0 1 1@@
+iozone throughtput pwritev/preadv measurements
+
+@@P 7417 25 0 560 6770 0 0 0 0 4 0 2 6@@
+	Iozone: Performance Test of File I/O
+
+@@P 6514834 21301 26209 2648 2307 8 0 146 160 766 5 76 210@@
+	        Version $Revision: 3.506 $
+
+@@P 457 0 0 430 0 0 0 0 0 4 0 1 1@@
+		Compiled for 64 bit mode.
+
+@@P 331 0 0 331 0 0 0 0 0 0 0 0 0@@
+		Build: linux 
+
+@@P 219 0 0 192 0 0 0 0 0 4 0 1 1@@
+
+
+@@P 15 0 0 15 0 0 0 0 0 0 0 0 0@@
+	Contributors:William Norcott, Don Capps, Isom Crawford, Kirby Collins
+
+@@P 872 0 0 843 0 0 0 0 0 3 0 1 1@@
+	             Al Slater, Scott Rhine, Mike Wisner, Ken Goss
+
+@@P 741 0 0 713 0 0 0 0 0 4 0 1 1@@
+	             Steve Landherr, Brad Smith, Mark Kelly, Dr. Alain CYR,
+
+@@P 848 0 0 820 0 0 0 0 0 4 0 1 1@@
+	             Randy Dunlap, Mark Montague, Dan Million, Gavin Brebner,
+
+@@P 872 0 0 844 0 0 0 0 0 3 0 1 1@@
+	             Jean-Marc Zucconi, Jeff Blomberg, Benny Halevy, Dave Boone,
+
+@@P 907 0 0 879 0 0 0 0 0 3 0 1 1@@
+	             Erik Habbinga, Kris Strecker, Walter Wong, Joshua Root,
+
+@@P 860 0 0 832 0 0 0 0 0 3 0 1 1@@
+	             Fabrice Bacchella, Zhenghua Xue, Qin Li, Darren Sawyer,
+
+@@P 860 0 0 832 0 0 0 0 0 3 0 1 1@@
+	             Vangel Bojaxhi, Ben England, Vikentsi Lapa,
+
+@@P 717 0 0 689 0 0 0 0 0 4 0 1 1@@
+	             Alexey Skidanov, Sudhir Kumar.
+
+@@P 563 0 0 535 0 0 0 0 0 4 0 1 1@@
+
+
+@@P 16 0 0 16 0 0 0 0 0 0 0 0 0@@
+	Run began: Thu Jan  1 00:03:54 1970
+
+@@P 469 0 0 442 0 0 0 0 0 3 0 1 1@@
+
+
+@@P 15 0 0 15 0 0 0 0 0 0 0 0 0@@
+	Selected test not available on the version.
+
+@@P 563 0 0 535 0 0 0 0 0 4 0 1 1@@
+	Record Size 1 kB
+
+@@P 243 0 0 216 0 0 0 0 0 4 0 1 1@@
+	File size set to 1024 kB
+
+@@P 337 0 0 311 0 0 0 0 0 3 0 1 1@@
+	Setting no_unlink
+
+@@P 254 0 0 227 0 0 0 0 0 3 0 1 1@@
+	Command line used: iozone -t 4 -i 11 -i 12 -r 1k -s 1m -w
+
+@@P 1091 0 0 760 0 0 0 0 0 3 0 14 1@@
+	Output is in kBytes/sec
+
+@@P 326 0 0 306 0 0 0 0 0 3 0 2 1@@
+	Time Resolution = 0.000001 seconds.
+
+@@P 566 45 0 441 0 0 0 0 0 4 0 1 3@@
+	Processor cache size set to 1024 kBytes.
+
+@@P 534 0 0 502 0 0 0 0 0 3 0 1 1@@
+	Processor cache line size set to 32 bytes.
+
+@@P 557 0 0 525 0 0 0 0 0 3 0 1 1@@
+	File stride size set to 17 * record size.
+
+@@P 545 0 0 512 0 0 0 0 0 3 0 1 1@@
+	Throughput test with 4 processes
+
+@@P 480 35 0 405 0 0 0 0 0 4 0 1 2@@
+	Each process writes a 1024 kByte file in 1 kByte records
+
+@@P 1117 226 113 689 0 0 0 0 0 3 0 7 8@@
+
+
+@@P 443576 2293 0 177177 161241 0 0 51 74396 40 24 4146 109@@
+	Children see throughput for  4 initial writers 	=  535845.12 kB/sec
+
+@@P 973 23 0 820 0 0 0 0 0 3 0 1 5@@
+	Parent sees throughput for  4 initial writers 	=   30322.77 kB/sec
+
+@@P 919 0 0 808 0 0 0 0 0 4 0 1 1@@
+	Min throughput per process 			=       0.00 kB/sec 
+
+@@P 682 0 0 618 0 0 0 0 0 4 0 1 1@@
+	Max throughput per process 			=  535845.12 kB/sec
+
+@@P 716 0 0 606 0 0 0 0 0 4 0 1 1@@
+	Avg throughput per process 			=  133961.28 kB/sec
+
+@@P 716 0 0 606 0 0 0 0 0 4 0 1 1@@
+	Min xfer 					=       0.00 kB
+
+@@P 425 0 0 370 0 0 0 0 0 3 0 1 1@@
+
+
+@@P 20264012 3294 0 79883 140758 0 0 20000095 33355 70 21 1078 99@@
+	Children see throughput for  4 rewriters 	=  531395.94 kB/sec
+
+@@P 939 57 0 749 0 0 0 0 0 3 0 1 6@@
+	Parent sees throughput for  4 rewriters 	=   49769.14 kB/sec
+
+@@P 848 0 0 737 0 0 0 0 0 4 0 1 1@@
+	Min throughput per process 			=       0.00 kB/sec 
+
+@@P 682 0 0 619 0 0 0 0 0 3 0 1 1@@
+	Max throughput per process 			=  531395.94 kB/sec
+
+@@P 718 0 0 607 0 0 0 0 0 3 0 1 1@@
+	Avg throughput per process 			=  132848.98 kB/sec
+
+@@P 717 0 0 606 0 0 0 0 0 3 0 1 1@@
+	Min xfer 					=       0.00 kB
+
+@@P 425 0 0 370 0 0 0 0 0 3 0 1 1@@
+
+
+@@P 40000295 139 0 22 0 0 0 40000096 0 4 0 5 5@@
+
+
+@@P 45 0 0 19 0 0 0 0 0 4 2 1 2@@
+
+
+@@P 36 0 0 21 0 0 0 0 0 3 0 1 1@@
+iozone test complete.
+
+@@P 276 0 0 264 0 0 0 0 0 3 0 1 1@@
+#### OS COMP TEST GROUP END iozone-glibc ####
+
+@@P 7400 24 0 547 6768 0 0 0 0 3 0 2 6@@
+cleanup iozone-glibc: sent=0 reaped=0
+#### OS COMP TEST GROUP START iozone-musl ####
+iozone automatic measurements
+
+@@P 375 0 0 357 0 0 0 0 0 4 0 1 1@@
+	Iozone: Performance Test of File I/O
+
+@@P 1497997 54794 22 508 12152 11 0 126 134 180 6 51 188@@
+	        Version $Revision: 3.506 $
+
+@@P 463 0 0 435 0 0 0 0 0 3 0 1 1@@
+		Compiled for 64 bit mode.
+
+@@P 332 0 0 332 0 0 0 0 0 0 0 0 0@@
+		Build: linux 
+
+@@P 224 0 0 198 0 0 0 0 0 4 0 1 1@@
+
+
+@@P 16 0 0 16 0 0 0 0 0 0 0 0 0@@
+	Contributors:William Norcott, Don Capps, Isom Crawford, Kirby Collins
+
+@@P 880 0 0 851 0 0 0 0 0 3 0 1 1@@
+	             Al Slater, Scott Rhine, Mike Wisner, Ken Goss
+
+@@P 749 0 0 721 0 0 0 0 0 3 0 1 1@@
+	             Steve Landherr, Brad Smith, Mark Kelly, Dr. Alain CYR,
+
+@@P 856 0 0 827 0 0 0 0 0 3 0 1 1@@
+	             Randy Dunlap, Mark Montague, Dan Million, Gavin Brebner,
+
+@@P 881 0 0 852 0 0 0 0 0 3 0 1 1@@
+	             Jean-Marc Zucconi, Jeff Blomberg, Benny Halevy, Dave Boone,
+
+@@P 916 0 0 887 0 0 0 0 0 3 0 1 1@@
+	             Erik Habbinga, Kris Strecker, Walter Wong, Joshua Root,
+
+@@P 868 0 0 839 0 0 0 0 0 3 0 1 1@@
+	             Fabrice Bacchella, Zhenghua Xue, Qin Li, Darren Sawyer,
+
+@@P 869 0 0 840 0 0 0 0 0 3 0 1 1@@
+	             Vangel Bojaxhi, Ben England, Vikentsi Lapa,
+
+@@P 725 0 0 697 0 0 0 0 0 4 0 1 1@@
+	             Alexey Skidanov, Sudhir Kumar.
+
+@@P 570 0 0 542 0 0 0 0 0 3 0 1 1@@
+
+
+@@P 15 0 0 15 0 0 0 0 0 0 0 0 0@@
+	Run began: Thu Jan  1 00:04:01 1970
+
+@@P 475 0 0 447 0 0 0 0 0 4 0 1 1@@
+
+
+@@P 15 0 0 15 0 0 0 0 0 0 0 0 0@@
+	Auto Mode
+
+@@P 164 0 0 138 0 0 0 0 0 3 0 1 1@@
+	Record Size 1 kB
+
+@@P 248 0 0 221 0 0 0 0 0 4 0 1 1@@
+	File size set to 4096 kB
+
+@@P 343 0 0 316 0 0 0 0 0 4 0 1 1@@
+	Setting no_unlink
+
+@@P 259 0 0 233 0 0 0 0 0 3 0 1 1@@
+	Command line used: iozone -a -r 1k -s 4m -w
+
+@@P 1396 584 0 605 0 0 0 0 0 3 0 9 2@@
+	Output is in kBytes/sec
+
+@@P 952 620 0 311 0 0 0 0 0 4 0 2 3@@
+	Time Resolution = 0.000001 seconds.
+
+@@P 2481 1899 0 444 0 0 0 0 0 4 0 1 11@@
+	Processor cache size set to 1024 kBytes.
+
+@@P 544 0 0 503 0 0 0 0 0 3 0 1 1@@
+	Processor cache line size set to 32 bytes.
+
+@@P 570 0 0 528 0 0 0 0 0 3 0 1 1@@
+	File stride size set to 17 * record size.
+
+@@P 558 0 0 516 0 0 0 0 0 4 0 1 1@@
+                                                                    random    random      bkwd     record     stride                                        
+
+@@P 3230 1119 0 1875 0 0 0 0 0 4 0 2 4@@
+              kB  reclen    write    rewrite      read    reread      read     write      read    rewrite       read    fwrite  frewrite     fread   freread
+
+@@P 2104 0 0 1875 0 0 0 0 0 3 0 2 1@@
+            4096       1    498054    569917    393316    548106    334968    458627    334394     463191     333876    475284    475229    149844    167979
+
+@@P 3102549 7043 5 2447668 0 0 0 113 9 196 40 82044 73@@
+
+
+@@P 37 0 0 24 0 0 0 0 0 3 0 1 1@@
+iozone test complete.
+
+@@P 278 0 0 268 0 0 0 0 0 4 0 1 1@@
+iozone throughput write/read measurements
+
+@@P 6905 0 0 502 6358 0 0 0 0 3 0 2 1@@
+	Iozone: Performance Test of File I/O
+
+@@P 1474649 39066 22 508 4452 11 0 124 133 171 4 51 187@@
+	        Version $Revision: 3.506 $
+
+@@P 463 0 0 434 0 0 0 0 0 3 0 1 1@@
+		Compiled for 64 bit mode.
+
+@@P 332 0 0 332 0 0 0 0 0 0 0 0 0@@
+		Build: linux 
+
+@@P 223 0 0 197 0 0 0 0 0 3 0 1 1@@
+
+
+@@P 16 0 0 16 0 0 0 0 0 0 0 0 0@@
+	Contributors:William Norcott, Don Capps, Isom Crawford, Kirby Collins
+
+@@P 880 0 0 850 0 0 0 0 0 4 0 1 1@@
+	             Al Slater, Scott Rhine, Mike Wisner, Ken Goss
+
+@@P 749 0 0 721 0 0 0 0 0 3 0 1 1@@
+	             Steve Landherr, Brad Smith, Mark Kelly, Dr. Alain CYR,
+
+@@P 856 0 0 827 0 0 0 0 0 3 0 1 1@@
+	             Randy Dunlap, Mark Montague, Dan Million, Gavin Brebner,
+
+@@P 881 0 0 852 0 0 0 0 0 3 0 1 1@@
+	             Jean-Marc Zucconi, Jeff Blomberg, Benny Halevy, Dave Boone,
+
+@@P 916 0 0 887 0 0 0 0 0 4 0 1 1@@
+	             Erik Habbinga, Kris Strecker, Walter Wong, Joshua Root,
+
+@@P 869 0 0 840 0 0 0 0 0 4 0 1 1@@
+	             Fabrice Bacchella, Zhenghua Xue, Qin Li, Darren Sawyer,
+
+@@P 868 0 0 839 0 0 0 0 0 3 0 1 1@@
+	             Vangel Bojaxhi, Ben England, Vikentsi Lapa,
+
+@@P 725 0 0 697 0 0 0 0 0 3 0 1 1@@
+	             Alexey Skidanov, Sudhir Kumar.
+
+@@P 570 0 0 542 0 0 0 0 0 3 0 1 1@@
+
+
+@@P 15 0 0 15 0 0 0 0 0 0 0 0 0@@
+	Run began: Thu Jan  1 00:04:02 1970
+
+@@P 474 0 0 447 0 0 0 0 0 3 0 1 1@@
+
+
+@@P 16 0 0 16 0 0 0 0 0 0 0 0 0@@
+	Record Size 1 kB
+
+@@P 247 0 0 220 0 0 0 0 0 3 0 1 1@@
+	File size set to 1024 kB
+
+@@P 343 0 0 316 0 0 0 0 0 3 0 1 1@@
+	Setting no_unlink
+
+@@P 260 0 0 233 0 0 0 0 0 4 0 1 1@@
+	Command line used: iozone -t 4 -i 0 -i 1 -r 1k -s 1m -w
+
+@@P 1704 585 0 787 0 0 0 0 0 4 0 14 2@@
+	Output is in kBytes/sec
+
+@@P 952 620 0 311 0 0 0 0 0 3 0 2 3@@
+	Time Resolution = 0.000001 seconds.
+
+@@P 2467 1884 0 444 0 0 0 0 0 3 0 1 11@@
+	Processor cache size set to 1024 kBytes.
+
+@@P 544 0 0 503 0 0 0 0 0 3 0 1 1@@
+	Processor cache line size set to 32 bytes.
+
+@@P 570 0 0 528 0 0 0 0 0 3 0 1 1@@
+	File stride size set to 17 * record size.
+
+@@P 558 0 0 516 0 0 0 0 0 4 0 1 1@@
+	Throughput test with 4 processes
+
+@@P 459 0 0 408 0 0 0 0 0 4 0 1 1@@
+	Each process writes a 1024 kByte file in 1 kByte records
+
+@@P 9436 8528 110 693 0 0 0 0 0 3 0 7 9@@
+
+
+@@P 533137 8806 0 360546 38855 64 0 51 98514 41 15 4162 91@@
+	Children see throughput for  4 initial writers 	=  521916.41 kB/sec
+
+@@P 990 49 0 823 0 0 0 0 0 4 0 1 4@@
+	Parent sees throughput for  4 initial writers 	=   25490.39 kB/sec
+
+@@P 1453 500 0 812 0 0 0 0 0 3 0 1 2@@
+	Min throughput per process 			=       0.00 kB/sec 
+
+@@P 707 0 0 621 0 0 0 0 0 3 0 1 1@@
+	Max throughput per process 			=  521916.41 kB/sec
+
+@@P 710 0 0 610 0 0 0 0 0 3 0 1 1@@
+	Avg throughput per process 			=  130479.10 kB/sec
+
+@@P 709 0 0 610 0 0 0 0 0 3 0 1 1@@
+	Min xfer 					=       0.00 kB
+
+@@P 444 0 0 374 0 0 0 0 0 3 0 1 1@@
+
+
+@@P 20200697 6053 0 86130 38509 60 0 19992071 70930 21 17 1086 77@@
+	Children see throughput for  4 rewriters 	=  525937.31 kB/sec
+
+@@P 886 19 0 751 0 0 0 0 0 4 0 1 4@@
+	Parent sees throughput for  4 rewriters 	=   94308.34 kB/sec
+
+@@P 878 0 0 740 0 0 0 0 0 3 0 1 1@@
+	Min throughput per process 			=       0.00 kB/sec 
+
+@@P 708 0 0 622 0 0 0 0 0 4 0 1 1@@
+	Max throughput per process 			=  525937.31 kB/sec
+
+@@P 709 0 0 611 0 0 0 0 0 3 0 1 1@@
+	Avg throughput per process 			=  131484.33 kB/sec
+
+@@P 710 0 0 610 0 0 0 0 0 4 0 1 1@@
+	Min xfer 					=       0.00 kB
+
+@@P 444 0 0 374 0 0 0 0 0 3 0 1 1@@
+
+
+@@P 20227195 6541 0 16094 137611 62 0 19988619 71142 3 12 1090 68@@
+	Children see throughput for  4 readers 		=  531395.94 kB/sec
+
+@@P 874 19 0 741 0 0 0 0 0 3 0 1 4@@
+	Parent sees throughput for  4 readers 		=   73945.70 kB/sec
+
+@@P 865 0 0 728 0 0 0 0 0 3 0 1 1@@
+	Min throughput per process 			=       0.00 kB/sec 
+
+@@P 708 0 0 623 0 0 0 0 0 3 0 1 1@@
+	Max throughput per process 			=  531395.94 kB/sec
+
+@@P 710 0 0 611 0 0 0 0 0 4 0 1 1@@
+	Avg throughput per process 			=  132848.98 kB/sec
+
+@@P 709 0 0 610 0 0 0 0 0 4 0 1 1@@
+	Min xfer 					=       0.00 kB
+
+@@P 444 0 0 373 0 0 0 0 0 3 0 1 1@@
+
+
+@@P 20194079 6356 0 16127 138208 62 0 19954862 71333 4 12 1090 68@@
+	Children see throughput for 4 re-readers 	=  530295.19 kB/sec
+
+@@P 884 17 0 752 0 0 0 0 0 4 0 1 4@@
+	Parent sees throughput for 4 re-readers 	=   73929.68 kB/sec
+
+@@P 875 0 0 741 0 0 0 0 0 4 0 1 1@@
+	Min throughput per process 			=       0.00 kB/sec 
+
+@@P 707 0 0 622 0 0 0 0 0 3 0 1 1@@
+	Max throughput per process 			=  530295.19 kB/sec
+
+@@P 710 0 0 611 0 0 0 0 0 3 0 1 1@@
+	Avg throughput per process 			=  132573.80 kB/sec
+
+@@P 710 0 0 610 0 0 0 0 0 4 0 1 1@@
+	Min xfer 					=       0.00 kB
+
+@@P 444 0 0 374 0 0 0 0 0 3 0 1 1@@
+
+
+@@P 39954652 70 0 27 0 0 0 39954527 0 3 0 5 3@@
+
+
+@@P 33 0 0 23 0 0 0 0 0 4 0 1 1@@
+
+
+@@P 36 0 0 24 0 0 0 0 0 3 0 1 1@@
+iozone test complete.
+
+@@P 277 0 0 267 0 0 0 0 0 3 0 1 1@@
+iozone throughput random-read measurements
+
+@@P 6945 8 0 514 6373 0 0 0 0 4 0 2 3@@
+	Iozone: Performance Test of File I/O
+
+@@P 1474130 39068 20 509 3947 12 0 124 133 159 4 51 186@@
+	        Version $Revision: 3.506 $
+
+@@P 463 0 0 435 0 0 0 0 0 3 0 1 1@@
+		Compiled for 64 bit mode.
+
+@@P 332 0 0 332 0 0 0 0 0 0 0 0 0@@
+		Build: linux 
+
+@@P 224 0 0 198 0 0 0 0 0 4 0 1 1@@
+
+
+@@P 16 0 0 16 0 0 0 0 0 0 0 0 0@@
+	Contributors:William Norcott, Don Capps, Isom Crawford, Kirby Collins
+
+@@P 880 0 0 851 0 0 0 0 0 3 0 1 1@@
+	             Al Slater, Scott Rhine, Mike Wisner, Ken Goss
+
+@@P 749 0 0 721 0 0 0 0 0 3 0 1 1@@
+	             Steve Landherr, Brad Smith, Mark Kelly, Dr. Alain CYR,
+
+@@P 856 0 0 827 0 0 0 0 0 3 0 1 1@@
+	             Randy Dunlap, Mark Montague, Dan Million, Gavin Brebner,
+
+@@P 881 0 0 852 0 0 0 0 0 3 0 1 1@@
+	             Jean-Marc Zucconi, Jeff Blomberg, Benny Halevy, Dave Boone,
+
+@@P 916 0 0 887 0 0 0 0 0 3 0 1 1@@
+	             Erik Habbinga, Kris Strecker, Walter Wong, Joshua Root,
+
+@@P 868 0 0 839 0 0 0 0 0 3 0 1 1@@
+	             Fabrice Bacchella, Zhenghua Xue, Qin Li, Darren Sawyer,
+
+@@P 869 0 0 840 0 0 0 0 0 3 0 1 1@@
+	             Vangel Bojaxhi, Ben England, Vikentsi Lapa,
+
+@@P 725 0 0 697 0 0 0 0 0 4 0 1 1@@
+	             Alexey Skidanov, Sudhir Kumar.
+
+@@P 570 0 0 542 0 0 0 0 0 3 0 1 1@@
+
+
+@@P 15 0 0 15 0 0 0 0 0 0 0 0 0@@
+	Run began: Thu Jan  1 00:04:12 1970
+
+@@P 475 0 0 447 0 0 0 0 0 4 0 1 1@@
+
+
+@@P 15 0 0 15 0 0 0 0 0 0 0 0 0@@
+	Record Size 1 kB
+
+@@P 247 0 0 221 0 0 0 0 0 3 0 1 1@@
+	File size set to 1024 kB
+
+@@P 343 0 0 316 0 0 0 0 0 3 0 1 1@@
+	Setting no_unlink
+
+@@P 259 0 0 232 0 0 0 0 0 4 0 1 1@@
+	Command line used: iozone -t 4 -i 0 -i 2 -r 1k -s 1m -w
+
+@@P 1718 584 0 786 0 0 0 0 0 16 0 14 3@@
+	Output is in kBytes/sec
+
+@@P 952 620 0 312 0 0 0 0 0 3 0 2 3@@
+	Time Resolution = 0.000001 seconds.
+
+@@P 2482 1883 0 445 0 0 0 0 0 3 2 1 12@@
+	Processor cache size set to 1024 kBytes.
+
+@@P 544 0 0 503 0 0 0 0 0 4 0 1 1@@
+	Processor cache line size set to 32 bytes.
+
+@@P 569 0 0 526 0 0 0 0 0 3 0 1 1@@
+	File stride size set to 17 * record size.
+
+@@P 558 0 0 516 0 0 0 0 0 3 0 1 1@@
+	Throughput test with 4 processes
+
+@@P 460 0 0 409 0 0 0 0 0 4 0 1 1@@
+	Each process writes a 1024 kByte file in 1 kByte records
+
+@@P 3091 2180 111 694 0 0 0 0 0 3 0 7 9@@
+
+
+@@P 459223 8667 0 329881 38808 62 0 51 55416 9 16 4158 89@@
+	Children see throughput for  4 initial writers 	=  523517.38 kB/sec
+
+@@P 990 49 0 823 0 0 0 0 0 3 0 1 4@@
+	Parent sees throughput for  4 initial writers 	=   27595.87 kB/sec
+
+@@P 1453 501 0 811 0 0 0 0 0 3 0 1 2@@
+	Min throughput per process 			=       0.00 kB/sec 
+
+@@P 707 0 0 621 0 0 0 0 0 4 0 1 1@@
+	Max throughput per process 			=  523517.38 kB/sec
+
+@@P 710 0 0 610 0 0 0 0 0 3 0 1 1@@
+	Avg throughput per process 			=  130879.34 kB/sec
+
+@@P 709 0 0 610 0 0 0 0 0 3 0 1 1@@
+	Min xfer 					=       0.00 kB
+
+@@P 444 0 0 374 0 0 0 0 0 3 0 1 1@@
+
+
+@@P 20118215 6058 0 74868 38454 67 0 19920954 70932 10 10 1086 73@@
+	Children see throughput for  4 rewriters 	=  526207.62 kB/sec
+
+@@P 886 19 0 751 0 0 0 0 0 4 0 1 4@@
+	Parent sees throughput for  4 rewriters 	=  105328.12 kB/sec
+
+@@P 878 0 0 741 0 0 0 0 0 3 0 1 1@@
+	Min throughput per process 			=       0.00 kB/sec 
+
+@@P 734 0 0 622 0 0 0 0 0 16 2 1 3@@
+	Max throughput per process 			=  526207.62 kB/sec
+
+@@P 709 0 0 610 0 0 0 0 0 4 0 1 1@@
+	Avg throughput per process 			=  131551.91 kB/sec
+
+@@P 710 0 0 611 0 0 0 0 0 3 0 1 1@@
+	Min xfer 					=       0.00 kB
+
+@@P 444 0 0 373 0 0 0 0 0 3 0 1 1@@
+
+
+@@P 40241513 7755 15 18021 138203 67 0 39996227 64171 4 12 2124 98@@
+	Children see throughput for 4 random readers 	=  424016.56 kB/sec
+
+@@P 932 17 0 799 0 0 0 0 0 4 0 1 4@@
+	Parent sees throughput for 4 random readers 	=   70909.22 kB/sec
+
+@@P 923 0 0 787 0 0 0 0 0 4 0 1 1@@
+	Min throughput per process 			=       0.00 kB/sec 
+
+@@P 708 0 0 622 0 0 0 0 0 4 0 1 1@@
+	Max throughput per process 			=  424016.56 kB/sec
+
+@@P 709 0 0 610 0 0 0 0 0 3 0 1 1@@
+	Avg throughput per process 			=  106004.14 kB/sec
+
+@@P 710 0 0 611 0 0 0 0 0 3 0 1 1@@
+	Min xfer 					=       0.00 kB
+
+@@P 444 0 0 373 0 0 0 0 0 4 0 1 1@@
+
+
+@@P 40493560 6302 17 284202 145772 64 0 39949221 63922 87 14 8268 100@@
+	Children see throughput for 4 random writers 	=  425072.66 kB/sec
+
+@@P 933 17 0 800 0 0 0 0 0 3 0 1 4@@
+	Parent sees throughput for 4 random writers 	=   23051.64 kB/sec
+
+@@P 923 0 0 788 0 0 0 0 0 4 0 1 1@@
+	Min throughput per process 			=       0.00 kB/sec 
+
+@@P 708 0 0 623 0 0 0 0 0 3 0 1 1@@
+	Max throughput per process 			=  425072.66 kB/sec
+
+@@P 710 0 0 610 0 0 0 0 0 4 0 1 1@@
+	Avg throughput per process 			=  106268.16 kB/sec
+
+@@P 710 0 0 611 0 0 0 0 0 3 0 1 1@@
+	Min xfer 					=       0.00 kB
+
+@@P 444 0 0 373 0 0 0 0 0 4 0 1 1@@
+
+
+@@P 39956517 687 0 26 0 0 0 39955776 0 3 0 5 2@@
+
+
+@@P 33 0 0 23 0 0 0 0 0 3 0 1 1@@
+
+
+@@P 36 0 0 23 0 0 0 0 0 3 0 1 1@@
+iozone test complete.
+
+@@P 277 0 0 267 0 0 0 0 0 4 0 1 1@@
+iozone throughput read-backwards measurements
+
+@@P 6981 8 0 549 6373 0 0 0 0 3 0 2 3@@
+	Iozone: Performance Test of File I/O
+
+@@P 1474101 39059 23 509 3928 11 0 127 133 172 3 51 186@@
+	        Version $Revision: 3.506 $
+
+@@P 463 0 0 435 0 0 0 0 0 3 0 1 1@@
+		Compiled for 64 bit mode.
+
+@@P 332 0 0 332 0 0 0 0 0 0 0 0 0@@
+		Build: linux 
+
+@@P 223 0 0 196 0 0 0 0 0 4 0 1 1@@
+
+
+@@P 15 0 0 15 0 0 0 0 0 0 0 0 0@@
+	Contributors:William Norcott, Don Capps, Isom Crawford, Kirby Collins
+
+@@P 881 0 0 852 0 0 0 0 0 3 0 1 1@@
+	             Al Slater, Scott Rhine, Mike Wisner, Ken Goss
+
+@@P 749 0 0 720 0 0 0 0 0 4 0 1 1@@
+	             Steve Landherr, Brad Smith, Mark Kelly, Dr. Alain CYR,
+
+@@P 857 0 0 828 0 0 0 0 0 3 0 1 1@@
+	             Randy Dunlap, Mark Montague, Dan Million, Gavin Brebner,
+
+@@P 881 0 0 852 0 0 0 0 0 4 0 1 1@@
+	             Jean-Marc Zucconi, Jeff Blomberg, Benny Halevy, Dave Boone,
+
+@@P 916 0 0 887 0 0 0 0 0 3 0 1 1@@
+	             Erik Habbinga, Kris Strecker, Walter Wong, Joshua Root,
+
+@@P 868 0 0 839 0 0 0 0 0 3 0 1 1@@
+	             Fabrice Bacchella, Zhenghua Xue, Qin Li, Darren Sawyer,
+
+@@P 869 0 0 840 0 0 0 0 0 3 0 1 1@@
+	             Vangel Bojaxhi, Ben England, Vikentsi Lapa,
+
+@@P 725 0 0 697 0 0 0 0 0 4 0 1 1@@
+	             Alexey Skidanov, Sudhir Kumar.
+
+@@P 570 0 0 542 0 0 0 0 0 3 0 1 1@@
+
+
+@@P 16 0 0 16 0 0 0 0 0 0 0 0 0@@
+	Run began: Thu Jan  1 00:04:26 1970
+
+@@P 475 0 0 447 0 0 0 0 0 4 0 1 1@@
+
+
+@@P 15 0 0 15 0 0 0 0 0 0 0 0 0@@
+	Record Size 1 kB
+
+@@P 247 0 0 221 0 0 0 0 0 3 0 1 1@@
+	File size set to 1024 kB
+
+@@P 343 0 0 316 0 0 0 0 0 3 0 1 1@@
+	Setting no_unlink
+
+@@P 259 0 0 232 0 0 0 0 0 3 0 1 1@@
+	Command line used: iozone -t 4 -i 0 -i 3 -r 1k -s 1m -w
+
+@@P 1717 583 0 782 0 0 0 0 0 15 0 14 3@@
+	Output is in kBytes/sec
+
+@@P 951 619 0 311 0 0 0 0 0 3 0 2 3@@
+	Time Resolution = 0.000001 seconds.
+
+@@P 2481 1884 0 445 0 0 0 0 0 3 2 1 12@@
+	Processor cache size set to 1024 kBytes.
+
+@@P 544 0 0 503 0 0 0 0 0 3 0 1 1@@
+	Processor cache line size set to 32 bytes.
+
+@@P 570 0 0 528 0 0 0 0 0 3 0 1 1@@
+	File stride size set to 17 * record size.
+
+@@P 558 0 0 516 0 0 0 0 0 4 0 1 1@@
+	Throughput test with 4 processes
+
+@@P 460 0 0 409 0 0 0 0 0 4 0 1 1@@
+	Each process writes a 1024 kByte file in 1 kByte records
+
+@@P 3091 2181 109 693 0 0 0 0 0 3 0 7 9@@
+
+
+@@P 426352 8665 0 297011 38813 62 0 53 55418 10 14 4158 89@@
+	Children see throughput for  4 initial writers 	=  520325.19 kB/sec
+
+@@P 990 49 0 823 0 0 0 0 0 3 0 1 4@@
+	Parent sees throughput for  4 initial writers 	=   30276.15 kB/sec
+
+@@P 1453 501 0 811 0 0 0 0 0 3 0 1 2@@
+	Min throughput per process 			=       0.00 kB/sec 
+
+@@P 707 0 0 622 0 0 0 0 0 3 0 1 1@@
+	Max throughput per process 			=  520325.19 kB/sec
+
+@@P 710 0 0 610 0 0 0 0 0 3 0 1 1@@
+	Avg throughput per process 			=  130081.30 kB/sec
+
+@@P 710 0 0 610 0 0 0 0 0 3 0 1 1@@
+	Min xfer 					=       0.00 kB
+
+@@P 444 0 0 374 0 0 0 0 0 3 0 1 1@@
+
+
+@@P 20261982 6045 0 79999 137717 65 0 19960271 71022 20 13 1090 75@@
+	Children see throughput for  4 rewriters 	=  533611.25 kB/sec
+
+@@P 883 18 0 751 0 0 0 0 0 3 0 1 4@@
+	Parent sees throughput for  4 rewriters 	=   50796.17 kB/sec
+
+@@P 878 0 0 740 0 0 0 0 0 3 0 1 1@@
+	Min throughput per process 			=       0.00 kB/sec 
+
+@@P 708 0 0 622 0 0 0 0 0 4 0 1 1@@
+	Max throughput per process 			=  533611.25 kB/sec
+
+@@P 705 0 0 609 0 0 0 0 0 3 0 1 1@@
+	Avg throughput per process 			=  133402.81 kB/sec
+
+@@P 709 0 0 610 0 0 0 0 0 3 0 1 1@@
+	Min xfer 					=       0.00 kB
+
+@@P 444 0 0 374 0 0 0 0 0 3 0 1 1@@
+
+
+@@P 40237520 6315 0 18329 138154 64 0 39993338 71432 3 12 2124 69@@
+	Children see throughput for 4 reverse readers 	=  425072.66 kB/sec
+
+@@P 944 19 0 812 0 0 0 0 0 3 0 1 4@@
+	Parent sees throughput for 4 reverse readers 	=   71339.00 kB/sec
+
+@@P 935 0 0 799 0 0 0 0 0 4 0 1 1@@
+	Min throughput per process 			=       0.00 kB/sec 
+
+@@P 707 0 0 621 0 0 0 0 0 3 0 1 1@@
+	Max throughput per process 			=  425072.66 kB/sec
+
+@@P 710 0 0 610 0 0 0 0 0 3 0 1 1@@
+	Avg throughput per process 			=  106268.16 kB/sec
+
+@@P 709 0 0 610 0 0 0 0 0 3 0 1 1@@
+	Min xfer 					=       0.00 kB
+
+@@P 444 0 0 374 0 0 0 0 0 3 0 1 1@@
+
+
+@@P 39950083 621 0 25 0 0 0 39949405 0 3 0 5 3@@
+
+
+@@P 34 0 0 24 0 0 0 0 0 4 0 1 1@@
+
+
+@@P 36 0 0 24 0 0 0 0 0 3 0 1 1@@
+iozone test complete.
+
+@@P 278 0 0 268 0 0 0 0 0 4 0 1 1@@
+iozone throughput stride-read measurements
+
+@@P 6944 8 0 514 6372 0 0 0 0 4 0 2 3@@
+	Iozone: Performance Test of File I/O
+
+@@P 1474087 39062 21 508 3927 11 0 119 132 162 5 49 186@@
+	        Version $Revision: 3.506 $
+
+@@P 464 0 0 436 0 0 0 0 0 4 0 1 1@@
+		Compiled for 64 bit mode.
+
+@@P 332 0 0 332 0 0 0 0 0 0 0 0 0@@
+		Build: linux 
+
+@@P 223 0 0 196 0 0 0 0 0 3 0 1 1@@
+
+
+@@P 15 0 0 15 0 0 0 0 0 0 0 0 0@@
+	Contributors:William Norcott, Don Capps, Isom Crawford, Kirby Collins
+
+@@P 881 0 0 852 0 0 0 0 0 3 0 1 1@@
+	             Al Slater, Scott Rhine, Mike Wisner, Ken Goss
+
+@@P 748 0 0 719 0 0 0 0 0 4 0 1 1@@
+	             Steve Landherr, Brad Smith, Mark Kelly, Dr. Alain CYR,
+
+@@P 857 0 0 828 0 0 0 0 0 3 0 1 1@@
+	             Randy Dunlap, Mark Montague, Dan Million, Gavin Brebner,
+
+@@P 881 0 0 852 0 0 0 0 0 4 0 1 1@@
+	             Jean-Marc Zucconi, Jeff Blomberg, Benny Halevy, Dave Boone,
+
+@@P 916 0 0 887 0 0 0 0 0 3 0 1 1@@
+	             Erik Habbinga, Kris Strecker, Walter Wong, Joshua Root,
+
+@@P 868 0 0 839 0 0 0 0 0 3 0 1 1@@
+	             Fabrice Bacchella, Zhenghua Xue, Qin Li, Darren Sawyer,
+
+@@P 869 0 0 840 0 0 0 0 0 3 0 1 1@@
+	             Vangel Bojaxhi, Ben England, Vikentsi Lapa,
+
+@@P 724 0 0 695 0 0 0 0 0 4 0 1 1@@
+	             Alexey Skidanov, Sudhir Kumar.
+
+@@P 570 0 0 542 0 0 0 0 0 3 0 1 1@@
+
+
+@@P 16 0 0 16 0 0 0 0 0 0 0 0 0@@
+	Run began: Thu Jan  1 00:04:36 1970
+
+@@P 474 0 0 446 0 0 0 0 0 4 0 1 1@@
+
+
+@@P 15 0 0 15 0 0 0 0 0 0 0 0 0@@
+	Record Size 1 kB
+
+@@P 248 0 0 221 0 0 0 0 0 4 0 1 1@@
+	File size set to 1024 kB
+
+@@P 343 0 0 316 0 0 0 0 0 4 0 1 1@@
+	Setting no_unlink
+
+@@P 259 0 0 233 0 0 0 0 0 3 0 1 1@@
+	Command line used: iozone -t 4 -i 0 -i 5 -r 1k -s 1m -w
+
+@@P 1717 584 0 783 0 0 0 0 0 16 0 14 3@@
+	Output is in kBytes/sec
+
+@@P 952 619 0 312 0 0 0 0 0 3 0 2 3@@
+	Time Resolution = 0.000001 seconds.
+
+@@P 2481 1883 0 445 0 0 0 0 0 3 2 1 12@@
+	Processor cache size set to 1024 kBytes.
+
+@@P 544 0 0 503 0 0 0 0 0 3 0 1 1@@
+	Processor cache line size set to 32 bytes.
+
+@@P 570 0 0 528 0 0 0 0 0 3 0 1 1@@
+	File stride size set to 17 * record size.
+
+@@P 558 0 0 516 0 0 0 0 0 4 0 1 1@@
+	Throughput test with 4 processes
+
+@@P 459 0 0 408 0 0 0 0 0 4 0 1 1@@
+	Each process writes a 1024 kByte file in 1 kByte records
+
+@@P 3092 2180 111 694 0 0 0 0 0 3 0 7 9@@
+
+
+@@P 462313 8660 0 332994 38809 63 0 53 55420 9 14 4158 89@@
+	Children see throughput for  4 initial writers 	=  520589.72 kB/sec
+
+@@P 990 48 0 824 0 0 0 0 0 3 0 1 4@@
+	Parent sees throughput for  4 initial writers 	=   27366.51 kB/sec
+
+@@P 1454 501 0 812 0 0 0 0 0 4 0 1 2@@
+	Min throughput per process 			=       0.00 kB/sec 
+
+@@P 708 0 0 623 0 0 0 0 0 3 0 1 1@@
+	Max throughput per process 			=  520589.72 kB/sec
+
+@@P 711 0 0 611 0 0 0 0 0 4 0 1 1@@
+	Avg throughput per process 			=  130147.43 kB/sec
+
+@@P 710 0 0 610 0 0 0 0 0 4 0 1 1@@
+	Min xfer 					=       0.00 kB
+
+@@P 444 0 0 374 0 0 0 0 0 3 0 1 1@@
+
+
+@@P 20214564 6046 0 74978 137751 60 0 19917888 70990 9 13 1090 74@@
+	Children see throughput for  4 rewriters 	=  533611.25 kB/sec
+
+@@P 883 19 0 752 0 0 0 0 0 3 0 1 4@@
+	Parent sees throughput for  4 rewriters 	=   52090.75 kB/sec
+
+@@P 878 0 0 740 0 0 0 0 0 4 0 1 1@@
+	Min throughput per process 			=       0.00 kB/sec 
+
+@@P 708 0 0 623 0 0 0 0 0 3 0 1 1@@
+	Max throughput per process 			=  533611.25 kB/sec
+
+@@P 731 0 0 609 0 0 0 0 0 16 1 1 3@@
+	Avg throughput per process 			=  133402.81 kB/sec
+
+@@P 709 0 0 609 0 0 0 0 0 3 0 1 1@@
+	Min xfer 					=       0.00 kB
+
+@@P 444 0 0 374 0 0 0 0 0 3 0 1 1@@
+
+
+@@P 40241622 6314 0 18016 138178 63 0 39997529 71423 4 12 2116 69@@
+	Children see throughput for 4 stride readers 	=  423315.41 kB/sec
+
+@@P 933 17 0 799 0 0 0 0 0 3 0 1 4@@
+	Parent sees throughput for 4 stride readers 	=   71378.78 kB/sec
+
+@@P 923 0 0 788 0 0 0 0 0 4 0 1 1@@
+	Min throughput per process 			=       0.00 kB/sec 
+
+@@P 708 0 0 623 0 0 0 0 0 3 0 1 1@@
+	Max throughput per process 			=  423315.41 kB/sec
+
+@@P 711 0 0 611 0 0 0 0 0 4 0 1 1@@
+	Avg throughput per process 			=  105828.85 kB/sec
+
+@@P 710 0 0 611 0 0 0 0 0 4 0 1 1@@
+	Min xfer 					=       0.00 kB
+
+@@P 444 0 0 373 0 0 0 0 0 4 0 1 1@@
+
+
+@@P 39950205 622 0 26 0 0 0 39949526 0 3 0 5 3@@
+
+
+@@P 33 0 0 23 0 0 0 0 0 4 0 1 1@@
+
+
+@@P 36 0 0 24 0 0 0 0 0 3 0 1 1@@
+iozone test complete.
+
+@@P 277 0 0 267 0 0 0 0 0 3 0 1 1@@
+iozone throughput fwrite/fread measurements
+
+@@P 6956 8 0 526 6372 0 0 0 0 4 0 2 3@@
+	Iozone: Performance Test of File I/O
+
+@@P 1474088 39057 20 510 3927 12 0 120 133 159 3 49 186@@
+	        Version $Revision: 3.506 $
+
+@@P 463 0 0 435 0 0 0 0 0 3 0 1 1@@
+		Compiled for 64 bit mode.
+
+@@P 332 0 0 332 0 0 0 0 0 0 0 0 0@@
+		Build: linux 
+
+@@P 223 0 0 197 0 0 0 0 0 3 0 1 1@@
+
+
+@@P 16 0 0 16 0 0 0 0 0 0 0 0 0@@
+	Contributors:William Norcott, Don Capps, Isom Crawford, Kirby Collins
+
+@@P 880 0 0 850 0 0 0 0 0 3 0 1 1@@
+	             Al Slater, Scott Rhine, Mike Wisner, Ken Goss
+
+@@P 749 0 0 721 0 0 0 0 0 3 0 1 1@@
+	             Steve Landherr, Brad Smith, Mark Kelly, Dr. Alain CYR,
+
+@@P 856 0 0 827 0 0 0 0 0 3 0 1 1@@
+	             Randy Dunlap, Mark Montague, Dan Million, Gavin Brebner,
+
+@@P 881 0 0 852 0 0 0 0 0 3 0 1 1@@
+	             Jean-Marc Zucconi, Jeff Blomberg, Benny Halevy, Dave Boone,
+
+@@P 916 0 0 887 0 0 0 0 0 3 0 1 1@@
+	             Erik Habbinga, Kris Strecker, Walter Wong, Joshua Root,
+
+@@P 869 0 0 840 0 0 0 0 0 4 0 1 1@@
+	             Fabrice Bacchella, Zhenghua Xue, Qin Li, Darren Sawyer,
+
+@@P 868 0 0 838 0 0 0 0 0 3 0 1 1@@
+	             Vangel Bojaxhi, Ben England, Vikentsi Lapa,
+
+@@P 725 0 0 697 0 0 0 0 0 3 0 1 1@@
+	             Alexey Skidanov, Sudhir Kumar.
+
+@@P 570 0 0 542 0 0 0 0 0 3 0 1 1@@
+
+
+@@P 15 0 0 15 0 0 0 0 0 0 0 0 0@@
+	Run began: Thu Jan  1 00:04:47 1970
+
+@@P 475 0 0 448 0 0 0 0 0 3 0 1 1@@
+
+
+@@P 16 0 0 16 0 0 0 0 0 0 0 0 0@@
+	Record Size 1 kB
+
+@@P 247 0 0 221 0 0 0 0 0 3 0 1 1@@
+	File size set to 1024 kB
+
+@@P 343 0 0 317 0 0 0 0 0 3 0 1 1@@
+	Setting no_unlink
+
+@@P 260 0 0 233 0 0 0 0 0 4 0 1 1@@
+	Command line used: iozone -t 4 -i 6 -i 7 -r 1k -s 1m -w
+
+@@P 1718 584 0 784 0 0 0 0 0 17 0 14 3@@
+	Output is in kBytes/sec
+
+@@P 952 620 0 312 0 0 0 0 0 3 0 2 3@@
+	Time Resolution = 0.000001 seconds.
+
+@@P 2480 1883 0 443 0 0 0 0 0 3 2 1 12@@
+	Processor cache size set to 1024 kBytes.
+
+@@P 545 0 0 504 0 0 0 0 0 3 0 1 1@@
+	Processor cache line size set to 32 bytes.
+
+@@P 570 0 0 527 0 0 0 0 0 4 0 1 1@@
+	File stride size set to 17 * record size.
+
+@@P 557 0 0 516 0 0 0 0 0 3 0 1 1@@
+	Throughput test with 4 processes
+
+@@P 460 0 0 409 0 0 0 0 0 3 0 1 1@@
+	Each process writes a 1024 kByte file in 1 kByte records
+
+@@P 3091 2183 109 692 0 0 0 0 0 3 0 7 9@@
+
+
+@@P 474258 3619 0 347756 38853 63 0 50 60126 9 16 4169 89@@
+	Children see throughput for  4 fwriters 	= 1851065.12 kB/sec
+
+@@P 872 17 0 741 0 0 0 0 0 3 0 1 4@@
+	Parent sees throughput for  4 fwriters 		=  105889.04 kB/sec
+
+@@P 878 0 0 741 0 0 0 0 0 3 0 1 1@@
+	Min throughput per process 			=  454908.94 kB/sec 
+
+@@P 722 0 0 622 0 0 0 0 0 3 0 1 1@@
+	Max throughput per process 			=  466514.81 kB/sec
+
+@@P 709 0 0 610 0 0 0 0 0 3 0 1 1@@
+	Avg throughput per process 			=  462766.28 kB/sec
+
+@@P 710 0 0 611 0 0 0 0 0 3 0 1 1@@
+	Min xfer 					=    1024.00 kB
+
+@@P 453 0 0 374 0 0 0 0 0 4 0 1 1@@
+
+
+@@P 20384816 7281 0 100139 138223 61 0 19911573 66657 27 19 4170 80@@
+	Children see throughput for  4 freaders 	=  500777.62 kB/sec
+
+@@P 874 17 0 741 0 0 0 0 0 3 0 1 4@@
+	Parent sees throughput for  4 freaders 		=  109779.96 kB/sec
+
+@@P 878 0 0 740 0 0 0 0 0 4 0 1 1@@
+	Min throughput per process 			=   63311.49 kB/sec 
+
+@@P 722 0 0 623 0 0 0 0 0 3 0 1 1@@
+	Max throughput per process 			=  166179.81 kB/sec
+
+@@P 709 0 0 609 0 0 0 0 0 3 0 1 1@@
+	Avg throughput per process 			=  125194.41 kB/sec
+
+@@P 710 0 0 611 0 0 0 0 0 3 0 1 1@@
+	Min xfer 					=    1024.00 kB
+
+@@P 452 0 0 373 0 0 0 0 0 3 0 1 1@@
+
+
+@@P 39920642 0 0 26 0 0 0 39920591 0 3 0 5 1@@
+
+
+@@P 33 0 0 23 0 0 0 0 0 4 0 1 1@@
+
+
+@@P 36 0 0 24 0 0 0 0 0 3 0 1 1@@
+iozone test complete.
+
+@@P 277 0 0 267 0 0 0 0 0 3 0 1 1@@
+iozone throughput pwrite/pread measurements
+
+@@P 6955 8 0 525 6372 0 0 0 0 4 0 2 3@@
+	Iozone: Performance Test of File I/O
+
+@@P 1473861 39057 19 509 3761 12 0 130 43 171 4 53 186@@
+	        Version $Revision: 3.506 $
+
+@@P 463 0 0 435 0 0 0 0 0 3 0 1 1@@
+		Compiled for 64 bit mode.
+
+@@P 332 0 0 332 0 0 0 0 0 0 0 0 0@@
+		Build: linux 
+
+@@P 223 0 0 196 0 0 0 0 0 4 0 1 1@@
+
+
+@@P 15 0 0 15 0 0 0 0 0 0 0 0 0@@
+	Contributors:William Norcott, Don Capps, Isom Crawford, Kirby Collins
+
+@@P 881 0 0 852 0 0 0 0 0 3 0 1 1@@
+	             Al Slater, Scott Rhine, Mike Wisner, Ken Goss
+
+@@P 749 0 0 720 0 0 0 0 0 4 0 1 1@@
+	             Steve Landherr, Brad Smith, Mark Kelly, Dr. Alain CYR,
+
+@@P 857 0 0 828 0 0 0 0 0 3 0 1 1@@
+	             Randy Dunlap, Mark Montague, Dan Million, Gavin Brebner,
+
+@@P 881 0 0 852 0 0 0 0 0 4 0 1 1@@
+	             Jean-Marc Zucconi, Jeff Blomberg, Benny Halevy, Dave Boone,
+
+@@P 916 0 0 887 0 0 0 0 0 3 0 1 1@@
+	             Erik Habbinga, Kris Strecker, Walter Wong, Joshua Root,
+
+@@P 868 0 0 839 0 0 0 0 0 3 0 1 1@@
+	             Fabrice Bacchella, Zhenghua Xue, Qin Li, Darren Sawyer,
+
+@@P 869 0 0 840 0 0 0 0 0 3 0 1 1@@
+	             Vangel Bojaxhi, Ben England, Vikentsi Lapa,
+
+@@P 725 0 0 697 0 0 0 0 0 4 0 1 1@@
+	             Alexey Skidanov, Sudhir Kumar.
+
+@@P 570 0 0 542 0 0 0 0 0 3 0 1 1@@
+
+
+@@P 16 0 0 16 0 0 0 0 0 0 0 0 0@@
+	Run began: Thu Jan  1 00:04:53 1970
+
+@@P 475 0 0 447 0 0 0 0 0 4 0 1 1@@
+
+
+@@P 15 0 0 15 0 0 0 0 0 0 0 0 0@@
+	Record Size 1 kB
+
+@@P 247 0 0 221 0 0 0 0 0 3 0 1 1@@
+	File size set to 1024 kB
+
+@@P 343 0 0 316 0 0 0 0 0 3 0 1 1@@
+	Setting no_unlink
+
+@@P 259 0 0 232 0 0 0 0 0 3 0 1 1@@
+	Command line used: iozone -t 4 -i 9 -i 10 -r 1k -s 1m -w
+
+@@P 1730 584 0 795 0 0 0 0 0 15 0 14 3@@
+	Output is in kBytes/sec
+
+@@P 952 619 0 312 0 0 0 0 0 3 0 2 3@@
+	Time Resolution = 0.000001 seconds.
+
+@@P 2480 1884 0 444 0 0 0 0 0 3 1 1 12@@
+	Processor cache size set to 1024 kBytes.
+
+@@P 544 0 0 504 0 0 0 0 0 3 0 1 1@@
+	Processor cache line size set to 32 bytes.
+
+@@P 570 0 0 528 0 0 0 0 0 3 0 1 1@@
+	File stride size set to 17 * record size.
+
+@@P 557 0 0 515 0 0 0 0 0 3 0 1 1@@
+	Throughput test with 4 processes
+
+@@P 460 0 0 410 0 0 0 0 0 3 0 1 1@@
+	Each process writes a 1024 kByte file in 1 kByte records
+
+@@P 3091 2183 111 692 0 0 0 0 0 4 0 7 9@@
+
+
+@@P 20608554 6992 0 374318 160407 62 0 19987628 53888 94 14 4171 87@@
+	Children see throughput for 4 pwrite writers 	=  498782.25 kB/sec
+
+@@P 929 19 0 800 0 0 0 0 0 3 0 1 4@@
+	Parent sees throughput for 4 pwrite writers 	=   19669.61 kB/sec
+
+@@P 923 0 0 788 0 0 0 0 0 3 0 1 1@@
+	Min throughput per process 			=       0.00 kB/sec 
+
+@@P 708 0 0 623 0 0 0 0 0 4 0 1 1@@
+	Max throughput per process 			=  498782.25 kB/sec
+
+@@P 706 0 0 610 0 0 0 0 0 4 0 1 1@@
+	Avg throughput per process 			=  124695.56 kB/sec
+
+@@P 710 0 0 611 0 0 0 0 0 4 0 1 1@@
+	Min xfer 					=       0.00 kB
+
+@@P 444 0 0 373 0 0 0 0 0 3 0 1 1@@
+
+
+@@P 40210995 6316 0 15420 138212 67 0 39972376 71491 4 11 1092 64@@
+	Children see throughput for 4 pread readers 	=  549946.31 kB/sec
+
+@@P 919 20 0 788 0 0 0 0 0 3 0 1 4@@
+	Parent sees throughput for 4 pread readers 	=   74299.81 kB/sec
+
+@@P 911 0 0 777 0 0 0 0 0 4 0 1 1@@
+	Min throughput per process 			=       0.00 kB/sec 
+
+@@P 708 0 0 623 0 0 0 0 0 4 0 1 1@@
+	Max throughput per process 			=  549946.31 kB/sec
+
+@@P 708 0 0 609 0 0 0 0 0 3 0 1 1@@
+	Avg throughput per process 			=  137486.58 kB/sec
+
+@@P 710 0 0 610 0 0 0 0 0 3 0 1 1@@
+	Min xfer 					=       0.00 kB
+
+@@P 444 0 0 374 0 0 0 0 0 3 0 1 1@@
+
+
+@@P 39955887 0 0 26 0 0 0 39955837 0 4 0 5 1@@
+
+
+@@P 33 0 0 23 0 0 0 0 0 3 0 1 1@@
+
+
+@@P 36 0 0 23 0 0 0 0 0 4 0 1 1@@
+iozone test complete.
+
+@@P 277 0 0 267 0 0 0 0 0 3 0 1 1@@
+iozone throughtput pwritev/preadv measurements
+
+@@P 6991 8 0 561 6371 0 0 0 0 3 0 2 3@@
+	Iozone: Performance Test of File I/O
+
+@@P 1474313 39161 20 506 4008 11 0 135 132 170 4 53 187@@
+	        Version $Revision: 3.506 $
+
+@@P 463 0 0 434 0 0 0 0 0 3 0 1 1@@
+		Compiled for 64 bit mode.
+
+@@P 332 0 0 332 0 0 0 0 0 0 0 0 0@@
+		Build: linux 
+
+@@P 223 0 0 197 0 0 0 0 0 3 0 1 1@@
+
+
+@@P 16 0 0 16 0 0 0 0 0 0 0 0 0@@
+	Contributors:William Norcott, Don Capps, Isom Crawford, Kirby Collins
+
+@@P 880 0 0 850 0 0 0 0 0 4 0 1 1@@
+	             Al Slater, Scott Rhine, Mike Wisner, Ken Goss
+
+@@P 749 0 0 721 0 0 0 0 0 3 0 1 1@@
+	             Steve Landherr, Brad Smith, Mark Kelly, Dr. Alain CYR,
+
+@@P 856 0 0 827 0 0 0 0 0 3 0 1 1@@
+	             Randy Dunlap, Mark Montague, Dan Million, Gavin Brebner,
+
+@@P 881 0 0 852 0 0 0 0 0 3 0 1 1@@
+	             Jean-Marc Zucconi, Jeff Blomberg, Benny Halevy, Dave Boone,
+
+@@P 916 0 0 887 0 0 0 0 0 4 0 1 1@@
+	             Erik Habbinga, Kris Strecker, Walter Wong, Joshua Root,
+
+@@P 869 0 0 840 0 0 0 0 0 4 0 1 1@@
+	             Fabrice Bacchella, Zhenghua Xue, Qin Li, Darren Sawyer,
+
+@@P 868 0 0 839 0 0 0 0 0 3 0 1 1@@
+	             Vangel Bojaxhi, Ben England, Vikentsi Lapa,
+
+@@P 725 0 0 697 0 0 0 0 0 3 0 1 1@@
+	             Alexey Skidanov, Sudhir Kumar.
+
+@@P 570 0 0 542 0 0 0 0 0 3 0 1 1@@
+
+
+@@P 16 0 0 16 0 0 0 0 0 0 0 0 0@@
+	Run began: Thu Jan  1 00:05:03 1970
+
+@@P 474 0 0 447 0 0 0 0 0 3 0 1 1@@
+
+
+@@P 16 0 0 16 0 0 0 0 0 0 0 0 0@@
+	Selected test not available on the version.
+
+@@P 570 0 0 542 0 0 0 0 0 3 0 1 1@@
+	Record Size 1 kB
+
+@@P 248 0 0 221 0 0 0 0 0 4 0 1 1@@
+	File size set to 1024 kB
+
+@@P 343 0 0 316 0 0 0 0 0 4 0 1 1@@
+	Setting no_unlink
+
+@@P 274 0 0 233 0 0 0 0 0 15 0 1 2@@
+	Command line used: iozone -t 4 -i 11 -i 12 -r 1k -s 1m -w
+
+@@P 1728 584 0 810 0 0 0 0 0 3 0 14 2@@
+	Output is in kBytes/sec
+
+@@P 915 585 0 312 0 0 0 0 0 3 0 2 2@@
+	Time Resolution = 0.000001 seconds.
+
+@@P 2484 1885 0 444 0 0 0 0 0 4 2 1 12@@
+	Processor cache size set to 1024 kBytes.
+
+@@P 545 0 0 504 0 0 0 0 0 4 0 1 1@@
+	Processor cache line size set to 32 bytes.
+
+@@P 569 0 0 526 0 0 0 0 0 4 0 1 1@@
+	File stride size set to 17 * record size.
+
+@@P 557 0 0 515 0 0 0 0 0 3 0 1 1@@
+	Throughput test with 4 processes
+
+@@P 460 0 0 409 0 0 0 0 0 3 0 1 1@@
+	Each process writes a 1024 kByte file in 1 kByte records
+
+@@P 3101 2190 111 693 0 0 0 0 0 3 0 7 9@@
+
+
+@@P 464955 8660 0 336931 38809 60 0 51 54232 9 15 4158 89@@
+	Children see throughput for  4 initial writers 	=  519796.94 kB/sec
+
+@@P 990 48 0 824 0 0 0 0 0 3 0 1 4@@
+	Parent sees throughput for  4 initial writers 	=   27089.23 kB/sec
+
+@@P 1457 504 0 812 0 0 0 0 0 4 0 1 2@@
+	Min throughput per process 			=       0.00 kB/sec 
+
+@@P 708 0 0 622 0 0 0 0 0 4 0 1 1@@
+	Max throughput per process 			=  519796.94 kB/sec
+
+@@P 710 0 0 610 0 0 0 0 0 3 0 1 1@@
+	Avg throughput per process 			=  129949.23 kB/sec
+
+@@P 709 0 0 609 0 0 0 0 0 3 0 1 1@@
+	Min xfer 					=       0.00 kB
+
+@@P 444 0 0 374 0 0 0 0 0 3 0 1 1@@
+
+
+@@P 20211421 6051 0 75620 137723 60 0 19914053 70985 10 13 1090 74@@
+	Children see throughput for  4 rewriters 	=  535845.12 kB/sec
+
+@@P 886 19 0 751 0 0 0 0 0 4 0 1 4@@
+	Parent sees throughput for  4 rewriters 	=   51905.92 kB/sec
+
+@@P 878 0 0 741 0 0 0 0 0 3 0 1 1@@
+	Min throughput per process 			=       0.00 kB/sec 
+
+@@P 734 0 0 622 0 0 0 0 0 16 1 1 3@@
+	Max throughput per process 			=  535845.12 kB/sec
+
+@@P 709 0 0 611 0 0 0 0 0 3 0 1 1@@
+	Avg throughput per process 			=  133961.28 kB/sec
+
+@@P 709 0 0 609 0 0 0 0 0 3 0 1 1@@
+	Min xfer 					=       0.00 kB
+
+@@P 444 0 0 374 0 0 0 0 0 3 0 1 1@@
+
+
+@@P 39996973 610 0 25 0 0 0 39996303 0 3 0 5 5@@
+
+
+@@P 33 0 0 23 0 0 0 0 0 4 0 1 1@@
+
+
+@@P 36 0 0 24 0 0 0 0 0 3 0 1 1@@
+iozone test complete.
+
+@@P 277 0 0 267 0 0 0 0 0 3 0 1 1@@
+#### OS COMP TEST GROUP END iozone-musl ####
+
+@@P 6961 8 0 534 6368 0 0 0 0 4 0 2 3@@
+cleanup iozone-musl: sent=0 reaped=0
+#### OS COMP TEST GROUP START cyclictest-glibc ####
+====== cyclictest NO_STRESS_P1 begin ======
+
+@@P 3656 672 0 525 383 3 0 0 0 4 0 4 10@@
+WARN: stat /dev/cpu_dma_latency failed: No such file or directory
+
+@@P 77747 65779 23 2951 7520 21 0 4 77 3 3 57 100@@
+WARN: High resolution timers not available
+
+@@P 558 0 0 519 0 0 0 4 0 3 0 3 1@@
+T: 0 (29926) P:99 I:1000 C:   1000 Min:      2 Act:    6 Avg:    3 Max:       8
+
+@@P 10520988 3837 22 12741 2593 50 0 10479968 1230 13 1790 2154 1018@@
+====== cyclictest NO_STRESS_P1 end: success ======
+
+@@P 2943 262 0 608 1390 11 0 0 0 3 0 4 11@@
+====== cyclictest NO_STRESS_P8 begin ======
+
+@@P 1286 0 0 525 0 0 0 0 0 4 0 1 1@@
+WARN: stat /dev/cpu_dma_latency failed: No such file or directory
+
+@@P 11137 5380 25 3047 1225 19 0 4 76 4 3 57 100@@
+WARN: High resolution timers not available
+
+@@P 558 0 0 519 0 0 0 4 0 3 0 3 1@@
+T: 0 (29929) P:99 I:1000 C:   1000 Min:      2 Act:    6 Avg:    5 Max:      31
+
+@@P 10522990 4018 183 11544 335070 216 0 10084353 1398 8204 6940 7599 4356@@
+T: 1 (29931) P:99 I:1500 C:    667 Min:      2 Act:    7 Avg:    6 Max:      32
+
+@@P 948 0 0 948 0 0 0 0 0 0 0 0 0@@
+T: 2 (29933) P:99 I:2000 C:    500 Min:      2 Act:   50 Avg:    4 Max:      50
+
+@@P 948 0 0 948 0 0 0 0 0 0 0 0 0@@
+T: 3 (29935) P:99 I:2500 C:    400 Min:      2 Act:  100 Avg:    5 Max:     100
+
+@@P 948 0 0 948 0 0 0 0 0 0 0 0 0@@
+T: 4 (29937) P:99 I:3000 C:    334 Min:      2 Act:    4 Avg:    5 Max:      15
+
+@@P 947 0 0 947 0 0 0 0 0 0 0 0 0@@
+T: 5 (29939) P:99 I:3500 C:    286 Min:      2 Act:    4 Avg:    4 Max:      22
+
+@@P 947 0 0 947 0 0 0 0 0 0 0 0 0@@
+T: 6 (29941) P:99 I:4000 C:    250 Min:      2 Act:   84 Avg:    5 Max:      84
+
+@@P 947 0 0 947 0 0 0 0 0 0 0 0 0@@
+T: 7 (29943) P:99 I:4500 C:    223 Min:      2 Act:    3 Avg:    4 Max:      10
+
+@@P 947 0 0 947 0 0 0 0 0 0 0 0 0@@
+====== cyclictest NO_STRESS_P8 end: success ======
+
+@@P 2955 12 0 608 1677 12 0 0 0 3 0 4 4@@
+====== start hackbench ======
+
+@@P 782 0 0 359 0 0 0 0 0 4 0 1 1@@
+Running in process mode with 10 groups using 40 file descriptors each (== 400 tasks)
+
+@@P 56162 8802 25926 3526 14369 36 0 13 27 3 5 48 95@@
+Each sender will pass 100000000 messages of 100 bytes
+
+@@P 643 0 0 643 0 0 0 0 0 0 0 0 0@@
+====== cyclictest STRESS_P1 begin ======
+
+@@P 10103297 82384 0 7309806 244515 5209 10004 210 17376 3194 0 829254 3332@@
+WARN: stat /dev/cpu_dma_latency failed: No such file or directory
+
+@@P 201679 8320 25 142894 1955 21 0 4 86 49 2 16196 102@@
+WARN: High resolution timers not available
+
+@@P 558 0 0 520 0 0 0 4 0 3 0 3 1@@
+T: 0 (30348) P:99 I:1000 C:   1000 Min:      2 Act:    3 Avg:    2 Max:      13
+
+@@P 11955253 3901 22 8975430 75 50 0 37387 2785 21821 1745 994710 2248@@
+====== cyclictest STRESS_P1 end: success ======
+
+@@P 172965 13 0 129408 713 11 0 0 0 46 0 14480 8@@
+====== cyclictest STRESS_P8 begin ======
+
+@@P 1222 0 0 490 0 0 0 0 0 3 0 1 1@@
+WARN: stat /dev/cpu_dma_latency failed: No such file or directory
+
+@@P 196683 5399 25 141803 1395 18 0 4 78 35 2 16043 102@@
+WARN: High resolution timers not available
+
+@@P 558 0 0 519 0 0 0 4 0 3 0 3 1@@
+T: 0 (30351) P:99 I:1000 C:   1000 Min:      2 Act:    3 Avg:    2 Max:      31
+
+@@P 11981622 4020 184 8881905 639 216 0 143402 2797 77098 6517 964687 7585@@
+T: 1 (30353) P:99 I:1500 C:    667 Min:      2 Act:    2 Avg:    3 Max:      42
+
+@@P 948 0 0 948 0 0 0 0 0 0 0 0 0@@
+T: 2 (30355) P:99 I:2000 C:    500 Min:      2 Act:   47 Avg:    2 Max:      47
+
+@@P 948 0 0 948 0 0 0 0 0 0 0 0 0@@
+T: 3 (30357) P:99 I:2500 C:    400 Min:      2 Act:   97 Avg:    2 Max:      97
+
+@@P 948 0 0 948 0 0 0 0 0 0 0 0 0@@
+T: 4 (30359) P:99 I:3000 C:    334 Min:      2 Act:    2 Avg:    2 Max:       9
+
+@@P 948 0 0 948 0 0 0 0 0 0 0 0 0@@
+T: 5 (30361) P:99 I:3500 C:    286 Min:      2 Act:    2 Avg:    2 Max:      22
+
+@@P 947 0 0 947 0 0 0 0 0 0 0 0 0@@
+T: 6 (30363) P:99 I:4000 C:    250 Min:      2 Act:   80 Avg:    3 Max:      80
+
+@@P 947 0 0 947 0 0 0 0 0 0 0 0 0@@
+T: 7 (30365) P:99 I:4500 C:    223 Min:      2 Act:    2 Avg:    2 Max:      14
+
+@@P 947 0 0 947 0 0 0 0 0 0 0 0 0@@
+====== cyclictest STRESS_P8 end: success ======
+
+@@P 92109 14 0 68013 716 12 0 432 174 43 0 7592 8@@
+====== kill hackbench: success ======
+
+@@P 10219746 1229 0 7678576 2302 28 0 231 1566 3185 3 869118 147@@
+#### OS COMP TEST GROUP END cyclictest-glibc ####
+
+@@P 199507 7802 124 141716 1851 21 0 0 27 39 2 16146 63@@
+cleanup cyclictest-glibc: sent=401 reaped=400
+#### OS COMP TEST GROUP START cyclictest-musl ####
+====== cyclictest NO_STRESS_P1 begin ======
+
+@@P 3066 151 0 524 317 4 0 0 0 3 0 4 8@@
+WARN: stat /dev/cpu_dma_latency failed: No such file or directory
+
+@@P 29918 18510 10 1393 8665 20 0 4 43 3 0 37 48@@
+WARN: High resolution timers not available
+
+@@P 562 0 0 524 0 0 0 4 0 3 0 3 1@@
+T: 0 (30372) P:99 I:1000 C:   1000 Min:      2 Act:    5 Avg:    3 Max:       6
+
+@@P 10595169 628 32 7705 85017 50 0 10480403 1209 4 1776 2155 1005@@
+====== cyclictest NO_STRESS_P1 end: success ======
+
+@@P 5454 758 0 2605 1303 12 0 0 0 3 0 5 12@@
+====== cyclictest NO_STRESS_P8 begin ======
+
+@@P 1286 0 0 525 0 0 0 0 0 3 0 1 1@@
+WARN: stat /dev/cpu_dma_latency failed: No such file or directory
+
+@@P 6233 2263 12 1397 1212 21 0 4 44 3 0 37 48@@
+WARN: High resolution timers not available
+
+@@P 562 0 0 523 0 0 0 4 0 3 0 3 1@@
+T: 0 (30375) P:99 I:1000 C:   1000 Min:      2 Act:    5 Avg:    6 Max:      42
+
+@@P 10584493 704 128 6934 73347 207 0 10411763 1330 13142 6838 7589 4597@@
+T: 1 (30377) P:99 I:1500 C:    667 Min:      2 Act:    2 Avg:    3 Max:      15
+
+@@P 1141 0 13 962 0 0 0 0 0 3 0 2 1@@
+T: 2 (30379) P:99 I:2000 C:    500 Min:      2 Act:   15 Avg:    5 Max:      15
+
+@@P 1141 0 12 962 0 0 0 0 0 3 0 2 1@@
+T: 3 (30381) P:99 I:2500 C:    400 Min:      2 Act:    3 Avg:    5 Max:      20
+
+@@P 1141 0 13 962 0 0 0 0 0 3 0 2 1@@
+T: 4 (30383) P:99 I:3000 C:    334 Min:      2 Act:    4 Avg:    5 Max:      26
+
+@@P 1141 0 12 963 0 0 0 0 0 3 0 2 1@@
+T: 5 (30385) P:99 I:3500 C:    286 Min:      2 Act:    3 Avg:    5 Max:      17
+
+@@P 1141 0 12 963 0 0 0 0 0 3 0 2 1@@
+T: 6 (30387) P:99 I:4000 C:    250 Min:      2 Act:    8 Avg:    5 Max:      15
+
+@@P 1141 0 12 962 0 0 0 0 0 3 0 2 1@@
+T: 7 (30389) P:99 I:4500 C:    223 Min:      2 Act:    3 Avg:    4 Max:       8
+
+@@P 1142 0 14 961 0 0 0 0 0 3 0 2 1@@
+====== cyclictest NO_STRESS_P8 end: success ======
+
+@@P 5287 511 0 2636 1303 11 0 0 0 3 0 5 5@@
+====== start hackbench ======
+
+@@P 782 0 0 359 0 0 0 0 0 4 0 1 1@@
+Running in process mode with 10 groups using 40 file descriptors each (== 400 tasks)
+
+@@P 21943 10750 9 1325 7276 37 0 0 5 10 0 24 82@@
+Each sender will pass 100000000 messages of 100 bytes
+
+@@P 710 0 0 652 0 0 0 0 0 3 0 1 1@@
+====== cyclictest STRESS_P1 begin ======
+
+@@P 10173256 66054 8 6904958 98321 8648 9917 245 9327 3696 3 784847 3377@@
+WARN: stat /dev/cpu_dma_latency failed: No such file or directory
+
+@@P 207656 2737 12 139562 1954 19 0 4 42 37 0 15936 50@@
+WARN: High resolution timers not available
+
+@@P 562 0 0 524 0 0 0 4 0 3 0 3 1@@
+T: 0 (30794) P:99 I:1000 C:   1000 Min:      2 Act:    2 Avg:    2 Max:      18
+
+@@P 12177601 629 33 8452570 73 49 0 36835 2793 19178 1807 935497 2135@@
+====== cyclictest STRESS_P1 end: success ======
+
+@@P 176932 510 0 122304 716 11 0 0 0 57 0 13476 11@@
+====== cyclictest STRESS_P8 begin ======
+
+@@P 1222 0 0 489 0 0 0 0 0 4 0 1 1@@
+WARN: stat /dev/cpu_dma_latency failed: No such file or directory
+
+@@P 198264 2272 12 133697 1401 19 0 3 42 37 0 15287 50@@
+WARN: High resolution timers not available
+
+@@P 563 0 0 524 0 0 0 4 0 4 0 3 1@@
+T: 0 (30797) P:99 I:1000 C:   1000 Min:      2 Act:    2 Avg:    2 Max:      34
+
+@@P 12121650 704 128 8328492 629 222 0 139128 2979 74745 6831 902130 7607@@
+T: 1 (30799) P:99 I:1500 C:    667 Min:      2 Act:    2 Avg:    3 Max:      28
+
+@@P 1137 0 13 958 0 0 0 0 0 3 0 2 1@@
+T: 2 (30801) P:99 I:2000 C:    500 Min:      2 Act:    3 Avg:    2 Max:      35
+
+@@P 1136 0 12 957 0 0 0 0 0 4 0 2 1@@
+T: 3 (30803) P:99 I:2500 C:    400 Min:      2 Act:    2 Avg:    2 Max:      21
+
+@@P 1137 0 12 959 0 0 0 0 0 3 0 2 1@@
+T: 4 (30805) P:99 I:3000 C:    334 Min:      2 Act:    2 Avg:    2 Max:      15
+
+@@P 1137 0 12 958 0 0 0 0 0 3 0 2 1@@
+T: 5 (30807) P:99 I:3500 C:    286 Min:      2 Act:    3 Avg:    2 Max:      24
+
+@@P 1136 0 12 957 0 0 0 0 0 3 0 2 1@@
+T: 6 (30809) P:99 I:4000 C:    250 Min:      2 Act:    2 Avg:    2 Max:       7
+
+@@P 1137 0 13 959 0 0 0 0 0 3 0 2 1@@
+T: 7 (30811) P:99 I:4500 C:    223 Min:      2 Act:    2 Avg:    3 Max:      40
+
+@@P 1139 0 14 958 0 0 0 0 0 3 0 2 1@@
+====== cyclictest STRESS_P8 end: success ======
+
+@@P 118864 510 0 81938 709 12 0 0 0 58 0 8938 11@@
+====== kill hackbench: success ======
+
+@@P 10279724 1225 0 7133899 2300 29 0 261 1740 3242 3 803546 148@@
+#### OS COMP TEST GROUP END cyclictest-musl ####
+
+@@P 204717 908 5 139285 1247 19 0 17 174 33 0 15982 35@@
+cleanup cyclictest-musl: sent=401 reaped=400
+
+All tests completed, shutting down system...
+Shutdown system call invoked, shutting down xv6...

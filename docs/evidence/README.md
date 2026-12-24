@@ -11,7 +11,7 @@
 - `gen_user_kernel_336.py`：生成 336 格分析表的脚本；运行 `python3 gen_user_kernel_336.py` 会读取本目录下的 `final-c5p1f-111-run/`、`final-ic-prof-111-run/`、`judge-icount/`、`partial_score.py`，重新生成 `user_kernel_336.md` 与 `user_kernel_336.xlsx`。
 - `user_kernel_336.md`、`user_kernel_336.xlsx`：336 个非死格逐格用户态/内核指令、基线转换、理论上限与内核功能分类表；与表 5-4 主值逐格对应。
 - `floor_removed_remaining.md`：56 个 floor 格不可达清单（lmbench 8 个、libcbench 48 个）及 392 格剔除分析；用于复核表 5-4 的理论上限基数。
-- `platform_submission_history.csv`：43 条平台提交历史（来源 `mydocs/97-platform-submission-history-2026-12-24.csv`）。
+- `platform_submission_history.csv`：43 条平台提交历史（canonical 副本；与历史审校目录同源）。
 - `history_environment_summary.md`：表 5-2 历史环境条目（shift=3 与 without shift）的分数与环境摘要；历史原始串口未随仓库归档，来源为 `docs/评测记录.md` 与 `mydocs/95`。
 
 ## 复算命令
