@@ -1392,7 +1392,7 @@ b68_write(struct ext4_file *file, int user_addr, uint64_t addr,
     struct proc *wp = myproc();
     pagetable_t wpt = wp->pagetable;
     void *usrc = 0;
-    struct b68_useg us[2]; int uns = 0; int segok = 0;
+    struct b68_useg us[2] = {{0, 0}, {0, 0}}; int uns = 0; int segok = 0;
     if (user_addr) {
         if (n <= PGSIZE)
             usrc = b68_quick_userptr(wpt, addr, (uint64_t)n, 0);
@@ -1619,7 +1619,7 @@ b68_read(struct ext4_file *file, int user_addr, uint64_t addr,
     struct proc *rp = myproc();
     pagetable_t rpt = rp->pagetable;
     void *udst = 0;
-    struct b68_useg ds[2]; int dns = 0; int segok = 0;
+    struct b68_useg ds[2] = {{0, 0}, {0, 0}}; int dns = 0; int segok = 0;
     uint64_t pf0 = IOZ_RT();
     if (user_addr) {
         if (n <= PGSIZE)
