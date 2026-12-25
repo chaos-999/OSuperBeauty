@@ -48,7 +48,7 @@ uservec:
         li t0, 172
         bltu a7, t0, uservec_low_nr
         li t0, 179
-        bgeu a7, t0, uservec_syscall_fast
+        bgeu a7, t0, uservec_high_nr
         li t0, 172
         beq a7, t0, uservec_simple
         li t0, 173
@@ -140,6 +140,58 @@ simple_finish:
         ld t1, 80(t1)
         sret
 simple_fallback:
+        mv a0, t1
+        ld t1, 80(a0)
+        ld t2, 88(a0)
+        j uservec_syscall_fast
+
+uservec_high_nr:
+        li t0, 214
+        beq a7, t0, uservec_brk
+        j uservec_syscall_fast
+uservec_brk:
+        # Pure asm brk fast path: same-page shrink (and n==0/n==addr) with
+        # owner == process.  Everything else falls back to the C handler.
+        sd t1, 80(a0)
+        sd t2, 88(a0)
+        mv t1, a0               # t1 = trapframe
+        csrr t0, sscratch       # n = user a0 (brk argument)
+        ld t2, 288(t1)          # p = tf->cached_proc
+        lw a0, 40(t2)           # p->killed
+        bnez a0, brk_slow
+        lw a0, 44(t2)           # p->ptraced
+        bnez a0, brk_slow
+        ld a0, 160(t2)          # p->sig_pending
+        bnez a0, brk_slow
+        lw a0, 48(t2)           # p->sig_suspend_restore
+        bnez a0, brk_slow
+        ld a0, 320(t1)          # &need_resched
+        lw a0, 0(a0)
+        bnez a0, brk_slow
+        addi a0, t2, 2040
+        ld a0, 16(a0)           # p->leader (offset 0x808)
+        bne a0, t2, brk_slow
+        ld a0, 0x150(t2)        # addr = p->sz
+        beqz t0, brk_finish
+        bltu t0, a0, brk_shrink
+        bne t0, a0, brk_slow    # n > addr: fall back to growproc
+        j brk_finish            # n == addr: return n == addr
+brk_shrink:
+        xor a0, a0, t0
+        srli a0, a0, 12
+        bnez a0, brk_slow       # crosses a page boundary
+        sd t0, 0x150(t2)        # p->sz = n (owner == p)
+        mv a0, t0               # return n
+brk_finish:
+        csrr t2, sepc
+        addi t2, t2, 4
+        csrw sepc, t2
+        csrw sscratch, t1
+        ld t2, 88(t1)
+        ld t0, 72(t1)
+        ld t1, 80(t1)
+        sret
+brk_slow:
         mv a0, t1
         ld t1, 80(a0)
         ld t2, 88(a0)
