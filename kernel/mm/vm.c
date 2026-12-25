@@ -2007,7 +2007,7 @@ copyin_resident_slow(pagetable_t pagetable, char *dst, uint64 srcva, uint len) {
     /* Large resident copies: one SUM-enabled memmove over the user range
      * beats one memmove per 4K page plus a second leaf lookup per page.
      * Only legal when the address space is the current one. */
-    if (len > PGSIZE) {
+    if (len > 32) {
         struct proc *cur = myproc();
         if (cur && pagetable == cur->pagetable) {
             uint64 sv = r_sstatus();
@@ -2089,7 +2089,7 @@ copyout_resident_slow(pagetable_t pagetable, uint64 dstva, const char *src, uint
         return 0;
     }
 #ifdef RISCV
-    if (len > PGSIZE) {
+    if (len > 32) {
         struct proc *cur = myproc();
         if (cur && pagetable == cur->pagetable) {
             uint64 sv = r_sstatus();
