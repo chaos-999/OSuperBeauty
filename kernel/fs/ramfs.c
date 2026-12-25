@@ -193,10 +193,23 @@ ramfs_hash_finish(uint32 ph, uint32 th, int l) {
  */
 static __attribute__((always_inline)) inline int
 ramfs_small_word(const char *p, uint64 *word_out, int *len_out) {
-    char c = p[0];
-    if (c == 0 || c == '.' || c == '/') return -1;
-    uint64 w = (uint64)(uint8)c;
-    int l = 1;
+    uint8 c0 = (uint8)p[0];
+    if (c0 == 0 || c0 == '.' || c0 == '/') return -1;
+    uint8 c1 = (uint8)p[1];
+    if (c1 == 0) {
+        *word_out = (uint64)c0;
+        *len_out = 1;
+        return 0;
+    }
+    if (c1 == '.' || c1 == '/') return -1;
+    uint8 c2 = (uint8)p[2];
+    if (c2 == 0) {
+        *word_out = (uint64)c0 | ((uint64)c1 << 8);
+        *len_out = 2;
+        return 0;
+    }
+    uint64 w = (uint64)c0 | ((uint64)c1 << 8) | ((uint64)c2 << 16);
+    int l = 3;
     for (;;) {
         char d = p[l];
         if (d == 0) break;

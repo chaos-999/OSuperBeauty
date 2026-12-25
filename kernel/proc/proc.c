@@ -2955,7 +2955,7 @@ void scheduler(void) {
          * every scheduling point instead of once per tick.  a45: inline the
          * window check (no ticks%20 division or call per dispatch). */
         rt_throttle_active = la_rt_window &&
-            (r_time() - la_rt_slice_begin) < 10000ULL;
+            (r_time() - la_rt_slice_begin) < 3000ULL;
 #endif
         int ran = 0;
         PROC_AUDIT_RUN();

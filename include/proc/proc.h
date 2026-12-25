@@ -377,8 +377,12 @@ struct proc {
     enum procstate state;  // Process state
     void *chan;            // If non-zero, sleeping on chan
     int killed;            // If non-zero, have been killed
-    int xstate;            // Exit status to be returned to parent's wait
-    int exit_signal;       // If non-zero, killed by this signal (wait4 reports WIFSIGNALED)
+    /* Hot trap-path flags kept in the first 2 KiB so the asm fast paths can
+     * address them with a single 12-bit load (no lui/add pair per syscall).
+     * The original low-offset fields were moved to these slots at the end;
+     * C code accesses everything by name. */
+    int ptraced;           // set by PTRACE_TRACEME (was near the end)
+    int sig_suspend_restore; // rt_sigsuspend restore pending (was near the end)
     /* Job control (waitpid WUNTRACED/WCONTINUED). */
     int stop_signal;       // Signal that stopped this task, 0 if not stopped
     int stop_reported;     // Parent already consumed the WUNTRACED event
@@ -399,7 +403,7 @@ struct proc {
     int mb_private_reg;    // membarrier private expedited registration
     int mb_global_reg;     // membarrier global expedited registration
     int mb_sync_reg;       // membarrier private sync-core registration
-    uint64 alarm_deadline; // Absolute tick when ITIMER_REAL should fire SIGALRM
+    uint64 sig_pending;    // Pending signal bitmap (hot trap-path offset)
     uint64 alarm_interval; // ITIMER_REAL repeat interval in ticks (0 = one-shot)
     uint64 itimer_deadline2[3]; // ITIMER_VIRTUAL/PROF next expiry (ticks, 0=off)
     uint64 itimer_interval2[3]; // ITIMER_VIRTUAL/PROF repeat interval (ticks)
@@ -517,7 +521,6 @@ struct proc {
 
     // Signal related
     sigset_t sig_blocked;               // Signal mask
-    uint64 sig_pending;                 // Pending signal bitmap
     /* SI_MESGQ payload for the next delivery of sigq_signo (mqueue notify). */
     int sigq_signo;
     int sigq_code;
@@ -527,7 +530,6 @@ struct proc {
     struct sig_handlers *sig_handlers;  // Signal handler table
     struct sig_context *sig_context;    // Signal handling context stack
     sigset_t sig_suspend_mask;          // Mask to restore after rt_sigsuspend
-    int sig_suspend_restore;            // rt_sigsuspend restore pending
     /* Per-process keyrings (Linux key management).  Kept at the end so the
      * offsets of the fields used by assembly stay unchanged. */
     int kr_thread;
@@ -537,7 +539,9 @@ struct proc {
     /* ptrace(2): set by PTRACE_TRACEME, cleared by PTRACE_DETACH/exec failure.
      * A traced task stops before every signal delivery and after a successful
      * exec (ptrace_stopped), and only PTRACE_CONT/DETACH resumes those stops. */
-    int ptraced;
+    int xstate;            // Exit status for wait (moved here to keep layout)
+    int exit_signal;       // wait4 WIFSIGNALED status (moved here)
+    uint64 alarm_deadline; // ITIMER_REAL tick deadline (moved here)
     int ptrace_stopped;
     /* personality(2) state: per-task, inherited by fork/clone and kept
      * across execve (Linux only clears PER_CLEAR_ON_SETID on setuid). */

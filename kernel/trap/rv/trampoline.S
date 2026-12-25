@@ -108,17 +108,11 @@ uservec_simple:
         ld a0, 288(t1)          # cached_proc
         lw t0, 40(a0)           # killed
         bnez t0, simple_fallback
-        li t2, 2364
-        add t2, a0, t2
-        lw t0, 0(t2)            # ptraced
+        lw t0, 44(a0)           # ptraced
         bnez t0, simple_fallback
-        li t2, 2288
-        add t2, a0, t2
-        ld t0, 0(t2)            # sig_pending
+        ld t0, 160(a0)          # sig_pending
         bnez t0, simple_fallback
-        li t2, 2344
-        add t2, a0, t2
-        lw t0, 0(t2)            # sig_suspend_restore
+        lw t0, 48(a0)           # sig_suspend_restore
         bnez t0, simple_fallback
         la t2, initcode_start   # dummy
         li t0, 172
@@ -183,9 +177,7 @@ uservec_syscall_fast:
 
         # Fast pre-checks (same conditions as usertrap_fast()).
         ld t0, 288(a0)          # p = tf->cached_proc
-        lui t1, 1
-        add t1, t0, t1
-        lw t2, -1732(t1)        # p->ptraced
+        lw t2, 44(t0)           # p->ptraced
         bnez t2, uservec_c_fallback
         addi t2, a7, -220
         li t3, 2
@@ -225,11 +217,9 @@ uservec_syscall_fast:
         ld t2, 320(t1)
         lw t2, 0(t2)
         bnez t2, uservec_post_slow
-        lui t2, 1
-        add t2, t0, t2
-        ld t3, -1808(t2)        # p->sig_pending
+        ld t3, 160(t0)          # p->sig_pending
         bnez t3, uservec_post_slow
-        lw t3, -1752(t2)        # p->sig_suspend_restore
+        lw t3, 48(t0)           # p->sig_suspend_restore
         bnez t3, uservec_post_slow
 
         ld s0, 96(t1)           # restore user s0

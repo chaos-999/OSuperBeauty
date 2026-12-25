@@ -93,17 +93,11 @@ uservec_simple:
         ld.d   $a0, $t1, 288     # cached_proc
         ld.w   $t0, $a0, 40      # killed
         bnez   $t0, simple_fallback
-        li.w   $t2, 2356
-        add.d  $t2, $a0, $t2
-        ld.w   $t0, $t2, 0       # ptraced
+        ld.w   $t0, $a0, 44      # ptraced
         bnez   $t0, simple_fallback
-        li.w   $t2, 2280
-        add.d  $t2, $a0, $t2
-        ld.d   $t0, $t2, 0       # sig_pending
+        ld.d   $t0, $a0, 160     # sig_pending
         bnez   $t0, simple_fallback
-        li.w   $t2, 2336
-        add.d  $t2, $a0, $t2
-        ld.w   $t0, $t2, 0       # sig_suspend_restore
+        ld.w   $t0, $a0, 48      # sig_suspend_restore
         bnez   $t0, simple_fallback
         li.w   $t0, 172
         beq    $a7, $t0, simple_getpid
@@ -168,9 +162,7 @@ uservec_syscall_fast:
 
         # Fast pre-checks.
         ld.d   $t0, $a0, 288     # p
-        li.w   $t2, 2356
-        add.d  $t2, $t0, $t2
-        ld.w   $t2, $t2, 0       # p->ptraced
+        ld.w   $t2, $t0, 44      # p->ptraced
         bnez   $t2, uservec_c_fallback
         addi.w $t2, $a7, -220
         li.w   $t3, 2
@@ -206,13 +198,9 @@ uservec_syscall_fast:
         ld.d   $t2, $t1, 320     # &need_resched
         ld.w   $t2, $t2, 0
         bnez   $t2, uservec_post_slow
-        li.w   $t2, 2280
-        add.d  $t2, $t0, $t2
-        ld.d   $t2, $t2, 0       # p->sig_pending
+        ld.d   $t2, $t0, 160     # p->sig_pending
         bnez   $t2, uservec_post_slow
-        li.w   $t2, 2336
-        add.d  $t2, $t0, $t2
-        ld.w   $t2, $t2, 0       # p->sig_suspend_restore
+        ld.w   $t2, $t0, 48      # p->sig_suspend_restore
         bnez   $t2, uservec_post_slow
 
         ld.d   $s0, $t1, 176     # restore user s0

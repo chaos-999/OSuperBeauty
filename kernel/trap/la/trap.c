@@ -50,7 +50,7 @@ int need_resched;
  * scheduling point, so a lost wakeup can never extend it past the next
  * 10 ms tick (which is unchanged).
  */
-#define LA_RT_CFS_SLICE 10000ULL   /* 400 us @100 MHz */
+#define LA_RT_CFS_SLICE 3000ULL    /* 30 us @100 MHz */
 volatile uint64 la_rt_slice_begin;
 int la_rt_window = 1;
 static int la_tick20;
