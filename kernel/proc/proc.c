@@ -2795,6 +2795,7 @@ int rt_busy_ticks;
  * the v21.12 trampoline change already relies on that (no explicit sfence).
  */
 static void proc_use_pagetable(struct proc *p) {
+    trap_uservec_arm();
     uint64 want = MAKE_SATP(p->pagetable);
     if (cur_satp != want) { w_satp(want); cur_satp = want; }
     /*

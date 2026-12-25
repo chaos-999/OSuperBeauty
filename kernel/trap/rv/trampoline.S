@@ -350,8 +350,6 @@ uservec_syscall_fast:
         bnez t2, uservec_post_slow
 
         ld s0, 96(t1)           # restore user s0
-        ld t2, 304(t1)
-        csrw stvec, t2
         ld t2, 24(t1)
         csrw sepc, t2
         csrw sscratch, t1

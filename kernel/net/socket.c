@@ -1087,7 +1087,7 @@ static int sb_read(struct sockbuf *sb, char *p, int n, int nonblock) {
     return sb_read_flags(sb, p, n, nonblock, 0, 0);
 }
 
-static int sb_write_user(struct sockbuf *sb, uint64 uaddr, int n, int nonblock) {
+static int sb_write_general(struct sockbuf *sb, uint64 uaddr, int n, int nonblock) {
     struct proc *p = myproc();
     int total = 0;
     if (n <= 0) return 0;
@@ -1305,6 +1305,47 @@ static int sb_write_user(struct sockbuf *sb, uint64 uaddr, int n, int nonblock) 
  * prefix, tail or inline ring bytes are copied.  Validation runs over the
  * entire destination first, so a failure falls back to the ordinary copy
  * path with the socket state untouched.  Requires sb->lock held. */
+#define SB_FAST_MISS (-123456789)
+static __attribute__((noinline)) int
+sb_write_small_fast(struct sockbuf *sb, struct proc *p, uint64 uaddr, int n) {
+    if (n <= 0 || n > 1024) return SB_FAST_MISS;
+    char *up = (char *)uvm_quick_userptr(p->pagetable, uaddr, (uint64)n, 0);
+    if (!up) return SB_FAST_MISS;
+    acquire(&sb->lock);
+    if (sb->closed) { release(&sb->lock); return SB_FAST_MISS; }
+    if (sb->cap - sb_used_locked(sb) < (uint32)n) {
+        release(&sb->lock);
+        return SB_FAST_MISS;
+    }
+    int was_empty = (sb_used_locked(sb) == 0);
+    uint32 pos = sb->w & (sb->cap - 1);
+    uint32 first = sb->cap - pos;
+    if (first > (uint32)n) first = (uint32)n;
+    if (n <= 64) {
+        sock_small_copy(sb->data + pos, up, (int)first);
+        if ((uint32)n > first)
+            sock_small_copy(sb->data, up + first, (int)((uint32)n - first));
+    } else {
+        memmove(sb->data + pos, up, first);
+        if ((uint32)n > first)
+            memmove(sb->data, up + first, (uint32)n - first);
+    }
+    sb->w += (uint32)n;
+    if (was_empty) sb_poll_notify();
+    sb_wake_readers(sb);
+    release(&sb->lock);
+    return n;
+}
+
+static int sb_write_user(struct sockbuf *sb, uint64 uaddr, int n, int nonblock) {
+    struct proc *p = myproc();
+    if (n <= 1024) {
+        int r = sb_write_small_fast(sb, p, uaddr, n);
+        if (r != SB_FAST_MISS) return r;
+    }
+    return sb_write_general(sb, uaddr, n, nonblock);
+}
+
 static inline int sb_zc_seg_replaceable(const struct zc_seg *sg, uint32 take,
                                         uint64 dva) {
     return sg->off == 0 && sg->len == PGSIZE && take == PGSIZE &&
@@ -1410,8 +1451,8 @@ static int sb_zc_remap_read_locked(struct sockbuf *sb, pagetable_t pt,
     return 0;
 }
 
-static int sb_read_user_flags(struct sockbuf *sb, uint64 uaddr, int n,
-                              int nonblock, int peek, int waitall) {
+static int sb_read_general(struct sockbuf *sb, uint64 uaddr, int n,
+                           int nonblock, int peek, int waitall) {
     struct proc *p = myproc();
     int total = 0;
     int prefaulted = 0;
@@ -1617,6 +1658,48 @@ static int sb_read_user_flags(struct sockbuf *sb, uint64 uaddr, int n,
         if (!waitall || drained || peek) break;
     }
     return total;
+}
+
+static __attribute__((noinline)) int
+sb_read_small_fast(struct sockbuf *sb, struct proc *p, uint64 uaddr, int n) {
+    if (n <= 0 || n > 1024) return SB_FAST_MISS;
+    char *dp = (char *)uvm_quick_userptr(p->pagetable, uaddr, (uint64)n, 1);
+    if (!dp) return SB_FAST_MISS;
+    acquire(&sb->lock);
+    uint32 avail = sb_used_locked(sb);
+    if (avail == 0 || sb->zbytes != 0) {
+        release(&sb->lock);
+        return SB_FAST_MISS;
+    }
+    int was_full = (avail == sb->cap);
+    uint32 chunk = (uint32)n < avail ? (uint32)n : avail;
+    uint32 pos = sb->r & (sb->cap - 1);
+    uint32 first = sb->cap - pos;
+    if (first > chunk) first = chunk;
+    if (chunk <= 64) {
+        sock_small_copy(dp, sb->data + pos, (int)first);
+        if (chunk > first)
+            sock_small_copy(dp + first, sb->data, (int)(chunk - first));
+    } else {
+        memmove(dp, sb->data + pos, first);
+        if (chunk > first)
+            memmove(dp + first, sb->data, chunk - first);
+    }
+    sb->r += chunk;
+    if (was_full) sb_poll_notify();
+    sb_wake_writers(sb);
+    release(&sb->lock);
+    return (int)chunk;
+}
+
+static int sb_read_user_flags(struct sockbuf *sb, uint64 uaddr, int n,
+                              int nonblock, int peek, int waitall) {
+    if (n <= 0) return 0;
+    if (n <= 1024 && !peek && !waitall) {
+        int r = sb_read_small_fast(sb, myproc(), uaddr, n);
+        if (r != SB_FAST_MISS) return r;
+    }
+    return sb_read_general(sb, uaddr, n, nonblock, peek, waitall);
 }
 
 static int sb_read_user(struct sockbuf *sb, uint64 uaddr, int n, int nonblock) {

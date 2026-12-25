@@ -389,6 +389,9 @@ static uint64 rv_userret, rv_sig_userret;
 void trap_kernelvec_arm(void) {
     w_stvec((uint64)kernelvec);
 }
+void trap_uservec_arm(void) {
+    w_stvec(rv_uservec);
+}
 void trapinithart(void) {
     w_stvec((uint64)kernelvec);
     /* a45: cache the fixed trampoline entry/return virtual addresses instead
@@ -819,7 +822,6 @@ void usertrapret(struct proc *p) {
  *                                  trapframe and jumps to the normal path
  */
 static inline void fast_return_setup(struct trapframe *tf) {
-    w_stvec(rv_uservec);
     w_sepc(tf->epc);
     asm volatile("csrw sscratch, %0" : : "r"(tf));
 }

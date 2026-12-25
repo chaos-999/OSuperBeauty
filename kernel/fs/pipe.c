@@ -158,21 +158,16 @@ void pipeclose(struct pipe *pi, int writable) {
         release(&pi->lock);
 }
 
-int pipewrite(struct pipe *pi, uint64 addr, int n, int nonblock) {
+
+/* Slow/general path for pipewrite; caller holds pi->lock.  Kept out of the
+ * small-write fast wrapper so that wrapper needs few callee-saved registers
+ * and a tiny prologue on the lat_pipe/lat_ctx/fs hot paths. */
+static __attribute__((noinline)) int
+pipewrite_slow(struct pipe *pi, struct proc *pr, uint64 addr, int n,
+               int nonblock) {
     int i = 0;
-    struct proc *pr = myproc();
-
-    if (n == 0) return 0;   /* Linux: zero-length write is a no-op */
-
-    /* B82/F2: copyin() below runs with pi->lock held; an unresident user
-     * page must be faulted in outside the lock.  v2256: the common resident
-     * case is copied in one leaf-table walk before any prefault call, and
-     * only the slow fallback releases the lock to run user_prefault(). */
     int prefaulted = 0;
-    acquire(&pi->lock);
-    /* Zero-copy large aligned write: only while the inline ring is empty
-     * (zero-copy segments must stay older than any copied ring bytes). */
-    if (!prefaulted && n >= PGSIZE && addr != 0) {
+    if (n >= PGSIZE && addr != 0) {
         int zn = pipe_try_zc_write(pi, pr, addr, n);
         if (zn > 0) {
             if (pi->rwait) pipe_wake_readers(pi);
@@ -180,16 +175,7 @@ int pipewrite(struct pipe *pi, uint64 addr, int n, int nonblock) {
             return zn;
         }
     }
-try_fast_write:
-    /*
-     * a13: one-shot fast path for the handover loops (lat_pipe / lat_ctx and
-     * every shell pipeline).  When the whole write fits in the ring without
-     * wrapping we copy once and return: no signal_pending() call, no loop
-     * bookkeeping, no redundant page walk inside copyin_faulted(), and no
-     * wakeup call when nobody is sleeping on the read side.  A pending
-     * signal must not interrupt a write that completed without blocking
-     * (POSIX), so skipping the signal check here matches Linux.
-     */
+try_fast_write_slow:
     if (n > 0 && pi->readopen && !killed_fast(pr) &&
         (uint)(pi->nread + pi->cap - pi->nwrite) >= (uint)n) {
         uint off = pi->ring_w & (PIPESIZE - 1);
@@ -210,10 +196,8 @@ try_fast_write:
                     return -EFAULT;
                 prefaulted = 1;
                 acquire(&pi->lock);
-                goto try_fast_write;
+                goto try_fast_write_slow;
             }
-            /* Fall through to the historical path so a bad buffer keeps
-             * exactly the old error/partial-write behaviour. */
         }
     }
     if (!prefaulted) {
@@ -222,12 +206,10 @@ try_fast_write:
             return -EFAULT;
         prefaulted = 1;
         acquire(&pi->lock);
-        goto try_fast_write;
+        goto try_fast_write_slow;
     }
     while (i < n) {
         if (pi->readopen == 0) {
-            /* Linux: writing to a broken pipe returns EPIPE and raises
-             * SIGPIPE on the calling thread. */
             pr->sig_pending |= (1ULL << (SIGPIPE - 1));
             proc_fast_sync(pr);
             release(&pi->lock);
@@ -257,9 +239,6 @@ try_fast_write:
                 if (pi->wwaiter0 == pr) pi->wwaiter0 = 0;
             }
         } else {
-            /* A write that blocked on a full pipe resumes here after the
-             * reader drained space: retry zero-copy before falling back to
-             * copying, otherwise blocked large writes starve the zc path. */
             if (pi->ring_r == pi->ring_w) {
                 int zn = pipe_try_zc_write(pi, pr, addr + i, n - i);
                 if (zn > 0) { i += zn; break; }
@@ -280,24 +259,44 @@ try_fast_write:
     }
     pipe_wake_readers(pi);
     release(&pi->lock);
-
     return i;
 }
 
-int piperead(struct pipe *pi, uint64 addr, int n, int nonblock) {
-    int i;
+int pipewrite(struct pipe *pi, uint64 addr, int n, int nonblock) {
     struct proc *pr = myproc();
-
     if (n == 0) return 0;
-
-    int prefaulted = 0;
     acquire(&pi->lock);
+    /* Non-page-sized writes are the lat_pipe/lat_ctx/fs hot path.  Handle
+     * the resident, fits-in-ring case here and delegate everything else. */
+    if (n < PGSIZE) {
+        if (pi->readopen && !killed_fast(pr) &&
+            (uint)(pi->nread + pi->cap - pi->nwrite) >= (uint)n) {
+            uint off = pi->ring_w & (PIPESIZE - 1);
+            if (off + (uint)n <= PIPESIZE) {
+                if (copyin_resident(pr->pagetable, (char *)&pi->data[off], addr, (uint)n) == 0) {
+                    pi->ring_w += (uint)n;
+                    pi->nwrite += (uint)n;
+                    if (pi->rwait) pipe_wake_readers(pi);
+                    release(&pi->lock);
+                    return n;
+                }
+            }
+        }
+    }
+    return pipewrite_slow(pi, pr, addr, n, nonblock);
+}
+
+
+/* General/blocking/zero-copy read path; caller holds pi->lock. */
+static __attribute__((noinline)) int
+piperead_slow(struct pipe *pi, struct proc *pr, uint64 addr, int n,
+              int nonblock) {
+    int i;
+    int prefaulted = 0;
     for (;;) {
         if (pi->nread != pi->nwrite) {
             int starti = 0;
             if (pi->zq_n > 0) {
-                /* Fast zero-copy read: a whole number of page-aligned
-                 * segments into page-aligned private pages. */
                 if (addr != 0 && (addr & (PGSIZE - 1)) == 0 &&
                     n > 0 && (n & (PGSIZE - 1)) == 0 &&
                     (uint)n <= pi->zc_bytes) {
@@ -351,15 +350,12 @@ int piperead(struct pipe *pi, uint64 addr, int n, int nonblock) {
                 int done = 0;
                 uint64 fpas[32];
                 int fn = 0;
-                #define PIPE_ZC_FLUSH_FREE() do {                     if (fn) { kfree_phys_many(fpas, fn); fn = 0; }                 } while (0)
+                #define PIPE_ZC_FLUSH_FREE() do { if (fn) { kfree_phys_many(fpas, fn); fn = 0; } } while (0)
                 while (done < n && pi->zq_n > 0) {
                     int qi = pi->zq_head;
                     struct zc_seg *sg = &pi->zq[qi];
                     if (sg->off == 0 && sg->len == PGSIZE &&
                         (uint32)(n - done) >= PGSIZE) {
-                        /* Coalesce physically contiguous following pages so
-                         * an unaligned destination buffer is copied with as
-                         * few copyout_faulted calls as possible. */
                         uint64 run_kva = pipe_zc_kva(sg);
                         uint32 runlen = PGSIZE;
                         int run_segs = 1;
@@ -418,8 +414,6 @@ int piperead(struct pipe *pi, uint64 addr, int n, int nonblock) {
                     return done;
                 }
                 starti = done;
-                /* Ring bytes remain after the drained zc segment(s):
-                 * continue below with prefaulted already set. */
             }
             if (!prefaulted) {
                 if (pi->ring_r != pi->ring_w) {
@@ -438,8 +432,6 @@ int piperead(struct pipe *pi, uint64 addr, int n, int nonblock) {
                         }
                     }
                 }
-                /* Non-resident / wrapped / COW buffer: prefault outside the
-                 * lock, then take the historical per-chunk path. */
                 release(&pi->lock);
                 if (user_prefault(pr->pagetable, addr, (uint64)n) != 0)
                     return -1;
@@ -496,6 +488,28 @@ int piperead(struct pipe *pi, uint64 addr, int n, int nonblock) {
     if (pi->wwait) pipe_wake_writers(pi);
     release(&pi->lock);
     return 0;
+}
+
+int piperead(struct pipe *pi, uint64 addr, int n, int nonblock) {
+    struct proc *pr = myproc();
+    if (n == 0) return 0;
+    acquire(&pi->lock);
+    if (pi->nread != pi->nwrite && pi->zq_n == 0 &&
+        pi->ring_r != pi->ring_w) {
+        uint off = pi->ring_r & (PIPESIZE - 1);
+        uint avail = pi->ring_w - pi->ring_r;
+        uint chunk = (uint)n < avail ? (uint)n : avail;
+        if (off + chunk <= PIPESIZE &&
+            copyout_resident(pr->pagetable, addr,
+                             (const char *)&pi->data[off], chunk) == 0) {
+            pi->ring_r += chunk;
+            pi->nread += chunk;
+            if (pi->wwait) pipe_wake_writers(pi);
+            release(&pi->lock);
+            return (int)chunk;
+        }
+    }
+    return piperead_slow(pi, pr, addr, n, nonblock);
 }
 
 int pipewrite_kernel(struct pipe *pi, uint64 addr, int n) {

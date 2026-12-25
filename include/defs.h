@@ -323,6 +323,7 @@ uvm_2m_pt_cached(pagetable_t pagetable, uint64 va) {
  * original vm.c implementation. */
 extern uint64 zero_page_phys;
 extern uint64 gt_now_last;
+void trap_uservec_arm(void);
 void *kalloc_fault(void);
 int sched_other_runnable(void);
 static inline __attribute__((always_inline)) void *
