@@ -505,11 +505,16 @@ static inline int sock_spare_off(void) {
 static inline void sock_spare_on(int off) {
     if (off) pop_off();
 }
+static struct udp_pkt *udp_gspare;
 static struct udp_pkt *udp_send_pkt(struct socket *s) {
     struct udp_pkt *pkt = 0;
     int off = sock_spare_off();
     pkt = s->pkt_spare;
-    s->pkt_spare = 0;
+    if (pkt) s->pkt_spare = 0;
+    else if (udp_gspare) {
+        pkt = udp_gspare;
+        udp_gspare = 0;
+    }
     sock_spare_on(off);
     if (pkt) {
         pkt->len = 0;
@@ -527,7 +532,10 @@ static void udp_free_owned(struct socket *s, struct udp_pkt *p) {
     if (!p) return;
     udp_clear_zc(p);
     int off = sock_spare_off();
-    if (!s->pkt_spare) {
+    if (!udp_gspare) {
+        udp_gspare = p;
+        p = 0;
+    } else if (!s->pkt_spare) {
         s->pkt_spare = p;
         p = 0;
     }
