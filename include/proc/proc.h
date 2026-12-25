@@ -189,6 +189,8 @@ struct trapframe {
     /* 320 */ uint64 fast_need_resched;
     /* 328 */ uint64 fast_post_slow;
     /* 336 */ uint64 fast_pf_fast;   // lean user page-fault handler (RV)
+    /* 344 */ uint64 fast_pgptr;     // &proc->pagetable for asm fast paths
+    /* 352 */ uint64 fast_time_state;// &gt_now_last (gettimeofday monotonic state)
 };
 #elif defined(LOONGARCH)
 struct trapframe {
@@ -235,6 +237,8 @@ struct trapframe {
     /* 320 */ uint64 fast_need_resched;
     /* 328 */ uint64 fast_post_slow;
     /* 336 */ uint64 fast_pf_fast;   // lean user page-fault handler (RV)
+    /* 344 */ uint64 fast_pgptr;     // &proc->pagetable for asm fast paths
+    /* 352 */ uint64 fast_time_state;// &gt_now_last (gettimeofday monotonic state)
 };
 #endif
 
@@ -316,8 +320,11 @@ struct vma {
 static inline void vma_note_mapped_fast(struct vma *v, uint64 va, uint64 len) {
     if (!v || len == 0) return;
     if (va + len < va) return;
-    uint64 lo = PGROUNDDOWN(va);
-    uint64 hi = PGROUNDUP(va + len);
+    uint64 lo = va, hi = va + len;
+    if (((lo | len) & (uint64)(PGSIZE - 1)) != 0) {
+        lo = PGROUNDDOWN(lo);
+        hi = PGROUNDUP(hi);
+    }
     if (hi <= lo) return;
     if (!v->mapped || v->mapped_lo >= v->mapped_hi) {
         v->mapped = 1;

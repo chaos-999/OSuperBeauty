@@ -1003,7 +1003,12 @@ __attribute__((noinline)) uint64 la_user_pf_fast(struct trapframe *tf) {
         }
     }
     if (!pv) pv = findvma(p, va);
-    pte_t *cpte = walk(p->pagetable, va_al, 0);
+    pte_t *cpte = 0;
+    {
+        uint64 _b = va_al & ~(uint64)UVM_CHUNK_MASK;
+        pte_t *_l = uvm_2m_pt_cached(p->pagetable, _b);
+        if (_l) cpte = &_l[PX(0, va_al)];
+    }
     if (ecode == 0x2 || ecode == 0x4) {
         if (pv && !(pv->prot & PROT_WRITE)) return 1;
         if (cpte && (*cpte & PTE_V) && (*cpte & PTE_COW)) {
@@ -1024,15 +1029,23 @@ __attribute__((noinline)) uint64 la_user_pf_fast(struct trapframe *tf) {
     if (pv) {
         if (pv->f != NULL || !(pv->prot & PROT_WRITE)) return 1;
 #if defined(LOONGARCH) && defined(LA2K1000)
-        perm = PTE_P | PTE_PLV | PTE_MAT;
-        if (!(pv->prot & PROT_READ)) perm |= PTE_NR;
-        if (pv->prot & PROT_WRITE) perm |= PTE_W | PTE_D;
-        if (!(pv->prot & PROT_EXEC)) perm |= PTE_NX;
+        if (__builtin_expect(pv->prot == (PROT_READ | PROT_WRITE), 1))
+            perm = PTE_P | PTE_PLV | PTE_MAT | PTE_W | PTE_D;
+        else {
+            perm = PTE_P | PTE_PLV | PTE_MAT;
+            if (!(pv->prot & PROT_READ)) perm |= PTE_NR;
+            if (pv->prot & PROT_WRITE) perm |= PTE_W | PTE_D;
+            if (!(pv->prot & PROT_EXEC)) perm |= PTE_NX;
+        }
 #else
-        perm = PTE_U | PTE_MAT | PTE_P;
-        if (!(pv->prot & PROT_READ)) perm |= PTE_NR;
-        if (pv->prot & PROT_WRITE) perm |= PTE_W | PTE_D;
-        if (!(pv->prot & PROT_EXEC)) perm |= PTE_NX;
+        if (__builtin_expect(pv->prot == (PROT_READ | PROT_WRITE), 1))
+            perm = PTE_U | PTE_MAT | PTE_P | PTE_W | PTE_D;
+        else {
+            perm = PTE_U | PTE_MAT | PTE_P;
+            if (!(pv->prot & PROT_READ)) perm |= PTE_NR;
+            if (pv->prot & PROT_WRITE) perm |= PTE_W | PTE_D;
+            if (!(pv->prot & PROT_EXEC)) perm |= PTE_NX;
+        }
 #endif
         int batch = 1;
         uint64 lim = pv->addr + pv->length;
@@ -1049,7 +1062,7 @@ __attribute__((noinline)) uint64 la_user_pf_fast(struct trapframe *tf) {
         if (batch > 1) {
             if (map_anon_batch_alloc(p->pagetable, va_al, batch, perm) != 0)
                 return 1;
-            fpt = walk(p->pagetable, va_al, 0);
+            fpt = cpte ? cpte : walk(p->pagetable, va_al, 0);
             if (!fpt) return 1;
         } else {
             fpt = cpte ? cpte : walk(p->pagetable, va_al, 1);
@@ -1087,7 +1100,7 @@ __attribute__((noinline)) uint64 la_user_pf_fast(struct trapframe *tf) {
     if (hb > 1) {
         if (map_anon_batch_alloc(p->pagetable, va_al, hb, perm) != 0)
             return 1;
-        hpt = walk(p->pagetable, va_al, 0);
+        hpt = cpte ? cpte : walk(p->pagetable, va_al, 0);
         if (!hpt) return 1;
     } else {
         hpt = cpte ? cpte : walk(p->pagetable, va_al, 1);

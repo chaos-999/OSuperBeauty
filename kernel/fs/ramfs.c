@@ -45,6 +45,24 @@ static struct spinlock ramfs_lock;
 static uint64 ramfs_next_ino = 100;
 static uint64 ramfs_data_bytes;
 #define RAMFS_DATA_LIMIT ((uint64)192 * 1024 * 1024)
+/* Small-file data pages (<=4 KiB) dominate lat_fs create/remove.  Recycle
+ * them inside ramfs under the namespace lock, avoiding pcache bitmap/lock
+ * work in both kmalloc_nz and kfree.  Cached pages stay marked as order-0
+ * pages, so overflow still returns cleanly through kfree(). */
+#define RAMFS_PGCACHE 4096
+static char *ramfs_pgcache[RAMFS_PGCACHE];
+static int ramfs_pgcache_n;
+static inline char *ramfs_pg_alloc(uint64 cap) {
+    if (cap <= PGSIZE && ramfs_pgcache_n > 0)
+        return ramfs_pgcache[--ramfs_pgcache_n];
+    return (char *)kmalloc_nz(cap <= PGSIZE ? PGSIZE : cap);
+}
+static inline void ramfs_pg_free(char *p, uint64 cap) {
+    if (cap <= PGSIZE && ramfs_pgcache_n < RAMFS_PGCACHE)
+        ramfs_pgcache[ramfs_pgcache_n++] = p;
+    else
+        kfree(p);
+}
 
 /* Initialise once during boot (main.c) so the hot paths carry no lazy-init
  * check.  ramfs_buckets[] is static BSS and already zero. */
@@ -432,6 +450,10 @@ ramfs_unlink_prepared(const char *name, int len, uint64 h, int want_dir) {
             uint64 cap = nd->cap;
             if (ramfs_data_bytes >= cap) ramfs_data_bytes -= cap;
             else ramfs_data_bytes = 0;
+            if (cap <= PGSIZE && ramfs_pgcache_n < RAMFS_PGCACHE) {
+                ramfs_pgcache[ramfs_pgcache_n++] = d;
+                d = 0;
+            }
         }
         nd->next = ramfs_free;
         ramfs_free = nd;
@@ -594,14 +616,14 @@ static int ramfs_ensure(struct ramfs_node *n, uint64 end) {
     /* Non-zeroing: bytes above n->size are never read (reads clamp to size)
      * and the all-zero-file case keeps its explicit memset below.  lat_fs
      * create allocates 512B..10KB per file; the memset was measurable. */
-    char *nb = (char *)kmalloc_nz(ncap);
+    char *nb = ramfs_pg_alloc(ncap);
     if (nb == 0) return -ENOSPC;
     ramfs_data_bytes += ncap;
     if (n->data != 0) {
         uint64 keep = n->size < n->cap ? n->size : n->cap;
         if (keep > ncap) keep = ncap;
         memmove(nb, n->data, keep);
-        kfree(n->data);
+        ramfs_pg_free(n->data, n->cap);
         ramfs_data_bytes -= n->cap;
     } else if (n->size > 0) {
         uint64 keep = n->size < ncap ? n->size : ncap;
@@ -873,7 +895,7 @@ ramfs_open_existing(struct proc *p, struct file *f, struct ramfs_node *nd,
         return -EACCES;
     } else if (flags & O_TRUNC) {
         if (nd->data != 0) {
-            kfree(nd->data);
+            ramfs_pg_free(nd->data, nd->cap);
             nd->data = 0;
             nd->cap = 0;
         }

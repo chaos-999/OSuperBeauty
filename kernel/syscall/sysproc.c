@@ -249,11 +249,13 @@ uint64 sys_uptime(void) {
     return xticks;
 }
 
+uint64 gt_now_last;  /* monotonic state shared with asm fast gettimeofday */
+
 HOT_O3 uint64 sys_gettimeofday(void) {
     struct proc *gp = myproc();
     uint64 tv_addr = gp->trapframe->a0, tz_addr = gp->trapframe->a1;
     struct timeval tv;
-    static uint64 last_timestamp = 0;  // 确保单调性
+#define last_timestamp gt_now_last
 
     if (tv_addr == 0) {
         return -EFAULT;  // EFAULT - Invalid pointer
@@ -316,6 +318,7 @@ HOT_O3 uint64 sys_gettimeofday(void) {
 
     return 0;  // Success
 }
+#undef last_timestamp
 
 uint64 sys_shutdown(void) {
 #ifdef RISCV
@@ -439,8 +442,14 @@ HOT_O3 uint64 sys_nanosleep(void) {
     struct proc *np = myproc();
     uint64 req_addr = np->trapframe->a0, rem_addr = np->trapframe->a1;
     struct timespec req, rem;
-    if (copyin(np->pagetable, (char *)(&req), req_addr, sizeof(req)) < 0) {
-        return -EFAULT;
+    {
+        uint64 *ur = (uint64 *)uvm_quick_userptr(np->pagetable, req_addr, sizeof(req), 0);
+        if (ur) {
+            req.tv_sec = (int64)ur[0];
+            req.tv_nsec = (int64)ur[1];
+        } else if (copyin(np->pagetable, (char *)(&req), req_addr, sizeof(req)) < 0) {
+            return -EFAULT;
+        }
     }
     /* a21: rem is only written on EINTR; do not copy it in up front
      * (Linux never reads it on entry; a bad pointer is not an entry error). */
@@ -3281,6 +3290,33 @@ uint64 sys_getrandom(void) {
     return total;
 }
 
+static struct {
+    pagetable_t pt;
+    uint64 va;
+    pte_t *slot;
+    pte_t pte;
+    void *kp;
+} cg_uptr_cache;
+
+static inline void *time_userptr_wr(struct proc *gp, uint64 addr) {
+    if (cg_uptr_cache.pt == gp->pagetable && cg_uptr_cache.va == addr &&
+        cg_uptr_cache.kp && *cg_uptr_cache.slot == cg_uptr_cache.pte)
+        return cg_uptr_cache.kp;
+    void *kp = uvm_quick_userptr(gp->pagetable, addr, 16, 1);
+    if (kp) {
+        pte_t *leaf = uvm_2m_pt_cached(gp->pagetable, addr);
+        if (leaf) {
+            pte_t *slot = &leaf[PX(0, addr)];
+            cg_uptr_cache.pt = gp->pagetable;
+            cg_uptr_cache.va = addr;
+            cg_uptr_cache.slot = slot;
+            cg_uptr_cache.pte = *slot;
+            cg_uptr_cache.kp = kp;
+        }
+    }
+    return kp;
+}
+
 HOT_O3 uint64 sys_clock_gettime(void) {
     struct proc *gp = myproc();
     int clockid = (int)gp->trapframe->a0;
@@ -3314,8 +3350,7 @@ HOT_O3 uint64 sys_clock_gettime(void) {
         default:
             return -EINVAL;
     }
-    uint64 *up = (uint64 *)uvm_quick_userptr(gp->pagetable, (uint64)addr,
-                                             sizeof(ts), 1);
+    uint64 *up = (uint64 *)time_userptr_wr(gp, (uint64)addr);
     if (up) {
         up[0] = (uint64)ts.tv_sec;
         up[1] = (uint64)ts.tv_nsec;
@@ -3662,10 +3697,14 @@ HOT_O3 uint64 sys_clock_nanosleep(void) {
     //       myproc()->pid, clockid, flags, req_addr, rem_addr);
 
     // Copy request timespec from user space
-    if (copyin(np->pagetable, (char *)&req, req_addr, sizeof(req)) < 0) {
-        // printf("[clock_nanosleep] PID=%d: EFAULT - failed to copy request timespec from user
-        // space, returning -1\n", myproc()->pid);
-        return -EFAULT;  // EFAULT
+    {
+        uint64 *ur = (uint64 *)uvm_quick_userptr(np->pagetable, req_addr, sizeof(req), 0);
+        if (ur) {
+            req.tv_sec = (int64)ur[0];
+            req.tv_nsec = (int64)ur[1];
+        } else if (copyin(np->pagetable, (char *)&req, req_addr, sizeof(req)) < 0) {
+            return -EFAULT;
+        }
     }
 
     // printf("[clock_nanosleep] PID=%d: raw timespec: tv_sec=%ld, tv_nsec=%ld\n",

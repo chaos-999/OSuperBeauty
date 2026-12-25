@@ -79,6 +79,8 @@ static inline void tf_set_fast_entries(struct proc *p) {
 #else
     tf->fast_pf_fast = (uint64)la_user_pf_fast;
 #endif
+    tf->fast_pgptr = (uint64)&p->pagetable;
+    tf->fast_time_state = (uint64)&gt_now_last;
 }
 
 /* RT-policy process bitmap: only processes whose sched_policy is not

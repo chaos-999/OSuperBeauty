@@ -805,32 +805,38 @@ int map_anon_batch(pagetable_t pagetable, uint64 va, int n, int perm)
  * refill plus kalloc_batch() drain for the same 64-page batch. */
 int map_anon_batch_alloc(pagetable_t pagetable, uint64 va, int n, int perm) {
     if (n <= 0 || n > 64) return -2;
-    pte_t *l0 = 0;
-    pte_t *pp[64];
-    int cnt = 0;
-    for (int i = 0; i < n; i++) {
-        uint64 a = va + (uint64)i * PGSIZE;
-        int li = PX(0, a);
-        pte_t *pte;
-        if (l0 == 0 || li == 0) {
-            pte = walk(pagetable, a, 1);
-            if (pte == 0) return -1;
-            l0 = (li == 0) ? pte : (pte - li);
-        } else {
-            pte = &l0[li];
-        }
-        if (*pte & PTE_V) return -2;
-        pp[cnt++] = pte;
-    }
     void *pages[64];
     int got = kalloc_batch(n, pages);
     if (got != n) {
         for (int i = 0; i < got; i++) kfree(pages[i]);
         return -1;
     }
-    for (int i = 0; i < n; i++)
-        *pp[i] = PA2PTE((uint64)pages[i]) | perm | PTE_V;
+    pte_t *l0 = 0;
+    int i = 0;
+    for (; i < n; i++) {
+        uint64 a = va + (uint64)i * PGSIZE;
+        int li = PX(0, a);
+        pte_t *pte;
+        if (l0 == 0 || li == 0) {
+            pte = walk(pagetable, a, 1);
+            if (pte == 0) goto fail;
+            l0 = (li == 0) ? pte : (pte - li);
+        } else {
+            pte = &l0[li];
+        }
+        if (*pte & PTE_V) goto fail;
+        *pte = PA2PTE((uint64)pages[i]) | perm | PTE_V;
+    }
     return 0;
+fail:
+    for (int j = 0; j < i; j++) {
+        uint64 a = va + (uint64)j * PGSIZE;
+        pte_t *pte = walk(pagetable, a, 0);
+        if (pte && (*pte & PTE_V) && PTE2PA(*pte) == (uint64)pages[j])
+            *pte = 0;
+    }
+    for (int j = 0; j < n; j++) kfree(pages[j]);
+    return -1;
 }
 
 int mappages_try(pagetable_t pagetable, uint64 va, uint64 size, uint64 pa, uint64 perm) {
@@ -2128,6 +2134,9 @@ int copyin_resident(pagetable_t pagetable, char *dst, uint64 srcva, uint len) {
             return 0;
         }
 #endif
+        if (len == 4) { *(uint32 *)dst = *(const uint32 *)sp; return 0; }
+        if (len == 8) { *(uint64 *)dst = *(const uint64 *)sp; return 0; }
+        if (len == 1) { *(uint8 *)dst = *(const uint8 *)sp; return 0; }
         /* Small resident copies (lat_ctx 4 B, lat_pipe 1 B, select
          * fd_set/timespec) used to unroll the byte tail into ~14
          * instructions per byte under -funroll-loops.  Split the length
@@ -2184,6 +2193,9 @@ int copyout_resident(pagetable_t pagetable, uint64 dstva, const char *src, uint 
             return 0;
         }
 #endif
+        if (len == 4) { *(uint32 *)dp = *(const uint32 *)src; return 0; }
+        if (len == 8) { *(uint64 *)dp = *(const uint64 *)src; return 0; }
+        if (len == 1) { *(uint8 *)dp = *(const uint8 *)src; return 0; }
         uint i = 0;
 #pragma GCC unroll 1
         while (len - i >= 8) {

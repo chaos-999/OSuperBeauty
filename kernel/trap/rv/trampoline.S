@@ -85,7 +85,7 @@ uservec_syscall_entry:
         # Only t0/t1 are used (both saved here); if anything unusual is
         # pending (killed/ptraced/signal) fall back to the generic C fast
         # path so signal delivery and ptrace stops stay exact.
-        li t0, 172
+        li t0, 169
         bltu a7, t0, uservec_low_nr
         li t0, 179
         bgeu a7, t0, uservec_syscall_fast
@@ -95,6 +95,105 @@ uservec_syscall_entry:
         beq a7, t0, uservec_simple
         li t0, 178
         beq a7, t0, uservec_simple
+        li t0, 169
+        beq a7, t0, uservec_gettimeofday_fast
+        j uservec_syscall_fast
+uservec_gettimeofday_fast:
+        # save user t1..t6 (t0 was saved by uservec entry); a0 is trapframe
+        sd t1, 80(a0)
+        sd t2, 88(a0)
+        sd t3, 256(a0)
+        sd t4, 264(a0)
+        sd t5, 272(a0)
+        sd t6, 280(a0)
+        bnez a1, gtod_fallback          # non-NULL timezone -> C path
+        mv t1, a0                       # t1 = trapframe
+        csrr t2, sscratch               # user tv_addr (old user a0)
+        beqz t2, gtod_fallback
+        srli t0, t2, 38                 # >= MAXVA
+        bnez t0, gtod_fallback
+        slli t0, t2, 52
+        srli t0, t0, 52
+        li t3, 0xff0
+        bgtu t0, t3, gtod_fallback      # struct timeval crosses page
+        ld t3, 344(t1)                  # &p->pagetable
+        ld t3, 0(t3)                    # root
+        srli t0, t2, 30
+        andi t0, t0, 0x1ff
+        slli t0, t0, 3
+        add t0, t3, t0
+        ld t3, 0(t0)
+        andi t0, t3, 0x3ff
+        li t4, 1
+        bne t0, t4, gtod_fallback
+        srli t3, t3, 10
+        slli t3, t3, 12
+        srli t0, t2, 21
+        andi t0, t0, 0x1ff
+        slli t0, t0, 3
+        add t0, t3, t0
+        ld t3, 0(t0)
+        andi t0, t3, 0x3ff
+        li t4, 1
+        bne t0, t4, gtod_fallback
+        srli t3, t3, 10
+        slli t3, t3, 12
+        srli t0, t2, 12
+        andi t0, t0, 0x1ff
+        slli t0, t0, 3
+        add t0, t3, t0
+        ld t3, 0(t0)                    # leaf PTE
+        li t4, 0x115                    # V|R|W|COW
+        and t0, t3, t4
+        li t4, 0x15                     # V|U|W, no COW
+        bne t0, t4, gtod_fallback
+        srli t5, t3, 10
+        slli t5, t5, 12
+        slli t0, t2, 52
+        srli t0, t0, 52
+        add t5, t5, t0                  # t5 = kernel alias of user tv
+        rdtime t0
+        li t3, 10000000
+        divu t4, t0, t3                 # elapsed seconds
+        remu t0, t0, t3
+        li t3, 10
+        divu t0, t0, t3                 # elapsed usec
+        li t3, 1640995200
+        add t4, t4, t3                  # unix sec
+        li t3, 1000000
+        mul t6, t4, t3
+        add t6, t6, t0                  # total usec timestamp
+        ld t3, 352(t1)                  # &gt_now_last
+        ld t2, 0(t3)
+        bltu t2, t6, gtod_ok
+        addi t6, t2, 1
+        li t2, 1000000
+        divu t4, t6, t2
+        remu t0, t6, t2
+gtod_ok:
+        sd t6, 0(t3)
+        sd t4, 0(t5)
+        sd t0, 8(t5)
+        csrr t2, sepc
+        addi t2, t2, 4
+        csrw sepc, t2
+        csrw sscratch, t1
+        ld t0, 72(t1)
+        ld t2, 88(t1)
+        ld t3, 256(t1)
+        ld t4, 264(t1)
+        ld t5, 272(t1)
+        ld t6, 280(t1)
+        ld t1, 80(t1)
+        li a0, 0
+        sret
+gtod_fallback:
+        ld t1, 80(a0)
+        ld t2, 88(a0)
+        ld t3, 256(a0)
+        ld t4, 264(a0)
+        ld t5, 272(a0)
+        ld t6, 280(a0)
         j uservec_syscall_fast
 uservec_low_nr:
         li t0, 62

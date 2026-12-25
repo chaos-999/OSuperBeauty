@@ -916,7 +916,6 @@ __attribute__((noinline)) uint64 rv_user_pf_fast(struct trapframe *tf) {
     struct proc *p = (struct proc *)tf->cached_proc;
     if (p->fast_flags || need_resched) return 1;
     uint64 scause = r_scause();
-    if (scause != 13 && scause != 15) return 1;
     uint64 va = r_stval();
     if (va >= MAXVA) return 1;
     uint64 va_al = PGROUNDDOWN(va);
@@ -931,17 +930,27 @@ __attribute__((noinline)) uint64 rv_user_pf_fast(struct trapframe *tf) {
         }
     }
     if (!pv) pv = findvma(p, va);
-    pte_t *cpte = walk(p->pagetable, va_al, 0);
+    pte_t *cpte = 0;
+    {
+        uint64 _b = va_al & ~(uint64)UVM_CHUNK_MASK;
+        pte_t *_l = uvm_2m_pt_cached(p->pagetable, _b);
+        if (_l) cpte = &_l[PX(0, va_al)];
+    }
     if (pv) {
         if (pv->f != NULL || !(pv->prot & PROT_WRITE)) return 1;
         if (scause == 15 && cpte && (*cpte & PTE_V) && (*cpte & PTE_COW)) {
             if (cow_break(p->pagetable, va) == 0) return 0;
             return 1;
         }
-        int perm = PTE_U;
-        if (pv->prot & PROT_READ) perm |= PTE_R;
-        if (pv->prot & PROT_WRITE) perm |= PTE_W | PTE_R;
-        if (pv->prot & PROT_EXEC) perm |= PTE_X | PTE_R;
+        int perm;
+        if (__builtin_expect(pv->prot == (PROT_READ | PROT_WRITE), 1))
+            perm = PTE_U | PTE_R | PTE_W;
+        else {
+            perm = PTE_U;
+            if (pv->prot & PROT_READ) perm |= PTE_R;
+            if (pv->prot & PROT_WRITE) perm |= PTE_W | PTE_R;
+            if (pv->prot & PROT_EXEC) perm |= PTE_X | PTE_R;
+        }
         int batch = 1;
         uint64 lim = pv->addr + pv->length;
         uint64 seq = (va_al == p->last_fault_va + PGSIZE)
