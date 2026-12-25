@@ -504,7 +504,7 @@ int ramfs_unlink_fast(const char *path, int want_dir) {
 /* Separate slow parser for names that miss the prefix cache/SWAR fast path
  * (dots, long tails, uncached directories) so the hot unlink function has
  * no call boundary that would spill its registers. */
-static int __attribute__((noinline))
+static int __attribute__((noinline, unused))
 ramfs_unlink_user_slow(const char *up, int want_dir) {
     const char *name;
     int len;
@@ -518,47 +518,86 @@ ramfs_unlink_user_slow(const char *up, int want_dir) {
  * has verified the 9-byte "/var/tmp/" prefix and that at least 64 bytes of
  * the string are resident in one user page (mapped read-only is fine since
  * uvm_quick_userptr returns the kernel direct-map alias). */
+static __attribute__((noinline)) uint64_t
+ramfs_kfree_ret(char *p) {
+    kfree(p);
+    return 0;
+}
+
 int ramfs_unlink_user(const char *up, int want_dir) {
+    if (want_dir) return RAMFS_NOTMINE;
     const char *n = up + RAMFS_PREFIX_LEN;
     struct ramfs_prefix_cache *pc = &ramfs_pc;
     uint32 plen = pc->plen;
-    if (__builtin_expect(plen - 17u <= 7u, 1)) {
-        const char *cb = (const char *)pc->bytes;
-        uint64 diff = (*(const uint64 *)n ^ *(const uint64 *)cb) |
-                      (*(const uint64 *)(n + 8) ^ *(const uint64 *)(cb + 8));
-        diff |= (*(const uint64 *)(n + 16) ^ *(const uint64 *)(cb + 16)) & pc->m2;
-        if (__builtin_expect(diff == 0, 1)) {
-            const char *t = n + plen;
-            uint8 c0 = (uint8)t[0];
-            if ((unsigned)(c0 - '0') <= 9u) {
-                uint8 c1 = (uint8)t[1];
-                uint64 tw;
-                int tl;
-                if (c1 == 0) {
-                    tw = (uint64)c0;
-                    tl = 1;
-                } else if ((unsigned)(c1 - '0') <= 9u && t[2] == 0) {
-                    tw = (uint64)c0 | ((uint64)c1 << 8);
-                    tl = 2;
-                } else {
-                    goto slow_parse;
-                }
-                int total = (int)plen + tl;
-                if (__builtin_expect(total < RAMFS_NAMELEN, 1)) {
-                    uint32 ph = pc->ph;
-                    uint64 h = ((uint64)ph << 32) | (uint64)(ph ^ (uint32)tw);
-                    return ramfs_unlink_prepared(n, total, h, want_dir);
-                }
-            }
+    if (__builtin_expect(plen - 17u > 7u, 0))
+        return RAMFS_NOTMINE;
+    const char *cb = (const char *)pc->bytes;
+    uint64 diff = (*(const uint64 *)n ^ *(const uint64 *)cb) |
+                  (*(const uint64 *)(n + 8) ^ *(const uint64 *)(cb + 8));
+    diff |= (*(const uint64 *)(n + 16) ^ *(const uint64 *)(cb + 16)) & pc->m2;
+    if (__builtin_expect(diff != 0, 0))
+        return RAMFS_NOTMINE;
+    const char *t = n + plen;
+    uint8 c0 = (uint8)t[0];
+    if (__builtin_expect((unsigned)(c0 - '0') > 9u, 0))
+        return RAMFS_NOTMINE;
+    uint8 c1 = (uint8)t[1];
+    uint64 tw;
+    int tl;
+    if (c1 == 0) {
+        tw = (uint64)c0;
+        tl = 1;
+    } else if (__builtin_expect((unsigned)(c1 - '0') <= 9u && t[2] == 0, 1)) {
+        tw = (uint64)c0 | ((uint64)c1 << 8);
+        tl = 2;
+    } else {
+        return RAMFS_NOTMINE;
+    }
+    int total = (int)plen + tl;
+    if (__builtin_expect(total >= RAMFS_NAMELEN, 0))
+        return RAMFS_NOTMINE;
+    uint32 ph = pc->ph;
+    uint64 hash = ((uint64)ph << 32) | (uint64)(ph ^ (uint32)tw);
+
+    int was_on = ramfs_lock_enter();
+    uint32 b = (uint32)hash & (RAMFS_BUCKETS - 1);
+    struct ramfs_node **pp = &ramfs_buckets[b];
+    struct ramfs_node *nd = *pp;
+    while (nd != 0) {
+        if (ramfs_name_eq_node(nd, n, total, hash)) break;
+        pp = &nd->next;
+        nd = *pp;
+    }
+    if (nd == 0) {
+        ramfs_lock_exit(was_on);
+        return -ENOENT;
+    }
+    if (nd->isdir) {
+        ramfs_lock_exit(was_on);
+        return -EISDIR;
+    }
+    if (nd->refs != 0) {
+        ramfs_lock_exit(was_on);
+        return RAMFS_NOTMINE;
+    }
+    *pp = nd->next;
+    char *d = nd->data;
+    if (d != 0) {
+        nd->data = 0;
+        uint64 cap = nd->cap;
+        if (ramfs_data_bytes >= cap) ramfs_data_bytes -= cap;
+        else ramfs_data_bytes = 0;
+        if (cap <= PGSIZE && ramfs_pgcache_n < RAMFS_PGCACHE) {
+            ramfs_pgcache[ramfs_pgcache_n++] = d;
+            d = 0;
         }
     }
-slow_parse:;
-    const char *name;
-    int len;
-    uint64 h;
-    if (ramfs_try_parse_fast(n, &name, &len, &h) != 0)
-        return ramfs_unlink_user_slow(up, want_dir);
-    return ramfs_unlink_prepared(name, len, h, want_dir);
+    nd->next = ramfs_free;
+    ramfs_free = nd;
+    ramfs_lock_exit(was_on);
+    if (d != 0)
+        return ramfs_kfree_ret(d);
+    return 0;
 }
 
 /* Parse "+ hash a resident /var/tmp path (direct-map alias of a user page,
