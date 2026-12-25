@@ -726,7 +726,7 @@ static int ramfs_do_write_slow(struct file *f, int is_user, uint64 addr, int n,
      * v2306: on RV the direct-map scanner also proves the range is resident,
      * so a resident user buffer skips the redundant user_prefault() walk.
      */
-    if (is_user && nd->data == 0 && n > 0 && n <= 65536) {
+    if (!res_nz && is_user && nd->data == 0 && n > 0 && n <= 65536) {
         allzero = user_all_zero_resident(myproc()->pagetable, addr, n);
         if (allzero >= 0) user_ready = 1;
     }

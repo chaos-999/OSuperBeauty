@@ -31,8 +31,8 @@ uservec:
         addi.w $t0, $t0, -11
         beqz   $t0, uservec_syscall_entry
         addi.w $t0, $t0, 10
-        li.w   $t1, 4
-        bgeu   $t0, $t1, uservec_full
+        srli.w $t0, $t0, 2
+        bnez   $t0, uservec_full
         // page fault ecode 1/2/3/4: lean handler
 uservec_pf:
         csrrd  $t0, LOONGARCH_CSR_SAVE0

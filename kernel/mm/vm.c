@@ -800,6 +800,39 @@ int map_anon_batch(pagetable_t pagetable, uint64 va, int n, int perm)
     return 0;
 }
 
+/* Allocate and map n fresh anonymous pages with one batch allocation.  Used
+ * by the sequential-fault fast path so it does not pay a separate kalloc()
+ * refill plus kalloc_batch() drain for the same 64-page batch. */
+int map_anon_batch_alloc(pagetable_t pagetable, uint64 va, int n, int perm) {
+    if (n <= 0 || n > 64) return -2;
+    pte_t *l0 = 0;
+    pte_t *pp[64];
+    int cnt = 0;
+    for (int i = 0; i < n; i++) {
+        uint64 a = va + (uint64)i * PGSIZE;
+        int li = PX(0, a);
+        pte_t *pte;
+        if (l0 == 0 || li == 0) {
+            pte = walk(pagetable, a, 1);
+            if (pte == 0) return -1;
+            l0 = (li == 0) ? pte : (pte - li);
+        } else {
+            pte = &l0[li];
+        }
+        if (*pte & PTE_V) return -2;
+        pp[cnt++] = pte;
+    }
+    void *pages[64];
+    int got = kalloc_batch(n, pages);
+    if (got != n) {
+        for (int i = 0; i < got; i++) kfree(pages[i]);
+        return -1;
+    }
+    for (int i = 0; i < n; i++)
+        *pp[i] = PA2PTE((uint64)pages[i]) | perm | PTE_V;
+    return 0;
+}
+
 int mappages_try(pagetable_t pagetable, uint64 va, uint64 size, uint64 pa, uint64 perm) {
     uint64 a, last;
     pte_t *pte;

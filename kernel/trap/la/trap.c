@@ -1023,8 +1023,6 @@ __attribute__((noinline)) uint64 la_user_pf_fast(struct trapframe *tf) {
 #endif
     if (pv) {
         if (pv->f != NULL || !(pv->prot & PROT_WRITE)) return 1;
-        pte_t *fpt = cpte ? cpte : walk(p->pagetable, va_al, 1);
-        if (!fpt || (*fpt & PTE_V)) return 1;
 #if defined(LOONGARCH) && defined(LA2K1000)
         perm = PTE_P | PTE_PLV | PTE_MAT;
         if (!(pv->prot & PROT_READ)) perm |= PTE_NR;
@@ -1047,11 +1045,19 @@ __attribute__((noinline)) uint64 la_user_pf_fast(struct trapframe *tf) {
             if (rem > 1) batch = (int)rem;
         }
         p->last_fault_va = va_al + (uint64)(batch - 1) * PGSIZE;
-        void *pa = kalloc();
-        if (!pa) return 1;
-        *fpt = PA2PTE((uint64)pa) | perm | PTE_V;
-        if (batch > 1)
-            map_anon_batch(p->pagetable, va_al + PGSIZE, batch - 1, perm);
+        pte_t *fpt;
+        if (batch > 1) {
+            if (map_anon_batch_alloc(p->pagetable, va_al, batch, perm) != 0)
+                return 1;
+            fpt = walk(p->pagetable, va_al, 0);
+            if (!fpt) return 1;
+        } else {
+            fpt = cpte ? cpte : walk(p->pagetable, va_al, 1);
+            if (!fpt || (*fpt & PTE_V)) return 1;
+            void *pa = kalloc();
+            if (!pa) return 1;
+            *fpt = PA2PTE((uint64)pa) | perm | PTE_V;
+        }
         vma_note_mapped_fast(pv, va_al, (uint64)batch * PGSIZE);
         p->fault_cnt = 0;
         uint64 pair = va & ~0x1fffull;
@@ -1062,8 +1068,6 @@ __attribute__((noinline)) uint64 la_user_pf_fast(struct trapframe *tf) {
     if (in_dblk || !(ecode != 0x3 && vo->heap_start != 0 &&
           va >= vo->heap_start && va < vo->sz))
         return 1;
-    pte_t *hpt = cpte ? cpte : walk(p->pagetable, va_al, 1);
-    if (!hpt || (*hpt & PTE_V)) return 1;
 #if defined(LOONGARCH) && defined(LA2K1000)
     perm = PTE_P | PTE_PLV | PTE_W | PTE_MAT | PTE_D;
 #else
@@ -1079,11 +1083,19 @@ __attribute__((noinline)) uint64 la_user_pf_fast(struct trapframe *tf) {
         if (rem > 1) hb = (int)rem;
     }
     p->last_fault_va = va_al + (uint64)(hb - 1) * PGSIZE;
-    void *hpa = kalloc();
-    if (!hpa) return 1;
-    *hpt = PA2PTE((uint64)hpa) | perm | PTE_V;
-    if (hb > 1)
-        map_anon_batch(p->pagetable, va_al + PGSIZE, hb - 1, perm);
+    pte_t *hpt;
+    if (hb > 1) {
+        if (map_anon_batch_alloc(p->pagetable, va_al, hb, perm) != 0)
+            return 1;
+        hpt = walk(p->pagetable, va_al, 0);
+        if (!hpt) return 1;
+    } else {
+        hpt = cpte ? cpte : walk(p->pagetable, va_al, 1);
+        if (!hpt || (*hpt & PTE_V)) return 1;
+        void *hpa = kalloc();
+        if (!hpa) return 1;
+        *hpt = PA2PTE((uint64)hpa) | perm | PTE_V;
+    }
     p->fault_cnt = 0;
     uint64 pair = va & ~0x1fffull;
     pte_t *tb = hpt - PX(0, va_al);

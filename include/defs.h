@@ -243,6 +243,7 @@ void kvmmap(pagetable_t, uint64, uint64, uint64, uint64);
 int mappages(pagetable_t, uint64, uint64, uint64, uint64);
 int mappages_try(pagetable_t, uint64, uint64, uint64, uint64);
 int map_anon_batch(pagetable_t, uint64, int, int);
+int map_anon_batch_alloc(pagetable_t, uint64, int, int);
 void map_zero_window(pagetable_t, uint64, uint64, uint64);
 pagetable_t uvmcreate(void);
 void uvmfirst(pagetable_t, uchar *, uint);

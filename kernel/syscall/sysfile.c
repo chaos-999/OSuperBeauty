@@ -338,7 +338,6 @@ sys_read_other(struct proc *p, struct file *f, uint64 addr, int n) {
         return piperead(f->f_pipe, addr, n, (f->f_flags & O_NONBLOCK) != 0);
     if (f->f_type == FD_RAMFS) {
         if (f->f_flags & O_WRONLY) return -EBADF;
-        if (f->f_extfile && ext4_is_dir_handle(f->f_extfile)) return -EISDIR;
         return ramfs_read_file(f, 1, addr, n);
     }
     if (f->f_type == FD_SOCKET) {
@@ -453,7 +452,6 @@ sys_write_other(struct proc *p, struct file *f, uint64 addr, int n) {
         return pipewrite(f->f_pipe, addr, n, (f->f_flags & O_NONBLOCK) != 0);
     if (f->f_type == FD_RAMFS) {
         if (!(f->f_flags & (O_WRONLY | O_RDWR))) return -EBADF;
-        if (f->f_extfile && ext4_is_dir_handle(f->f_extfile)) return -EISDIR;
         return ramfs_write_file(f, 1, addr, n);
     }
     if (f->f_type == FD_SOCKET) {

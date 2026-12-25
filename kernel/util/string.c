@@ -751,6 +751,10 @@ int mem_is_zero(const void *ptr, uint64 n) {
         acc = w0 | w1 | w2 | w3;
     }
 #else
+    if (n >= 8) {
+        if (*(const uint64 *)p != 0) return 0;
+        p += 8; n -= 8;
+    }
     while (n >= 256) {
         const uint8 *q = p;
         acc |= *(const uint64 *)(q) | *(const uint64 *)(q + 8) |
@@ -769,6 +773,7 @@ int mem_is_zero(const void *ptr, uint64 n) {
                *(const uint64 *)(q + 208) | *(const uint64 *)(q + 216) |
                *(const uint64 *)(q + 224) | *(const uint64 *)(q + 232) |
                *(const uint64 *)(q + 240) | *(const uint64 *)(q + 248);
+        if (acc) return 0;
         p += 256;
         n -= 256;
     }
@@ -778,6 +783,7 @@ int mem_is_zero(const void *ptr, uint64 n) {
                *(const uint64 *)(q + 16) | *(const uint64 *)(q + 24) |
                *(const uint64 *)(q + 32) | *(const uint64 *)(q + 40) |
                *(const uint64 *)(q + 48) | *(const uint64 *)(q + 56);
+        if (acc) return 0;
         p += 64;
         n -= 64;
     }

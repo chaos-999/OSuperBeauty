@@ -557,7 +557,7 @@ struct b68_ucache {
     uint64 kva0;
     uint8 wok;
     uint8 valid;
-    uint8 pad[14];
+    uint8 pad[22];   /* size 64: index calculation becomes a single shift */
 };
 static struct b68_ucache b68_uc[8];
 
