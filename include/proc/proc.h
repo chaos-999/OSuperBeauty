@@ -305,6 +305,22 @@ struct vma {
     uint64 mapped_hi;
 };
 
+static inline void vma_note_mapped_fast(struct vma *v, uint64 va, uint64 len) {
+    if (!v || len == 0) return;
+    if (va + len < va) return;
+    uint64 lo = PGROUNDDOWN(va);
+    uint64 hi = PGROUNDUP(va + len);
+    if (hi <= lo) return;
+    if (!v->mapped || v->mapped_lo >= v->mapped_hi) {
+        v->mapped = 1;
+        v->mapped_lo = lo;
+        v->mapped_hi = hi;
+        return;
+    }
+    if (lo < v->mapped_lo) v->mapped_lo = lo;
+    if (hi > v->mapped_hi) v->mapped_hi = hi;
+}
+
 // Per-process state
 #ifdef LOONGARCH
 #define LA_DBLOCK_SIZE (128UL * 1024UL)

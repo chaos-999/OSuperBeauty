@@ -138,7 +138,7 @@ static int vmatrylazytouch_inner(uint64 va, struct vma *pre_v, int have_v,
     struct vma *v = have_v ? pre_v : findvma(p, va);
     if (v && (v->prot & (PROT_READ | PROT_WRITE | PROT_EXEC)) == 0)
         return 0;   /* PROT_NONE: genuine fault, never map it */
-    if (v) vma_note_mapped(v, va, PGSIZE);
+    if (v) vma_note_mapped_fast(v, va, PGSIZE);
     // printf("before judge vma\n");
     if (v == 0) {
         if (__builtin_expect(PGROUNDDOWN(va) == SIG_TRAMPOLINE, 0)) {
@@ -285,7 +285,7 @@ static int vmatrylazytouch_inner(uint64 va, struct vma *pre_v, int have_v,
         if (w0 < v->addr) w0 = v->addr;
         if (w1 > v->addr + v->length) w1 = v->addr + v->length;
         map_zero_window(p->pagetable, w0, w1, zperm);
-        vma_note_mapped(v, w0, w1 - w0);
+        vma_note_mapped_fast(v, w0, w1 - w0);
         invtlb_va(va_aligned);
         return 1;
     }
@@ -357,7 +357,7 @@ static int vmatrylazytouch_inner(uint64 va, struct vma *pre_v, int have_v,
             }
             *pte = PA2PTE((uint64)pa) | perm | PTE_V;
             map_anon_batch(p->pagetable, va_aligned + PGSIZE, batch - 1, perm);
-            vma_note_mapped(v, va_aligned, (uint64)batch * PGSIZE);
+            vma_note_mapped_fast(v, va_aligned, (uint64)batch * PGSIZE);
             return 1;
         }
     } else {
@@ -385,7 +385,7 @@ static int vmatrylazytouch_inner(uint64 va, struct vma *pre_v, int have_v,
         uint64 vs = v->addr, ve = v->addr + v->length;
         if (w0 < vs) w0 = vs;
         if (w1 > ve) w1 = ve;
-        vma_note_mapped(v, w0, w1 - w0);
+        vma_note_mapped_fast(v, w0, w1 - w0);
         /*
          * v21.46: a ramfs file is a linear in-memory buffer, so reading each
          * page straight into the page that will map it is a single copy.

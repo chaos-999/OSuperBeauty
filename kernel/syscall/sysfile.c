@@ -71,6 +71,8 @@ uvm_qptr_inline(pagetable_t pagetable, uint64 va, uint64 len, int write) {
 #include "fs/ext4/iozstat.h"
 #include "net/socket.h"
 
+#define HOT_O3 __attribute__((optimize("O3")))
+
 static uint64 chmod_path(const char *absolute_path, int mode);
 static uint64 openat_common(int dirfd, char *path, int flags, int omode,
                             int ramfs_hint);
@@ -353,7 +355,7 @@ sys_read_fanotify(struct file *f) {
     inotify_hook_access(f);
 }
 
-uint64 sys_read(void) {
+HOT_O3 uint64 sys_read(void) {
     struct proc *p = myproc();
     int fd = (int)p->trapframe->a0;
     uint64 addr = p->trapframe->a1;
@@ -381,7 +383,7 @@ uint64 sys_read(void) {
     return sys_read_other(p, f, addr, n);
 }
 
-uint64 sys_pread64(void) {
+HOT_O3 uint64 sys_pread64(void) {
     struct file *f;
     int n;
     uint64 p;
@@ -404,7 +406,7 @@ uint64 sys_pread64(void) {
     return -1;
 }
 
-uint64 sys_pwrite64(void) {
+HOT_O3 uint64 sys_pwrite64(void) {
     struct file *f;
     int n;
     uint64 p;
@@ -453,7 +455,7 @@ sys_write_fanotify(struct file *f) {
     inotify_hook_modify(f);
 }
 
-uint64 sys_write(void) {
+HOT_O3 uint64 sys_write(void) {
     struct proc *p = myproc();
     int fd = (int)p->trapframe->a0;
     uint64 addr = p->trapframe->a1;
@@ -495,7 +497,7 @@ close_slow(struct file *f, struct proc *p, int fano_evfd) {
     posix_lock_release(f, p->pid);
     get_fops()->close(f);
 }
-uint64 sys_close(void) {
+HOT_O3 uint64 sys_close(void) {
     int fd;
     struct file *f;
     struct proc *p = myproc();
@@ -575,7 +577,7 @@ uint64 sys_fstatfs(void) {
     return 0;
 }
 
-uint64 sys_fstat(void) {
+HOT_O3 uint64 sys_fstat(void) {
     struct file *f;
     struct proc *p = myproc();
     int fd = (int)p->trapframe->a0;
@@ -1009,7 +1011,7 @@ static __attribute__((noinline)) uint64 unlinkat_slow_tf(void) {
     return unlinkat_slow(p, tf->a1, (int)tf->a0, (int)tf->a2);
 }
 
-uint64 sys_unlinkat(void) {
+HOT_O3 uint64 sys_unlinkat(void) {
     /* v21.38: fetch all three arguments with one myproc() lookup and copy the
      * name once.  unlinkat is lat_fs's remove path; argint()/argstr() each
      * re-resolve myproc() (0.12us on RV, 0.45us on LA under TCG) and the
@@ -1276,7 +1278,7 @@ static __attribute__((noinline)) uint64 openat_sys_slow_tf(void) {
     return openat_sys_slow(p, (int)tf->a0, tf->a1, (int)tf->a2, (int)tf->a3);
 }
 
-uint64 sys_openat(void) {
+HOT_O3 uint64 sys_openat(void) {
     struct proc *p = myproc();
     uint64 upath = p->trapframe->a1;
     /* lat_fs create path: parse/hash a resident "/var/tmp/..." name straight
@@ -3424,7 +3426,7 @@ sys_readv_slow(struct file *f, struct proc *p, uint64 iov_addr, int iovcnt,
     return total;
 }
 
-uint64 sys_readv(void) {
+HOT_O3 uint64 sys_readv(void) {
     struct file *f;
     uint64 iov_addr;
     int iovcnt;
@@ -3449,6 +3451,18 @@ uint64 sys_readv(void) {
                              sizeof(struct iovec) * actual_iovcnt, 0);
         if (kp && f->f_type == FD_REG && !(f->f_flags & O_WRONLY) &&
             !f->f_ext4_dir && !(fano_active || in_nwatch)) {
+            struct iovec *iv = (struct iovec *)kp;
+            if (actual_iovcnt == 1 && iv[0].iov_base &&
+                (uint64)iv[0].iov_len <= 0x7fffffffULL)
+                return (uint64)vfs_ext_read(f, 1, (uint64)iv[0].iov_base,
+                                           (int)iv[0].iov_len);
+            if (actual_iovcnt == 2 && iv[0].iov_base &&
+                (uint64)iv[0].iov_base + iv[0].iov_len ==
+                    (uint64)iv[1].iov_base &&
+                iv[0].iov_len <= 0x7fffffffULL &&
+                iv[1].iov_len <= 0x7fffffffULL - iv[0].iov_len)
+                return (uint64)vfs_ext_read(f, 1, (uint64)iv[0].iov_base,
+                                           (int)(iv[0].iov_len + iv[1].iov_len));
             int served = 0;
             if (vfs_ext_readv_fast(f, p, (struct iovec *)kp,
                                    actual_iovcnt, &served)) {
@@ -3460,7 +3474,7 @@ uint64 sys_readv(void) {
     return sys_readv_slow(f, p, iov_addr, iovcnt, kp);
 }
 
-uint64 sys_lseek(void) {
+HOT_O3 uint64 sys_lseek(void) {
     struct file *f;
     uint64 offset;
     int whence;
@@ -3943,7 +3957,7 @@ uint64 sys_fchownat(void) {
     return rc;
 }
 
-uint64 sys_preadv(void) {
+HOT_O3 uint64 sys_preadv(void) {
     struct file *f;
     uint64 iov_addr, off;
     int iovcnt, n;

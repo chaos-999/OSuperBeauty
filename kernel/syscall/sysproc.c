@@ -62,6 +62,8 @@ uvm_qptr_inline(pagetable_t pagetable, uint64 va, uint64 len, int write) {
 #include "fanotify.h"
 #include "fs/vfs/inotify.h"
 
+#define HOT_O3 __attribute__((optimize("O3")))
+
 /*
  * a22: anon-mmap window used by the vma_lo hint.  Everything above
  * USTACK - 64G is "the mmap area": 8192 8MB thread stacks, far more than
@@ -81,14 +83,14 @@ void initlogbuffer() {
     bufferlength += strlen(syslogbuffer);
 }
 
-uint64 sys_exit(void) {
+HOT_O3 uint64 sys_exit(void) {
     int n;
     argint(0, &n);
     exit(n);
     return 0;  // not reached
 }
 
-uint64 sys_getpid(void) { return myproc()->tgid; }
+HOT_O3 uint64 sys_getpid(void) { return myproc()->tgid; }
 
 uint64 sys_getppid(void) {
     struct proc *p = myproc();
@@ -116,7 +118,7 @@ uint64 sys_waitpid(void) {
     return waitpid(pid, wstatus_addr, options);
 }
 
-uint64 sys_wait4(void) {
+HOT_O3 uint64 sys_wait4(void) {
     int pid;
     uint64 wstatus_addr;
     int options;
@@ -182,7 +184,7 @@ uint64 sys_sleep(void) {
     return 0;
 }
 
-uint64 sys_kill(void) {
+HOT_O3 uint64 sys_kill(void) {
     int pid, sig;
     struct proc *kp = myproc();
 
@@ -245,7 +247,7 @@ uint64 sys_uptime(void) {
     return xticks;
 }
 
-uint64 sys_gettimeofday(void) {
+HOT_O3 uint64 sys_gettimeofday(void) {
     struct proc *gp = myproc();
     uint64 tv_addr = gp->trapframe->a0, tz_addr = gp->trapframe->a1;
     struct timeval tv;
@@ -431,7 +433,7 @@ uint64 sys_clone(void) {
     return clone(flags, (void *)stack, (uint64)ptid, tls, (uint64)ctid);
 }
 
-uint64 sys_nanosleep(void) {
+HOT_O3 uint64 sys_nanosleep(void) {
     struct proc *np = myproc();
     uint64 req_addr = np->trapframe->a0, rem_addr = np->trapframe->a1;
     struct timespec req, rem;
@@ -477,7 +479,7 @@ uint64 sys_nanosleep(void) {
     return 0;
 }
 
-uint64 sys_sched_yield(void) {
+HOT_O3 uint64 sys_sched_yield(void) {
     yield();
     return 0;
 }
@@ -3029,6 +3031,18 @@ uint64 sys_writev(void) {
     if (kp0 && f->f_type == FD_REG && iovcnt <= 4 && !f->f_ext4_dir &&
         !(fano_active || in_nwatch) &&
         p->rlim_fsize_cur == (uint64)-1) {
+        struct iovec *iv = (struct iovec *)kp0;
+        if (iovcnt == 1 && iv[0].iov_base &&
+            (uint64)iv[0].iov_len <= 0x7fffffffULL)
+            return (uint64)vfs_ext_write(f, 1, (uint64)iv[0].iov_base,
+                                        (int)iv[0].iov_len);
+        if (iovcnt == 2 && iv[0].iov_base &&
+            (uint64)iv[0].iov_base + iv[0].iov_len ==
+                (uint64)iv[1].iov_base &&
+            iv[0].iov_len <= 0x7fffffffULL &&
+            iv[1].iov_len <= 0x7fffffffULL - iv[0].iov_len)
+            return (uint64)vfs_ext_write(f, 1, (uint64)iv[0].iov_base,
+                                        (int)(iv[0].iov_len + iv[1].iov_len));
         int served = 0;
         if (vfs_ext_writev_fast(f, p, kp0, iovcnt, &served)) {
             if (served < 0) return (int64_t)served;
@@ -3258,7 +3272,7 @@ uint64 sys_getrandom(void) {
     return total;
 }
 
-uint64 sys_clock_gettime(void) {
+HOT_O3 uint64 sys_clock_gettime(void) {
     struct proc *gp = myproc();
     int clockid = (int)gp->trapframe->a0;
     uint64 addr = gp->trapframe->a1;
@@ -3621,7 +3635,7 @@ static int nsleep_write_rem(struct proc *p, uint64 rem_addr, uint64 flags,
     return 0;
 }
 
-uint64 sys_clock_nanosleep(void) {
+HOT_O3 uint64 sys_clock_nanosleep(void) {
     int clockid, flags;
     uint64 req_addr, rem_addr;
     struct timespec req, rem;
@@ -4160,7 +4174,7 @@ mprot_walk_done:
     return 0;
 }
 
-uint64 sys_futex(void) {
+HOT_O3 uint64 sys_futex(void) {
     uint64 uaddr, uaddr2 = 0, timeout = 0;
     int op, val, val2 = 0, val3 = 0;
 
