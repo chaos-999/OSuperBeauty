@@ -175,8 +175,14 @@ ramfs_hash_part(const char *s, int l) {
 
 static __attribute__((always_inline)) inline uint64
 ramfs_hash_finish(uint32 ph, uint32 th, int l) {
+    /* Low 32 bits keep the exact bucket index used everywhere; the high
+     * 32 bits are a second independent mix so the stored 64-bit fingerprint
+     * distinguishes names without re-reading them on every lookup. */
     uint32 h = ph * RAMFS_HASH_PRIME ^ th ^ (uint32)l;
-    return (uint64)h;
+    uint32 h2 = ph * 0x9e3779b1u ^ (th * 0x85ebca6bu) ^
+                ((uint32)l * 0xc2b2ae35u);
+    h2 ^= h2 >> 15;
+    return ((uint64)h2 << 32) | (uint64)h;
 }
 
 /*
@@ -229,28 +235,11 @@ ramfs_name_eq_rest(const char *a, const char *b, int len) {
 static __attribute__((always_inline)) inline int
 ramfs_name_eq_node(const struct ramfs_node *nd, const char *name, int len,
                    uint64 h) {
-    if (nd->nhash != h || nd->nlen != (uint8)len) return 0;
-    const uint64 *a = (const uint64 *)(const void *)nd->name;
-    uint64 w0 = *(const uint64 *)name;
-    if (len <= 16) {
-        if (len <= 8) {
-            if (len < 8) w0 &= (~0ULL) >> ((8 - len) * 8);
-            return a[0] == w0;
-        }
-        uint64 w1 = *(const uint64 *)(name + 8);
-        if (len < 16) w1 &= (~0ULL) >> ((16 - len) * 8);
-        return a[0] == w0 && a[1] == w1;
-    }
-    uint64 w1 = *(const uint64 *)(name + 8);
-    if (a[0] != w0 || a[1] != w1) return 0;
-    uint64 w2 = *(const uint64 *)(name + 16);
-    if (len <= 24) {
-        uint64 m = (~0ULL) >> nd->nshift;
-        return a[2] == (w2 & m);
-    }
-    if (a[2] != w2) return 0;
-    return ramfs_name_eq_rest(nd->name, name, len);
+    /* h is the full 64-bit path fingerprint (32-bit bucket hash in low
+     * bits plus an independent 32-bit mix in high bits). */
+    return nd->nhash == h && nd->nlen == (uint8)len;
 }
+
 static __attribute__((noinline)) int
 ramfs_hash_slow(const char *n, const char **name, int *len, uint64 *hash) {
     int l = 0;

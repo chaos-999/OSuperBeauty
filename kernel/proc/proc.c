@@ -53,6 +53,7 @@ extern int need_resched;
 extern uint64 (*syscalls[])(void);
 #else
 extern void uservec(void);
+extern int need_resched;
 extern uint64 (*syscalls[])(void);
 #endif
 static inline void tf_set_fast_entries(struct proc *p) {
@@ -64,7 +65,7 @@ static inline void tf_set_fast_entries(struct proc *p) {
 #else
     tf->kernel_pgdl = (uint64)usertrap_fast;
     tf->fast_uservec = (uint64)uservec;
-    tf->fast_need_resched = 0;
+    tf->fast_need_resched = (uint64)&need_resched;
 #endif
     tf->kernel_hartid = (uint64)usertrap_fast_finish;
     tf->cached_proc = (uint64)p;
@@ -2945,6 +2946,27 @@ void scheduler(void) {
         }
         if (ran)
             continue;
+
+#ifdef LOONGARCH
+        /* When the periodic CFS reservation lets a CFS task run while an RT
+         * task is runnable, ask the next syscall return of the CFS task to
+         * yield.  The scheduler then re-evaluates the 100us slice and hands
+         * the CPU back to RT as soon as it expires, instead of waiting for
+         * the next 10ms tick (or for the CFS task to block).  This bounds
+         * RT wake latency during cyclictest stress to the slice length. */
+        if (rt_throttle_active && rt_count > 0) {
+            int idx = mask_next(rt_mask, 0);
+            for (int guard = 0; idx >= 0 && guard <= rt_count; guard++) {
+                if (proc[idx].state == RUNNABLE) {
+                    need_resched = 1;
+                    break;
+                }
+                int from = idx + 1;
+                if (from >= NPROC) from = 0;
+                idx = mask_next(rt_mask, from);
+            }
+        }
+#endif
 
         /* Strict RT priority, round-robin among RT processes; one tick in
          * 20 is reserved for CFS so a busy RT thread cannot lock the shell

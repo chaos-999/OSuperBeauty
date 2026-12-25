@@ -203,6 +203,9 @@ uservec_syscall_fast:
         ld.d   $t0, $t1, 288     # p
         ld.w   $t2, $t0, 40
         bnez   $t2, uservec_post_slow
+        ld.d   $t2, $t1, 320     # &need_resched
+        ld.w   $t2, $t2, 0
+        bnez   $t2, uservec_post_slow
         li.w   $t2, 2280
         add.d  $t2, $t0, $t2
         ld.d   $t2, $t2, 0       # p->sig_pending

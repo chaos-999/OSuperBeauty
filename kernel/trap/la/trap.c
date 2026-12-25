@@ -33,6 +33,7 @@ void sig_userret(uint64, uint64);
 extern int devintr();
 
 extern int rt_throttle_active;
+int need_resched;
 
 /*
  * a10: bounded CFS reservation on LA.
@@ -762,6 +763,10 @@ __attribute__((used)) struct trapfast_ret usertrap_fast_post_slow(struct trapfra
     struct proc *p = (struct proc *)tf->cached_proc;
     struct trapfast_ret r;
     if (p->killed) exit(-1);
+    if (need_resched) {
+        need_resched = 0;
+        if (p->state == RUNNING) yield();
+    }
     if (p->sig_pending || p->sig_suspend_restore) sig_deliver(p);
     fast_return_setup(tf);
     r.tf = (uint64)tf;

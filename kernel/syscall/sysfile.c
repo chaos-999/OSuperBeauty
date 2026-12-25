@@ -369,6 +369,15 @@ uint64 sys_read(void) {
         if (r > 0 && (fano_active || in_nwatch)) sys_read_fanotify(f);
         return r;
     }
+    if (f->f_type == FD_PIPE) {
+        if (f->f_flags & O_WRONLY) return -EBADF;
+        return piperead(f->f_pipe, addr, n, (f->f_flags & O_NONBLOCK) != 0);
+    }
+    if (f->f_type == FD_SOCKET) {
+        if (f->f_flags & O_WRONLY) return -EBADF;
+        if (f->f_extfile && ext4_is_dir_handle(f->f_extfile)) return -EISDIR;
+        return socket_read(f->f_socket, addr, n);
+    }
     return sys_read_other(p, f, addr, n);
 }
 
@@ -464,6 +473,15 @@ uint64 sys_write(void) {
         int r = vfs_ext_write(f, 1, addr, n);
         if (r > 0 && (fano_active || in_nwatch)) sys_write_fanotify(f);
         return r;
+    }
+    if (f->f_type == FD_PIPE) {
+        if (!(f->f_flags & (O_WRONLY | O_RDWR))) return -EBADF;
+        return pipewrite(f->f_pipe, addr, n, (f->f_flags & O_NONBLOCK) != 0);
+    }
+    if (f->f_type == FD_SOCKET) {
+        if (!(f->f_flags & (O_WRONLY | O_RDWR))) return -EBADF;
+        if (f->f_extfile && ext4_is_dir_handle(f->f_extfile)) return -EISDIR;
+        return socket_write(f->f_socket, addr, n);
     }
     return sys_write_other(p, f, addr, n);
 }

@@ -108,7 +108,7 @@ uvm_user_str64_quick(pagetable_t pt, uint64 va) {
     struct uvm_str64_cache_entry *ce =
         &uvm_str64_cache[((va >> 12) ^ ((uint64)pt >> 12)) & 3];
     if (__builtin_expect(ce->pt == pt && ce->va == va &&
-                         ce->slot && *ce->slot == ce->pte, 1))
+                         *ce->slot == ce->pte, 1))
         return ce->kp;
     return uvm_user_str64_quick_slow(pt, va);
 }
