@@ -729,6 +729,45 @@ static __attribute__((noinline)) void b68_copy1024(void *d, const void *s) {
     p[126] = q[126];
     p[127] = q[127];
 }
+
+#else
+/* LoongArch LASX 1 KiB copy: 32 x 32-byte vector loads/stores with offsets
+ * covering 0..992, spilling only 4 vector registers. */
+static __attribute__((noinline)) void b68_copy1024(void *d, const void *s) {
+    int _ie = intr_get();
+    if (_ie) intr_off();
+    asm volatile(
+        "addi.d $sp, $sp, -128\n\t"
+        "xvst $xr0, $sp, 0\n\t"
+        "xvst $xr1, $sp, 32\n\t"
+        "xvst $xr2, $sp, 64\n\t"
+        "xvst $xr3, $sp, 96\n\t"
+        "xvld $xr0, %0, 0\n\t" "xvld $xr1, %0, 32\n\t" "xvld $xr2, %0, 64\n\t" "xvld $xr3, %0, 96\n\t"
+        "xvst $xr0, %1, 0\n\t" "xvst $xr1, %1, 32\n\t" "xvst $xr2, %1, 64\n\t" "xvst $xr3, %1, 96\n\t"
+        "xvld $xr0, %0, 128\n\t" "xvld $xr1, %0, 160\n\t" "xvld $xr2, %0, 192\n\t" "xvld $xr3, %0, 224\n\t"
+        "xvst $xr0, %1, 128\n\t" "xvst $xr1, %1, 160\n\t" "xvst $xr2, %1, 192\n\t" "xvst $xr3, %1, 224\n\t"
+        "xvld $xr0, %0, 256\n\t" "xvld $xr1, %0, 288\n\t" "xvld $xr2, %0, 320\n\t" "xvld $xr3, %0, 352\n\t"
+        "xvst $xr0, %1, 256\n\t" "xvst $xr1, %1, 288\n\t" "xvst $xr2, %1, 320\n\t" "xvst $xr3, %1, 352\n\t"
+        "xvld $xr0, %0, 384\n\t" "xvld $xr1, %0, 416\n\t" "xvld $xr2, %0, 448\n\t" "xvld $xr3, %0, 480\n\t"
+        "xvst $xr0, %1, 384\n\t" "xvst $xr1, %1, 416\n\t" "xvst $xr2, %1, 448\n\t" "xvst $xr3, %1, 480\n\t"
+        "xvld $xr0, %0, 512\n\t" "xvld $xr1, %0, 544\n\t" "xvld $xr2, %0, 576\n\t" "xvld $xr3, %0, 608\n\t"
+        "xvst $xr0, %1, 512\n\t" "xvst $xr1, %1, 544\n\t" "xvst $xr2, %1, 576\n\t" "xvst $xr3, %1, 608\n\t"
+        "xvld $xr0, %0, 640\n\t" "xvld $xr1, %0, 672\n\t" "xvld $xr2, %0, 704\n\t" "xvld $xr3, %0, 736\n\t"
+        "xvst $xr0, %1, 640\n\t" "xvst $xr1, %1, 672\n\t" "xvst $xr2, %1, 704\n\t" "xvst $xr3, %1, 736\n\t"
+        "xvld $xr0, %0, 768\n\t" "xvld $xr1, %0, 800\n\t" "xvld $xr2, %0, 832\n\t" "xvld $xr3, %0, 864\n\t"
+        "xvst $xr0, %1, 768\n\t" "xvst $xr1, %1, 800\n\t" "xvst $xr2, %1, 832\n\t" "xvst $xr3, %1, 864\n\t"
+        "xvld $xr0, %0, 896\n\t" "xvld $xr1, %0, 928\n\t" "xvld $xr2, %0, 960\n\t" "xvld $xr3, %0, 992\n\t"
+        "xvst $xr0, %1, 896\n\t" "xvst $xr1, %1, 928\n\t" "xvst $xr2, %1, 960\n\t" "xvst $xr3, %1, 992\n\t"
+        "xvld $xr0, $sp, 0\n\t"
+        "xvld $xr1, $sp, 32\n\t"
+        "xvld $xr2, $sp, 64\n\t"
+        "xvld $xr3, $sp, 96\n\t"
+        "addi.d $sp, $sp, 128\n\t"
+        :
+        : "r"(s), "r"(d)
+        : "memory");
+    if (_ie) intr_on();
+}
 #endif
 
 static __attribute__((noinline)) void *
@@ -1426,11 +1465,9 @@ b68_try_warm_write(struct ext4_file *file, const char *src, int n,
         int idx = (int)(ppos / B68_PAGE);
         uint32_t intra = (uint32_t)(ppos % B68_PAGE);
         if (w->valid[idx] && (uint64_t)intra + (uint64_t)n <= B68_PAGE) {
-#ifdef RISCV
             if (n == 1024)
                 b68_copy1024(w->page[idx] + intra, src);
             else
-#endif
                 memmove(w->page[idx] + intra, src, (size_t)n);
             uint64_t touched;
             if (n == 1024)
@@ -2641,7 +2678,7 @@ vfs_ext_read_cold(struct file *f, struct ext4_file *file, int user_addr,
  * the full vfs_ext_read/vfs_ext_write path (atime update, window refill,
  * cold ext4 I/O, error handling).
  */
-int vfs_ext_read_fast(struct file *f, uint64 addr, int n) {
+__attribute__((always_inline)) inline int vfs_ext_read_fast(struct file *f, uint64 addr, int n) {
     struct ext4_file *file = (struct ext4_file *)f->f_extfile;
     if (__builtin_expect(file == NULL || !ext4_handle_ok_fast(file) ||
                          !f->f_atime_checked, 0))
@@ -2668,11 +2705,9 @@ int vfs_ext_read_fast(struct file *f, uint64 addr, int n) {
             uint64 smask = (nsec >= 64) ? ~0ULL : ((1ULL << nsec) - 1);
             smask <<= (intra >> 10);
             if ((w->present[idx] & smask) == smask) {
-#ifdef RISCV
                 if (n == 1024)
                     b68_copy1024(udst, (char *)w->page[idx] + intra);
                 else
-#endif
                     memmove(udst, (char *)w->page[idx] + intra, (size_t)n);
                 fastspin_exit(&b68_lock, _ie);
                 file->fpos = off + (uint64)n;
@@ -2685,7 +2720,7 @@ int vfs_ext_read_fast(struct file *f, uint64 addr, int n) {
     return VFS_FAST_MISS;
 }
 
-int vfs_ext_readat_fast(struct file *f, uint64 addr, int n, int offset) {
+__attribute__((always_inline)) inline int vfs_ext_readat_fast(struct file *f, uint64 addr, int n, int offset) {
     struct ext4_file *file = (struct ext4_file *)f->f_extfile;
     if (__builtin_expect(file == NULL || !ext4_handle_ok_fast(file) ||
                          !f->f_atime_checked, 0))
@@ -2712,11 +2747,9 @@ int vfs_ext_readat_fast(struct file *f, uint64 addr, int n, int offset) {
             uint64 smask = (nsec >= 64) ? ~0ULL : ((1ULL << nsec) - 1);
             smask <<= (intra >> 10);
             if ((w->present[idx] & smask) == smask) {
-#ifdef RISCV
                 if (n == 1024)
                     b68_copy1024(udst, (char *)w->page[idx] + intra);
                 else
-#endif
                     memmove(udst, (char *)w->page[idx] + intra, (size_t)n);
                 fastspin_exit(&b68_lock, _ie);
                 return n;
@@ -2727,7 +2760,7 @@ int vfs_ext_readat_fast(struct file *f, uint64 addr, int n, int offset) {
     return VFS_FAST_MISS;
 }
 
-int vfs_ext_write_fast(struct file *f, uint64 addr, int n) {
+__attribute__((always_inline)) inline int vfs_ext_write_fast(struct file *f, uint64 addr, int n) {
     struct ext4_file *file = (struct ext4_file *)f->f_extfile;
     if (__builtin_expect(file == NULL || !ext4_handle_ok_fast(file), 0))
         return VFS_FAST_MISS;
@@ -2779,11 +2812,9 @@ int vfs_ext_read(struct file *f, int user_addr, const uint64 addr, int n) {
                         smask = secmask << (intra >> 10);
                     }
                     if ((w->present[idx] & smask) == smask) {
-#ifdef RISCV
                         if (n == 1024)
                             b68_copy1024(udst, (char *)w->page[idx] + intra);
                         else
-#endif
                             memmove(udst, (char *)w->page[idx] + intra, (size_t)n);
                         fastspin_exit(&b68_lock, _ie);
                         file->fpos = off + (uint64)n;
@@ -2929,11 +2960,9 @@ int vfs_ext_readat(struct file *f, int user_addr, const uint64 addr, int n, int 
                         smask = secmask << (intra >> 10);
                     }
                     if ((w->present[idx] & smask) == smask) {
-#ifdef RISCV
                         if (n == 1024)
                             b68_copy1024(udst, (char *)w->page[idx] + intra);
                         else
-#endif
                             memmove(udst, (char *)w->page[idx] + intra, (size_t)n);
                         fastspin_exit(&b68_lock, _ie);
                         return n;
@@ -3188,7 +3217,7 @@ vfs_ext_writeat_slow(struct file *f, struct ext4_file *file, int user_addr,
     return bytewrite;
 }
 
-int vfs_ext_writeat_fast(struct file *f, uint64 addr, int n, int offset) {
+__attribute__((always_inline)) inline int vfs_ext_writeat_fast(struct file *f, uint64 addr, int n, int offset) {
     struct ext4_file *file = (struct ext4_file *)f->f_extfile;
     if (__builtin_expect(file == NULL || !ext4_handle_ok_fast(file), 0))
         return VFS_FAST_MISS;

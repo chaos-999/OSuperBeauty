@@ -94,6 +94,7 @@ FAST_MYPROC ?= 1
 # uint64 pointers (virtio_pci.c warns under -O2) and must not be miscompiled.
 CFLAGS_COMMON = -Wall -Werror -O3 -funroll-loops -fno-strict-aliasing -fomit-frame-pointer -ggdb -gdwarf-2
 CFLAGS_COMMON += -MD
+CFLAGS_COMMON += -Wno-attributes
 CFLAGS_COMMON += -ffreestanding -fno-common -nostdlib
 CFLAGS_COMMON += -fno-builtin-strncpy -fno-builtin-strncmp -fno-builtin-strlen -fno-builtin-memset
 CFLAGS_COMMON += -fno-builtin-memmove -fno-builtin-memcmp -fno-builtin-log -fno-builtin-bzero
@@ -122,7 +123,6 @@ CFLAGS_RV += -mcmodel=medany -mno-relax
 CFLAGS_RV += -D RISCV
 # t3-t6 are preserved by convention instead of saved/restored on every
 # syscall fast path; the C compiler never allocates them in kernel code.
-CFLAGS_RV += -ffixed-x28 -ffixed-x29 -ffixed-x30 -ffixed-x31
 CFLAGS_RV += -D TRAP_PROF2=$(TRAP_PROF2) -D FAST_MYPROC=$(FAST_MYPROC)
 CFLAGS_LA += -D FAST_MYPROC=$(FAST_MYPROC)
 
@@ -131,7 +131,6 @@ CFLAGS_LA = $(CFLAGS_COMMON) $(LTO_FLAGS_LA)
 CFLAGS_LA += -D LOONGARCH
 # t3-t6 ($r15-$r18) stay live across the syscall fast path without trapframe
 # save/restore; forbid the C compiler from using them in kernel code.
-CFLAGS_LA += -ffixed-r15 -ffixed-r16 -ffixed-r17 -ffixed-r18
 CFLAGS_LA += -fno-tree-vectorize -fno-tree-slp-vectorize
 # B87: LA user-visible clock is the real 100 MHz QEMU stable counter.
 # Without this the guest reports time on the historical 10 MHz scale and

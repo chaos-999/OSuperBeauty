@@ -551,6 +551,33 @@ void usertrap_other(struct proc *p, uint64 scause, uint64 sepc) {
                 }
             }
         }
+        if (!pv && scause != 12 && vo->heap_start != 0 &&
+            va >= vo->heap_start && va < vo->sz) {
+            uint64 hv = PGROUNDDOWN(va);
+            pte_t *hpt = cpte ? cpte : walk(p->pagetable, hv, 1);
+            if (hpt && !(*hpt & PTE_V)) {
+                int hb = 1;
+                uint64 seq = (hv == p->last_fault_va + PGSIZE)
+                                 ? p->anon_batch + 1 : 1;
+                p->anon_batch = seq;
+                if (seq >= 4 && hv == p->last_fault_va + PGSIZE &&
+                    vo->sz > hv) {
+                    uint64 rem = (vo->sz - hv) >> PGSHIFT;
+                    if (rem > 64) rem = 64;
+                    if (rem > 1) hb = (int)rem;
+                }
+                p->last_fault_va = hv + (uint64)(hb - 1) * PGSIZE;
+                void *hpa = kalloc();
+                if (hpa != NULL) {
+                    *hpt = PA2PTE((uint64)hpa) | PTE_U | PTE_R | PTE_W | PTE_V;
+                    if (hb > 1)
+                        map_anon_batch(p->pagetable, hv + PGSIZE, hb - 1,
+                                       PTE_U | PTE_R | PTE_W);
+                    p->fault_cnt = 0;
+                    goto page_fault_done;
+                }
+            }
+        }
         if (!vmatrylazytouch_ctx(va, pv, 1, cpte)) {
             if (va == p->fault_va && sepc == p->fault_sepc) {
                 p->fault_cnt++;

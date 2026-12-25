@@ -151,6 +151,10 @@ uservec_syscall_fast:
         st.d   $a7, $a0, 80
         st.d   $t1, $a0, 96
         st.d   $t2, $a0, 104
+        st.d   $t3, $a0, 112
+        st.d   $t4, $a0, 120
+        st.d   $t5, $a0, 128
+        st.d   $t6, $a0, 136
         st.d   $t7, $a0, 144
         st.d   $t8, $a0, 152
 
@@ -234,6 +238,10 @@ userret_fast:
         ld.d   $t0, $a0, 88
         ld.d   $t1, $a0, 96
         ld.d   $t2, $a0, 104
+        ld.d   $t3, $a0, 112
+        ld.d   $t4, $a0, 120
+        ld.d   $t5, $a0, 128
+        ld.d   $t6, $a0, 136
         ld.d   $t7, $a0, 144
         ld.d   $t8, $a0, 152
 
@@ -260,10 +268,6 @@ fast_slow:
         st.d   $s6, $a0, 224
         st.d   $s7, $a0, 232
         st.d   $s8, $a0, 240
-        st.d   $t3, $a0, 112
-        st.d   $t4, $a0, 120
-        st.d   $t5, $a0, 128
-        st.d   $t6, $a0, 136
         # Call target; usertrap never returns, usertrap_fast_finish returns
         # next == 0 with $a0 = trapframe so we continue in userret_fast.
         jirl   $ra, $a1, 0

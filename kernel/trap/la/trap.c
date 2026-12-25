@@ -693,7 +693,50 @@ void usertrap(void) {
             }
         }
         int la_fast_ok = 0;
-        if (!la_was_present && pv && pv->f == NULL && (pv->prot & PROT_WRITE)) {
+        if (!la_was_present && !pv && p->heap_start != 0 &&
+            va >= p->heap_start && va < p->sz) {
+            uint64 hv = PGROUNDDOWN(va);
+#ifdef LOONGARCH
+            int in_dblk = 0;
+            if (p->lamm && !p->lamm->dheap_disabled && p->lamm->dheap_va &&
+                hv >= p->lamm->dheap_va &&
+                hv < p->lamm->dheap_va + LA_DBLOCK_SIZE)
+                in_dblk = 1;
+            if (!in_dblk)
+#endif
+            {
+                pte_t *hpt = cpte ? cpte : walk(p->pagetable, hv, 1);
+                if (hpt && !(*hpt & PTE_V)) {
+                    cpte = hpt;
+#if defined(LOONGARCH) && defined(LA2K1000)
+                    int perm = PTE_P | PTE_PLV | PTE_W | PTE_MAT | PTE_D;
+#else
+                    int perm = PTE_U | PTE_MAT | PTE_P | PTE_D | PTE_W;
+#endif
+                    int hb = 1;
+                    uint64 seq = (hv == p->last_fault_va + PGSIZE)
+                                     ? p->anon_batch + 1 : 1;
+                    p->anon_batch = seq;
+                    if (seq >= 4 && hv == p->last_fault_va + PGSIZE &&
+                        p->sz > hv) {
+                        uint64 rem = (p->sz - hv) >> PGSHIFT;
+                        if (rem > 64) rem = 64;
+                        if (rem > 1) hb = (int)rem;
+                    }
+                    p->last_fault_va = hv + (uint64)(hb - 1) * PGSIZE;
+                    void *hpa = kalloc();
+                    if (hpa != NULL) {
+                        *hpt = PA2PTE((uint64)hpa) | perm | PTE_V;
+                        if (hb > 1)
+                            map_anon_batch(p->pagetable, hv + PGSIZE, hb - 1,
+                                           perm);
+                        p->fault_cnt = 0;
+                        la_fast_ok = 1;
+                    }
+                }
+            }
+        }
+        if (!la_fast_ok && !la_was_present && pv && pv->f == NULL && (pv->prot & PROT_WRITE)) {
             uint64 va_al = PGROUNDDOWN(va);
             pte_t *fpt = cpte ? cpte : walk(p->pagetable, va_al, 1);
             if (fpt && !(*fpt & PTE_V)) {

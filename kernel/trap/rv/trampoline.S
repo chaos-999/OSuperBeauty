@@ -168,6 +168,10 @@ uservec_syscall_fast:
         sd a5, 152(a0)
         sd a6, 160(a0)
         sd a7, 168(a0)
+        sd t3, 256(a0)
+        sd t4, 264(a0)
+        sd t5, 272(a0)
+        sd t6, 280(a0)
 
         ld sp, 8(a0)
 
@@ -252,6 +256,10 @@ userret_fast:
         ld a5, 152(a0)
         ld a6, 160(a0)
         ld a7, 168(a0)
+        ld t3, 256(a0)
+        ld t4, 264(a0)
+        ld t5, 272(a0)
+        ld t6, 280(a0)
 
 	# restore user a0
         ld a0, 112(a0)
@@ -280,10 +288,6 @@ fast_slow:
         sd s9, 232(a0)
         sd s10, 240(a0)
         sd s11, 248(a0)
-        sd t3, 256(a0)
-        sd t4, 264(a0)
-        sd t5, 272(a0)
-        sd t6, 280(a0)
         # Call the target (usertrap never returns; usertrap_fast_finish
         # delivers the pending signal and returns next == 0 with a0 = tf).
         jalr ra, a1, 0
