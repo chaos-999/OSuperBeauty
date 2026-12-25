@@ -151,13 +151,16 @@ simple_fallback:
         ld t2, 88(a0)
         j uservec_syscall_fast
 
+uservec_c_fallback:
+        # Rare syscall (ptraced/clone/fork/sigreturn/killed/unknown):
+        # hand the already-saved trapframe to the C fast handler.
+        ld t0, 0(a0)
+        jalr ra, t0, 0
+        bnez a1, fast_slow
+        j userret_fast
+
 uservec_syscall_fast:
-        # Fast path: save user a0 (in sscratch) plus only the caller-saved
-        # registers and sp.  Callee-saved s0-s11 are preserved by the C ABI
-        # across usertrap_fast(); gp/tp are preserved by swtch().  The
-        # fast C handler may materialize s0-s11/gp/tp into the trapframe
-        # and jump to the slow paths if a signal or clone/fork/exec/sigreturn
-        # is pending.
+        # Save user a0 (still in sscratch) to the trapframe at 112(a0).
         csrr t0, sscratch
         sd t0, 112(a0)
         sd ra, 40(a0)
@@ -176,15 +179,76 @@ uservec_syscall_fast:
         sd t5, 272(a0)
         sd t6, 280(a0)
 
-        # initialize kernel stack pointer, from p->trapframe->kernel_sp
         ld sp, 8(a0)
 
-        # kernel_satp (unused in non-KPTI) caches usertrap_fast's address.
-        # jalr leaves ra pointing at the next instruction (in this page) so
-        # the C helper returns here with a0 = trapframe, a1 = next target.
-        ld t0, 0(a0)
-        jalr ra, t0, 0
-        bnez a1, fast_slow
+        # Fast pre-checks (same conditions as usertrap_fast()).
+        ld t0, 288(a0)          # p = tf->cached_proc
+        lui t1, 1
+        add t1, t0, t1
+        lw t2, -1732(t1)        # p->ptraced
+        bnez t2, uservec_c_fallback
+        addi t2, a7, -220
+        li t3, 2
+        bltu t2, t3, uservec_c_fallback
+        li t3, 400
+        bgeu a7, t3, uservec_c_fallback
+        li t3, 139
+        beq a7, t3, uservec_c_fallback
+        lw t2, 40(t0)           # p->killed
+        bnez t2, uservec_c_fallback
+
+        # Advance saved user pc before entering the handler.
+        csrr t2, sepc
+        addi t2, t2, 4
+        sd t2, 24(a0)
+
+        # Dispatch syscalls[n] directly.
+        ld t1, 296(a0)
+        slli t2, a7, 3
+        add t1, t1, t2
+        ld t1, 0(t1)
+        beqz t1, uservec_c_fallback
+
+        # Keep the trapframe pointer in the callee-saved s0 across the C
+        # call; sscratch only holds it while returning to user mode.
+        sd s0, 96(a0)
+        mv s0, a0
+        ld t2, 312(a0)
+        sw zero, 0(t2)
+        jalr ra, t1, 0
+
+        mv t1, s0               # tf (preserved by the C ABI)
+        sd a0, 112(t1)
+        ld t0, 288(t1)          # p
+        lw t2, 40(t0)           # p->killed
+        bnez t2, uservec_post_slow
+        ld t2, 320(t1)
+        lw t2, 0(t2)
+        bnez t2, uservec_post_slow
+        lui t2, 1
+        add t2, t0, t2
+        ld t3, -1808(t2)        # p->sig_pending
+        bnez t3, uservec_post_slow
+        lw t3, -1752(t2)        # p->sig_suspend_restore
+        bnez t3, uservec_post_slow
+
+        ld s0, 96(t1)           # restore user s0
+        ld t2, 304(t1)
+        csrw stvec, t2
+        ld t2, 24(t1)
+        csrw sepc, t2
+        csrw sscratch, t1
+        mv a0, t1
+        j userret_fast
+
+uservec_post_slow:
+        # Materialize the full trapframe and run the rare post-syscall
+        # checks (killed/need_resched/signal) in C.
+        ld s0, 96(t1)           # restore user s0 before fast_slow saves it
+        ld t2, 328(t1)
+        mv a0, t1
+        mv a1, t2
+        j fast_slow
 
 userret_fast:
         # Restore only the registers saved on the fast path.  s0-s11 still

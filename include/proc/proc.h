@@ -177,6 +177,11 @@ struct trapframe {
     /* 272 */ uint64 t5;
     /* 280 */ uint64 t6;
     /* 288 */ uint64 cached_proc;   // owner struct proc* for asm fast syscalls
+    /* 296 */ uint64 fast_syscalls;
+    /* 304 */ uint64 fast_uservec;
+    /* 312 */ uint64 fast_kernel_ie;
+    /* 320 */ uint64 fast_need_resched;
+    /* 328 */ uint64 fast_post_slow;
 };
 #elif defined(LOONGARCH)
 struct trapframe {
@@ -217,6 +222,11 @@ struct trapframe {
     /* 272 */ uint64 kernel_hartid;  // saved kernel tp
     /* 280 */ uint64 kernel_pgdl;    // saved kernel pagetable
     /* 288 */ uint64 cached_proc;    // owner struct proc* for asm fast syscalls
+    /* 296 */ uint64 fast_syscalls;
+    /* 304 */ uint64 fast_uservec;
+    /* 312 */ uint64 fast_kernel_ie;
+    /* 320 */ uint64 fast_need_resched;
+    /* 328 */ uint64 fast_post_slow;
 };
 #endif
 

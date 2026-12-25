@@ -223,6 +223,7 @@ extern struct spinlock interrupt;
 void usertrapret(struct proc *p);
 struct trapfast_ret usertrap_fast(struct trapframe *tf);
 struct trapfast_ret usertrap_fast_finish(struct trapframe *tf);
+struct trapfast_ret usertrap_fast_post_slow(struct trapframe *tf);
 uint64 get_clock(void);
 uint64 get_virtio(void);
 uint64 get_uart(void);

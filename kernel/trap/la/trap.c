@@ -750,6 +750,17 @@ static inline void fast_return_setup(struct trapframe *tf) {
     w_csr_era(tf->era);
 }
 
+__attribute__((used)) struct trapfast_ret usertrap_fast_post_slow(struct trapframe *tf) {
+    struct proc *p = (struct proc *)tf->cached_proc;
+    struct trapfast_ret r;
+    if (p->killed) exit(-1);
+    if (p->sig_pending || p->sig_suspend_restore) sig_deliver(p);
+    fast_return_setup(tf);
+    r.tf = (uint64)tf;
+    r.next = 0;
+    return r;
+}
+
 struct trapfast_ret usertrap_fast(struct trapframe *tf) {
     struct proc *p = (struct proc *)tf->cached_proc;
     struct trapfast_ret r;

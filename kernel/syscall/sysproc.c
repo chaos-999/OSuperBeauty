@@ -290,19 +290,24 @@ uint64 sys_gettimeofday(void) {
     tv.tv_sec = unix_sec;
     tv.tv_usec = unix_usec;
 
-    // Copy the result to user space
-    if (copyout(gp->pagetable, tv_addr, (char *)&tv, sizeof(tv)) < 0) {
-        return -EFAULT;  // EFAULT - Copy to user space failed
+    uint64 *up = (uint64 *)uvm_quick_userptr(gp->pagetable, tv_addr,
+                                             sizeof(tv), 1);
+    if (up) {
+        up[0] = (uint64)tv.tv_sec;
+        up[1] = (uint64)tv.tv_usec;
+    } else if (copyout(gp->pagetable, tv_addr, (char *)&tv, sizeof(tv)) < 0) {
+        return -EFAULT;
     }
 
-    // Handle timezone parameter (obsolete but still supported)
     if (tz_addr != 0) {
         struct timezone tz;
-        tz.tz_minuteswest = 0;  // UTC timezone
-        tz.tz_dsttime = 0;      // No DST information
-        if (copyout(gp->pagetable, tz_addr, (char *)&tz, sizeof(tz)) < 0) {
-            return -EFAULT;  // EFAULT - Copy to user space failed
-        }
+        tz.tz_minuteswest = 0;
+        tz.tz_dsttime = 0;
+        uint64 *uz = (uint64 *)uvm_quick_userptr(gp->pagetable, tz_addr,
+                                                 sizeof(tz), 1);
+        if (uz) *uz = 0;
+        else if (copyout(gp->pagetable, tz_addr, (char *)&tz, sizeof(tz)) < 0)
+            return -EFAULT;
     }
 
     return 0;  // Success

@@ -557,6 +557,7 @@ struct b68_ucache {
     uint64 kva0;
     uint8 wok;
     uint8 valid;
+    uint8 pad[14];
 };
 static struct b68_ucache b68_uc[8];
 
@@ -756,15 +757,15 @@ b68_quick_userptr_cached_slow(pagetable_t pagetable, uint64 va, uint64 len, int 
 
 static inline __attribute__((always_inline)) void *
 b68_quick_userptr_cached(pagetable_t pagetable, uint64 va, uint64 len, int write) {
-    if (len == 0 || len > PGSIZE) return 0;
-    uint64 end = va + len;
-    if (end < va || va >= MAXVA || end > MAXVA) return 0;
-    uint64 va0 = va & ~(uint64)(PGSIZE - 1);
-    if (__builtin_expect(((end - 1) & ~(uint64)(PGSIZE - 1)) == va0, 1)) {
-        struct b68_ucache *e = &b68_uc[((va0 >> 12) ^ ((uint64)pagetable >> 12)) & 7];
-        if (__builtin_expect(e->valid && e->pt == pagetable && e->va0 == va0 &&
-                             e->slot && *e->slot == e->pte && (!write || e->wok), 1))
-            return (void *)(e->kva0 + (va - va0));
+    if (__builtin_expect(len != 0 && len <= PGSIZE, 1)) {
+        uint64 off = va & (uint64)(PGSIZE - 1);
+        if (__builtin_expect(len <= (uint64)PGSIZE - off, 1)) {
+            uint64 va0 = va - off;
+            struct b68_ucache *e = &b68_uc[((va0 >> 12) ^ ((uint64)pagetable >> 12)) & 7];
+            if (__builtin_expect(e->valid && e->pt == pagetable && e->va0 == va0 &&
+                                 e->slot && *e->slot == e->pte && (!write || e->wok), 1))
+                return (void *)(e->kva0 + off);
+        }
     }
     return b68_quick_userptr_cached_slow(pagetable, va, len, write);
 }

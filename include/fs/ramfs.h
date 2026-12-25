@@ -36,8 +36,18 @@ struct linux_dirent64;
  * 64, 0) but inlined: no function call, no generic len/write checks, and a
  * single two-level walk to the 4 KiB leaf PTE table.
  */
+struct uvm_str64_cache_entry {
+    pagetable_t pt;
+    uint64 va;
+    pte_t *slot;
+    pte_t pte;
+    const char *kp;
+    uint64 pad[3];
+};
+extern struct uvm_str64_cache_entry uvm_str64_cache[4];
+
 static inline __attribute__((always_inline)) const char *
-uvm_user_str64_quick(pagetable_t pt, uint64 va) {
+uvm_user_str64_quick_slow(pagetable_t pt, uint64 va) {
     if (va > MAXVA - 64) return 0;
     if ((va & (PGSIZE - 1)) > PGSIZE - 64) return 0;
 #ifdef RISCV
@@ -82,7 +92,25 @@ uvm_user_str64_quick(pagetable_t pt, uint64 va) {
 #ifdef LOONGARCH
     pa |= DMWIN_MASK;
 #endif
-    return (const char *)(pa + (va & (PGSIZE - 1)));
+    const char *kp = (const char *)(pa + (va & (PGSIZE - 1)));
+    struct uvm_str64_cache_entry *ce =
+        &uvm_str64_cache[((va >> 12) ^ ((uint64)pt >> 12)) & 3];
+    ce->pt = pt;
+    ce->va = va;
+    ce->slot = &leaf[PX(0, va)];
+    ce->pte = lp;
+    ce->kp = kp;
+    return kp;
+}
+
+static inline __attribute__((always_inline)) const char *
+uvm_user_str64_quick(pagetable_t pt, uint64 va) {
+    struct uvm_str64_cache_entry *ce =
+        &uvm_str64_cache[((va >> 12) ^ ((uint64)pt >> 12)) & 3];
+    if (__builtin_expect(ce->pt == pt && ce->va == va &&
+                         ce->slot && *ce->slot == ce->pte, 1))
+        return ce->kp;
+    return uvm_user_str64_quick_slow(pt, va);
 }
 
 /* Single resident user byte for AT_EMPTY_PATH ("") checks: same leaf-cache

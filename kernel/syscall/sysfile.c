@@ -303,96 +303,73 @@ uint64 sys_dup(void) {
     return fd;
 }
 
-uint64 sys_read(void) {
-    struct file *f;
-    int n;
-    uint64 p;
-
-    uint64_t _t0 = IOZ_RT();
-    /* a23: read the three arguments straight out of the trapframe.  The
-     * generic helpers each call myproc() again (argraw()->myproc()), which
-     * on this kernel is cpus[cpuid()].proc: three extra cpuid CSR reads for
-     * a 1 KiB iozone record.  Argument validation is the same. */
-    struct proc *_p = myproc();
-    int _fd = (int)_p->trapframe->a0;
-    p = _p->trapframe->a1;
-    n = (int)_p->trapframe->a2;
-    if (_fd < 0 || _fd >= NOFILE || (f = _p->ofile[_fd]) == 0) return -EBADF;
-    if (n < 0) return -EINVAL;
-    /* Regular ext4 files are the hottest read path (iozone, stdio, shell). */
-    if (__builtin_expect(f->f_type == FD_REG, 1)) {
-        if (f->f_flags & O_WRONLY) return -EBADF;
-        if (f->f_ext4_dir) return -EISDIR;
-        IOZ_ADD(sysread_pre_ticks, IOZ_RT() - _t0);
-        int _rr = vfs_ext_read(f, 1, p, n);
-        if (_rr > 0 && (fano_active || in_nwatch)) {
-            fanotify_access_event(f);
-            inotify_hook_access(f);
-        }
-        IOZ_ADD(sysread_all_ticks, IOZ_RT() - _t0);
-        return _rr;
-    }
-    /* /dev/zero (f_type 8): fill directly from a zero buffer. */
+static __attribute__((noinline)) uint64
+sys_read_other(struct proc *p, struct file *f, uint64 addr, int n) {
     if (f->f_type == 8) {
         if (f->f_flags & O_WRONLY) return -EBADF;
-        IOZ_ADD(sysread_pre_ticks, IOZ_RT() - _t0);
         if (n == 0) return 0;
         static char zbuf[4096];
         if (n == 1) {
-            char *kp = (char *)uvm_quick_userptr(_p->pagetable, p, 1, 1);
+            char *kp = (char *)uvm_quick_userptr(p->pagetable, addr, 1, 1);
             if (kp != 0) {
                 *kp = 0;
-                IOZ_ADD(sysread_all_ticks, IOZ_RT() - _t0);
                 return 1;
             }
         }
         if (n <= 256 &&
-            copyout_resident(_p->pagetable, p, zbuf, (uint)n) == 0) {
-            IOZ_ADD(sysread_all_ticks, IOZ_RT() - _t0);
+            copyout_resident(p->pagetable, addr, zbuf, (uint)n) == 0)
             return n;
-        }
-        uint64 a = p;
+        uint64 a = addr;
         int remain = n;
         while (remain > 0) {
             int skew = (int)(a & (PGSIZE - 1));
             int chunk = (int)(PGSIZE - skew);
             if (chunk > remain) chunk = remain;
             if (chunk > (int)sizeof(zbuf)) chunk = (int)sizeof(zbuf);
-            if (copyout(_p->pagetable, a, zbuf, chunk) < 0) return -1;
+            if (copyout(p->pagetable, a, zbuf, chunk) < 0) return -1;
             a += (uint64)chunk;
             remain -= chunk;
         }
-        IOZ_ADD(sysread_all_ticks, IOZ_RT() - _t0);
         return n;
     }
-    /* ctx: pipes are the lat_ctx/lat_pipe hot path; bypass the generic
-     * fops indirection and fileread()'s f_type chain. */
     if (f->f_type == FD_PIPE)
-        return piperead(f->f_pipe, p, n, (f->f_flags & O_NONBLOCK) != 0);
-    /* v2203: /var/tmp (and other ramfs) files are read by iozone, stdio and
-     * the shell tools.  fileread() only checks readable flags, the directory
-     * handle and then returns ramfs_read_file() directly, so skip the
-     * get_fops() indirect call and the ~15-way f_type chain. */
+        return piperead(f->f_pipe, addr, n, (f->f_flags & O_NONBLOCK) != 0);
     if (f->f_type == FD_RAMFS) {
         if (f->f_flags & O_WRONLY) return -EBADF;
         if (f->f_extfile && ext4_is_dir_handle(f->f_extfile)) return -EISDIR;
-        IOZ_ADD(sysread_pre_ticks, IOZ_RT() - _t0);
-        int _rr = ramfs_read_file(f, 1, p, n);
-        IOZ_ADD(sysread_all_ticks, IOZ_RT() - _t0);
-        return _rr;
+        return ramfs_read_file(f, 1, addr, n);
     }
     if (f->f_type == FD_SOCKET) {
         if (f->f_flags & O_WRONLY) return -EBADF;
         if (f->f_extfile && ext4_is_dir_handle(f->f_extfile)) return -EISDIR;
-        IOZ_ADD(sysread_pre_ticks, IOZ_RT() - _t0);
-        int _rr = socket_read(f->f_socket, p, n);
-        IOZ_ADD(sysread_all_ticks, IOZ_RT() - _t0);
-        return _rr;
+        return socket_read(f->f_socket, addr, n);
     }
-    IOZ_ADD(sysread_pre_ticks, IOZ_RT() - _t0);
-    uint64_t _r = get_fops()->read(f, p, n);
-    IOZ_ADD(sysread_all_ticks, IOZ_RT() - _t0);
-    return _r;
+    return get_fops()->read(f, addr, n);
+}
+
+static __attribute__((noinline)) void
+sys_read_fanotify(struct file *f) {
+    fanotify_access_event(f);
+    inotify_hook_access(f);
+}
+
+uint64 sys_read(void) {
+    struct proc *p = myproc();
+    int fd = (int)p->trapframe->a0;
+    uint64 addr = p->trapframe->a1;
+    int n = (int)p->trapframe->a2;
+    if ((unsigned)fd >= NOFILE) return -EBADF;
+    struct file *f = p->ofile[fd];
+    if (!f) return -EBADF;
+    if (n < 0) return -EINVAL;
+    if (__builtin_expect(f->f_type == FD_REG, 1)) {
+        if (f->f_flags & O_WRONLY) return -EBADF;
+        if (f->f_ext4_dir) return -EISDIR;
+        int r = vfs_ext_read(f, 1, addr, n);
+        if (r > 0 && (fano_active || in_nwatch)) sys_read_fanotify(f);
+        return r;
+    }
+    return sys_read_other(p, f, addr, n);
 }
 
 uint64 sys_pread64(void) {
@@ -440,54 +417,55 @@ uint64 sys_pwrite64(void) {
     return vfs_ext_writeat(f, 1, p, n, offset);
 }
 
-uint64 sys_write(void) {
-    struct file *f;
-    int n;
-    uint64 p;
-
-    /* a13/v2203: read the three arguments straight out of the trapframe and
-     * dispatch the hot file types here.  Pipes are lat_ctx/lat_pipe; ramfs
-     * (iozone, stdio) and ext4 regular files are the write benchmarks. */
-    struct proc *pp = myproc();
-    int _fd = (int)pp->trapframe->a0;
-    p = pp->trapframe->a1;
-    n = (int)pp->trapframe->a2;
-    if (_fd < 0 || _fd >= NOFILE || (f = pp->ofile[_fd]) == 0) return -EBADF;
-    if (n < 0) return -EINVAL;
-    /* Regular ext4 files are the hottest write path (iozone, stdio, shell). */
-    if (__builtin_expect(f->f_type == FD_REG, 1)) {
-        if (!(f->f_flags & (O_WRONLY | O_RDWR))) return -EBADF;
-        if (f->f_ext4_dir) return -EISDIR;
-        uint64 lim = pp->rlim_fsize_cur;
-        if (lim != (uint64)-1) {
-            if (f->f_pos >= lim) return -EFBIG;
-            if ((uint64)n > lim - f->f_pos) n = (int)(lim - f->f_pos);
-        }
-        int r = vfs_ext_write(f, 1, p, n);
-        if (r > 0 && (fano_active || in_nwatch)) {
-            fanotify_modify_event(f);
-            inotify_hook_modify(f);
-        }
-        return r;
-    }
-    /* Synthetic /dev/null (f_type == 9, path "/dev/null"). */
+static __attribute__((noinline)) uint64
+sys_write_other(struct proc *p, struct file *f, uint64 addr, int n) {
     if (f->f_type == 9 && f->f_path[5] == 'n') {
         if (!(f->f_flags & (O_WRONLY | O_RDWR))) return -EBADF;
         return (uint64)n;
     }
     if (f->f_type == FD_PIPE)
-        return pipewrite(f->f_pipe, p, n, (f->f_flags & O_NONBLOCK) != 0);
+        return pipewrite(f->f_pipe, addr, n, (f->f_flags & O_NONBLOCK) != 0);
     if (f->f_type == FD_RAMFS) {
         if (!(f->f_flags & (O_WRONLY | O_RDWR))) return -EBADF;
         if (f->f_extfile && ext4_is_dir_handle(f->f_extfile)) return -EISDIR;
-        return ramfs_write_file(f, 1, p, n);
+        return ramfs_write_file(f, 1, addr, n);
     }
     if (f->f_type == FD_SOCKET) {
         if (!(f->f_flags & (O_WRONLY | O_RDWR))) return -EBADF;
         if (f->f_extfile && ext4_is_dir_handle(f->f_extfile)) return -EISDIR;
-        return socket_write(f->f_socket, p, n);
+        return socket_write(f->f_socket, addr, n);
     }
-    return get_fops()->write(f, p, n);
+    return get_fops()->write(f, addr, n);
+}
+
+static __attribute__((noinline)) void
+sys_write_fanotify(struct file *f) {
+    fanotify_modify_event(f);
+    inotify_hook_modify(f);
+}
+
+uint64 sys_write(void) {
+    struct proc *p = myproc();
+    int fd = (int)p->trapframe->a0;
+    uint64 addr = p->trapframe->a1;
+    int n = (int)p->trapframe->a2;
+    if ((unsigned)fd >= NOFILE) return -EBADF;
+    struct file *f = p->ofile[fd];
+    if (!f) return -EBADF;
+    if (n < 0) return -EINVAL;
+    if (__builtin_expect(f->f_type == FD_REG, 1)) {
+        if (!(f->f_flags & (O_WRONLY | O_RDWR))) return -EBADF;
+        if (f->f_ext4_dir) return -EISDIR;
+        uint64 lim = p->rlim_fsize_cur;
+        if (lim != (uint64)-1) {
+            if (f->f_pos >= lim) return -EFBIG;
+            if ((uint64)n > lim - f->f_pos) n = (int)(lim - f->f_pos);
+        }
+        int r = vfs_ext_write(f, 1, addr, n);
+        if (r > 0 && (fano_active || in_nwatch)) sys_write_fanotify(f);
+        return r;
+    }
+    return sys_write_other(p, f, addr, n);
 }
 
 static __attribute__((noinline)) void

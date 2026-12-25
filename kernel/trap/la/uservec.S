@@ -136,10 +136,14 @@ simple_fallback:
         ld.d   $t2, $a0, 104
         b      uservec_syscall_fast
 
+uservec_c_fallback:
+        ld.d   $t0, $a0, 280
+        jirl   $ra, $t0, 0
+        bnez   $a1, fast_slow
+        b      userret_fast
+
 uservec_syscall_fast:
-        # Fast path: save user a0 (held in SAVE0), the caller-saved
-        # registers and sp only.  Callee-saved fp/s0-s8 are preserved by
-        # the C ABI across usertrap_fast(); tp/r21 are preserved by swtch().
+        # Save user a0 (held in SAVE0) and caller-saved registers.
         csrrd  $t0, LOONGARCH_CSR_SAVE0
         st.d   $t0, $a0, 24
         st.d   $ra, $a0, 0
@@ -160,15 +164,70 @@ uservec_syscall_fast:
         st.d   $t7, $a0, 144
         st.d   $t8, $a0, 152
 
-        # restore kernel stack pointer from p->trapframe->kernel_sp
         ld.d   $sp, $a0, 248
 
-        # kernel_pgdl (unused in non-KPTI) caches usertrap_fast's address.
-        # jirl leaves $ra pointing at the next instruction; the C helper
-        # returns here with $a0 = trapframe, $a1 = next target.
-        ld.d   $t0, $a0, 280
-        jirl   $ra, $t0, 0
-        bnez   $a1, fast_slow
+        # Fast pre-checks.
+        ld.d   $t0, $a0, 288     # p
+        li.w   $t2, 2356
+        add.d  $t2, $t0, $t2
+        ld.w   $t2, $t2, 0       # p->ptraced
+        bnez   $t2, uservec_c_fallback
+        addi.w $t2, $a7, -220
+        li.w   $t3, 2
+        bltu   $t2, $t3, uservec_c_fallback
+        li.w   $t3, 400
+        bgeu   $a7, $t3, uservec_c_fallback
+        li.w   $t3, 139
+        beq    $a7, $t3, uservec_c_fallback
+        ld.w   $t2, $t0, 40      # p->killed
+        bnez   $t2, uservec_c_fallback
+
+        csrrd  $t2, 0x6
+        addi.d $t2, $t2, 4
+        st.d   $t2, $a0, 264
+
+        ld.d   $t1, $a0, 296
+        slli.d $t2, $a7, 3
+        add.d  $t1, $t1, $t2
+        ld.d   $t1, $t1, 0
+        beqz   $t1, uservec_c_fallback
+
+        st.d   $s0, $a0, 176
+        move   $s0, $a0
+        ld.d   $t2, $a0, 312
+        st.w   $zero, $t2, 0
+        jirl   $ra, $t1, 0
+
+        move   $t1, $s0          # tf (preserved by the C ABI)
+        st.d   $a0, $t1, 24
+        ld.d   $t0, $t1, 288     # p
+        ld.w   $t2, $t0, 40
+        bnez   $t2, uservec_post_slow
+        li.w   $t2, 2280
+        add.d  $t2, $t0, $t2
+        ld.d   $t2, $t2, 0       # p->sig_pending
+        bnez   $t2, uservec_post_slow
+        li.w   $t2, 2336
+        add.d  $t2, $t0, $t2
+        ld.w   $t2, $t2, 0       # p->sig_suspend_restore
+        bnez   $t2, uservec_post_slow
+
+        ld.d   $s0, $t1, 176     # restore user s0
+        ld.d   $t2, $t1, 304
+        csrwr  $t2, 0xc
+        li.w   $t2, 7
+        csrwr  $t2, 0x1
+        ld.d   $t2, $t1, 264
+        csrwr  $t2, 0x6
+        move   $a0, $t1
+        b      userret_fast
+
+uservec_post_slow:
+        ld.d   $s0, $t1, 176     # restore user s0 before fast_slow saves it
+        ld.d   $t2, $t1, 328
+        move   $a0, $t1
+        move   $a1, $t2
+        b      fast_slow
 
 userret_fast:
         # Restore only what the fast path saved.  fp/s0-s8 still hold the

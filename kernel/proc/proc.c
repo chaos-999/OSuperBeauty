@@ -47,15 +47,30 @@ static inline void a80_strcpy4(char *d, const char *s, int max_words) {
 /* A60: cache the fast syscall entry/finish addresses in the two trapframe
  * fields that non-KPTI kernels no longer use (RV kernel_satp, LA kernel_pgdl,
  * and kernel_hartid on both). */
+#ifdef RISCV
+extern uint64 rv_uservec;
+extern int need_resched;
+extern uint64 (*syscalls[])(void);
+#else
+extern void uservec(void);
+extern uint64 (*syscalls[])(void);
+#endif
 static inline void tf_set_fast_entries(struct proc *p) {
     struct trapframe *tf = p->trapframe;
 #ifdef RISCV
     tf->kernel_satp = (uint64)usertrap_fast;
+    tf->fast_uservec = rv_uservec;
+    tf->fast_need_resched = (uint64)&need_resched;
 #else
     tf->kernel_pgdl = (uint64)usertrap_fast;
+    tf->fast_uservec = (uint64)uservec;
+    tf->fast_need_resched = 0;
 #endif
     tf->kernel_hartid = (uint64)usertrap_fast_finish;
     tf->cached_proc = (uint64)p;
+    tf->fast_syscalls = (uint64)syscalls;
+    tf->fast_kernel_ie = (uint64)&kernel_ie;
+    tf->fast_post_slow = (uint64)usertrap_fast_post_slow;
 }
 
 /* RT-policy process bitmap: only processes whose sched_policy is not

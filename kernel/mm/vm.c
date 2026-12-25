@@ -5,6 +5,7 @@
 #include "platform.h"
 #include "defs.h"
 #include <fs/vfs/fs.h>
+#include "fs/ramfs.h"
 #include <mem.h>
 #ifdef LOONGARCH
 #include <dev/pci/pci.h>
@@ -15,6 +16,7 @@
  */
 pagetable_t kernel_pagetable;
 struct uvm_pt_cache_entry uvm_pt_cache[2];
+struct uvm_str64_cache_entry uvm_str64_cache[4];
 
 extern char etext[];  // kernel.ld sets this to end of kernel code.
 
@@ -1181,6 +1183,7 @@ void freewalk(pagetable_t pagetable) {
      * allocator so no lookup can observe a freed/reused page-table page. */
     uvm_pt_cache[0].pg = 0;
     uvm_pt_cache[1].pg = 0;
+    for (int _ci = 0; _ci < 4; _ci++) uvm_str64_cache[_ci].pt = 0;
     kfree((void *)pagetable);
 }
 

@@ -375,7 +375,8 @@ int vmatrylazytouch(uint64 va) {
     return vmatrylazytouch_ctx(va, 0, 0, 0);
 }
 
-static uint64 rv_uservec, rv_userret, rv_sig_userret;
+__attribute__((used)) uint64 rv_uservec;
+static uint64 rv_userret, rv_sig_userret;
 void trap_kernelvec_arm(void) {
     w_stvec((uint64)kernelvec);
 }
@@ -722,6 +723,21 @@ static inline void fast_return_setup(struct trapframe *tf) {
     w_stvec(rv_uservec);
     w_sepc(tf->epc);
     asm volatile("csrw sscratch, %0" : : "r"(tf));
+}
+
+__attribute__((used)) struct trapfast_ret usertrap_fast_post_slow(struct trapframe *tf) {
+    struct proc *p = (struct proc *)tf->cached_proc;
+    struct trapfast_ret r;
+    if (p->killed) exit(-1);
+    if (need_resched) {
+        need_resched = 0;
+        if (p->state == RUNNING) yield();
+    }
+    if (p->sig_pending || p->sig_suspend_restore) sig_deliver(p);
+    fast_return_setup(tf);
+    r.tf = (uint64)tf;
+    r.next = 0;
+    return r;
 }
 
 struct trapfast_ret usertrap_fast(struct trapframe *tf) {
