@@ -20,7 +20,6 @@ uint ticks;
 int need_resched;
 
 extern char trampoline[], uservec[], userret[], sig_userret[];
-extern char sig_trampoline[];
 
 // in kernelvec.S, calls kerneltrap().
 void kernelvec();
@@ -102,13 +101,6 @@ static int vmatrylazytouch_ctx(uint64 va, struct vma *pre_v, int have_v,
     if (v) vma_note_mapped(v, va, PGSIZE);
     // printf("here1\n");
     if (v == 0) {
-        if (__builtin_expect(PGROUNDDOWN(va) == SIG_TRAMPOLINE, 0)) {
-            pte_t *tp = walk(p->pagetable, SIG_TRAMPOLINE, 1);
-            if (!tp) return 0;
-            if (!(*tp & PTE_V))
-                *tp = PA2PTE((uint64)sig_trampoline) | PTE_U | PTE_R | PTE_X | PTE_V;
-            return 1;
-        }
         /* v2321: lazy ELF image page (file-backed PT_LOAD range). */
         int er = exec_img_touch(p, va);
         if (er > 0) return 1;
@@ -392,9 +384,9 @@ void trapinithart(void) {
     w_stvec((uint64)kernelvec);
     /* a45: cache the fixed trampoline entry/return virtual addresses instead
      * of recomputing TRAMPOLINE + (uservec - trampoline) on every trap. */
-    rv_uservec = (uint64)uservec;
-    rv_userret = (uint64)userret;
-    rv_sig_userret = (uint64)sig_userret;
+    rv_uservec = TRAMPOLINE + (uint64)uservec - (uint64)trampoline;
+    rv_userret = TRAMPOLINE + (uint64)userret - (uint64)trampoline;
+    rv_sig_userret = TRAMPOLINE + (uint64)sig_userret - (uint64)trampoline;
 }
 
 #if TRAP_PROF2

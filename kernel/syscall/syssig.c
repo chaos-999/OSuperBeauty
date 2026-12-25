@@ -159,7 +159,6 @@ uint64 sys_rt_sigaction(void) {
                     *slot = *uact;
                     slot->sa_mask.__val[0] &=
                         ~((1ULL << (SIGKILL - 1)) | (1ULL << (SIGSTOP - 1)));
-                    sh->changed_mask |= 1ULL << (signum - 1);
                     return 0;
                 }
                 if (sig_register(p, signum, (struct sigaction *)(

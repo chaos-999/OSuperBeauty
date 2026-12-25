@@ -859,11 +859,7 @@ static void shm_drop_ref(int slot) {
 /* Address-space teardown (exit/freeproc/exec): drop every attachment this
  * process still holds.  The caller has unmapped the pages already. */
 void sysvshm_release_proc(struct proc *p) {
-    uint64 mask = p->shm_used_mask;
-    p->shm_used_mask = 0;
-    if (!mask) return;
     for (int i = 0; i < SHM_MAX_SEGS; i++) {
-        if (!(mask & (1ULL << i))) continue;
         int n = p->shm_attach[i];
         p->shm_attach[i] = 0;
         if (n <= 0) continue;
@@ -880,18 +876,13 @@ void sysvshm_release_proc(struct proc *p) {
  * VMA table is a copy but there is no independent mapping, so they get no
  * references (and exit/freeproc skip their VMA cleanup via pt_shared). */
 void sysvshm_fork(struct proc *child, struct proc *parent, int shared_vm) {
-    uint64 mask = shared_vm ? 0 : parent->shm_used_mask;
-    child->shm_used_mask = mask;
-    if (!mask) return;
     for (int i = 0; i < SHM_MAX_SEGS; i++) {
-        if (!(mask & (1ULL << i))) continue;
-        int n = parent->shm_attach[i];
+        int n = shared_vm ? 0 : parent->shm_attach[i];
         child->shm_attach[i] = n;
-        if (n <= 0) { child->shm_used_mask &= ~(1ULL << i); continue; }
+        if (n <= 0) continue;
         struct shmseg *seg = &shmsegs[i];
         if (!seg->used) {
             child->shm_attach[i] = 0;
-            child->shm_used_mask &= ~(1ULL << i);
             continue;
         }
         seg->nattch += n;
@@ -1052,10 +1043,8 @@ uint64 sys_shmat(void) {
      * stores the table slot (not the user-visible shmid, which
      * /proc/sys/kernel/shm_next_id can make arbitrarily large). */
     v->shm = seg->slot + 1;
-    if (seg->slot >= 0 && seg->slot < SHM_MAX_SEGS) {
+    if (seg->slot >= 0 && seg->slot < SHM_MAX_SEGS)
         vo->shm_attach[seg->slot]++;
-        vo->shm_used_mask |= 1ULL << seg->slot;
-    }
     seg->nattch++;
     return addr;
 }
@@ -1079,8 +1068,6 @@ uint64 sys_shmdt(void) {
                 v->shm = 0;
                 if (slot >= 0 && slot < SHM_MAX_SEGS && vo->shm_attach[slot] > 0) {
                     vo->shm_attach[slot]--;
-                    if (vo->shm_attach[slot] == 0)
-                        vo->shm_used_mask &= ~(1ULL << slot);
                     shm_drop_ref(slot);
                 }
                 /* Defensive: clear any sibling VMA that names the same slot

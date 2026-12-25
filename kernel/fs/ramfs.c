@@ -175,14 +175,13 @@ ramfs_hash_part(const char *s, int l) {
 
 static __attribute__((always_inline)) inline uint64
 ramfs_hash_finish(uint32 ph, uint32 th, int l) {
-    /* Low 32 bits keep the exact bucket index used everywhere; the high
-     * 32 bits are a second independent mix so the stored 64-bit fingerprint
-     * distinguishes names without re-reading them on every lookup. */
-    uint32 h = ph * RAMFS_HASH_PRIME ^ th ^ (uint32)l;
-    uint32 h2 = ph * 0x9e3779b1u ^ (th * 0x85ebca6bu) ^
-                ((uint32)l * 0xc2b2ae35u);
-    h2 ^= h2 >> 15;
-    return ((uint64)h2 << 32) | (uint64)h;
+    /* (ph, th) already carry the prefix and tail-length hash state.  Pack
+     * them and fold the prefix into the low word so the bucket index mixes
+     * both without loading four 32-bit constants on every path. */
+    (void)l;
+    uint64 x = ((uint64)ph << 32) | (uint64)th;
+    x ^= x >> 32;
+    return x;
 }
 
 /*
@@ -551,7 +550,8 @@ ramfs_copy_name(char *dst, const char *src, int len) {
     dst[len] = 0;
 }
 
-static struct ramfs_node *ramfs_alloc_node_h(const char *name, int len, int isdir,
+static __attribute__((always_inline)) inline struct ramfs_node *
+ramfs_alloc_node_h(const char *name, int len, int isdir,
                                              uint32 mode, uint32 uid, uint32 gid,
                                              uint64 nhash, uint32 h) {
     struct ramfs_node *n = ramfs_free;
@@ -887,8 +887,9 @@ ramfs_open_existing(struct proc *p, struct file *f, struct ramfs_node *nd,
     return 0;
 }
 
-static int ramfs_open_inner(struct proc *p, struct file *f, const char *name,
-                            int len, uint64 hash) {
+static __attribute__((always_inline)) inline int
+ramfs_open_inner(struct proc *p, struct file *f, const char *name,
+                 int len, uint64 hash) {
     int flags = f->f_flags;
     int was_on = ramfs_lock_enter();
     uint32 hbucket = ramfs_bucket(hash);
@@ -951,10 +952,33 @@ ramfs_open_fail_ret(struct proc *p, struct file *rf, int rfd, uint64 ret) {
     return ret;
 }
 
+static inline int ramfs_fdalloc_fast(struct proc *p, struct file *f) {
+    struct fdtable *ft = p->files;
+    struct file **of = ft->fd;
+    uint64 limit = p->rlim_nofile_cur > NOFILE ? NOFILE : p->rlim_nofile_cur;
+    int fd;
+    if (__builtin_expect(limit >= 4, 1)) {
+        if (of[0] == 0) fd = 0;
+        else if (of[1] == 0) fd = 1;
+        else if (of[2] == 0) fd = 2;
+        else if (of[3] == 0) fd = 3;
+        else fd = fdalloc(f);
+        if (fd < 0) return fd;
+        if (fd < 4) {
+            of[fd] = f;
+            fd_open_mark(ft, fd);
+            ft->cloexec[fd] = 0;
+            ft->eventfd[fd] = 0;
+        }
+        return fd;
+    }
+    return fdalloc(f);
+}
+
 uint64 ramfs_open_at_user(struct proc *p, const char *up) {
     struct file *rf = filealloc();
     if (rf == 0) return (uint64)-ENFILE;
-    int rfd = fdalloc(rf);
+    int rfd = ramfs_fdalloc_fast(p, rf);
     if (rfd < 0) {
         fileclose(rf);
         return (uint64)-EMFILE;
@@ -988,7 +1012,8 @@ uint64 ramfs_open_at_user(struct proc *p, const char *up) {
     if (rf->f_flags & 0x80000) p->files->cloexec[rfd] = 1;
     return (uint64)rfd;
 }
-static void ramfs_close_node(void *private_data) {
+static __attribute__((always_inline)) inline void
+ramfs_close_node(void *private_data) {
     struct ramfs_node *nd = (struct ramfs_node *)private_data;
     if (nd == 0) return;
     int was_on = ramfs_lock_enter();
