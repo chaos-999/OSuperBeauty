@@ -692,7 +692,50 @@ void usertrap(void) {
                 goto page_fault_done;
             }
         }
-        if (!vmatrylazytouch_inner(va, pv, 1, cpte)) {
+        int la_fast_ok = 0;
+        if (!la_was_present && pv && pv->f == NULL && (pv->prot & PROT_WRITE)) {
+            uint64 va_al = PGROUNDDOWN(va);
+            pte_t *fpt = cpte ? cpte : walk(p->pagetable, va_al, 1);
+            if (fpt && !(*fpt & PTE_V)) {
+                cpte = fpt;
+                int perm;
+#if defined(LOONGARCH) && defined(LA2K1000)
+                perm = PTE_P | PTE_PLV | PTE_MAT;
+                if (!(pv->prot & PROT_READ)) perm |= PTE_NR;
+                if (pv->prot & PROT_WRITE) perm |= PTE_W | PTE_D;
+                if (!(pv->prot & PROT_EXEC)) perm |= PTE_NX;
+#else
+                perm = PTE_U | PTE_MAT | PTE_P;
+                if (!(pv->prot & PROT_READ)) perm |= PTE_NR;
+                if (pv->prot & PROT_WRITE) perm |= PTE_W | PTE_D;
+                if (!(pv->prot & PROT_EXEC)) perm |= PTE_NX;
+#endif
+                int batch = 1;
+                uint64 lim = pv->addr + pv->length;
+                uint64 seq = (va_al == p->last_fault_va + PGSIZE)
+                                 ? p->anon_batch + 1 : 1;
+                p->anon_batch = seq;
+                if (seq >= 4 && va_al == p->last_fault_va + PGSIZE &&
+                    lim > va_al) {
+                    uint64 rem = (lim - va_al) >> PGSHIFT;
+                    if (rem > 64) rem = 64;
+                    if (rem > 1) batch = (int)rem;
+                }
+                p->last_fault_va = va_al + (uint64)(batch - 1) * PGSIZE;
+                void *pa = kalloc();
+                if (pa != NULL) {
+                    *fpt = PA2PTE((uint64)pa) | perm | PTE_V;
+                    if (batch > 1)
+                        map_anon_batch(p->pagetable, va_al + PGSIZE,
+                                       batch - 1, perm);
+                    vma_note_mapped_fast(pv, va_al,
+                                         (uint64)batch * PGSIZE);
+                    p->fault_cnt = 0;
+                    la_fast_ok = 1;
+                }
+            }
+        }
+        if (!la_fast_ok && !vmatrylazytouch_inner(va, pv, 1, cpte)) {
             /* Linux delivers SIGSEGV for an unresolvable user fault.  The
              * old path set p->killed, so the child exited with status 255
              * and LTP (e.g. fstat03) saw the wrong event.  Match RV:

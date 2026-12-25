@@ -511,6 +511,46 @@ void usertrap_other(struct proc *p, uint64 scause, uint64 sepc) {
          * single store resetting fault_cnt), not the repeat-fault state
          * update; that bookkeeping is deferred to the unresolvable path.
          */
+        /*
+         * Hot anonymous VMA store/load fault: handle directly without the
+         * generic vmatrylazytouch call, duplicate protection checks and
+         * post-check walk.  Only the not-present leaf case is taken here;
+         * COW, zero-page and permission-upgrade faults keep the slow path.
+         */
+        if (pv && pv->f == NULL && (pv->prot & PROT_WRITE) &&
+            (scause == 15 || scause == 13)) {
+            uint64 va_al = PGROUNDDOWN(va);
+            pte_t *fpt = cpte ? cpte : walk(p->pagetable, va_al, 1);
+            if (fpt && !(*fpt & PTE_V)) {
+                int perm = PTE_U;
+                if (pv->prot & PROT_READ) perm |= PTE_R;
+                if (pv->prot & PROT_WRITE) perm |= PTE_W | PTE_R;
+                if (pv->prot & PROT_EXEC) perm |= PTE_X | PTE_R;
+                int batch = 1;
+                uint64 lim = pv->addr + pv->length;
+                uint64 seq = (va_al == p->last_fault_va + PGSIZE)
+                                 ? p->anon_batch + 1 : 1;
+                p->anon_batch = seq;
+                if (seq >= 4 && va_al == p->last_fault_va + PGSIZE &&
+                    lim > va_al) {
+                    uint64 rem = (lim - va_al) >> PGSHIFT;
+                    if (rem > 64) rem = 64;
+                    if (rem > 1) batch = (int)rem;
+                }
+                p->last_fault_va = va_al + (uint64)(batch - 1) * PGSIZE;
+                void *pa = kalloc();
+                if (pa != NULL) {
+                    *fpt = PA2PTE((uint64)pa) | perm | PTE_V;
+                    if (batch > 1)
+                        map_anon_batch(p->pagetable, va_al + PGSIZE,
+                                       batch - 1, perm);
+                    vma_note_mapped_fast(pv, va_al,
+                                         (uint64)batch * PGSIZE);
+                    p->fault_cnt = 0;
+                    goto page_fault_done;
+                }
+            }
+        }
         if (!vmatrylazytouch_ctx(va, pv, 1, cpte)) {
             if (va == p->fault_va && sepc == p->fault_sepc) {
                 p->fault_cnt++;

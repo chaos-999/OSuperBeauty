@@ -99,12 +99,9 @@ static void pipe_wake_writers(struct pipe *pi) {
  * segments.  Caller holds pi->lock.  Returns bytes appended or 0. */
 static int pipe_try_zc_write(struct pipe *pi, struct proc *pr, uint64 addr,
                              int n) {
-#ifdef LOONGARCH
-    /* LASX ring copies are cheap enough that page pin/remap overhead does
-     * not pay off on the LoongArch half. */
-    (void)pi; (void)pr; (void)addr; (void)n;
-    return 0;
-#else
+    /* Large page-aligned writes are COW-pinned zero-copy segments on both
+     * architectures: under icount the page pin/remap costs far fewer guest
+     * instructions than copying the same bytes through the ring. */
     if (addr == 0 || n < PGSIZE || n > (int)pi->cap ||
         (addr & (PGSIZE - 1)) != 0 || (n & (PGSIZE - 1)) != 0 ||
         pi->ring_r != pi->ring_w || !pi->readopen || killed_fast(pr) ||
@@ -130,7 +127,6 @@ static int pipe_try_zc_write(struct pipe *pi, struct proc *pr, uint64 addr,
     pi->zc_bytes += (uint)n;
     pi->nwrite += (uint)n;
     return n;
-#endif
 }
 
 void pipeclose(struct pipe *pi, int writable) {

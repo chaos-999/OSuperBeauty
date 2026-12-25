@@ -168,10 +168,6 @@ uservec_syscall_fast:
         sd a5, 152(a0)
         sd a6, 160(a0)
         sd a7, 168(a0)
-        sd t3, 256(a0)
-        sd t4, 264(a0)
-        sd t5, 272(a0)
-        sd t6, 280(a0)
 
         ld sp, 8(a0)
 
@@ -180,12 +176,12 @@ uservec_syscall_fast:
         lw t2, 44(t0)           # p->ptraced
         bnez t2, uservec_c_fallback
         addi t2, a7, -220
-        li t3, 2
-        bltu t2, t3, uservec_c_fallback
-        li t3, 400
-        bgeu a7, t3, uservec_c_fallback
-        li t3, 139
-        beq a7, t3, uservec_c_fallback
+        li t1, 2
+        bltu t2, t1, uservec_c_fallback
+        li t1, 400
+        bgeu a7, t1, uservec_c_fallback
+        li t1, 139
+        beq a7, t1, uservec_c_fallback
         lw t2, 40(t0)           # p->killed
         bnez t2, uservec_c_fallback
 
@@ -217,10 +213,10 @@ uservec_syscall_fast:
         ld t2, 320(t1)
         lw t2, 0(t2)
         bnez t2, uservec_post_slow
-        ld t3, 160(t0)          # p->sig_pending
-        bnez t3, uservec_post_slow
-        lw t3, 48(t0)           # p->sig_suspend_restore
-        bnez t3, uservec_post_slow
+        ld t2, 160(t0)          # p->sig_pending
+        bnez t2, uservec_post_slow
+        lw t2, 48(t0)           # p->sig_suspend_restore
+        bnez t2, uservec_post_slow
 
         ld s0, 96(t1)           # restore user s0
         ld t2, 304(t1)
@@ -256,10 +252,6 @@ userret_fast:
         ld a5, 152(a0)
         ld a6, 160(a0)
         ld a7, 168(a0)
-        ld t3, 256(a0)
-        ld t4, 264(a0)
-        ld t5, 272(a0)
-        ld t6, 280(a0)
 
 	# restore user a0
         ld a0, 112(a0)
@@ -288,6 +280,10 @@ fast_slow:
         sd s9, 232(a0)
         sd s10, 240(a0)
         sd s11, 248(a0)
+        sd t3, 256(a0)
+        sd t4, 264(a0)
+        sd t5, 272(a0)
+        sd t6, 280(a0)
         # Call the target (usertrap never returns; usertrap_fast_finish
         # delivers the pending signal and returns next == 0 with a0 = tf).
         jalr ra, a1, 0

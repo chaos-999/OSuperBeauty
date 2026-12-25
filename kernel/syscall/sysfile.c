@@ -367,7 +367,9 @@ HOT_O3 uint64 sys_read(void) {
     if (__builtin_expect(f->f_type == FD_REG, 1)) {
         if (f->f_flags & O_WRONLY) return -EBADF;
         if (f->f_ext4_dir) return -EISDIR;
-        int r = vfs_ext_read(f, 1, addr, n);
+        int r = vfs_ext_read_fast(f, addr, n);
+        if (r == VFS_FAST_MISS)
+            r = vfs_ext_read(f, 1, addr, n);
         if (r > 0 && (fano_active || in_nwatch)) sys_read_fanotify(f);
         return r;
     }
@@ -472,7 +474,9 @@ HOT_O3 uint64 sys_write(void) {
             if (f->f_pos >= lim) return -EFBIG;
             if ((uint64)n > lim - f->f_pos) n = (int)(lim - f->f_pos);
         }
-        int r = vfs_ext_write(f, 1, addr, n);
+        int r = vfs_ext_write_fast(f, addr, n);
+        if (r == VFS_FAST_MISS)
+            r = vfs_ext_write(f, 1, addr, n);
         if (r > 0 && (fano_active || in_nwatch)) sys_write_fanotify(f);
         return r;
     }
