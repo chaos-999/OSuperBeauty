@@ -41,6 +41,117 @@ uservec:
         addi t0, t0, -8
         bnez t0, uservec_full
 
+        # Direct asm fast path for getpid(172)/getppid(110)/gettid(178).
+        # Only t0/t1 are used (both saved here); if anything unusual is
+        # pending (killed/ptraced/signal) fall back to the generic C fast
+        # path so signal delivery and ptrace stops stay exact.
+        li t0, 172
+        bltu a7, t0, uservec_low_nr
+        li t0, 179
+        bgeu a7, t0, uservec_syscall_fast
+        li t0, 172
+        beq a7, t0, uservec_simple
+        li t0, 173
+        beq a7, t0, uservec_simple
+        li t0, 178
+        beq a7, t0, uservec_simple
+        j uservec_syscall_fast
+uservec_low_nr:
+        li t0, 62
+        bne a7, t0, uservec_syscall_fast
+        # lseek(fd, off, SEEK_SET) on an FD_REG file.  Arguments are still
+        # live in a1/a2 (uservec has not saved them yet) and fd is in
+        # sscratch; only scratch t0/t1/t2 are used (saved here).
+        sd t1, 80(a0)
+        sd t2, 88(a0)
+        mv t1, a0
+        bnez a2, lseek_fallback
+        bltz a1, lseek_fallback
+        csrr t0, sscratch       # fd (old user a0)
+        sext.w t0, t0
+        li t2, 256
+        bgeu t0, t2, lseek_fallback
+        ld a0, 288(t1)          # cached_proc
+        ld a0, 840(a0)          # p->ofile
+        slli t2, t0, 3
+        add a0, a0, t2
+        ld a0, 0(a0)            # struct file *
+        beqz a0, lseek_fallback
+        lw t2, 0(a0)            # f_type
+        li t0, 2                # FD_REG
+        bne t2, t0, lseek_fallback
+        lbu t2, 29(a0)          # f_ext4_dir
+        bnez t2, lseek_fallback
+        ld t2, 72(a0)           # f_extfile
+        beqz t2, lseek_fallback
+        sd a1, 24(t2)           # ef->fpos = offset
+        sd a1, 16(a0)           # f->f_pos = offset
+        mv a0, a1               # return offset
+lseek_finish:
+        csrr t0, sepc
+        addi t0, t0, 4
+        csrw sepc, t0
+        csrw sscratch, t1
+        ld t2, 88(t1)
+        ld t0, 72(t1)
+        ld t1, 80(t1)
+        sret
+lseek_fallback:
+        mv a0, t1
+        ld t1, 80(a0)
+        ld t2, 88(a0)
+        j uservec_syscall_fast
+uservec_simple:
+        sd t1, 80(a0)
+        sd t2, 88(a0)
+        mv t1, a0
+        ld a0, 288(t1)          # cached_proc
+        lw t0, 40(a0)           # killed
+        bnez t0, simple_fallback
+        li t2, 2364
+        add t2, a0, t2
+        lw t0, 0(t2)            # ptraced
+        bnez t0, simple_fallback
+        li t2, 2288
+        add t2, a0, t2
+        ld t0, 0(t2)            # sig_pending
+        bnez t0, simple_fallback
+        li t2, 2344
+        add t2, a0, t2
+        lw t0, 0(t2)            # sig_suspend_restore
+        bnez t0, simple_fallback
+        la t2, initcode_start   # dummy
+        li t0, 172
+        beq a7, t0, simple_getpid
+        li t0, 173
+        beq a7, t0, simple_getppid
+        lw a0, 244(a0)          # gettid -> tid
+        j simple_finish
+simple_getpid:
+        lw a0, 240(a0)          # tgid
+        j simple_finish
+simple_getppid:
+        ld t0, 312(a0)          # parent
+        beqz t0, 1f
+        lw a0, 236(t0)          # parent->pid
+        j simple_finish
+1:      li a0, 0
+simple_finish:
+        csrr t0, sepc
+        addi t0, t0, 4
+        csrw sepc, t0
+        csrw sscratch, t1
+        ld t2, 88(t1)
+        ld t0, 72(t1)
+        ld t1, 80(t1)
+        sret
+simple_fallback:
+        mv a0, t1
+        ld t1, 80(a0)
+        ld t2, 88(a0)
+        j uservec_syscall_fast
+
+uservec_syscall_fast:
         # Fast path: save user a0 (in sscratch) plus only the caller-saved
         # registers and sp.  Callee-saved s0-s11 are preserved by the C ABI
         # across usertrap_fast(); gp/tp are preserved by swtch().  The

@@ -6,6 +6,7 @@
 #include <proc/proc.h>
 #include "defs.h"
 #include "syscall/syscall.h"
+extern uint64 (*syscalls[])(void);
 
 static volatile int tick_from_kernel;
 #include "fs/vfs/file.h"
@@ -724,7 +725,7 @@ static inline void fast_return_setup(struct trapframe *tf) {
 }
 
 struct trapfast_ret usertrap_fast(struct trapframe *tf) {
-    struct proc *p = myproc();
+    struct proc *p = (struct proc *)tf->cached_proc;
     struct trapfast_ret r;
     kernel_ie = 0;
 
@@ -765,7 +766,11 @@ struct trapfast_ret usertrap_fast(struct trapframe *tf) {
     }
     if (killed_fast(p)) exit(-1);
     tf->epc = r_sepc() + 4;
-    syscall(p);
+    {
+        uint64 (*fn)(void) = syscalls[n];
+        if (fn) tf->a0 = fn();
+        else syscall(p);
+    }
     if (killed_fast(p)) exit(-1);
     if (need_resched) {
         need_resched = 0;

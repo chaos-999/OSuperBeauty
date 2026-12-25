@@ -1522,6 +1522,7 @@ struct ext4_dir *alloc_ext4_dir(void) {
         if (ext4_dir_table.valid[i] == 0) {
             memset(&ext4_dir_table.dir[i], 0,
                    sizeof(ext4_dir_table.dir[i]));
+            ext4_dir_table.dir[i].f.live_magic = EXT4_LIVE_MAGIC;
             ext4_dir_table.valid[i] = 1;
             break;
         }
@@ -1540,6 +1541,7 @@ struct ext4_file *alloc_ext4_file(void) {
         if (ext4_file_table.valid[i] == 0) {
             memset(&ext4_file_table.file[i], 0,
                    sizeof(ext4_file_table.file[i]));
+            ext4_file_table.file[i].live_magic = EXT4_LIVE_MAGIC;
             ext4_file_table.valid[i] = 1;
             ext4_file_orphan[i] = 0;
             break;
@@ -1557,6 +1559,7 @@ void free_ext4_dir(struct ext4_dir *dir) {
     acquire(&ext4_dir_table.lock);
     for (i = 0; i < NFILE; i++) {
         if (dir == &ext4_dir_table.dir[i]) {
+            dir->f.live_magic = 0;
             ext4_dir_table.valid[i] = 0;
             break;
         }
@@ -1569,6 +1572,7 @@ void free_ext4_file(struct ext4_file *file) {
     acquire(&ext4_file_table.lock);
     for (i = 0; i < NFILE; i++) {
         if (file == &ext4_file_table.file[i]) {
+            file->live_magic = 0;
             ext4_file_table.valid[i] = 0;
             ext4_file_orphan[i] = 0;
             break;

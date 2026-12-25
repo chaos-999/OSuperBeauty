@@ -9,6 +9,7 @@ extern int proc_active_next(int *cur);
 #include "proc/proc.h"
 #include "defs.h"
 #include "syscall/syscall.h"
+extern uint64 (*syscalls[])(void);
 #include "fs/vfs/file.h"
 #include "fs/ramfs.h"
 #include "apic.h"
@@ -750,7 +751,7 @@ static inline void fast_return_setup(struct trapframe *tf) {
 }
 
 struct trapfast_ret usertrap_fast(struct trapframe *tf) {
-    struct proc *p = myproc();
+    struct proc *p = (struct proc *)tf->cached_proc;
     struct trapfast_ret r;
     kernel_ie = 0;
 
@@ -785,7 +786,11 @@ struct trapfast_ret usertrap_fast(struct trapframe *tf) {
     }
     if (p->killed) exit(-1);
     tf->era = r_csr_era() + 4;
-    syscall(p);
+    {
+        uint64 (*fn)(void) = syscalls[n];
+        if (fn) tf->a0 = fn();
+        else syscall(p);
+    }
     if (p->killed) exit(-1);
     if (p->sig_pending || p->sig_suspend_restore) {
         r.tf = (uint64)tf;

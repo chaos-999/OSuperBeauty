@@ -47,13 +47,15 @@ static inline void a80_strcpy4(char *d, const char *s, int max_words) {
 /* A60: cache the fast syscall entry/finish addresses in the two trapframe
  * fields that non-KPTI kernels no longer use (RV kernel_satp, LA kernel_pgdl,
  * and kernel_hartid on both). */
-static inline void tf_set_fast_entries(struct trapframe *tf) {
+static inline void tf_set_fast_entries(struct proc *p) {
+    struct trapframe *tf = p->trapframe;
 #ifdef RISCV
     tf->kernel_satp = (uint64)usertrap_fast;
 #else
     tf->kernel_pgdl = (uint64)usertrap_fast;
 #endif
     tf->kernel_hartid = (uint64)usertrap_fast_finish;
+    tf->cached_proc = (uint64)p;
 }
 
 /* RT-policy process bitmap: only processes whose sched_policy is not
@@ -1070,7 +1072,7 @@ found:
      * parent's full register set; userinit zeroes it once). */
     p->trapframe->kernel_sp = p->kstack + 4 * PGSIZE;
     p->trapframe->kernel_trap = (uint64)usertrap;
-    tf_set_fast_entries(p->trapframe);
+    tf_set_fast_entries(p);
 
     if (need_pgtbl) {
         // An empty user page table.
@@ -1380,7 +1382,7 @@ void userinit(void) {
     memset(p->trapframe, 0, sizeof(struct trapframe));
     p->trapframe->kernel_sp = p->kstack + 4 * PGSIZE;
     p->trapframe->kernel_trap = (uint64)usertrap;
-    tf_set_fast_entries(p->trapframe);
+    tf_set_fast_entries(p);
 
     // allocate one user page and copy initcode's instructions
     // and data into it.
@@ -1408,7 +1410,7 @@ void userinit(void) {
     memset(p->trapframe, 0, sizeof(struct trapframe));
     p->trapframe->kernel_sp = p->kstack + 4 * PGSIZE;
     p->trapframe->kernel_trap = (uint64)usertrap;
-    tf_set_fast_entries(p->trapframe);
+    tf_set_fast_entries(p);
 
     // allocate one user page and copy initcode's instructions
     // and data into it.
@@ -1574,7 +1576,7 @@ int fork(void) {
     *(np->trapframe) = *(p->trapframe);
     np->trapframe->kernel_sp = np->kstack + 4 * PGSIZE;
     np->trapframe->kernel_trap = (uint64)usertrap;
-    tf_set_fast_entries(np->trapframe);
+    tf_set_fast_entries(np);
 
     // Cause fork to return 0 in the child.
     np->trapframe->a0 = 0;
@@ -1747,7 +1749,7 @@ int clone(unsigned long flags, void *stack, uint64 ptid, unsigned long tls, uint
     *(np->trapframe) = *(p->trapframe);
     np->trapframe->kernel_sp = np->kstack + 4 * PGSIZE;
     np->trapframe->kernel_trap = (uint64)usertrap;
-    tf_set_fast_entries(np->trapframe);
+    tf_set_fast_entries(np);
 
     // Cause clone to return 0 in the child.
     np->trapframe->a0 = 0;

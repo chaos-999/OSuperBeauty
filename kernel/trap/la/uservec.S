@@ -31,6 +31,112 @@ uservec:
         addi.w $t0, $t0, -11
         bnez   $t0, uservec_full
 
+        # Direct asm fast path for getpid(172)/getppid(110)/gettid(178).
+        li.w   $t0, 172
+        blt    $a7, $t0, uservec_low_nr
+        li.w   $t0, 179
+        bge    $a7, $t0, uservec_syscall_fast
+        li.w   $t0, 172
+        beq    $a7, $t0, uservec_simple
+        li.w   $t0, 173
+        beq    $a7, $t0, uservec_simple
+        li.w   $t0, 178
+        beq    $a7, $t0, uservec_simple
+        b      uservec_syscall_fast
+uservec_low_nr:
+        li.w   $t0, 62
+        bne    $a7, $t0, uservec_syscall_fast
+        st.d   $t1, $a0, 96
+        st.d   $t2, $a0, 104
+        move   $t1, $a0
+        bnez   $a2, lseek_fallback
+        blt    $a1, $zero, lseek_fallback
+        csrrd  $t0, LOONGARCH_CSR_SAVE0   # fd (old user a0)
+        slli.w $t0, $t0, 0       # sign-extend int fd
+        li.w   $t2, 256
+        bgeu   $t0, $t2, lseek_fallback
+        ld.d   $a0, $t1, 288     # cached_proc
+        ld.d   $a0, $a0, 832     # p->ofile
+        slli.d $t2, $t0, 3
+        add.d  $a0, $a0, $t2
+        ld.d   $a0, $a0, 0       # struct file *
+        beqz   $a0, lseek_fallback
+        ld.w   $t2, $a0, 0       # f_type
+        li.w   $t0, 2            # FD_REG
+        bne    $t2, $t0, lseek_fallback
+        ld.bu  $t2, $a0, 29      # f_ext4_dir
+        bnez   $t2, lseek_fallback
+        ld.d   $t2, $a0, 72      # f_extfile
+        beqz   $t2, lseek_fallback
+        st.d   $a1, $t2, 24      # ef->fpos = offset
+        st.d   $a1, $a0, 16      # f->f_pos = offset
+        move   $a0, $a1          # return offset
+lseek_finish:
+        csrrd  $t0, 0x6
+        addi.d $t0, $t0, 4
+        csrwr  $t0, 0x6
+        csrwr  $t1, LOONGARCH_CSR_SAVE0
+        csrrd  $t0, LOONGARCH_CSR_SAVE0
+        ld.d   $t1, $t0, 96
+        ld.d   $t2, $t0, 104
+        ld.d   $t0, $t0, 88
+        ertn
+lseek_fallback:
+        move   $a0, $t1
+        ld.d   $t1, $a0, 96
+        ld.d   $t2, $a0, 104
+        b      uservec_syscall_fast
+uservec_simple:
+        st.d   $t1, $a0, 96
+        st.d   $t2, $a0, 104
+        move   $t1, $a0
+        ld.d   $a0, $t1, 288     # cached_proc
+        ld.w   $t0, $a0, 40      # killed
+        bnez   $t0, simple_fallback
+        li.w   $t2, 2356
+        add.d  $t2, $a0, $t2
+        ld.w   $t0, $t2, 0       # ptraced
+        bnez   $t0, simple_fallback
+        li.w   $t2, 2280
+        add.d  $t2, $a0, $t2
+        ld.d   $t0, $t2, 0       # sig_pending
+        bnez   $t0, simple_fallback
+        li.w   $t2, 2336
+        add.d  $t2, $a0, $t2
+        ld.w   $t0, $t2, 0       # sig_suspend_restore
+        bnez   $t0, simple_fallback
+        li.w   $t0, 172
+        beq    $a7, $t0, simple_getpid
+        li.w   $t0, 173
+        beq    $a7, $t0, simple_getppid
+        ld.w   $a0, $a0, 244     # gettid -> tid
+        b      simple_finish
+simple_getpid:
+        ld.w   $a0, $a0, 240     # tgid
+        b      simple_finish
+simple_getppid:
+        ld.d   $t0, $a0, 312     # parent
+        beqz   $t0, 1f
+        ld.w   $a0, $t0, 236     # parent->pid
+        b      simple_finish
+1:      move   $a0, $zero
+simple_finish:
+        csrrd  $t0, 0x6
+        addi.d $t0, $t0, 4
+        csrwr  $t0, 0x6
+        csrwr  $t1, LOONGARCH_CSR_SAVE0
+        csrrd  $t0, LOONGARCH_CSR_SAVE0
+        ld.d   $t1, $t0, 96
+        ld.d   $t2, $t0, 104
+        ld.d   $t0, $t0, 88
+        ertn
+simple_fallback:
+        move   $a0, $t1
+        ld.d   $t1, $a0, 96
+        ld.d   $t2, $a0, 104
+        b      uservec_syscall_fast
+
+uservec_syscall_fast:
         # Fast path: save user a0 (held in SAVE0), the caller-saved
         # registers and sp only.  Callee-saved fp/s0-s8 are preserved by
         # the C ABI across usertrap_fast(); tp/r21 are preserved by swtch().
