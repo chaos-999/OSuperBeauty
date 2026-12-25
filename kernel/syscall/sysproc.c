@@ -3033,16 +3033,23 @@ uint64 sys_writev(void) {
         p->rlim_fsize_cur == (uint64)-1) {
         struct iovec *iv = (struct iovec *)kp0;
         if (iovcnt == 1 && iv[0].iov_base &&
-            (uint64)iv[0].iov_len <= 0x7fffffffULL)
+            (uint64)iv[0].iov_len <= 0x7fffffffULL) {
+            int r = vfs_ext_write_fast(f, (uint64)iv[0].iov_base,
+                                       (int)iv[0].iov_len);
+            if (r != VFS_FAST_MISS) return (uint64)r;
             return (uint64)vfs_ext_write(f, 1, (uint64)iv[0].iov_base,
                                         (int)iv[0].iov_len);
+        }
         if (iovcnt == 2 && iv[0].iov_base &&
             (uint64)iv[0].iov_base + iv[0].iov_len ==
                 (uint64)iv[1].iov_base &&
             iv[0].iov_len <= 0x7fffffffULL &&
-            iv[1].iov_len <= 0x7fffffffULL - iv[0].iov_len)
-            return (uint64)vfs_ext_write(f, 1, (uint64)iv[0].iov_base,
-                                        (int)(iv[0].iov_len + iv[1].iov_len));
+            iv[1].iov_len <= 0x7fffffffULL - iv[0].iov_len) {
+            int tot = (int)(iv[0].iov_len + iv[1].iov_len);
+            int r = vfs_ext_write_fast(f, (uint64)iv[0].iov_base, tot);
+            if (r != VFS_FAST_MISS) return (uint64)r;
+            return (uint64)vfs_ext_write(f, 1, (uint64)iv[0].iov_base, tot);
+        }
         int served = 0;
         if (vfs_ext_writev_fast(f, p, kp0, iovcnt, &served)) {
             if (served < 0) return (int64_t)served;

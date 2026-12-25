@@ -401,6 +401,9 @@ HOT_O3 uint64 sys_pread64(void) {
 
     // pread64 requires user address handling
     if (f->f_type == FD_REG) {
+        int roff = (int)offset;
+        int rf = vfs_ext_readat_fast(f, p, n, roff);
+        if (rf != VFS_FAST_MISS) return rf;
         return vfs_ext_readat(f, 1, p, n, offset);
     }
     if (f->f_type == FD_MEMFD)
@@ -427,6 +430,11 @@ HOT_O3 uint64 sys_pwrite64(void) {
     if (f->f_type != FD_REG)
         return -ESPIPE;   /* pipes/sockets have no file offset (pwrite02) */
     if (!(f->f_flags & (O_WRONLY | O_RDWR))) return -EBADF;
+    {
+        int woff = (int)offset;
+        int wf = vfs_ext_writeat_fast(f, p, n, woff);
+        if (wf != VFS_FAST_MISS) return wf;
+    }
     return vfs_ext_writeat(f, 1, p, n, offset);
 }
 
@@ -3457,16 +3465,24 @@ HOT_O3 uint64 sys_readv(void) {
             !f->f_ext4_dir && !(fano_active || in_nwatch)) {
             struct iovec *iv = (struct iovec *)kp;
             if (actual_iovcnt == 1 && iv[0].iov_base &&
-                (uint64)iv[0].iov_len <= 0x7fffffffULL)
+                (uint64)iv[0].iov_len <= 0x7fffffffULL) {
+                int r = vfs_ext_read_fast(f, (uint64)iv[0].iov_base,
+                                          (int)iv[0].iov_len);
+                if (r != VFS_FAST_MISS) return (uint64)r;
                 return (uint64)vfs_ext_read(f, 1, (uint64)iv[0].iov_base,
                                            (int)iv[0].iov_len);
+            }
             if (actual_iovcnt == 2 && iv[0].iov_base &&
                 (uint64)iv[0].iov_base + iv[0].iov_len ==
                     (uint64)iv[1].iov_base &&
                 iv[0].iov_len <= 0x7fffffffULL &&
-                iv[1].iov_len <= 0x7fffffffULL - iv[0].iov_len)
+                iv[1].iov_len <= 0x7fffffffULL - iv[0].iov_len) {
+                int tot = (int)(iv[0].iov_len + iv[1].iov_len);
+                int r = vfs_ext_read_fast(f, (uint64)iv[0].iov_base, tot);
+                if (r != VFS_FAST_MISS) return (uint64)r;
                 return (uint64)vfs_ext_read(f, 1, (uint64)iv[0].iov_base,
-                                           (int)(iv[0].iov_len + iv[1].iov_len));
+                                           tot);
+            }
             int served = 0;
             if (vfs_ext_readv_fast(f, p, (struct iovec *)kp,
                                    actual_iovcnt, &served)) {

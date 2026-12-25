@@ -39,6 +39,8 @@ int vfs_ext_write(struct file *f, int is_user_addr, const uint64 addr, int n);
 #define VFS_FAST_MISS (-1234567)
 int vfs_ext_read_fast(struct file *f, uint64 addr, int n);
 int vfs_ext_write_fast(struct file *f, uint64 addr, int n);
+int vfs_ext_readat_fast(struct file *f, uint64 addr, int n, int offset);
+int vfs_ext_writeat_fast(struct file *f, uint64 addr, int n, int offset);
 int vfs_ext_writeat(struct file *f, int is_user_addr, const uint64 addr, int n, int offset);
 int vfs_ext_fflush(struct file *f);
 int vfs_ext_link(const char *oldpath, const char *newpath);

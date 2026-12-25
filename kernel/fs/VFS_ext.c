@@ -2685,6 +2685,48 @@ int vfs_ext_read_fast(struct file *f, uint64 addr, int n) {
     return VFS_FAST_MISS;
 }
 
+int vfs_ext_readat_fast(struct file *f, uint64 addr, int n, int offset) {
+    struct ext4_file *file = (struct ext4_file *)f->f_extfile;
+    if (__builtin_expect(file == NULL || !ext4_handle_ok_fast(file) ||
+                         !f->f_atime_checked, 0))
+        return VFS_FAST_MISS;
+    if (n <= 0 || n > PGSIZE || addr == 0 || offset < 0 ||
+        ((uint64)n & 1023) || (offset & 1023) ||
+        (uint64)offset >= file->fsize)
+        return VFS_FAST_MISS;
+    struct proc *rp = myproc();
+    void *udst = b68_quick_userptr_cached(rp->pagetable, addr, (uint64)n, 1);
+    if (!udst) return VFS_FAST_MISS;
+    int _ie = fastspin_enter(&b68_lock);
+    struct b68_cache *w = b68_hint_get(rp, file->inode, file->mp);
+    uint64 off = (uint64)offset;
+    const uint64 wnd = (uint64)B68_NPAGES * B68_PAGE;
+    if (__builtin_expect(w && !w->busy && w->fsize >= file->fsize &&
+        off >= w->base && off - w->base <= wnd - (uint64)n &&
+        off <= w->fsize && w->fsize - off >= (uint64)n, 1)) {
+        uint64 ppos = off - w->base;
+        int idx = (int)(ppos / B68_PAGE);
+        uint32 intra = (uint32)(ppos % B68_PAGE);
+        if (w->valid[idx] && (uint64)intra + (uint64)n <= B68_PAGE) {
+            unsigned nsec = (unsigned)n >> 10;
+            uint64 smask = (nsec >= 64) ? ~0ULL : ((1ULL << nsec) - 1);
+            smask <<= (intra >> 10);
+            if ((w->present[idx] & smask) == smask) {
+#ifdef RISCV
+                if (n == 1024)
+                    b68_copy1024(udst, (char *)w->page[idx] + intra);
+                else
+#endif
+                    memmove(udst, (char *)w->page[idx] + intra, (size_t)n);
+                fastspin_exit(&b68_lock, _ie);
+                return n;
+            }
+        }
+    }
+    fastspin_exit(&b68_lock, _ie);
+    return VFS_FAST_MISS;
+}
+
 int vfs_ext_write_fast(struct file *f, uint64 addr, int n) {
     struct ext4_file *file = (struct ext4_file *)f->f_extfile;
     if (__builtin_expect(file == NULL || !ext4_handle_ok_fast(file), 0))
@@ -3144,6 +3186,24 @@ vfs_ext_writeat_slow(struct file *f, struct ext4_file *file, int user_addr,
         return -r;
     }
     return bytewrite;
+}
+
+int vfs_ext_writeat_fast(struct file *f, uint64 addr, int n, int offset) {
+    struct ext4_file *file = (struct ext4_file *)f->f_extfile;
+    if (__builtin_expect(file == NULL || !ext4_handle_ok_fast(file), 0))
+        return VFS_FAST_MISS;
+    if (n <= 0 || n > PGSIZE || addr == 0 || offset < 0 ||
+        ((uint64)n & 1023) || (offset & 1023) ||
+        (uint64)offset > file->fsize)
+        return VFS_FAST_MISS;
+    struct proc *wp = myproc();
+    void *usrc = b68_quick_userptr_cached(wp->pagetable, addr, (uint64)n, 0);
+    if (!usrc) return VFS_FAST_MISS;
+    uint64 bw = 0;
+    if (!b68_try_warm_write(file, (const char *)usrc, n, (uint64)offset,
+                            wp, &bw, 0))
+        return VFS_FAST_MISS;
+    return (int)bw;
 }
 
 int vfs_ext_writeat(struct file *f, int user_addr, const uint64 addr, int n, int offset) {
