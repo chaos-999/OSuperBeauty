@@ -305,7 +305,7 @@ uint64 sys_dup(void) {
     return fd;
 }
 
-static __attribute__((noinline)) uint64
+HOT_O3 static __attribute__((noinline)) uint64
 sys_read_other(struct proc *p, struct file *f, uint64 addr, int n) {
     if (f->f_type == 8) {
         if (f->f_flags & O_WRONLY) return -EBADF;
@@ -348,25 +348,25 @@ sys_read_other(struct proc *p, struct file *f, uint64 addr, int n) {
     return get_fops()->read(f, addr, n);
 }
 
-static __attribute__((noinline)) void
+HOT_O3 static __attribute__((noinline)) void
 sys_read_fanotify(struct file *f) {
     fanotify_access_event(f);
     inotify_hook_access(f);
 }
 
-static __attribute__((noinline)) uint64
+HOT_O3 static __attribute__((noinline)) uint64
 sys_read_socket(struct file *f, uint64 addr, int n) {
     if (f->f_flags & O_WRONLY) return -EBADF;
     if (f->f_extfile && ext4_is_dir_handle(f->f_extfile)) return -EISDIR;
     return socket_read(f->f_socket, addr, n);
 }
-static __attribute__((noinline)) uint64
+HOT_O3 static __attribute__((noinline)) uint64
 sys_read_ramfs(struct file *f, uint64 addr, int n) {
     if (f->f_flags & O_WRONLY) return -EBADF;
     if (f->f_extfile && ext4_is_dir_handle(f->f_extfile)) return -EISDIR;
     return ramfs_read_file(f, 1, addr, n);
 }
-static __attribute__((noinline)) uint64
+HOT_O3 static __attribute__((noinline)) uint64
 sys_read_zero_slow(struct proc *p, struct file *f, uint64 addr, int n) {
     static char zbuf[4096];
     if (n == 1) {
@@ -388,7 +388,7 @@ sys_read_zero_slow(struct proc *p, struct file *f, uint64 addr, int n) {
     }
     return n;
 }
-static __attribute__((noinline)) uint64
+HOT_O3 static __attribute__((noinline)) uint64
 sys_read_zero(struct proc *p, struct file *f, uint64 addr, int n) {
     if (f->f_flags & O_WRONLY) return -EBADF;
     if (n == 0) return 0;
@@ -398,17 +398,22 @@ sys_read_zero(struct proc *p, struct file *f, uint64 addr, int n) {
     }
     return sys_read_zero_slow(p, f, addr, n);
 }
-static __attribute__((noinline)) uint64
-sys_read_nonreg(struct proc *p, struct file *f, uint64 addr, int n) {
-    int t = f->f_type;
-    if (t == FD_PIPE) {
-        if (f->f_flags & O_WRONLY) return -EBADF;
-        return piperead(f->f_pipe, addr, n, (f->f_flags & O_NONBLOCK) != 0);
-    }
-    if (t == FD_SOCKET) return sys_read_socket(f, addr, n);
-    if (t == 8) return sys_read_zero(p, f, addr, n);
-    if (t == FD_RAMFS) return sys_read_ramfs(f, addr, n);
-    return sys_read_other(p, f, addr, n);
+HOT_O3 HOT_O3 static __attribute__((noinline)) uint64
+sys_read_reg_slow(struct proc *p, struct file *f, uint64 addr, int n) {
+    (void)p;
+    int r = vfs_ext_read(f, 1, addr, n);
+    if (r > 0 && (fano_active || in_nwatch)) sys_read_fanotify(f);
+    return (uint64)(int64)r;
+}
+HOT_O3 static __attribute__((noinline)) uint64
+sys_read_reg(struct proc *p, struct file *f, uint64 addr, int n) {
+    if (f->f_flags & O_WRONLY) return -EBADF;
+    if (f->f_ext4_dir) return -EISDIR;
+    int r = vfs_ext_read_fast(p, f, addr, n);
+    if (__builtin_expect(r == VFS_FAST_MISS, 0))
+        return sys_read_reg_slow(p, f, addr, n);
+    if (r > 0 && (fano_active || in_nwatch)) sys_read_fanotify(f);
+    return (uint64)(int64)r;
 }
 
 HOT_O3 uint64 sys_read(void) {
@@ -420,15 +425,16 @@ HOT_O3 uint64 sys_read(void) {
     int n = (int)p->trapframe->a2;
     if (n < 0) return -EINVAL;
     uint64 addr = p->trapframe->a1;
-    if (__builtin_expect(f->f_type != FD_REG, 0))
-        return sys_read_nonreg(p, f, addr, n);
-    if (f->f_flags & O_WRONLY) return -EBADF;
-    if (f->f_ext4_dir) return -EISDIR;
-    int r = vfs_ext_read_fast(f, addr, n);
-    if (r == VFS_FAST_MISS)
-        r = vfs_ext_read(f, 1, addr, n);
-    if (r > 0 && (fano_active || in_nwatch)) sys_read_fanotify(f);
-    return (uint64)(int64)r;
+    int t = f->f_type;
+    if (t == FD_REG) return sys_read_reg(p, f, addr, n);
+    if (t == FD_PIPE) {
+        if (f->f_flags & O_WRONLY) return -EBADF;
+        return piperead(f->f_pipe, addr, n, (f->f_flags & O_NONBLOCK) != 0);
+    }
+    if (t == FD_SOCKET) return sys_read_socket(f, addr, n);
+    if (t == 8) return sys_read_zero(p, f, addr, n);
+    if (t == FD_RAMFS) return sys_read_ramfs(f, addr, n);
+    return sys_read_other(p, f, addr, n);
 }
 
 HOT_O3 uint64 sys_pread64(void) {
@@ -484,7 +490,7 @@ HOT_O3 uint64 sys_pwrite64(void) {
     return vfs_ext_writeat(f, 1, p, n, offset);
 }
 
-static __attribute__((noinline)) uint64
+HOT_O3 static __attribute__((noinline)) uint64
 sys_write_other(struct proc *p, struct file *f, uint64 addr, int n) {
     if (f->f_type == 9 && f->f_path[5] == 'n') {
         if (!(f->f_flags & (O_WRONLY | O_RDWR))) return -EBADF;
@@ -504,41 +510,51 @@ sys_write_other(struct proc *p, struct file *f, uint64 addr, int n) {
     return get_fops()->write(f, addr, n);
 }
 
-static __attribute__((noinline)) void
+HOT_O3 static __attribute__((noinline)) void
 sys_write_fanotify(struct file *f) {
     fanotify_modify_event(f);
     inotify_hook_modify(f);
 }
 
-static __attribute__((noinline)) uint64
+HOT_O3 static __attribute__((noinline)) uint64
 sys_write_socket(struct file *f, uint64 addr, int n) {
     if (!(f->f_flags & (O_WRONLY | O_RDWR))) return -EBADF;
     if (f->f_extfile && ext4_is_dir_handle(f->f_extfile)) return -EISDIR;
     return socket_write(f->f_socket, addr, n);
 }
-static __attribute__((noinline)) uint64
+HOT_O3 static __attribute__((noinline)) uint64
 sys_write_ramfs(struct file *f, uint64 addr, int n) {
     if (!(f->f_flags & (O_WRONLY | O_RDWR))) return -EBADF;
     if (f->f_extfile && ext4_is_dir_handle(f->f_extfile)) return -EISDIR;
     return ramfs_write_file(f, 1, addr, n);
 }
-static __attribute__((noinline)) uint64
+HOT_O3 static __attribute__((noinline)) uint64
 sys_write_devnull(struct file *f, uint64 addr, int n) {
     (void)addr;
     if (!(f->f_flags & (O_WRONLY | O_RDWR))) return -EBADF;
     return (uint64)n;
 }
-static __attribute__((noinline)) uint64
-sys_write_nonreg(struct proc *p, struct file *f, uint64 addr, int n) {
-    int t = f->f_type;
-    if (t == FD_PIPE) {
-        if (!(f->f_flags & (O_WRONLY | O_RDWR))) return -EBADF;
-        return pipewrite(f->f_pipe, addr, n, (f->f_flags & O_NONBLOCK) != 0);
+HOT_O3 HOT_O3 static __attribute__((noinline)) uint64
+sys_write_reg_slow(struct proc *p, struct file *f, uint64 addr, int n) {
+    (void)p;
+    int r = vfs_ext_write(f, 1, addr, n);
+    if (r > 0 && (fano_active || in_nwatch)) sys_write_fanotify(f);
+    return (uint64)(int64)r;
+}
+HOT_O3 static __attribute__((noinline)) uint64
+sys_write_reg(struct proc *p, struct file *f, uint64 addr, int n) {
+    if (!(f->f_flags & (O_WRONLY | O_RDWR))) return -EBADF;
+    if (f->f_ext4_dir) return -EISDIR;
+    uint64 lim = p->rlim_fsize_cur;
+    if (lim != (uint64)-1) {
+        if (f->f_pos >= lim) return -EFBIG;
+        if ((uint64)n > lim - f->f_pos) n = (int)(lim - f->f_pos);
     }
-    if (t == FD_SOCKET) return sys_write_socket(f, addr, n);
-    if (t == 9 && f->f_path[5] == 'n') return sys_write_devnull(f, addr, n);
-    if (t == FD_RAMFS) return sys_write_ramfs(f, addr, n);
-    return sys_write_other(p, f, addr, n);
+    int r = vfs_ext_write_fast(p, f, addr, n);
+    if (__builtin_expect(r == VFS_FAST_MISS, 0))
+        return sys_write_reg_slow(p, f, addr, n);
+    if (r > 0 && (fano_active || in_nwatch)) sys_write_fanotify(f);
+    return (uint64)(int64)r;
 }
 
 HOT_O3 uint64 sys_write(void) {
@@ -550,20 +566,16 @@ HOT_O3 uint64 sys_write(void) {
     int n = (int)p->trapframe->a2;
     if (n < 0) return -EINVAL;
     uint64 addr = p->trapframe->a1;
-    if (__builtin_expect(f->f_type != FD_REG, 0))
-        return sys_write_nonreg(p, f, addr, n);
-    if (!(f->f_flags & (O_WRONLY | O_RDWR))) return -EBADF;
-    if (f->f_ext4_dir) return -EISDIR;
-    uint64 lim = p->rlim_fsize_cur;
-    if (lim != (uint64)-1) {
-        if (f->f_pos >= lim) return -EFBIG;
-        if ((uint64)n > lim - f->f_pos) n = (int)(lim - f->f_pos);
+    int t = f->f_type;
+    if (t == FD_REG) return sys_write_reg(p, f, addr, n);
+    if (t == FD_PIPE) {
+        if (!(f->f_flags & (O_WRONLY | O_RDWR))) return -EBADF;
+        return pipewrite(f->f_pipe, addr, n, (f->f_flags & O_NONBLOCK) != 0);
     }
-    int r = vfs_ext_write_fast(f, addr, n);
-    if (r == VFS_FAST_MISS)
-        r = vfs_ext_write(f, 1, addr, n);
-    if (r > 0 && (fano_active || in_nwatch)) sys_write_fanotify(f);
-    return (uint64)(int64)r;
+    if (t == FD_SOCKET) return sys_write_socket(f, addr, n);
+    if (t == 9 && f->f_path[5] == 'n') return sys_write_devnull(f, addr, n);
+    if (t == FD_RAMFS) return sys_write_ramfs(f, addr, n);
+    return sys_write_other(p, f, addr, n);
 }
 
 static __attribute__((noinline)) void
@@ -1593,6 +1605,15 @@ static uint64 openat_common(int dirfd, char *path, int flags, int omode,
         }
     }
 
+    /* After the dynamic entries above, no remaining /proc/self/... name is
+     * served by this kernel.  Reject it before the ~80-entry synthetic table
+     * so libc-bench's per-benchmark /proc/self/smaps probe stays cheap. */
+    if (path[0] == '/' && path[1] == 'p' && path[2] == 'r' &&
+        path[3] == 'o' && path[4] == 'c' && path[5] == '/' &&
+        path[6] == 's' && path[7] == 'e' && path[8] == 'l' &&
+        path[9] == 'f' && path[10] == '/')
+        return -ENOENT;
+
     if (is_synthetic_file(path)) {
         // sdcard doesn't have these files, we have to create them, or return dummy files instead
         if ((f = filealloc()) == NULL) return -ENFILE;
@@ -1619,6 +1640,14 @@ static uint64 openat_common(int dirfd, char *path, int flags, int omode,
         strcpy(f->f_path, path);
         return fd;
     }
+
+    /* Everything this kernel serves under /proc has been handled above.
+     * Unsupported procfs names (e.g. /proc/self/smaps opened by libc-bench
+     * on every benchmark) used to fall through to the ext4 lookup machinery
+     * and burn ~29k instructions before failing. */
+    if (path[0] == '/' && path[1] == 'p' && path[2] == 'r' &&
+        path[3] == 'o' && path[4] == 'c' && path[5] == '/')
+        return -ENOENT;
 
     struct filesystem *fs = get_fs_from_path(path);
     if (fs == NULL)
@@ -3533,7 +3562,7 @@ HOT_O3 uint64 sys_readv(void) {
             struct iovec *iv = (struct iovec *)kp;
             if (actual_iovcnt == 1 && iv[0].iov_base &&
                 (uint64)iv[0].iov_len <= 0x7fffffffULL) {
-                int r = vfs_ext_read_fast(f, (uint64)iv[0].iov_base,
+                int r = vfs_ext_read_fast(p, f, (uint64)iv[0].iov_base,
                                           (int)iv[0].iov_len);
                 if (r != VFS_FAST_MISS) return (uint64)r;
                 return (uint64)vfs_ext_read(f, 1, (uint64)iv[0].iov_base,
@@ -3545,7 +3574,7 @@ HOT_O3 uint64 sys_readv(void) {
                 iv[0].iov_len <= 0x7fffffffULL &&
                 iv[1].iov_len <= 0x7fffffffULL - iv[0].iov_len) {
                 int tot = (int)(iv[0].iov_len + iv[1].iov_len);
-                int r = vfs_ext_read_fast(f, (uint64)iv[0].iov_base, tot);
+                int r = vfs_ext_read_fast(p, f, (uint64)iv[0].iov_base, tot);
                 if (r != VFS_FAST_MISS) return (uint64)r;
                 return (uint64)vfs_ext_read(f, 1, (uint64)iv[0].iov_base,
                                            tot);

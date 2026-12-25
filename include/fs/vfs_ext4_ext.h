@@ -37,8 +37,8 @@ int vfs_ext_writev_fast(struct file *f, struct proc *wp, void *iov,
 int vfs_ext_readat(struct file *f, int is_user_addr, const uint64 addr, int n, int offset);
 int vfs_ext_write(struct file *f, int is_user_addr, const uint64 addr, int n);
 #define VFS_FAST_MISS (-1234567)
-__attribute__((always_inline)) int vfs_ext_read_fast(struct file *f, uint64 addr, int n);
-__attribute__((always_inline)) int vfs_ext_write_fast(struct file *f, uint64 addr, int n);
+__attribute__((always_inline)) int vfs_ext_read_fast(struct proc *rp, struct file *f, uint64 addr, int n);
+__attribute__((always_inline)) int vfs_ext_write_fast(struct proc *wp, struct file *f, uint64 addr, int n);
 __attribute__((always_inline)) int vfs_ext_readat_fast(struct file *f, uint64 addr, int n, int offset);
 __attribute__((always_inline)) int vfs_ext_writeat_fast(struct file *f, uint64 addr, int n, int offset);
 int vfs_ext_writeat(struct file *f, int is_user_addr, const uint64 addr, int n, int offset);

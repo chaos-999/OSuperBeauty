@@ -2682,7 +2682,7 @@ vfs_ext_read_cold(struct file *f, struct ext4_file *file, int user_addr,
  * the full vfs_ext_read/vfs_ext_write path (atime update, window refill,
  * cold ext4 I/O, error handling).
  */
-__attribute__((always_inline)) inline int vfs_ext_read_fast(struct file *f, uint64 addr, int n) {
+__attribute__((always_inline)) inline int vfs_ext_read_fast(struct proc *rp, struct file *f, uint64 addr, int n) {
     struct ext4_file *file = (struct ext4_file *)f->f_extfile;
     if (__builtin_expect(file == NULL || !ext4_handle_ok_fast(file) ||
                          !f->f_atime_checked, 0))
@@ -2691,7 +2691,6 @@ __attribute__((always_inline)) inline int vfs_ext_read_fast(struct file *f, uint
         (((uint64)n | file->fpos) & 1023) ||
         file->fpos >= file->fsize)
         return VFS_FAST_MISS;
-    struct proc *rp = myproc();
     void *udst = b68_quick_userptr_sized(rp->pagetable, addr, (uint64)n, 1);
     if (!udst) return VFS_FAST_MISS;
     int _ie = fastspin_enter(&b68_lock);
@@ -2774,7 +2773,7 @@ __attribute__((always_inline)) inline int vfs_ext_readat_fast(struct file *f, ui
     return VFS_FAST_MISS;
 }
 
-__attribute__((always_inline)) inline int vfs_ext_write_fast(struct file *f, uint64 addr, int n) {
+__attribute__((always_inline)) inline int vfs_ext_write_fast(struct proc *wp, struct file *f, uint64 addr, int n) {
     struct ext4_file *file = (struct ext4_file *)f->f_extfile;
     if (__builtin_expect(file == NULL || !ext4_handle_ok_fast(file), 0))
         return VFS_FAST_MISS;
@@ -2782,7 +2781,6 @@ __attribute__((always_inline)) inline int vfs_ext_write_fast(struct file *f, uin
         (((uint64)n | file->fpos) & 1023) ||
         file->fpos > file->fsize)
         return VFS_FAST_MISS;
-    struct proc *wp = myproc();
     void *usrc = b68_quick_userptr_sized(wp->pagetable, addr, (uint64)n, 0);
     if (!usrc) return VFS_FAST_MISS;
     uint64 bw = 0;
