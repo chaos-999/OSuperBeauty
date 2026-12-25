@@ -17,7 +17,6 @@
 pagetable_t kernel_pagetable;
 struct uvm_pt_cache_entry uvm_pt_cache[2];
 struct uvm_str64_cache_entry uvm_str64_cache[4];
-struct uvm_str64_cache_entry uvm_last_str64;
 
 extern char etext[];  // kernel.ld sets this to end of kernel code.
 

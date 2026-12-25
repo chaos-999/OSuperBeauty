@@ -35,7 +35,7 @@ uservec:
         li.w   $t0, 172
         blt    $a7, $t0, uservec_low_nr
         li.w   $t0, 179
-        bge    $a7, $t0, uservec_high_nr
+        bge    $a7, $t0, uservec_syscall_fast
         li.w   $t0, 172
         beq    $a7, $t0, uservec_simple
         li.w   $t0, 173
@@ -125,62 +125,6 @@ simple_finish:
         ld.d   $t0, $t0, 88
         ertn
 simple_fallback:
-        move   $a0, $t1
-        ld.d   $t1, $a0, 96
-        ld.d   $t2, $a0, 104
-        b      uservec_syscall_fast
-
-uservec_high_nr:
-        li.w   $t0, 214
-        beq    $a7, $t0, uservec_brk
-        b      uservec_syscall_fast
-uservec_brk:
-        # Pure asm brk fast path: same-page shrink (and n==0/n==addr) for
-        # owner == process.  Page-crossing/grow/threads fall back to C.
-        st.d   $t1, $a0, 96
-        st.d   $t2, $a0, 104
-        move   $t1, $a0          # t1 = trapframe
-        csrrd  $t0, LOONGARCH_CSR_SAVE0   # n = user a0 (brk argument)
-        ld.d   $t2, $t1, 288     # p = tf->cached_proc
-        ld.w   $a0, $t2, 40      # p->killed
-        bnez   $a0, brk_slow_la
-        ld.w   $a0, $t2, 44      # p->ptraced
-        bnez   $a0, brk_slow_la
-        ld.d   $a0, $t2, 160     # p->sig_pending
-        bnez   $a0, brk_slow_la
-        ld.w   $a0, $t2, 48      # p->sig_suspend_restore
-        bnez   $a0, brk_slow_la
-        ld.d   $a0, $t1, 320     # &need_resched
-        ld.w   $a0, $a0, 0
-        bnez   $a0, brk_slow_la
-        addi.d $a0, $t2, 2040
-        ld.d   $a0, $a0, 8       # p->leader (offset 0x800)
-        bne    $a0, $t2, brk_slow_la
-        ld.d   $a0, $t2, 352     # addr = p->brk_user
-        bnez   $a0, 1f
-        ld.d   $a0, $t2, 336     # fallback to p->sz
-1:      beqz   $t0, brk_finish_la
-        bltu   $t0, $a0, brk_shrink_la
-        bne    $t0, $a0, brk_slow_la    # n > addr: grow path in C
-        b      brk_finish_la            # n == addr: a0 already == n
-brk_shrink_la:
-        srli.d $t0, $t0, 12
-        srli.d $a0, $a0, 12
-        bne    $t0, $a0, brk_slow_la
-        csrrd  $t0, LOONGARCH_CSR_SAVE0
-        st.d   $t0, $t2, 352     # p->brk_user = n (owner == p)
-        move   $a0, $t0
-brk_finish_la:
-        csrrd  $t0, 0x6
-        addi.d $t0, $t0, 4
-        csrwr  $t0, 0x6
-        csrwr  $t1, LOONGARCH_CSR_SAVE0
-        csrrd  $t0, LOONGARCH_CSR_SAVE0
-        ld.d   $t1, $t0, 96
-        ld.d   $t2, $t0, 104
-        ld.d   $t0, $t0, 88
-        ertn
-brk_slow_la:
         move   $a0, $t1
         ld.d   $t1, $a0, 96
         ld.d   $t2, $a0, 104
