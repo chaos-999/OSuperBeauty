@@ -179,9 +179,8 @@ ramfs_hash_finish(uint32 ph, uint32 th, int l) {
      * them and fold the prefix into the low word so the bucket index mixes
      * both without loading four 32-bit constants on every path. */
     (void)l;
-    uint64 x = ((uint64)ph << 32) | (uint64)th;
-    x ^= x >> 32;
-    return x;
+    /* ((ph << 32) | th) ^ (((ph << 32) | th) >> 32) = (ph<<32)|(ph^th). */
+    return ((uint64)ph << 32) | (uint64)(ph ^ th);
 }
 
 /*
@@ -194,6 +193,21 @@ ramfs_hash_finish(uint32 ph, uint32 th, int l) {
 static __attribute__((always_inline)) inline int
 ramfs_small_word(const char *p, uint64 *word_out, int *len_out) {
     uint8 c0 = (uint8)p[0];
+    if ((unsigned)(c0 - '0') <= 9u) {
+        uint64 w = (uint64)c0;
+        int l = 1;
+        for (;;) {
+            uint8 d = (uint8)p[l];
+            if (d == 0) {
+                *word_out = w;
+                *len_out = l;
+                return 0;
+            }
+            if ((unsigned)(d - '0') > 9u || l >= 7) return -1;
+            w |= (uint64)d << (l * 8);
+            l++;
+        }
+    }
     if (c0 == 0 || c0 == '.' || c0 == '/') return -1;
     uint8 c1 = (uint8)p[1];
     if (c1 == 0) {

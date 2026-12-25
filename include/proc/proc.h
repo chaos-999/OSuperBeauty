@@ -410,6 +410,10 @@ struct proc {
     int stop_reported;     // Parent already consumed the WUNTRACED event
     int cont_reported;     // A SIGCONT event is pending for WCONTINUED
     int vfork_done;        // CLONE_VFORK child reached execve() or exit()
+    /* Fast syscall guard bits: killed/ptraced/sig_suspend_restore/sig_pending
+     * folded into one word at the existing 4-byte padding slot (offset 68).
+     * Assembly checks this single word instead of loading all four fields. */
+    uint32_t fast_flags;
     /* CPU accounting (clock ticks), reported by times(). */
     uint64 utime;
     uint64 stime;
@@ -575,6 +579,17 @@ struct proc {
     uint64 shm_used_mask;       /* SysV shm attachment bitmap (kept at end:
                                  * asm hardcoded offsets must stay stable) */
 } __attribute__((aligned(4096)));
+
+#define PROC_FAST_KILLED   1u
+#define PROC_FAST_PTRACED  2u
+#define PROC_FAST_SIGSUSP  4u
+#define PROC_FAST_SIGPEND  8u
+static inline void proc_fast_sync(struct proc *p) {
+    p->fast_flags = (p->killed ? PROC_FAST_KILLED : 0) |
+                    (p->ptraced ? PROC_FAST_PTRACED : 0) |
+                    (p->sig_suspend_restore ? PROC_FAST_SIGSUSP : 0) |
+                    (p->sig_pending ? PROC_FAST_SIGPEND : 0);
+}
 
 /*
  * B84 trap hot path: the two usertrap() killed() checks and sig_deliver()

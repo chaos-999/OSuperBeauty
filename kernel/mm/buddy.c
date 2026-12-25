@@ -362,13 +362,16 @@ void buddy_kfree(void *ptr) {
  * maintain for fully occupied subtrees.
  */
 static void _fill_leaf_used(struct buddy *self, int index, int depth) {
-    if (depth == self->level) {
-        self->tree[index] = NODE_USED;
-        return;
+    int nodes = 1;
+    int steps = self->level - depth;
+    for (int d = 0; d < steps; d++) {
+        int end = index + nodes;
+        for (int i = index; i < end; i++) self->tree[i] = NODE_FULL;
+        index = index * 2 + 1;
+        nodes <<= 1;
     }
-    self->tree[index] = NODE_FULL;
-    _fill_leaf_used(self, index * 2 + 1, depth + 1);
-    _fill_leaf_used(self, index * 2 + 2, depth + 1);
+    int end = index + nodes;
+    for (int i = index; i < end; i++) self->tree[i] = NODE_USED;
 }
 
 static int _block_node_index(struct buddy *self, int offset, int k) {

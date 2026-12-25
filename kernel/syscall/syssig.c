@@ -355,6 +355,7 @@ uint64 sys_rt_sigsuspend(void) {
      * can run the handler; it will restore `old` on sigreturn. */
     p->sig_suspend_mask = old;
     p->sig_suspend_restore = 1;
+    proc_fast_sync(p);
     return -EINTR;
 }
 
@@ -418,6 +419,7 @@ uint64 sys_rt_sigtimedwait(void) {
             if ((p->sig_pending & (1ULL << (sig - 1)))
                 && sig_ismember(&set, sig)) {
                 p->sig_pending &= ~(1ULL << (sig - 1));
+                proc_fast_sync(p);
                 sig_fill_info(p, info_ptr, sig, 0 /* SI_USER */);
                 return sig;
             }

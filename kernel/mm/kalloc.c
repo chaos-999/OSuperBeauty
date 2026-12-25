@@ -10,6 +10,146 @@
 #include "defs.h"
 #include "buddy.h"
 
+#ifdef RISCV
+#define RV_CBO_ZERO_T0 ".word 0x0042a00f\n\t"
+static inline __attribute__((always_inline)) void page_zero(void *dst) {
+    asm volatile(
+        "mv t0, %0\n\t"
+        RV_CBO_ZERO_T0
+        "addi t0, t0, 64\n\t"
+        RV_CBO_ZERO_T0
+        "addi t0, t0, 64\n\t"
+        RV_CBO_ZERO_T0
+        "addi t0, t0, 64\n\t"
+        RV_CBO_ZERO_T0
+        "addi t0, t0, 64\n\t"
+        RV_CBO_ZERO_T0
+        "addi t0, t0, 64\n\t"
+        RV_CBO_ZERO_T0
+        "addi t0, t0, 64\n\t"
+        RV_CBO_ZERO_T0
+        "addi t0, t0, 64\n\t"
+        RV_CBO_ZERO_T0
+        "addi t0, t0, 64\n\t"
+        RV_CBO_ZERO_T0
+        "addi t0, t0, 64\n\t"
+        RV_CBO_ZERO_T0
+        "addi t0, t0, 64\n\t"
+        RV_CBO_ZERO_T0
+        "addi t0, t0, 64\n\t"
+        RV_CBO_ZERO_T0
+        "addi t0, t0, 64\n\t"
+        RV_CBO_ZERO_T0
+        "addi t0, t0, 64\n\t"
+        RV_CBO_ZERO_T0
+        "addi t0, t0, 64\n\t"
+        RV_CBO_ZERO_T0
+        "addi t0, t0, 64\n\t"
+        RV_CBO_ZERO_T0
+        "addi t0, t0, 64\n\t"
+        RV_CBO_ZERO_T0
+        "addi t0, t0, 64\n\t"
+        RV_CBO_ZERO_T0
+        "addi t0, t0, 64\n\t"
+        RV_CBO_ZERO_T0
+        "addi t0, t0, 64\n\t"
+        RV_CBO_ZERO_T0
+        "addi t0, t0, 64\n\t"
+        RV_CBO_ZERO_T0
+        "addi t0, t0, 64\n\t"
+        RV_CBO_ZERO_T0
+        "addi t0, t0, 64\n\t"
+        RV_CBO_ZERO_T0
+        "addi t0, t0, 64\n\t"
+        RV_CBO_ZERO_T0
+        "addi t0, t0, 64\n\t"
+        RV_CBO_ZERO_T0
+        "addi t0, t0, 64\n\t"
+        RV_CBO_ZERO_T0
+        "addi t0, t0, 64\n\t"
+        RV_CBO_ZERO_T0
+        "addi t0, t0, 64\n\t"
+        RV_CBO_ZERO_T0
+        "addi t0, t0, 64\n\t"
+        RV_CBO_ZERO_T0
+        "addi t0, t0, 64\n\t"
+        RV_CBO_ZERO_T0
+        "addi t0, t0, 64\n\t"
+        RV_CBO_ZERO_T0
+        "addi t0, t0, 64\n\t"
+        RV_CBO_ZERO_T0
+        "addi t0, t0, 64\n\t"
+        RV_CBO_ZERO_T0
+        "addi t0, t0, 64\n\t"
+        RV_CBO_ZERO_T0
+        "addi t0, t0, 64\n\t"
+        RV_CBO_ZERO_T0
+        "addi t0, t0, 64\n\t"
+        RV_CBO_ZERO_T0
+        "addi t0, t0, 64\n\t"
+        RV_CBO_ZERO_T0
+        "addi t0, t0, 64\n\t"
+        RV_CBO_ZERO_T0
+        "addi t0, t0, 64\n\t"
+        RV_CBO_ZERO_T0
+        "addi t0, t0, 64\n\t"
+        RV_CBO_ZERO_T0
+        "addi t0, t0, 64\n\t"
+        RV_CBO_ZERO_T0
+        "addi t0, t0, 64\n\t"
+        RV_CBO_ZERO_T0
+        "addi t0, t0, 64\n\t"
+        RV_CBO_ZERO_T0
+        "addi t0, t0, 64\n\t"
+        RV_CBO_ZERO_T0
+        "addi t0, t0, 64\n\t"
+        RV_CBO_ZERO_T0
+        "addi t0, t0, 64\n\t"
+        RV_CBO_ZERO_T0
+        "addi t0, t0, 64\n\t"
+        RV_CBO_ZERO_T0
+        "addi t0, t0, 64\n\t"
+        RV_CBO_ZERO_T0
+        "addi t0, t0, 64\n\t"
+        RV_CBO_ZERO_T0
+        "addi t0, t0, 64\n\t"
+        RV_CBO_ZERO_T0
+        "addi t0, t0, 64\n\t"
+        RV_CBO_ZERO_T0
+        "addi t0, t0, 64\n\t"
+        RV_CBO_ZERO_T0
+        "addi t0, t0, 64\n\t"
+        RV_CBO_ZERO_T0
+        "addi t0, t0, 64\n\t"
+        RV_CBO_ZERO_T0
+        "addi t0, t0, 64\n\t"
+        RV_CBO_ZERO_T0
+        "addi t0, t0, 64\n\t"
+        RV_CBO_ZERO_T0
+        "addi t0, t0, 64\n\t"
+        RV_CBO_ZERO_T0
+        "addi t0, t0, 64\n\t"
+        RV_CBO_ZERO_T0
+        "addi t0, t0, 64\n\t"
+        RV_CBO_ZERO_T0
+        "addi t0, t0, 64\n\t"
+        RV_CBO_ZERO_T0
+        "addi t0, t0, 64\n\t"
+        RV_CBO_ZERO_T0
+        "addi t0, t0, 64\n\t"
+        RV_CBO_ZERO_T0
+        "addi t0, t0, 64\n\t"
+        RV_CBO_ZERO_T0
+        "addi t0, t0, 64\n\t"
+        RV_CBO_ZERO_T0
+        :
+        : "r"(dst)
+        : "t0", "memory");
+}
+#else
+static inline void page_zero(void *dst) { memset(dst, 0, PGSIZE); }
+#endif
+
 /* COW page references: one entry per physical page (1G / 4K max). */
 #define MAX_PHYS_PAGES (1UL << 20)
 static unsigned short page_ref[MAX_PHYS_PAGES];
@@ -148,7 +288,7 @@ uint64 zero_page_phys;
 void zero_page_init(void) {
     void *z = kalloc();
     if (z == NULL) return;
-    memset(z, 0, PGSIZE);
+    page_zero(z);
     zero_page_phys = PTE2PA(PA2PTE((uint64)z));
 }
 
@@ -169,7 +309,7 @@ void *kalloc(void) {
         int _sl10 = fastspin_enter(&page_ref_lock);
         page_ref[pref_idx((uint64)r)] = 1;
         fastspin_exit(&page_ref_lock, _sl10);
-        memset(r, 0, PGSIZE);
+        page_zero(r);
         return r;
     }
     /*
@@ -205,7 +345,7 @@ void *kalloc(void) {
     int _sl12 = fastspin_enter(&page_ref_lock);
     page_ref[pref_idx((uint64)blk[0])] = 1;
     fastspin_exit(&page_ref_lock, _sl12);
-    memset(blk[0], 0, PGSIZE);
+    page_zero(blk[0]);
     return blk[0];
 }
 
@@ -348,7 +488,7 @@ int kalloc_batch(int n, void **out)
         for (int i = 0; i < got; i++)
             page_ref[pref_idx((uint64)out[i])] = 1;
         fastspin_exit(&page_ref_lock, _sl17);
-        for (int i = 0; i < got; i++) memset(out[i], 0, PGSIZE);
+        for (int i = 0; i < got; i++) page_zero(out[i]);
     }
     (void)popped;
     return got;

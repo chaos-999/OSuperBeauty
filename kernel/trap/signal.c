@@ -190,6 +190,7 @@ void sig_init(struct proc *p) {
 
     sig_emptyset(&p->sig_blocked);
     p->sig_pending = 0;
+    proc_fast_sync(p);
     p->sig_context = 0;
 }
 
@@ -206,6 +207,7 @@ void sig_init_defer(struct proc *p) {
     p->sig_handlers->refcount = 1;
     sig_emptyset(&p->sig_blocked);
     p->sig_pending = 0;
+    proc_fast_sync(p);
     p->sig_context = 0;
 }
 
@@ -338,6 +340,7 @@ void sig_default_action(struct proc *p, int signum) {
         case SIGSYS:
             // 终止进程
             p->killed = 1;
+            proc_fast_sync(p);
             p->exit_signal = signum;
             break;
 
@@ -570,6 +573,7 @@ void sig_handler_entry(struct proc *p, int signum, struct sigaction *sa) {
     struct sig_context *ctx = sig_ctx_alloc(p);
     if (!ctx) {
         p->killed = 1;
+        proc_fast_sync(p);
         return;
     }
 
@@ -591,6 +595,7 @@ void sig_handler_entry(struct proc *p, int signum, struct sigaction *sa) {
     uint64 sp = tf->sp;
     if (sp < 2 * PGSIZE || sp >= MAXVA) {
         p->killed = 1;
+        proc_fast_sync(p);
         p->exit_signal = SIGSEGV;
         return;
     }
@@ -599,6 +604,7 @@ void sig_handler_entry(struct proc *p, int signum, struct sigaction *sa) {
     uint64 fsp = (sp - SIGFRAME_SIZE - 64) & ~(uint64)63;
     if (fsp < PGSIZE || fsp + SIGFRAME_SIZE >= sp) {
         p->killed = 1;
+        proc_fast_sync(p);
         p->exit_signal = SIGSEGV;
         return;
     }
@@ -671,6 +677,7 @@ void sig_handler_entry(struct proc *p, int signum, struct sigaction *sa) {
     }
     if (copyerr < 0) {
         p->killed = 1;
+        proc_fast_sync(p);
         p->exit_signal = SIGSEGV;
         return;
     }
@@ -714,6 +721,7 @@ int sig_deliver(struct proc *p) {
         int was_on = 0;
         if (locked) was_on = sighand_lock_insert(p);
         p->sig_pending &= ~(1ULL << (sig - 1));
+        proc_fast_sync(p);
         struct sigaction *sa = &sh->handlers[sig];
         if (locked) sighand_lock_remove(p, was_on);
 
@@ -744,6 +752,7 @@ int sig_deliver(struct proc *p) {
                 if (p->sig_context)
                     p->sig_context->old_mask = p->sig_suspend_mask;
                 p->sig_suspend_restore = 0;
+                proc_fast_sync(p);
             }
             return 1;  // 信号已投递
         }
@@ -753,6 +762,7 @@ int sig_deliver(struct proc *p) {
     if (p->sig_suspend_restore) {
         p->sig_blocked = p->sig_suspend_mask;
         p->sig_suspend_restore = 0;
+        proc_fast_sync(p);
     }
     return 0;
 }
@@ -768,6 +778,7 @@ int sig_deliver(struct proc *p) {
 static uint64 sig_restore_common(struct proc *p, int direct) {
     if (!p->sig_context) {
         p->killed = 1;
+        proc_fast_sync(p);
         return 0;
     }
 
@@ -800,6 +811,7 @@ static uint64 sig_restore_common(struct proc *p, int direct) {
     }
     if (!restored) {
         p->killed = 1;
+        proc_fast_sync(p);
         p->exit_signal = SIGSEGV;
         p->sig_blocked = ctx->old_mask;
         direct_mc = 0;
@@ -862,6 +874,7 @@ void sig_inherit(struct proc *dst, struct proc *src) {
     sighand_lock_remove(src, was_on);
     dst->sig_blocked = src->sig_blocked;
     dst->sig_pending = 0;
+    proc_fast_sync(dst);
 }
 
 /* Linux exec semantics: caught signals revert to SIG_DFL, ignored signals
@@ -882,6 +895,7 @@ void sig_reset_on_exec(struct proc *p) {
         }
     }
     p->sig_pending = 0;
+    proc_fast_sync(p);
     p->sigq_signo = 0;
     p->sig_context = 0;
 }
@@ -892,8 +906,10 @@ static int signal_wake(struct proc *p, int sig) {
     int resumed = 0;
 
     p->sig_pending |= (1ULL << (sig - 1));
+    proc_fast_sync(p);
     if (sig == SIGKILL) {
         p->killed = 1;
+        proc_fast_sync(p);
         p->exit_signal = SIGKILL;
     }
     if (p->state == STOPPED) {

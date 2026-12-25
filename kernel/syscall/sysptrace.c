@@ -181,15 +181,17 @@ static int ptrace_resume(struct proc *t, uint64 data, int detach) {
     }
     if (sig > 0 && sig <= MAX_SIGNALS) {
         t->sig_pending |= (1ULL << (sig - 1));
+        proc_fast_sync(t);
         if (sig == SIGKILL) {
             t->killed = 1;
+            proc_fast_sync(t);
             t->exit_signal = SIGKILL;
         }
     }
     t->ptrace_stopped = 0;
     t->stop_signal = 0;
     t->stop_reported = 0;
-    if (detach) t->ptraced = 0;
+    if (detach) { t->ptraced = 0; proc_fast_sync(t); }
     proc_set_runnable(t);
     release(&t->lock);
     return 0;
@@ -223,6 +225,7 @@ uint64 sys_ptrace(void) {
             return -EPERM;
         }
         self->ptraced = 1;
+        proc_fast_sync(self);
         release(&self->lock);
         return 0;
     }
@@ -265,6 +268,7 @@ uint64 sys_ptrace(void) {
         case PTRACE_KILL:
             acquire(&t->lock);
             t->killed = 1;
+            proc_fast_sync(t);
             t->exit_signal = SIGKILL;
             t->ptrace_stopped = 0;
             if (t->state == STOPPED || t->state == SLEEPING)

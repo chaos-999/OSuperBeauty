@@ -809,6 +809,20 @@ b68_quick_userptr_cached(pagetable_t pagetable, uint64 va, uint64 len, int write
     return b68_quick_userptr_cached_slow(pagetable, va, len, write);
 }
 
+/* Caller already checked 1 <= len <= PGSIZE and alignment. */
+static inline __attribute__((always_inline)) void *
+b68_quick_userptr_sized(pagetable_t pagetable, uint64 va, uint64 len, int write) {
+    uint64 off = va & (uint64)(PGSIZE - 1);
+    if (__builtin_expect(len <= (uint64)PGSIZE - off, 1)) {
+        uint64 va0 = va - off;
+        struct b68_ucache *e = &b68_uc[((va0 >> 12) ^ ((uint64)pagetable >> 12)) & 7];
+        if (__builtin_expect(e->valid && e->pt == pagetable && e->va0 == va0 &&
+                             e->slot && *e->slot == e->pte && (!write || e->wok), 1))
+            return (void *)(e->kva0 + off);
+    }
+    return b68_quick_userptr_cached_slow(pagetable, va, len, write);
+}
+
 /* a151b: resolve a <=PGSIZE user span into 1-2 direct-map segments.  Used
  * only when the original single-page quick path misses because the buffer
  * crosses a 4 KiB boundary, so the normal single-page path pays nothing. */
@@ -2683,12 +2697,12 @@ __attribute__((always_inline)) inline int vfs_ext_read_fast(struct file *f, uint
     if (__builtin_expect(file == NULL || !ext4_handle_ok_fast(file) ||
                          !f->f_atime_checked, 0))
         return VFS_FAST_MISS;
-    if (n <= 0 || n > PGSIZE || addr == 0 ||
-        ((uint64)n & 1023) || (file->fpos & 1023) ||
+    if ((unsigned)(n - 1) >= PGSIZE || addr == 0 ||
+        (((uint64)n | file->fpos) & 1023) ||
         file->fpos >= file->fsize)
         return VFS_FAST_MISS;
     struct proc *rp = myproc();
-    void *udst = b68_quick_userptr_cached(rp->pagetable, addr, (uint64)n, 1);
+    void *udst = b68_quick_userptr_sized(rp->pagetable, addr, (uint64)n, 1);
     if (!udst) return VFS_FAST_MISS;
     int _ie = fastspin_enter(&b68_lock);
     struct b68_cache *w = b68_hint_get(rp, file->inode, file->mp);
@@ -2701,9 +2715,14 @@ __attribute__((always_inline)) inline int vfs_ext_read_fast(struct file *f, uint
         int idx = (int)(ppos / B68_PAGE);
         uint32 intra = (uint32)(ppos % B68_PAGE);
         if (w->valid[idx] && (uint64)intra + (uint64)n <= B68_PAGE) {
-            unsigned nsec = (unsigned)n >> 10;
-            uint64 smask = (nsec >= 64) ? ~0ULL : ((1ULL << nsec) - 1);
-            smask <<= (intra >> 10);
+            uint64 smask;
+            if (__builtin_expect(n == 1024, 1)) {
+                smask = 1ULL << (intra >> 10);
+            } else {
+                unsigned nsec = (unsigned)n >> 10;
+                smask = (nsec >= 64) ? ~0ULL : ((1ULL << nsec) - 1);
+                smask <<= (intra >> 10);
+            }
             if ((w->present[idx] & smask) == smask) {
                 if (n == 1024)
                     b68_copy1024(udst, (char *)w->page[idx] + intra);
@@ -2725,12 +2744,12 @@ __attribute__((always_inline)) inline int vfs_ext_readat_fast(struct file *f, ui
     if (__builtin_expect(file == NULL || !ext4_handle_ok_fast(file) ||
                          !f->f_atime_checked, 0))
         return VFS_FAST_MISS;
-    if (n <= 0 || n > PGSIZE || addr == 0 || offset < 0 ||
-        ((uint64)n & 1023) || (offset & 1023) ||
+    if ((unsigned)(n - 1) >= PGSIZE || addr == 0 || offset < 0 ||
+        (((uint64)n | (uint64)offset) & 1023) ||
         (uint64)offset >= file->fsize)
         return VFS_FAST_MISS;
     struct proc *rp = myproc();
-    void *udst = b68_quick_userptr_cached(rp->pagetable, addr, (uint64)n, 1);
+    void *udst = b68_quick_userptr_sized(rp->pagetable, addr, (uint64)n, 1);
     if (!udst) return VFS_FAST_MISS;
     int _ie = fastspin_enter(&b68_lock);
     struct b68_cache *w = b68_hint_get(rp, file->inode, file->mp);
@@ -2743,9 +2762,14 @@ __attribute__((always_inline)) inline int vfs_ext_readat_fast(struct file *f, ui
         int idx = (int)(ppos / B68_PAGE);
         uint32 intra = (uint32)(ppos % B68_PAGE);
         if (w->valid[idx] && (uint64)intra + (uint64)n <= B68_PAGE) {
-            unsigned nsec = (unsigned)n >> 10;
-            uint64 smask = (nsec >= 64) ? ~0ULL : ((1ULL << nsec) - 1);
-            smask <<= (intra >> 10);
+            uint64 smask;
+            if (__builtin_expect(n == 1024, 1)) {
+                smask = 1ULL << (intra >> 10);
+            } else {
+                unsigned nsec = (unsigned)n >> 10;
+                smask = (nsec >= 64) ? ~0ULL : ((1ULL << nsec) - 1);
+                smask <<= (intra >> 10);
+            }
             if ((w->present[idx] & smask) == smask) {
                 if (n == 1024)
                     b68_copy1024(udst, (char *)w->page[idx] + intra);
@@ -2764,12 +2788,12 @@ __attribute__((always_inline)) inline int vfs_ext_write_fast(struct file *f, uin
     struct ext4_file *file = (struct ext4_file *)f->f_extfile;
     if (__builtin_expect(file == NULL || !ext4_handle_ok_fast(file), 0))
         return VFS_FAST_MISS;
-    if (n <= 0 || n > PGSIZE || addr == 0 ||
-        ((uint64)n & 1023) || (file->fpos & 1023) ||
+    if ((unsigned)(n - 1) >= PGSIZE || addr == 0 ||
+        (((uint64)n | file->fpos) & 1023) ||
         file->fpos > file->fsize)
         return VFS_FAST_MISS;
     struct proc *wp = myproc();
-    void *usrc = b68_quick_userptr_cached(wp->pagetable, addr, (uint64)n, 0);
+    void *usrc = b68_quick_userptr_sized(wp->pagetable, addr, (uint64)n, 0);
     if (!usrc) return VFS_FAST_MISS;
     uint64 bw = 0;
     if (!b68_try_warm_write(file, (const char *)usrc, n, file->fpos,
@@ -3221,12 +3245,12 @@ __attribute__((always_inline)) inline int vfs_ext_writeat_fast(struct file *f, u
     struct ext4_file *file = (struct ext4_file *)f->f_extfile;
     if (__builtin_expect(file == NULL || !ext4_handle_ok_fast(file), 0))
         return VFS_FAST_MISS;
-    if (n <= 0 || n > PGSIZE || addr == 0 || offset < 0 ||
-        ((uint64)n & 1023) || (offset & 1023) ||
+    if ((unsigned)(n - 1) >= PGSIZE || addr == 0 || offset < 0 ||
+        (((uint64)n | (uint64)offset) & 1023) ||
         (uint64)offset > file->fsize)
         return VFS_FAST_MISS;
     struct proc *wp = myproc();
-    void *usrc = b68_quick_userptr_cached(wp->pagetable, addr, (uint64)n, 0);
+    void *usrc = b68_quick_userptr_sized(wp->pagetable, addr, (uint64)n, 0);
     if (!usrc) return VFS_FAST_MISS;
     uint64 bw = 0;
     if (!b68_try_warm_write(file, (const char *)usrc, n, (uint64)offset,

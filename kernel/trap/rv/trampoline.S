@@ -106,13 +106,7 @@ uservec_simple:
         sd t2, 88(a0)
         mv t1, a0
         ld a0, 288(t1)          # cached_proc
-        lw t0, 40(a0)           # killed
-        bnez t0, simple_fallback
-        lw t0, 44(a0)           # ptraced
-        bnez t0, simple_fallback
-        ld t0, 160(a0)          # sig_pending
-        bnez t0, simple_fallback
-        lw t0, 48(a0)           # sig_suspend_restore
+        lw t0, 68(a0)           # fast_flags
         bnez t0, simple_fallback
         la t2, initcode_start   # dummy
         li t0, 172
@@ -177,7 +171,7 @@ uservec_syscall_fast:
 
         # Fast pre-checks (same conditions as usertrap_fast()).
         ld t0, 288(a0)          # p = tf->cached_proc
-        lw t2, 44(t0)           # p->ptraced
+        lw t2, 68(t0)           # fast_flags
         bnez t2, uservec_c_fallback
         addi t2, a7, -220
         li t1, 2
@@ -186,8 +180,6 @@ uservec_syscall_fast:
         bgeu a7, t1, uservec_c_fallback
         li t1, 139
         beq a7, t1, uservec_c_fallback
-        lw t2, 40(t0)           # p->killed
-        bnez t2, uservec_c_fallback
 
         # Advance saved user pc before entering the handler.
         csrr t2, sepc
@@ -212,14 +204,10 @@ uservec_syscall_fast:
         mv t1, s0               # tf (preserved by the C ABI)
         sd a0, 112(t1)
         ld t0, 288(t1)          # p
-        lw t2, 40(t0)           # p->killed
+        lw t2, 68(t0)           # fast_flags
         bnez t2, uservec_post_slow
         ld t2, 320(t1)
         lw t2, 0(t2)
-        bnez t2, uservec_post_slow
-        ld t2, 160(t0)          # p->sig_pending
-        bnez t2, uservec_post_slow
-        lw t2, 48(t0)           # p->sig_suspend_restore
         bnez t2, uservec_post_slow
 
         ld s0, 96(t1)           # restore user s0

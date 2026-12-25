@@ -1006,6 +1006,7 @@ found:
     p->killed = 0;  // ensure known initial state
     p->exit_signal = 0;
     p->sig_suspend_restore = 0;
+    proc_fast_sync(p);
     p->sig_suspend_mask.__val[0] = 0;
     p->alarm_deadline = 0;
     p->alarm_interval = 0;
@@ -1044,6 +1045,7 @@ found:
             p->sig_blocked = pp->sig_blocked;
             p->sig_context = 0;
             p->sig_pending = 0;
+            proc_fast_sync(p);
         } else {
             if (defer_sig) sig_init_defer(p); else sig_init(p);
         }
@@ -1224,6 +1226,7 @@ static void freeproc_tail(struct proc *p) {
     p->name[0] = 0;
     p->chan = 0;
     p->killed = 0;
+    proc_fast_sync(p);
     p->xstate = 0;
     p->exit_signal = 0;
     p->sleep_deadline = 0;
@@ -1936,6 +1939,7 @@ void reparent(struct proc *p) {
              * (this task) exits. */
             if (pp->pdeathsig > 0 && pp->pdeathsig <= MAX_SIGNALS) {
                 pp->sig_pending |= (1ULL << (pp->pdeathsig - 1));
+                proc_fast_sync(pp);
                 if (pp->state == SLEEPING) {
                     acquire(&pp->lock);
                     if (pp->state == SLEEPING) proc_set_runnable(pp);
@@ -1946,6 +1950,7 @@ void reparent(struct proc *p) {
                 /* The subreaper must see the reparented child through
                  * wait()/SIGCHLD like a real parent. */
                 reaper->sig_pending |= (1ULL << (SIGCHLD - 1));
+                proc_fast_sync(reaper);
                 if (reaper->state == SLEEPING) {
                     acquire(&reaper->lock);
                     if (reaper->state == SLEEPING) proc_set_runnable(reaper);
@@ -2086,6 +2091,7 @@ void exit(int status) {
                 if (q->state != UNUSED && q->state != ZOMBIE) {
                     alive = 1;
                     q->killed = 1;
+                    proc_fast_sync(q);
                     void *chan = q->chan;
                     release(&q->lock);
                     if (chan) wakeup(chan);
@@ -2220,6 +2226,7 @@ void exit(int status) {
         // Send SIGCHLD to parent (ignored by default, caught by sigtimedwait)
         if (!is_thread && p->parent && p->parent->state != UNUSED) {
             p->parent->sig_pending |= (1ULL << (SIGCHLD - 1));
+            proc_fast_sync(p->parent);
             // Wake ticks so sigtimedwait sleep loop immediately re-checks zombies
             extern uint ticks;
             wakeup(&ticks);
@@ -3587,6 +3594,7 @@ void check_alarms(void) {
             if (p->state != UNUSED && p->alarm_active &&
                 ticks >= p->alarm_deadline) {
                 p->sig_pending |= (1ULL << (SIGALRM - 1));
+                proc_fast_sync(p);
                 if (p->alarm_interval) {
                     p->alarm_deadline = ticks + p->alarm_interval;
                 } else {
@@ -3605,6 +3613,7 @@ void check_alarms(void) {
                     ticks < p->itimer_deadline2[w])
                     continue;
                 p->sig_pending |= (1ULL << (((w == 1) ? SIGVTALRM : SIGPROF) - 1));
+                proc_fast_sync(p);
                 if (p->itimer_interval2[w])
                     p->itimer_deadline2[w] = ticks + p->itimer_interval2[w];
                 else
@@ -3631,6 +3640,7 @@ int kill(int pid) {
         acquire(&p->lock);
         if (p->pid == pid) {
             p->killed = 1;
+            proc_fast_sync(p);
             if (p->state == SLEEPING) {
                 proc_set_runnable(p);
             }
@@ -3645,6 +3655,7 @@ int kill(int pid) {
 void setkilled(struct proc *p) {
     acquire(&p->lock);
     p->killed = 1;
+    proc_fast_sync(p);
     release(&p->lock);
 }
 

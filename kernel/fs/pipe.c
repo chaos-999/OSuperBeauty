@@ -229,6 +229,7 @@ try_fast_write:
             /* Linux: writing to a broken pipe returns EPIPE and raises
              * SIGPIPE on the calling thread. */
             pr->sig_pending |= (1ULL << (SIGPIPE - 1));
+            proc_fast_sync(pr);
             release(&pi->lock);
             return -EPIPE;
         }

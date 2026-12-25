@@ -676,6 +676,7 @@ void usertrap(void) {
             if (ecode == 0x2 || ecode == 0x4) {
                 if (pv && !(pv->prot & PROT_WRITE)) {
                     p->sig_pending |= (1ULL << (SIGSEGV - 1));
+                    proc_fast_sync(p);
                     goto page_fault_done;
                 }
             }
@@ -790,6 +791,7 @@ void usertrap(void) {
                 p->fault_reports++;
             }
             p->sig_pending |= (1ULL << (SIGSEGV - 1));
+            proc_fast_sync(p);
             goto page_fault_done;
         }
         /*
@@ -830,6 +832,7 @@ void usertrap(void) {
         printf("            era=%ld badi=%x\n", era_val, r_csr_badi());
 #endif
         p->killed = 1;
+        proc_fast_sync(p);
         }
     }
 

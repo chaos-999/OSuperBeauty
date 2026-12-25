@@ -496,12 +496,14 @@ void usertrap_other(struct proc *p, uint64 scause, uint64 sepc) {
         if (scause == 15) {
             if (pv && !(pv->prot & PROT_WRITE)) {
                 p->sig_pending |= (1ULL << (SIGSEGV - 1));
+                proc_fast_sync(p);
                 goto page_fault_done;
             }
             if (cpte && (*cpte & PTE_V) && (*cpte & PTE_COW)) {
                 if (cow_break(p->pagetable, va) == 0)
                     goto page_fault_done;
                 p->sig_pending |= (1ULL << (SIGSEGV - 1));
+                proc_fast_sync(p);
                 goto page_fault_done;
             }
         }
@@ -595,6 +597,7 @@ void usertrap_other(struct proc *p, uint64 scause, uint64 sepc) {
                 }
             }
             p->sig_pending |= (1ULL << (SIGSEGV - 1));
+            proc_fast_sync(p);
         } else {
             pte_t *npte = cpte ? cpte : walk(p->pagetable, PGROUNDDOWN(va), 0);
             int ok = npte && (*npte & PTE_V) && (*npte & PTE_U);
@@ -621,6 +624,7 @@ void usertrap_other(struct proc *p, uint64 scause, uint64 sepc) {
                         p->fault_reports++;
                     }
                     p->sig_pending |= (1ULL << (SIGSEGV - 1));
+                    proc_fast_sync(p);
                 }
             }
         }

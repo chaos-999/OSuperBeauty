@@ -533,6 +533,7 @@ int event_signalfd_read(struct file *f, uint64 addr, int n) {
                 if (pend & (1ULL << (sig - 1))) {
                     signo = sig;
                     p->sig_pending &= ~(1ULL << (sig - 1));
+                    proc_fast_sync(p);
                     break;
                 }
             }
