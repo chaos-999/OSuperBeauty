@@ -130,6 +130,7 @@ struct vma *findvma(struct proc *p, uint64 va) {
     return 0;
 }
 
+extern char sig_trampoline[];
 static int vmatrylazytouch_inner(uint64 va, struct vma *pre_v, int have_v,
                                  pte_t *pre_pte) {
     struct proc *p = myproc();
@@ -139,6 +140,13 @@ static int vmatrylazytouch_inner(uint64 va, struct vma *pre_v, int have_v,
     if (v) vma_note_mapped(v, va, PGSIZE);
     // printf("before judge vma\n");
     if (v == 0) {
+        if (__builtin_expect(PGROUNDDOWN(va) == SIG_TRAMPOLINE, 0)) {
+            pte_t *tp = walk(p->pagetable, SIG_TRAMPOLINE, 1);
+            if (!tp) return 0;
+            if (!(*tp & PTE_V))
+                *tp = PA2PTE((uint64)sig_trampoline) | PTE_P | PTE_MAT | PTE_D | PTE_U | PTE_V;
+            return 1;
+        }
         /* v2321: lazy ELF image page (file-backed PT_LOAD range). */
         int er = exec_img_touch(p, va);
         if (er > 0) return 1;

@@ -267,6 +267,7 @@ int sig_register(struct proc *p, int signum, struct sigaction *act, struct sigac
         // 确保不能屏蔽SIGKILL和SIGSTOP
         p->sig_handlers->handlers[signum].sa_mask.__val[0] &=
             ~((1ULL << (SIGKILL - 1)) | (1ULL << (SIGSTOP - 1)));
+        p->sig_handlers->changed_mask |= 1ULL << (signum - 1);
     }
 
     if (locked) sighand_lock_remove(p, was_on);
@@ -847,8 +848,17 @@ int signal_pending_interruptible(struct proc *p) {
  * handler table and the blocked mask; pending signals are cleared. */
 void sig_inherit(struct proc *dst, struct proc *src) {
     int was_on = sighand_lock_insert(src);
-    memmove(dst->sig_handlers->handlers, src->sig_handlers->handlers,
-            sizeof(src->sig_handlers->handlers));
+    struct sig_handlers *shd = dst->sig_handlers;
+    struct sig_handlers *shs = src->sig_handlers;
+    uint64 mask = shs->changed_mask;
+    memset(shd->handlers, 0, sizeof(shd->handlers));
+    shd->changed_mask = mask;
+    if (__builtin_expect(mask != 0, 0)) {
+        for (int i = 0; i < MAX_SIGNALS; i++) {
+            if (mask & (1ULL << i))
+                shd->handlers[i + 1] = shs->handlers[i + 1];
+        }
+    }
     sighand_lock_remove(src, was_on);
     dst->sig_blocked = src->sig_blocked;
     dst->sig_pending = 0;
@@ -860,12 +870,15 @@ void sig_inherit(struct proc *dst, struct proc *src) {
  * fork, then execs a new program whose address space does not contain the
  * old handler code; the first fault jumps into unmapped code on LA. */
 void sig_reset_on_exec(struct proc *p) {
+    uint64 mask = p->sig_handlers->changed_mask;
     for (int i = 1; i <= MAX_SIGNALS; i++) {
+        if (!(mask & (1ULL << (i - 1)))) continue;
         if (p->sig_handlers->handlers[i].sa_handler != SIG_IGN) {
             p->sig_handlers->handlers[i].sa_handler = SIG_DFL;
             sig_emptyset(&p->sig_handlers->handlers[i].sa_mask);
             p->sig_handlers->handlers[i].sa_flags = 0;
             p->sig_handlers->handlers[i].sa_restorer = 0;
+            p->sig_handlers->changed_mask &= ~(1ULL << (i - 1));
         }
     }
     p->sig_pending = 0;

@@ -323,34 +323,35 @@ uvm_2m_pt_cached(pagetable_t pagetable, uint64 va) {
 extern uint64 zero_page_phys;
 static inline __attribute__((always_inline)) void *
 uvm_quick_userptr(pagetable_t pagetable, uint64 va, uint64 len, int write) {
-    if ((len == 1 || len == 4 || len == 8) && (va & (len - 1)) == 0 && va < MAXVA) {
+    if (len == 0 || len > PGSIZE || va >= MAXVA) return 0;
+    uint64 end = va + len;
+    if (end < va || end > MAXVA) return 0;
 #ifdef RISCV
-        /* Equivalent to uva_shadowed(va, len) for len <= 8: the reserved
-         * windows are [KERNBASE, KDEV_TOP).  Keep literals so this header
-         * stays independent of memlayout.h include order. */
+    /* uva_shadowed(va, len) for the reserved [KERNBASE, KDEV_TOP) window;
+     * keep literals so this header stays independent of memlayout.h. */
 #ifdef VF2
-        if (va < 0xE0000000ULL && va + len > 0x80400000ULL) return 0;
+    if (va < 0xE0000000ULL && end > 0x80400000ULL) return 0;
 #else
-        if (va < 0xE0000000ULL && va + len > 0x80000000ULL) return 0;
+    if (va < 0xE0000000ULL && end > 0x80000000ULL) return 0;
 #endif
 #endif
-        uint64 base = va & ~(uint64)UVM_CHUNK_MASK;
-        pte_t *pt = uvm_2m_pt_cached(pagetable, base);
-        if (!pt) return 0;
-        pte_t pte = pt[(va & UVM_CHUNK_MASK) >> PGSHIFT];
-        if (!(pte & PTE_V) || !(pte & PTE_U)) return 0;
-        if (write) {
-            if (!(pte & PTE_W) || (pte & PTE_COW)) return 0;
-            if (zero_page_phys != 0 && ((PTE2PA(pte) & ~(uint64)4095) == zero_page_phys))
-                return 0;
-        }
-        uint64 pa = PTE2PA(pte);
-#ifdef LOONGARCH
-        pa |= 0x9000000000000000ULL; /* DMWIN_MASK (memlayout.h) */
-#endif
-        return (void *)(pa + (va & (PGSIZE - 1)));
+    uint64 va0 = va & ~(uint64)(PGSIZE - 1);
+    if (PGROUNDDOWN(end - 1) != va0) return 0;
+    uint64 base = va & ~(uint64)UVM_CHUNK_MASK;
+    pte_t *pt = uvm_2m_pt_cached(pagetable, base);
+    if (!pt) return 0;
+    pte_t pte = pt[(va & UVM_CHUNK_MASK) >> PGSHIFT];
+    if (!(pte & PTE_V) || !(pte & PTE_U)) return 0;
+    if (write) {
+        if (!(pte & PTE_W) || (pte & PTE_COW)) return 0;
+        if (zero_page_phys != 0 && ((PTE2PA(pte) & ~(uint64)4095) == zero_page_phys))
+            return 0;
     }
-    return uvm_quick_userptr_slow(pagetable, va, len, write);
+    uint64 pa = PTE2PA(pte);
+#ifdef LOONGARCH
+    pa |= 0x9000000000000000ULL; /* DMWIN_MASK (memlayout.h) */
+#endif
+    return (void *)(pa + (va & (PGSIZE - 1)));
 }
 pte_t *uvm_2m_pt(pagetable_t, uint64);
 
