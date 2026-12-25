@@ -942,6 +942,7 @@ found:
     /* Threads share the leader's address space and never consult their own
      * shm_attach[] (sysvshm uses proc_vma_owner()); skipping the 256-byte
      * clear saves 32 stores on every pthread_create. */
+    p->shm_used_mask = 0;
     if (!(cflags & CLONE_THREAD))
         memset(p->shm_attach, 0, sizeof(p->shm_attach));
     p->clear_child_tid = 0;
@@ -1281,62 +1282,19 @@ pagetable_t proc_pagetable(struct proc *p) {
     // An empty page table.
     pagetable = uvmcreate();
     if (pagetable == 0) return 0;
+    (void)p;
 #ifdef RISCV
-    // map the trampoline code (for system call return)
-    // at the highest user virtual address.
-    // only the supervisor uses it, on the way
-    // to/from user space, so not PTE_U.
-    if (mappages(pagetable, TRAMPOLINE, PGSIZE, (uint64)trampoline, PTE_R | PTE_X) < 0) {
-        uvmfree(pagetable, 0);
-        return 0;
-    }
-
-    if (mappages(pagetable, SIG_TRAMPOLINE, PGSIZE, (uint64)sig_trampoline, PTE_R | PTE_X | PTE_U) <
-        0) {
-        uvmunmap(pagetable, TRAMPOLINE, 1, 0);
-        uvmfree(pagetable, 0);
-        return 0;
-    }
-
-    // map the trapframe page just below the trampoline page, for
-    // trampoline.S.
-    if (mappages(pagetable, TRAPFRAME, PGSIZE, (uint64)(p->trapframe), PTE_R | PTE_W) < 0) {
-        uvmunmap(pagetable, TRAMPOLINE, 1, 0);
-        uvmunmap(pagetable, SIG_TRAMPOLINE, 1, 0);
-        uvmfree(pagetable, 0);
-        return 0;
-    }
-
-    /*
-     * v21.14 non-KPTI: share the kernel direct-map subtree (root index 2,
+    /* v21.14 non-KPTI: share the kernel direct-map subtree (root index 2,
      * KERNBASE..PHYSTOP) and the supervisor-only device alias window (root
      * index 3) with every user page table, so trap entry/exit no longer
-     * switches satp.  Nothing below can fail; proc_freepagetable() clears
-     * these two root entries before freewalk() so it never walks into the
-     * shared kernel tables.
-     */
+     * switches satp.  The trap vector runs from the kernel text alias of
+     * trampoline.S, the trapframe is reached through sscratch, and the
+     * signal trampoline is mapped lazily on first fault. */
     pagetable[PX(2, KERNBASE)] = kernel_pagetable[PX(2, KERNBASE)];
     pagetable[PX(2, KDEV_BASE)] = kernel_pagetable[PX(2, KDEV_BASE)];
 #elif defined(LOONGARCH)
-#ifdef LA2K1000
-    if (mappages(pagetable, TRAPFRAME, PGSIZE, (uint64)(p->trapframe),
-                 PTE_P | PTE_W | PTE_MAT | PTE_D | PTE_U) < 0) {
-#else
-    if (mappages(pagetable, TRAPFRAME, PGSIZE, (uint64)(p->trapframe),
-                 PTE_NX | PTE_P | PTE_W | PTE_MAT | PTE_D) < 0) {
-#endif
-        uvmfree(pagetable, 0);
-        return 0;
-    }
-
-    if (mappages(pagetable, SIG_TRAMPOLINE, PGSIZE, (uint64)sig_trampoline,
-                 PTE_P | PTE_MAT | PTE_D | PTE_U) < 0) {
-        printf("Fail to map sig_trampoline\n");
-        uvmunmap(pagetable, TRAPFRAME, 1, 0);
-        uvmfree(pagetable, 0);
-        return 0;
-    }
-
+    /* Trapframe is addressed via SAVE0 as a kernel DMW pointer and the
+     * signal trampoline is mapped lazily on first execution. */
 #endif
     return pagetable;
 }
@@ -1355,20 +1313,6 @@ void proc_freepagetable(pagetable_t pagetable, uint64 sz) {
     pagetable[PX(2, KERNBASE)] = 0;
     pagetable[PX(2, KDEV_BASE)] = 0;
 #endif
-    /* The trapframe/trampoline/sig-trampoline pages are consecutive inside
-     * the same top 2 MiB leaf table.  Clear all their PTEs with one leaf
-     * lookup instead of three full 3/4-level walks through uvmunmap(). */
-    {
-        pte_t *l0 = uvm_2m_pt_cached(pagetable, TRAPFRAME);
-        if (l0) {
-            l0[PX(0, TRAPFRAME)] = 0;
-            l0[PX(0, SIG_TRAMPOLINE)] = 0;
-#ifdef RISCV
-            l0[PX(0, TRAMPOLINE)] = 0;
-#endif
-        }
-    }
-
     uvmfree(pagetable, sz);
 }
 

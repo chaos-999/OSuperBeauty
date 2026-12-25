@@ -550,6 +550,8 @@ struct proc {
      * every hit is re-validated against the VMA slots). */
     int vma_my_hint;            /* per-thread last findvma() slot */
     int16_t vma_cache[768];     /* 256 buckets x 3 ways: addr -> VMA slot */
+    uint64 shm_used_mask;       /* SysV shm attachment bitmap (kept at end:
+                                 * asm hardcoded offsets must stay stable) */
 } __attribute__((aligned(4096)));
 
 /*
