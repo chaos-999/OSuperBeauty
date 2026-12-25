@@ -23,6 +23,8 @@
 #include "fs/event.h"
 #include "eventfd.h"
 #include "fs/vfs/inotify.h"
+#define acquire(lk) fastlock_acquire(lk)
+#define release(lk) fastlock_release(lk)
 
 #define TFD_TIMER_ABSTIME 1
 #define TFD_TIMER_CANCEL_ON_SET 2

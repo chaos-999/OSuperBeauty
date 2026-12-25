@@ -544,6 +544,13 @@ pte_t *walk(pagetable_t pagetable, uint64 va, int alloc) {
      * produced by a bad stack pointer.  That must become SIGSEGV, never a
      * kernel panic (LTP clone04/fstatfs02 hit this). */
     if (va >= MAXVA) return 0;
+    pagetable_t cache_root = pagetable;
+    uint64 cache_base = va & ~(uint64)UVM_CHUNK_MASK;
+    struct uvm_pt_cache_entry *ce = uvm_pt_cache;
+    if (ce[0].pg == cache_root && ce[0].base == cache_base)
+        return &ce[0].pt[PX(0, va)];
+    if (ce[1].pg == cache_root && ce[1].base == cache_base)
+        return &ce[1].pt[PX(0, va)];
 #ifdef RISCV
     for (int level = 2; level > 0; level--) {
         pte_t *pte = &pagetable[PX(level, va)];
@@ -577,6 +584,10 @@ pte_t *walk(pagetable_t pagetable, uint64 va, int alloc) {
         }
     }
 #endif
+    ce[1] = ce[0];
+    ce[0].pg = cache_root;
+    ce[0].base = cache_base;
+    ce[0].pt = pagetable;
     return &pagetable[PX(0, va)];
 }
 
@@ -2465,6 +2476,9 @@ int user_zc_do_replace_range(pagetable_t pt, uint64 va, int npages,
             flags |= PTE_P;
 #endif
             tbl[idx] = PA2PTE(npa) | flags;
+#ifdef LOONGARCH
+            invtlb_va(a + (uint64)((idx - ((a - base) >> PGSHIFT)) * PGSIZE));
+#endif
             uint64 oldpa = PTE2PA(old);
             if (!is_zero_page(oldpa)) {
                 dead[dn++] = oldpa;
@@ -2474,7 +2488,9 @@ int user_zc_do_replace_range(pagetable_t pt, uint64 va, int npages,
         a = seg_end;
     }
     if (dn) kfree_phys_many(dead, dn);
+#ifdef RISCV
     if (npages > 0) cow_flush_tlb();
+#endif
     return 0;
 }
 

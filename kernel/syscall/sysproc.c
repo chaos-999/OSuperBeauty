@@ -3273,6 +3273,13 @@ uint64 sys_clock_gettime(void) {
         default:
             return -EINVAL;
     }
+    uint64 *up = (uint64 *)uvm_quick_userptr(gp->pagetable, (uint64)addr,
+                                             sizeof(ts), 1);
+    if (up) {
+        up[0] = (uint64)ts.tv_sec;
+        up[1] = (uint64)ts.tv_nsec;
+        return 0;
+    }
     if (copyout_resident(gp->pagetable, (uint64)addr, (char *)&ts,
                          sizeof(ts)) < 0 &&
         copyout(gp->pagetable, (uint64)addr, (char *)&ts, sizeof(ts)) < 0)

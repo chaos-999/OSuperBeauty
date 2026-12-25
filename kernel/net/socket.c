@@ -24,6 +24,8 @@
 #include "poll.h"
 #include "errno.h"
 #include "net/socket.h"
+#define acquire(lk) fastlock_acquire(lk)
+#define release(lk) fastlock_release(lk)
 
 #ifndef EAFNOSUPPORT
 #define EAFNOSUPPORT 97

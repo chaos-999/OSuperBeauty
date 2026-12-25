@@ -209,6 +209,12 @@ void *kalloc(void) {
     return blk[0];
 }
 
+static __attribute__((noinline)) void kfree_slow(void *pa) {
+    int st = pcache_push(pa);
+    if (st == 2) buddy_free_leaf(pa);
+    else if (st == 0) buddy_kfree(pa);
+}
+
 // Free memory using buddy allocator
 void kfree(void *pa) {
     if (!pa) return;
@@ -227,11 +233,18 @@ void kfree(void *pa) {
 #if KALLOC_DEBUG_JUNK
     memset(pa, 1, PGSIZE);
 #endif
-    {
-        int st = pcache_push(pa);
-        if (st == 2) buddy_free_leaf(pa);
-        else if (st == 0) buddy_kfree(pa);
+    int _sl = fastspin_enter(&pcache_lock);
+    uint64 i = pref_idx((uint64)pa);
+    uint64 bit = 1ULL << (i & 63);
+    if (__builtin_expect((pcache_bits[i >> 6] & bit) != 0 &&
+                         pcache_n < PCACHE_SIZE, 1)) {
+        pcache_bits[i >> 6] &= ~bit;
+        pcache[pcache_n++] = pa;
+        fastspin_exit(&pcache_lock, _sl);
+        return;
     }
+    fastspin_exit(&pcache_lock, _sl);
+    kfree_slow(pa);
 }
 
 /* v2208: drop page references for a batch of user pages and free those

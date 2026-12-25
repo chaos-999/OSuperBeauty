@@ -27,6 +27,8 @@
 #include "fs/vfs/inotify.h"
 #include "fs/ramfs.h"
 #include "lock/fastlock.h"
+#define acquire(lk) fastlock_acquire(lk)
+#define release(lk) fastlock_release(lk)
 
 extern struct proc proc[NPROC];
 

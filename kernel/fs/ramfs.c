@@ -411,12 +411,6 @@ static inline __attribute__((always_inline)) void ramfs_lock_exit(int was_on) {
  * function call in and out of the VFS dispatcher, and the heavyweight lock
  * bookkeeping.  Everything is still done under the namespace lock.
  */
-static int __attribute__((noinline))
-ramfs_free_data_later(char *d) {
-    kfree(d);
-    return 0;
-}
-
 static __attribute__((always_inline)) inline int
 ramfs_unlink_prepared(const char *name, int len, uint64 h, int want_dir) {
     int was_on = ramfs_lock_enter();
@@ -451,7 +445,8 @@ ramfs_unlink_prepared(const char *name, int len, uint64 h, int want_dir) {
         ramfs_free = nd;
         if (d != 0) {
             ramfs_lock_exit(was_on);
-            return ramfs_free_data_later(d);
+            kfree(d);
+            return 0;
         }
     } else {
         nd->unlinked = 1;

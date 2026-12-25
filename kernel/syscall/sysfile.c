@@ -319,9 +319,20 @@ uint64 sys_read(void) {
     n = (int)_p->trapframe->a2;
     if (_fd < 0 || _fd >= NOFILE || (f = _p->ofile[_fd]) == 0) return -EBADF;
     if (n < 0) return -EINVAL;
-    /* /dev/zero (f_type 8): check before the other type chains so the
-     * Simple read / lat_syscall read path does not pay four extra type
-     * comparisons; fill directly from a zero buffer. */
+    /* Regular ext4 files are the hottest read path (iozone, stdio, shell). */
+    if (__builtin_expect(f->f_type == FD_REG, 1)) {
+        if (f->f_flags & O_WRONLY) return -EBADF;
+        if (f->f_ext4_dir) return -EISDIR;
+        IOZ_ADD(sysread_pre_ticks, IOZ_RT() - _t0);
+        int _rr = vfs_ext_read(f, 1, p, n);
+        if (_rr > 0 && (fano_active || in_nwatch)) {
+            fanotify_access_event(f);
+            inotify_hook_access(f);
+        }
+        IOZ_ADD(sysread_all_ticks, IOZ_RT() - _t0);
+        return _rr;
+    }
+    /* /dev/zero (f_type 8): fill directly from a zero buffer. */
     if (f->f_type == 8) {
         if (f->f_flags & O_WRONLY) return -EBADF;
         IOZ_ADD(sysread_pre_ticks, IOZ_RT() - _t0);
@@ -375,24 +386,6 @@ uint64 sys_read(void) {
         if (f->f_extfile && ext4_is_dir_handle(f->f_extfile)) return -EISDIR;
         IOZ_ADD(sysread_pre_ticks, IOZ_RT() - _t0);
         int _rr = socket_read(f->f_socket, p, n);
-        IOZ_ADD(sysread_all_ticks, IOZ_RT() - _t0);
-        return _rr;
-    }
-    /* a15: a regular file is the hot path of every read benchmark (iozone
-     * 1 KiB records, stdio, bw_file_rd).  fileread()'s job for it is only
-     * the write-only check, the "fd points at a directory handle" check and
-     * the two event hooks, so do exactly those and skip the ~15-way f_type
-     * chain (2.0 us of a 11 us read on the fast host, 5.2 us on the slow
-     * one).  The hooks are no-ops unless fanotify/inotify have a watcher. */
-    if (f->f_type == FD_REG) {
-        if (f->f_flags & O_WRONLY) return -EBADF;
-        if (f->f_ext4_dir) return -EISDIR;
-        IOZ_ADD(sysread_pre_ticks, IOZ_RT() - _t0);
-        int _rr = vfs_ext_read(f, 1, p, n);
-        if (_rr > 0 && (fano_active || in_nwatch)) {
-            fanotify_access_event(f);
-            inotify_hook_access(f);
-        }
         IOZ_ADD(sysread_all_ticks, IOZ_RT() - _t0);
         return _rr;
     }
@@ -461,13 +454,8 @@ uint64 sys_write(void) {
     n = (int)pp->trapframe->a2;
     if (_fd < 0 || _fd >= NOFILE || (f = pp->ofile[_fd]) == 0) return -EBADF;
     if (n < 0) return -EINVAL;
-    /* Synthetic /dev/null (f_type == 9, path "/dev/null"): check first so
-     * Simple write does not walk the pipe/ramfs/socket/reg chains. */
-    if (f->f_type == 9 && f->f_path[5] == 'n') {
-        if (!(f->f_flags & (O_WRONLY | O_RDWR))) return -EBADF;
-        return (uint64)n;
-    }
-    if (f->f_type == FD_REG) {
+    /* Regular ext4 files are the hottest write path (iozone, stdio, shell). */
+    if (__builtin_expect(f->f_type == FD_REG, 1)) {
         if (!(f->f_flags & (O_WRONLY | O_RDWR))) return -EBADF;
         if (f->f_ext4_dir) return -EISDIR;
         uint64 lim = pp->rlim_fsize_cur;
@@ -481,6 +469,11 @@ uint64 sys_write(void) {
             inotify_hook_modify(f);
         }
         return r;
+    }
+    /* Synthetic /dev/null (f_type == 9, path "/dev/null"). */
+    if (f->f_type == 9 && f->f_path[5] == 'n') {
+        if (!(f->f_flags & (O_WRONLY | O_RDWR))) return -EBADF;
+        return (uint64)n;
     }
     if (f->f_type == FD_PIPE)
         return pipewrite(f->f_pipe, p, n, (f->f_flags & O_NONBLOCK) != 0);

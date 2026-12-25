@@ -92,9 +92,10 @@ struct vma *findvma(struct proc *p, uint64 va) {
     return 0;
 }
 
-int vmatrylazytouch_pre(uint64 va, pte_t *pre_pte) {
+static int vmatrylazytouch_ctx(uint64 va, struct vma *pre_v, int have_v,
+                               pte_t *pre_pte) {
     struct proc *p = myproc();
-    struct vma *v = findvma(p, va);
+    struct vma *v = have_v ? pre_v : findvma(p, va);
     if (v && (v->prot & (PROT_READ | PROT_WRITE | PROT_EXEC)) == 0)
         return 0;   /* PROT_NONE: genuine fault, never map it */
     if (v) vma_note_mapped(v, va, PGSIZE);
@@ -371,7 +372,7 @@ int vmatrylazytouch_pre(uint64 va, pte_t *pre_pte) {
 
 // set up to take exceptions and traps while in the kernel.
 int vmatrylazytouch(uint64 va) {
-    return vmatrylazytouch_pre(va, 0);
+    return vmatrylazytouch_ctx(va, 0, 0, 0);
 }
 
 static uint64 rv_uservec, rv_userret, rv_sig_userret;
@@ -471,14 +472,13 @@ void usertrap_other(struct proc *p, uint64 scause, uint64 sepc) {
         // scause 12 matters for mmap(PROT_EXEC): glibc's loader maps libc
         // lazily and the first instruction fetch must populate the page.
         uint64 va = r_stval();
-        pte_t *cpte = 0;
+        struct vma *pv = findvma(p, va);
+        pte_t *cpte = walk(p->pagetable, PGROUNDDOWN(va), 0);
         if (scause == 15) {
-            struct vma *pv = findvma(p, va);
             if (pv && !(pv->prot & PROT_WRITE)) {
                 p->sig_pending |= (1ULL << (SIGSEGV - 1));
                 goto page_fault_done;
             }
-            cpte = walk(p->pagetable, PGROUNDDOWN(va), 0);
             if (cpte && (*cpte & PTE_V) && (*cpte & PTE_COW)) {
                 if (cow_break(p->pagetable, va) == 0)
                     goto page_fault_done;
@@ -509,7 +509,7 @@ void usertrap_other(struct proc *p, uint64 scause, uint64 sepc) {
                 p->fault_reports++;
             }
             p->sig_pending |= (1ULL << (SIGSEGV - 1));
-        } else if (!vmatrylazytouch_pre(va, cpte)) {
+        } else if (!vmatrylazytouch_ctx(va, pv, 1, cpte)) {
             p->sig_pending |= (1ULL << (SIGSEGV - 1));
         } else {
             /*
@@ -741,9 +741,9 @@ struct trapfast_ret usertrap_fast(struct trapframe *tf) {
          * straight from the user mcontext and sret, avoiding the trapframe
          * write+read round trip of apply_mcontext+userret.  The rare cases
          * materialize the trapframe and take the normal path. */
-        if (killed_fast(p)) exit(-1);
+        if (p->killed) exit(-1);
         uint64 mctx = sig_restore_context_direct(p);
-        if (killed_fast(p)) exit(-1);
+        if (p->killed) exit(-1);
         if (need_resched) {
             need_resched = 0;
             if (p->state == RUNNING) yield();
@@ -764,14 +764,14 @@ struct trapfast_ret usertrap_fast(struct trapframe *tf) {
         r.next = 0;
         return r;   /* unreachable at runtime */
     }
-    if (killed_fast(p)) exit(-1);
+    if (p->killed) exit(-1);
     tf->epc = r_sepc() + 4;
     {
         uint64 (*fn)(void) = syscalls[n];
         if (fn) tf->a0 = fn();
         else syscall(p);
     }
-    if (killed_fast(p)) exit(-1);
+    if (p->killed) exit(-1);
     if (need_resched) {
         need_resched = 0;
         if (p->state == RUNNING) yield();

@@ -730,20 +730,11 @@ static __attribute__((noinline)) void b68_copy1024(void *d, const void *s) {
 }
 #endif
 
-static inline __attribute__((always_inline)) void *
-b68_quick_userptr_cached(pagetable_t pagetable, uint64 va, uint64 len, int write) {
-    if (len == 0 || len > PGSIZE) return 0;
-    uint64 end = va + len;
-    if (end < va || va >= MAXVA || end > MAXVA) return 0;
+static __attribute__((noinline)) void *
+b68_quick_userptr_cached_slow(pagetable_t pagetable, uint64 va, uint64 len, int write) {
     uint64 va0 = va & ~(uint64)(PGSIZE - 1);
-    if (((end - 1) & ~(uint64)(PGSIZE - 1)) == va0) {
-        struct b68_ucache *e = &b68_uc[((va0 >> 12) ^ ((uint64)pagetable >> 12)) & 7];
-        if (e->valid && e->pt == pagetable && e->va0 == va0 &&
-            e->slot && *e->slot == e->pte && (!write || e->wok))
-            return (void *)(e->kva0 + (va - va0));
-    }
     void *kp = b68_quick_userptr(pagetable, va, len, write);
-    if (kp && ((end - 1) & ~(uint64)(PGSIZE - 1)) == va0) {
+    if (kp && ((va + len - 1) & ~(uint64)(PGSIZE - 1)) == va0) {
         uint64 base = va & ~((uint64)UVM_CHUNK_MASK);
         pte_t *lpt = uvm_2m_pt_cached(pagetable, base);
         if (lpt) {
@@ -761,6 +752,21 @@ b68_quick_userptr_cached(pagetable_t pagetable, uint64 va, uint64 len, int write
         }
     }
     return kp;
+}
+
+static inline __attribute__((always_inline)) void *
+b68_quick_userptr_cached(pagetable_t pagetable, uint64 va, uint64 len, int write) {
+    if (len == 0 || len > PGSIZE) return 0;
+    uint64 end = va + len;
+    if (end < va || va >= MAXVA || end > MAXVA) return 0;
+    uint64 va0 = va & ~(uint64)(PGSIZE - 1);
+    if (__builtin_expect(((end - 1) & ~(uint64)(PGSIZE - 1)) == va0, 1)) {
+        struct b68_ucache *e = &b68_uc[((va0 >> 12) ^ ((uint64)pagetable >> 12)) & 7];
+        if (__builtin_expect(e->valid && e->pt == pagetable && e->va0 == va0 &&
+                             e->slot && *e->slot == e->pte && (!write || e->wok), 1))
+            return (void *)(e->kva0 + (va - va0));
+    }
+    return b68_quick_userptr_cached_slow(pagetable, va, len, write);
 }
 
 /* a151b: resolve a <=PGSIZE user span into 1-2 direct-map segments.  Used
@@ -1913,8 +1919,73 @@ b68_read(struct ext4_file *file, int user_addr, uint64_t addr,
  * Returns 1 and sets *served (byte count or negative errno) when handled,
  * 0 when the generic path must be used.
  */
+static int __attribute__((noinline))
+vfs_ext_readv_slow(struct file *f, struct proc *rp, struct iovec *iovp,
+                   int iovcnt, int *served);
+
 int vfs_ext_readv_fast(struct file *f, struct proc *rp, struct iovec *iovp,
                        int iovcnt, int *served) {
+    if (iovcnt <= 0 || iovcnt > 4) return 0;
+    if (f->f_type != FD_REG || f->f_ext4_dir || (f->f_flags & O_WRONLY)) return 0;
+    struct ext4_file *file = (struct ext4_file *)f->f_extfile;
+    if (!file || !ext4_handle_ok_fast(file)) return 0;
+    const uint64_t *kw = (const uint64_t *)iovp;
+    int l0 = (int)(uint32_t)kw[1];
+    int l1 = iovcnt == 2 ? (int)(uint32_t)kw[3] : 0;
+    if (iovcnt <= 2 && l0 > 0 && (iovcnt == 1 || l1 > 0)) {
+        uint64_t total = (uint64_t)l0 + (uint64_t)l1;
+        uint64_t off = file->fpos;
+        if (total <= PGSIZE && ((off & 1023) == 0) && ((total & 1023) == 0) &&
+            off < file->fsize && total <= file->fsize - off) {
+            void *u0 = b68_quick_userptr_cached(rp->pagetable, kw[0], (uint64_t)l0, 1);
+            void *u1 = iovcnt == 2 ? b68_quick_userptr_cached(rp->pagetable, kw[2], (uint64_t)l1, 1) : 0;
+            if (u0 && (iovcnt == 1 || u1)) {
+                if (!f->f_atime_checked) vfs_ext_touch_atime(f, 0);
+                int _ie = fastspin_enter(&b68_lock);
+                struct b68_cache *w = b68_hint_get(rp, file->inode, file->mp);
+                const uint64_t wnd = (uint64_t)B68_NPAGES * B68_PAGE;
+                if (w && !w->busy && w->fsize >= file->fsize &&
+                    off >= w->base && off - w->base <= wnd - total &&
+                    off <= w->fsize && w->fsize - off >= total) {
+                    uint64_t ppos = off - w->base;
+                    int idx = (int)(ppos / B68_PAGE);
+                    uint32_t intra = (uint32_t)(ppos % B68_PAGE);
+                    if (w->valid[idx] && (uint64_t)intra + total <= B68_PAGE) {
+                        uint64_t smask;
+                        if (total == 1024)
+                            smask = 1ULL << (intra >> 10);
+                        else {
+                            unsigned nsec = (unsigned)total >> 10;
+                            uint64_t secmask = (nsec >= 64) ? ~0ULL : ((1ULL << nsec) - 1);
+                            smask = secmask << (intra >> 10);
+                        }
+                        if ((w->present[idx] & smask) == smask) {
+                            const char *src = (const char *)w->page[idx] + intra;
+                            if (l0 == 8) *(uint64_t *)u0 = *(const uint64_t *)src;
+                            else memmove(u0, src, (size_t)l0);
+                            if (iovcnt == 2) {
+                                src += l0;
+                                if (l1 == 8) *(uint64_t *)u1 = *(const uint64_t *)src;
+                                else memmove(u1, src, (size_t)l1);
+                            }
+                            fastspin_exit(&b68_lock, _ie);
+                            file->fpos = off + total;
+                            f->f_pos = file->fpos;
+                            *served = (int)total;
+                            return 1;
+                        }
+                    }
+                }
+                fastspin_exit(&b68_lock, _ie);
+            }
+        }
+    }
+    return vfs_ext_readv_slow(f, rp, iovp, iovcnt, served);
+}
+
+static int __attribute__((noinline))
+vfs_ext_readv_slow(struct file *f, struct proc *rp, struct iovec *iovp,
+                   int iovcnt, int *served) {
     if (iovcnt <= 0 || iovcnt > 4) return 0;
     if (f->f_type != FD_REG || f->f_ext4_dir) return 0;
     if (f->f_flags & O_WRONLY) return 0;
@@ -2138,8 +2209,76 @@ int vfs_ext_readv_fast(struct file *f, struct proc *rp, struct iovec *iovp,
  * Only the warm fully-resident case is handled; anything else returns 0 so
  * the caller runs the existing per-iovec writev loop unchanged.
  */
+static int __attribute__((noinline))
+vfs_ext_writev_slow(struct file *f, struct proc *wp, void *iovp,
+                    int iovcnt, int *served);
+
 int vfs_ext_writev_fast(struct file *f, struct proc *wp, void *iovp,
                         int iovcnt, int *served) {
+    if (iovcnt <= 0 || iovcnt > 4) return 0;
+    if (f->f_type != FD_REG || f->f_ext4_dir ||
+        !(f->f_flags & (O_WRONLY | O_RDWR))) return 0;
+    struct ext4_file *file = (struct ext4_file *)f->f_extfile;
+    if (!file || !ext4_handle_ok_fast(file)) return 0;
+    const uint64_t *kw = (const uint64_t *)iovp;
+    int l0 = (int)(uint32_t)kw[1];
+    int l1 = iovcnt == 2 ? (int)(uint32_t)kw[3] : 0;
+    if (iovcnt <= 2 && l0 > 0 && (iovcnt == 1 || l1 > 0)) {
+        uint64_t total = (uint64_t)l0 + (uint64_t)l1;
+        uint64_t off = file->fpos;
+        if (total <= PGSIZE && ((off & 1023) == 0) && ((total & 1023) == 0) &&
+            off <= file->fsize && kw[0] != 0 && (iovcnt == 1 || kw[2] != 0)) {
+            void *u0 = b68_quick_userptr_cached(wp->pagetable, kw[0], (uint64_t)l0, 0);
+            void *u1 = iovcnt == 2 ? b68_quick_userptr_cached(wp->pagetable, kw[2], (uint64_t)l1, 0) : 0;
+            if (u0 && (iovcnt == 1 || u1)) {
+                int _ie = fastspin_enter(&b68_lock);
+                struct b68_cache *w = b68_hint_get(wp, file->inode, file->mp);
+                const uint64_t wnd = (uint64_t)B68_NPAGES * B68_PAGE;
+                if (w && !w->busy && off >= w->base &&
+                    off - w->base <= wnd - total) {
+                    uint64_t ppos = off - w->base;
+                    int idx = (int)(ppos / B68_PAGE);
+                    uint32_t intra = (uint32_t)(ppos % B68_PAGE);
+                    if (w->valid[idx] && (uint64_t)intra + total <= B68_PAGE) {
+                        char *dst = (char *)w->page[idx] + intra;
+                        if (l0 == 8) *(uint64_t *)dst = *(const uint64_t *)u0;
+                        else memmove(dst, u0, (size_t)l0);
+                        if (iovcnt == 2) {
+                            dst += l0;
+                            if (l1 == 8) *(uint64_t *)dst = *(const uint64_t *)u1;
+                            else memmove(dst, u1, (size_t)l1);
+                        }
+                        uint64_t touched;
+                        if (total == 1024)
+                            touched = 1ULL << (intra >> 10);
+                        else {
+                            unsigned nsec = (unsigned)total >> 10;
+                            uint64_t secmask = (nsec >= 64) ? ~0ULL : ((1ULL << nsec) - 1);
+                            touched = secmask << (intra >> 10);
+                        }
+                        w->dirty_map[idx] |= touched;
+                        w->present[idx] |= touched;
+                        uint64_t newpos = off + total;
+                        file->fpos = newpos;
+                        if (newpos > file->fsize) file->fsize = newpos;
+                        if (w->fsize < file->fsize) w->fsize = file->fsize;
+                        b68_dirty_slots = 1;
+                        fastspin_exit(&b68_lock, _ie);
+                        f->f_pos = file->fpos;
+                        *served = (int)total;
+                        return 1;
+                    }
+                }
+                fastspin_exit(&b68_lock, _ie);
+            }
+        }
+    }
+    return vfs_ext_writev_slow(f, wp, iovp, iovcnt, served);
+}
+
+static int __attribute__((noinline))
+vfs_ext_writev_slow(struct file *f, struct proc *wp, void *iovp,
+                    int iovcnt, int *served) {
     if (iovcnt <= 0 || iovcnt > 4) return 0;
     if (f->f_type != FD_REG || f->f_ext4_dir) return 0;
     if (!(f->f_flags & (O_WRONLY | O_RDWR))) return 0;
