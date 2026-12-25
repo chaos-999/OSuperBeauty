@@ -473,7 +473,17 @@ void usertrap_other(struct proc *p, uint64 scause, uint64 sepc) {
         // scause 12 matters for mmap(PROT_EXEC): glibc's loader maps libc
         // lazily and the first instruction fetch must populate the page.
         uint64 va = r_stval();
-        struct vma *pv = findvma(p, va);
+        struct proc *vo = proc_vma_owner(p);
+        struct vma *pv = 0;
+        {
+            int vh = p->vma_my_hint;
+            if ((uint)vh < (uint)vo->vma_n) {
+                struct vma *h = &vo->vmas[vh];
+                if (h->valid == 1 && va >= h->addr && va < h->addr + h->length)
+                    pv = h;
+            }
+        }
+        if (!pv) pv = findvma(p, va);
         pte_t *cpte = walk(p->pagetable, PGROUNDDOWN(va), 0);
         if (scause == 15) {
             if (pv && !(pv->prot & PROT_WRITE)) {
@@ -488,39 +498,29 @@ void usertrap_other(struct proc *p, uint64 scause, uint64 sepc) {
             }
         }
         /*
-         * Watchdog against unresolvable demand-paging loops: if the exact
-         * same fault (pc + va) repeats, vmatrylazytouch() is returning
-         * "handled" without actually making the page accessible (e.g. a
-         * read of an execute-only mapping, or a stale PROT_NONE VMA).
-         * Deliver SIGSEGV instead of spinning forever; the LTP tests
-         * install handlers and expect EFAULT/SIGSEGV.
+         * Watchdog against unresolvable demand-paging loops.  The common
+         * successful fault needs only the PTE permission check (and a
+         * single store resetting fault_cnt), not the repeat-fault state
+         * update; that bookkeeping is deferred to the unresolvable path.
          */
-        if (va == p->fault_va && sepc == p->fault_sepc) {
-            p->fault_cnt++;
-        } else {
-            p->fault_va = va;
-            p->fault_sepc = sepc;
-            p->fault_cnt = 1;
-        }
-        if (p->fault_cnt > 8) {
-            p->fault_cnt = 0;
-            if (p->fault_reports < 3) {
-                printf("PF loop pid=%d va=%lx pc=%lx -> SIGSEGV\n",
-                       p->pid, va, sepc);
-                p->fault_reports++;
+        if (!vmatrylazytouch_ctx(va, pv, 1, cpte)) {
+            if (va == p->fault_va && sepc == p->fault_sepc) {
+                p->fault_cnt++;
+            } else {
+                p->fault_va = va;
+                p->fault_sepc = sepc;
+                p->fault_cnt = 1;
+            }
+            if (p->fault_cnt > 8) {
+                p->fault_cnt = 0;
+                if (p->fault_reports < 3) {
+                    printf("PF loop pid=%d va=%lx pc=%lx -> SIGSEGV\n",
+                           p->pid, va, sepc);
+                    p->fault_reports++;
+                }
             }
             p->sig_pending |= (1ULL << (SIGSEGV - 1));
-        } else if (!vmatrylazytouch_ctx(va, pv, 1, cpte)) {
-            p->sig_pending |= (1ULL << (SIGSEGV - 1));
         } else {
-            /*
-             * A successful lazy mapping is real progress.  Reset the
-             * watchdog so legitimate mmap/munmap cycles that touch the
-             * same virtual address again (glibc malloc: mmap, first-write
-             * fault, munmap, mmap the same slot) are not mistaken for an
-             * unresolvable fault loop.  busybox du/find on RV hit this
-             * repeatedly and died after the 8th identical fault.
-             */
             pte_t *npte = cpte ? cpte : walk(p->pagetable, PGROUNDDOWN(va), 0);
             int ok = npte && (*npte & PTE_V) && (*npte & PTE_U);
             if (ok) {
@@ -528,7 +528,26 @@ void usertrap_other(struct proc *p, uint64 scause, uint64 sepc) {
                 else if (scause == 13) ok = (*npte & PTE_R) != 0;
                 else if (scause == 15) ok = (*npte & PTE_W) != 0;
             }
-            if (ok) p->fault_cnt = 0;
+            if (ok) {
+                p->fault_cnt = 0;
+            } else {
+                if (va == p->fault_va && sepc == p->fault_sepc) {
+                    p->fault_cnt++;
+                } else {
+                    p->fault_va = va;
+                    p->fault_sepc = sepc;
+                    p->fault_cnt = 1;
+                }
+                if (p->fault_cnt > 8) {
+                    p->fault_cnt = 0;
+                    if (p->fault_reports < 3) {
+                        printf("PF loop pid=%d va=%lx pc=%lx -> SIGSEGV\n",
+                               p->pid, va, sepc);
+                        p->fault_reports++;
+                    }
+                    p->sig_pending |= (1ULL << (SIGSEGV - 1));
+                }
+            }
         }
     } else if ((which_dev = devintr()) != 0) {
         // ok

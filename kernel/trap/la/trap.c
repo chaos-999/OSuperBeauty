@@ -633,7 +633,17 @@ void usertrap(void) {
         int la_was_present = 0;
         /* a97: look the VMA up once and reuse the pre-check leaf pointer
          * for vmatrylazytouch() and the TLB pair reload. */
-        struct vma *pv = findvma(p, va);
+        struct proc *vo = proc_vma_owner(p);
+        struct vma *pv = 0;
+        {
+            int vh = p->vma_my_hint;
+            if ((uint)vh < (uint)vo->vma_n) {
+                struct vma *h = &vo->vmas[vh];
+                if (h->valid == 1 && va >= h->addr && va < h->addr + h->length)
+                    pv = h;
+            }
+        }
+        if (!pv) pv = findvma(p, va);
         pte_t *cpte = 0;
         {
             uint64 ecode = ecode_val;
