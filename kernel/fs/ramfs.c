@@ -179,9 +179,9 @@ ramfs_hash_finish(uint32 ph, uint32 th, int l) {
      * them and fold the prefix into the low word so the bucket index mixes
      * both without loading four 32-bit constants on every path. */
     (void)l;
-    uint64 x = ((uint64)ph << 32) | (uint64)th;
-    x ^= x >> 32;
-    return x;
+    /* High word=tail hash, low word=prefix^tail: bijective on (ph,th)
+     * and mixes both into the bucket index without extra shifts. */
+    return ((uint64)th << 32) | (uint64)(ph ^ th);
 }
 
 /*

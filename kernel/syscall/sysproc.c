@@ -348,6 +348,14 @@ uint64 sys_brk(void) {
     addr = owner->brk_user ? owner->brk_user : owner->sz;
     if (n == 0) return addr;
     if (n < addr) {
+        /* Same-page shrink: no page is unmapped, so skip growproc()/
+         * uvmdealloc()/invtlb entirely.  glibc's malloc trims the heap one
+         * small chunk at a time while freeing sequential blocks. */
+        if (PGROUNDUP(n) >= PGROUNDUP(addr)) {
+            owner->brk_user = n;
+            if (mp != owner) mp->brk_user = n;
+            return n;
+        }
         if (growproc((int64)n - (int64)owner->sz) < 0) return (uint64)-ENOMEM;
         owner->brk_user = n;
         if (mp != owner) mp->brk_user = n;
@@ -369,14 +377,20 @@ uint64 sys_brk(void) {
     if (mp != owner) mp->brk_user = n;
     return n;
 #else
-    {
-        struct proc *owner = (mp->leader && mp->leader->state != UNUSED) ? mp->leader : mp;
-        addr = owner->sz;
-    }
+    struct proc *owner = (mp->leader && mp->leader->state != UNUSED) ? mp->leader : mp;
+    addr = owner->sz;
     if (n == 0) {
         return addr;
     }
     if (n == addr) {
+        return n;
+    }
+    if (n < addr && (n ^ addr) >> PGSHIFT == 0) {
+        /* Same-page shrink: uvmdealloc would not unmap anything and no TLB
+         * flush is needed.  glibc malloc trims the brk heap one chunk at a
+         * time while freeing sequentially allocated blocks. */
+        owner->sz = n;
+        if (mp != owner) mp->sz = n;
         return n;
     }
 
