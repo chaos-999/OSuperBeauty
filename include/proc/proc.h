@@ -488,7 +488,6 @@ struct proc {
     struct vma *vmas;             // v2283: dynamically grown VMA table
     int vma_cap;                  // allocated slots in vmas
     int shm_attach[SHM_MAX_SEGS]; // SysV shm attachments held by this address space
-    uint64 shm_used_mask;         // bit i set iff shm_attach[i] may be non-zero
     uint64 clear_child_tid;       // Clear child tid
     uint64 robust_list_head;      // Robust futex list head
     uint64 fault_va;              // Last user page-fault va
