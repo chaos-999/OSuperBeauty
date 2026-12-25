@@ -1096,7 +1096,7 @@ unlinkat_slow(struct proc *p, uint64 upath, int dirfd, int flags) {
     return 0;
 }
 
-static __attribute__((noinline)) uint64 unlinkat_slow_tf(void) {
+__attribute__((noinline)) uint64 unlinkat_slow_tf(void) {
     struct proc *p = myproc();
     struct trapframe *tf = p->trapframe;
     return unlinkat_slow(p, tf->a1, (int)tf->a0, (int)tf->a2);
@@ -1119,11 +1119,8 @@ HOT_O3 uint64 sys_unlinkat(void) {
      * boundary falls through to the generic path below. */
     if (upath != 0 && (flags & ~AT_REMOVEDIR) == 0) {
         const char *up = (const char *)uvm_user_str64_quick(p->pagetable, upath);
-        if (up != 0 && ramfs_user_prefix_ok(up)) {
-            int rr = ramfs_unlink_user(up, (flags & AT_REMOVEDIR) != 0);
-            if (rr != RAMFS_NOTMINE)
-                return (uint64)rr;
-        }
+        if (up != 0 && ramfs_user_prefix_ok(up))
+            return ramfs_unlink_user(up, (flags & AT_REMOVEDIR) != 0);
     }
     return unlinkat_slow_tf();
 }

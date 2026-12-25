@@ -228,7 +228,7 @@ int ramfs_mkdir_path(const char *path, uint64 mode);
 int ramfs_unlink_path(const char *path);
 int ramfs_unlink_at(const char *path, int want_dir);
 int ramfs_unlink_fast(const char *path, int want_dir);
-int ramfs_unlink_user(const char *up, int want_dir);
+uint64 ramfs_unlink_user(const char *up, int want_dir);
 int ramfs_split_user(const char *up, const char **name, int *len,
                      uint64 *hash);
 /* A64/A88: parse a resident /var/tmp path and open/create the ramfs entry,

@@ -518,67 +518,73 @@ ramfs_unlink_user_slow(const char *up, int want_dir) {
  * has verified the 9-byte "/var/tmp/" prefix and that at least 64 bytes of
  * the string are resident in one user page (mapped read-only is fine since
  * uvm_quick_userptr returns the kernel direct-map alias). */
-static __attribute__((noinline)) uint64_t
+extern uint64 unlinkat_slow_tf(void);
+
+static __attribute__((noinline)) uint64
 ramfs_kfree_ret(char *p) {
     kfree(p);
     return 0;
 }
 
-int ramfs_unlink_user(const char *up, int want_dir) {
-    if (want_dir) return RAMFS_NOTMINE;
+uint64 ramfs_unlink_user(const char *up, int want_dir) {
     const char *n = up + RAMFS_PREFIX_LEN;
+    const char *name = n;
+    int len = 0;
+    uint64 hash = 0;
     struct ramfs_prefix_cache *pc = &ramfs_pc;
     uint32 plen = pc->plen;
-    if (__builtin_expect(plen - 17u > 7u, 0))
-        return RAMFS_NOTMINE;
-    const char *cb = (const char *)pc->bytes;
-    uint64 diff = (*(const uint64 *)n ^ *(const uint64 *)cb) |
-                  (*(const uint64 *)(n + 8) ^ *(const uint64 *)(cb + 8));
-    diff |= (*(const uint64 *)(n + 16) ^ *(const uint64 *)(cb + 16)) & pc->m2;
-    if (__builtin_expect(diff != 0, 0))
-        return RAMFS_NOTMINE;
-    const char *t = n + plen;
-    uint8 c0 = (uint8)t[0];
-    if (__builtin_expect((unsigned)(c0 - '0') > 9u, 0))
-        return RAMFS_NOTMINE;
-    uint8 c1 = (uint8)t[1];
-    uint64 tw;
-    int tl;
-    if (c1 == 0) {
-        tw = (uint64)c0;
-        tl = 1;
-    } else if (__builtin_expect((unsigned)(c1 - '0') <= 9u && t[2] == 0, 1)) {
-        tw = (uint64)c0 | ((uint64)c1 << 8);
-        tl = 2;
-    } else {
-        return RAMFS_NOTMINE;
+    if (__builtin_expect(plen - 17u <= 7u, 1)) {
+        const char *cb = (const char *)pc->bytes;
+        uint64 diff = (*(const uint64 *)n ^ *(const uint64 *)cb) |
+                      (*(const uint64 *)(n + 8) ^ *(const uint64 *)(cb + 8));
+        diff |= (*(const uint64 *)(n + 16) ^ *(const uint64 *)(cb + 16)) & pc->m2;
+        if (__builtin_expect(diff == 0, 1)) {
+            const char *t = n + plen;
+            uint8 c0 = (uint8)t[0];
+            if ((unsigned)(c0 - '0') <= 9u) {
+                uint8 c1 = (uint8)t[1];
+                uint64 tw;
+                int tl;
+                if (c1 == 0) { tw = (uint64)c0; tl = 1; }
+                else if ((unsigned)(c1 - '0') <= 9u && t[2] == 0) {
+                    tw = (uint64)c0 | ((uint64)c1 << 8); tl = 2;
+                } else goto generic_parse;
+                int total = (int)plen + tl;
+                if (__builtin_expect(total < RAMFS_NAMELEN, 1)) {
+                    uint32 ph = pc->ph;
+                    len = total;
+                    hash = ((uint64)ph << 32) | (uint64)(ph ^ (uint32)tw);
+                    goto have_hash;
+                }
+            }
+        }
     }
-    int total = (int)plen + tl;
-    if (__builtin_expect(total >= RAMFS_NAMELEN, 0))
-        return RAMFS_NOTMINE;
-    uint32 ph = pc->ph;
-    uint64 hash = ((uint64)ph << 32) | (uint64)(ph ^ (uint32)tw);
-
+generic_parse:
+    if (ramfs_try_parse_fast(n, &name, &len, &hash) != 0)
+        return unlinkat_slow_tf();
+have_hash:;
     int was_on = ramfs_lock_enter();
     uint32 b = (uint32)hash & (RAMFS_BUCKETS - 1);
     struct ramfs_node **pp = &ramfs_buckets[b];
     struct ramfs_node *nd = *pp;
     while (nd != 0) {
-        if (ramfs_name_eq_node(nd, n, total, hash)) break;
+        if (ramfs_name_eq_node(nd, name, len, hash)) break;
         pp = &nd->next;
         nd = *pp;
     }
     if (nd == 0) {
         ramfs_lock_exit(was_on);
-        return -ENOENT;
+        return (uint64)(int64)-ENOENT;
     }
-    if (nd->isdir) {
+    if (nd->isdir != (want_dir != 0)) {
+        int err = nd->isdir ? -EISDIR : -ENOTDIR;
         ramfs_lock_exit(was_on);
-        return -EISDIR;
+        return (uint64)(int64)err;
     }
     if (nd->refs != 0) {
+        nd->unlinked = 1;
         ramfs_lock_exit(was_on);
-        return RAMFS_NOTMINE;
+        return 0;
     }
     *pp = nd->next;
     char *d = nd->data;
@@ -599,7 +605,6 @@ int ramfs_unlink_user(const char *up, int want_dir) {
         return ramfs_kfree_ret(d);
     return 0;
 }
-
 /* Parse "+ hash a resident /var/tmp path (direct-map alias of a user page,
  * at least 64 bytes readable) without copying it into a kernel buffer. */
 int ramfs_split_user(const char *up, const char **name, int *len,
