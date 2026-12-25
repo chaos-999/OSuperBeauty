@@ -1029,9 +1029,6 @@ void *memmove(void *dst, const void *src, uint n) {
             if (_ie) intr_on();
         }
 #else
-        /* a105: exact 1 KiB record copy (iozone/lmbench/stdio hot path):
-         * fully unrolled one-shot 8-byte load/store pairs, no loop branches. */
-        if (n == 1024) {
         /* Exact 64-byte UDP_RR message copy: 8 unrolled pairs. */
         if (n == 64) {
             ((uint64 *)d)[0] = ((const uint64 *)s)[0];
@@ -1173,6 +1170,9 @@ void *memmove(void *dst, const void *src, uint n) {
             ((uint64 *)d)[124] = ((const uint64 *)s)[124];
             return dst;
         }
+        /* a105: exact 1 KiB record copy (iozone/lmbench/stdio hot path):
+         * fully unrolled one-shot 8-byte load/store pairs, no loop branches. */
+        if (n == 1024) {
 
             ((uint64 *)d)[0] = ((const uint64 *)s)[0];
             ((uint64 *)d)[1] = ((const uint64 *)s)[1];
