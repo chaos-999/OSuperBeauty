@@ -4702,15 +4702,22 @@ uint64 sys_prctl(void) {
     }
 }
 
-uint64 sys_getrusage(void) {
-    int who;
-    uint64 addr;
-    char ru[144];
-    argint(0, &who);
-    argaddr(1, &addr);
+HOT_O3 uint64 sys_getrusage(void) {
+    struct proc *p = myproc();
+    int who = (int)p->trapframe->a0;
+    uint64 addr = p->trapframe->a1;
     if (who != 0 && who != 1 && who != -1) return -EINVAL;
+    /* lmbench start/stop calls getrusage(RUSAGE_SELF, &ru) many times and
+     * only needs the zero-filled buffer: write straight to a resident user
+     * page instead of stack -> copyout. */
+    void *kp = uvm_quick_userptr(p->pagetable, addr, 144, 1);
+    if (kp) {
+        memset(kp, 0, 144);
+        return 0;
+    }
+    char ru[144];
     memset(ru, 0, sizeof(ru));
-    if (copyout(myproc()->pagetable, addr, ru, sizeof(ru)) < 0) return -EFAULT;
+    if (copyout(p->pagetable, addr, ru, sizeof(ru)) < 0) return -EFAULT;
     return 0;
 }
 

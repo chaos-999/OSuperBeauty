@@ -85,6 +85,123 @@ uservec_syscall_entry:
         li.w   $t0, 169
         beq    $a7, $t0, uservec_gettimeofday_fast
         b      uservec_syscall_fast
+uservec_clock_gettime_fast:
+        st.d   $t1, $a0, 96
+        st.d   $t2, $a0, 104
+        st.d   $t3, $a0, 112
+        st.d   $t4, $a0, 120
+        st.d   $t5, $a0, 128
+        st.d   $t6, $a0, 136
+        st.d   $t7, $a0, 144
+        st.d   $t8, $a0, 152
+        move   $t1, $a0
+        csrrd  $t2, LOONGARCH_CSR_SAVE0
+        li.w   $t0, 2
+        bgeu   $t2, $t0, ct_fallback_la
+        move   $t2, $a1
+        beqz   $t2, ct_fallback_la
+#ifdef LA2K1000
+        srli.d $t0, $t2, 39
+#else
+        srli.d $t0, $t2, 46
+#endif
+        bnez   $t0, ct_fallback_la
+        andi   $t0, $t2, 0xfff
+        li.w   $t3, 0xff1
+        bgeu   $t0, $t3, ct_fallback_la
+        ld.d   $t3, $t1, 344
+        ld.d   $t3, $t3, 0
+        srli.d $t0, $t2, 39
+        andi   $t0, $t0, 0x1ff
+        slli.d $t0, $t0, 3
+        add.d  $t0, $t3, $t0
+        ld.d   $t3, $t0, 0
+        andi   $t4, $t3, 0x3ff
+        li.w   $t5, 1
+        bne    $t4, $t5, ct_fallback_la
+        srli.d $t4, $t3, 61
+        bnez   $t4, ct_fallback_la
+        srli.d $t3, $t3, 12
+        slli.d $t3, $t3, 12
+        li.d   $t4, 0x9000000000000000
+        or     $t3, $t3, $t4
+        srli.d $t0, $t2, 30
+        andi   $t0, $t0, 0x1ff
+        slli.d $t0, $t0, 3
+        add.d  $t0, $t3, $t0
+        ld.d   $t3, $t0, 0
+        andi   $t4, $t3, 0x3ff
+        li.w   $t5, 1
+        bne    $t4, $t5, ct_fallback_la
+        srli.d $t4, $t3, 61
+        bnez   $t4, ct_fallback_la
+        srli.d $t3, $t3, 12
+        slli.d $t3, $t3, 12
+        li.d   $t4, 0x9000000000000000
+        or     $t3, $t3, $t4
+        srli.d $t0, $t2, 21
+        andi   $t0, $t0, 0x1ff
+        slli.d $t0, $t0, 3
+        add.d  $t0, $t3, $t0
+        ld.d   $t3, $t0, 0
+        andi   $t4, $t3, 0x3ff
+        li.w   $t5, 1
+        bne    $t4, $t5, ct_fallback_la
+        srli.d $t4, $t3, 61
+        bnez   $t4, ct_fallback_la
+        srli.d $t3, $t3, 12
+        slli.d $t3, $t3, 12
+        li.d   $t4, 0x9000000000000000
+        or     $t3, $t3, $t4
+        srli.d $t0, $t2, 12
+        andi   $t0, $t0, 0x1ff
+        slli.d $t0, $t0, 3
+        add.d  $t0, $t3, $t0
+        ld.d   $t3, $t0, 0
+        li.w   $t4, 0x30d
+        and    $t4, $t3, $t4
+        li.w   $t5, 0x10d
+        bne    $t4, $t5, ct_fallback_la
+        srli.d $t5, $t3, 12
+        slli.d $t5, $t5, 12
+        li.d   $t4, 0x9000000000000000
+        or     $t5, $t5, $t4
+        andi   $t0, $t2, 0xfff
+        add.d  $t5, $t5, $t0
+        rdtime.d $t0, $t3
+        li.d   $t3, 100000000
+        div.d  $t4, $t0, $t3
+        mod.d  $t0, $t0, $t3
+        li.d   $t3, 10
+        mul.d  $t0, $t0, $t3
+        st.d   $t4, $t5, 0
+        st.d   $t0, $t5, 8
+        csrrd  $t2, 0x6
+        addi.d $t2, $t2, 4
+        csrwr  $t2, 0x6
+        csrwr  $t1, LOONGARCH_CSR_SAVE0
+        csrrd  $t0, LOONGARCH_CSR_SAVE0
+        ld.d   $t1, $t0, 96
+        ld.d   $t2, $t0, 104
+        ld.d   $t3, $t0, 112
+        ld.d   $t4, $t0, 120
+        ld.d   $t5, $t0, 128
+        ld.d   $t6, $t0, 136
+        ld.d   $t7, $t0, 144
+        ld.d   $t8, $t0, 152
+        ld.d   $t0, $t0, 88
+        move   $a0, $zero
+        ertn
+ct_fallback_la:
+        ld.d   $t1, $a0, 96
+        ld.d   $t2, $a0, 104
+        ld.d   $t3, $a0, 112
+        ld.d   $t4, $a0, 120
+        ld.d   $t5, $a0, 128
+        ld.d   $t6, $a0, 136
+        ld.d   $t7, $a0, 144
+        ld.d   $t8, $a0, 152
+        b      uservec_syscall_fast
 uservec_gettimeofday_fast:
         st.d   $t1, $a0, 96
         st.d   $t2, $a0, 104
@@ -219,6 +336,8 @@ gtod_fallback_la:
         ld.d   $t8, $a0, 152
         b      uservec_syscall_fast
 uservec_low_nr:
+        li.w   $t0, 113
+        beq    $a7, $t0, uservec_clock_gettime_fast
         li.w   $t0, 62
         bne    $a7, $t0, uservec_syscall_fast
         st.d   $t1, $a0, 96

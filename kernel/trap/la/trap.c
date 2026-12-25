@@ -6,6 +6,7 @@ extern int proc_active_next(int *cur);
 #include "memlayout.h"
 #include "platform.h"
 #include "lock/lock.h"
+#include "lock/fastlock.h"
 #include "proc/proc.h"
 #include "defs.h"
 #include "syscall/syscall.h"
@@ -840,7 +841,7 @@ page_fault_done:
     if (p->killed) exit(-1);
 
     // give up the CPU if this is a timer interrupt.
-    if (which_dev == 2) yield();
+    if (which_dev == 2 && sched_other_runnable()) yield();
 
     if (p->sig_pending || p->sig_suspend_restore) sig_deliver(p);
 
@@ -1048,14 +1049,17 @@ __attribute__((noinline)) uint64 la_user_pf_fast(struct trapframe *tf) {
         }
 #endif
         int batch = 1;
-        uint64 lim = pv->addr + pv->length;
-        uint64 seq = (va_al == p->last_fault_va + PGSIZE)
-                         ? p->anon_batch + 1 : 1;
-        p->anon_batch = seq;
-        if (seq >= 4 && va_al == p->last_fault_va + PGSIZE && lim > va_al) {
-            uint64 rem = (lim - va_al) >> PGSHIFT;
-            if (rem > 64) rem = 64;
-            if (rem > 1) batch = (int)rem;
+        if (__builtin_expect(va_al == p->last_fault_va + PGSIZE, 0)) {
+            uint64 seq = p->anon_batch + 1;
+            p->anon_batch = seq;
+            uint64 lim = pv->addr + pv->length;
+            if (seq >= 4 && lim > va_al) {
+                uint64 rem = (lim - va_al) >> PGSHIFT;
+                if (rem > 64) rem = 64;
+                if (rem > 1) batch = (int)rem;
+            }
+        } else {
+            p->anon_batch = 1;
         }
         p->last_fault_va = va_al + (uint64)(batch - 1) * PGSIZE;
         pte_t *fpt;
@@ -1067,7 +1071,7 @@ __attribute__((noinline)) uint64 la_user_pf_fast(struct trapframe *tf) {
         } else {
             fpt = cpte ? cpte : walk(p->pagetable, va_al, 1);
             if (!fpt || (*fpt & PTE_V)) return 1;
-            void *pa = kalloc();
+            void *pa = kalloc_fault();
             if (!pa) return 1;
             *fpt = PA2PTE((uint64)pa) | perm | PTE_V;
         }
@@ -1087,13 +1091,16 @@ __attribute__((noinline)) uint64 la_user_pf_fast(struct trapframe *tf) {
     perm = PTE_U | PTE_MAT | PTE_P | PTE_D | PTE_W;
 #endif
     int hb = 1;
-    uint64 seq = (va_al == p->last_fault_va + PGSIZE)
-                     ? p->anon_batch + 1 : 1;
-    p->anon_batch = seq;
-    if (seq >= 4 && va_al == p->last_fault_va + PGSIZE && vo->sz > va_al) {
-        uint64 rem = (vo->sz - va_al) >> PGSHIFT;
-        if (rem > 64) rem = 64;
-        if (rem > 1) hb = (int)rem;
+    if (__builtin_expect(va_al == p->last_fault_va + PGSIZE, 0)) {
+        uint64 seq = p->anon_batch + 1;
+        p->anon_batch = seq;
+        if (seq >= 4 && vo->sz > va_al) {
+            uint64 rem = (vo->sz - va_al) >> PGSHIFT;
+            if (rem > 64) rem = 64;
+            if (rem > 1) hb = (int)rem;
+        }
+    } else {
+        p->anon_batch = 1;
     }
     p->last_fault_va = va_al + (uint64)(hb - 1) * PGSIZE;
     pte_t *hpt;
@@ -1105,7 +1112,7 @@ __attribute__((noinline)) uint64 la_user_pf_fast(struct trapframe *tf) {
     } else {
         hpt = cpte ? cpte : walk(p->pagetable, va_al, 1);
         if (!hpt || (*hpt & PTE_V)) return 1;
-        void *hpa = kalloc();
+        void *hpa = kalloc_fault();
         if (!hpa) return 1;
         *hpt = PA2PTE((uint64)hpa) | perm | PTE_V;
     }
@@ -1197,7 +1204,7 @@ void kerneltrap() {
 void machine_trap() { panic("machine error"); }
 
 void clockintr() {
-    acquire(&tickslock);
+    int _tl = fastspin_enter(&tickslock);
     ticks++;
     if (++la_tick20 >= 20) la_tick20 = 0;
     la_rt_window = (la_tick20 == 0);
@@ -1225,7 +1232,7 @@ void clockintr() {
     }
     wakeup(&ticks);
     poll_notify();
-    release(&tickslock);
+    fastspin_exit(&tickslock, _tl);
 
     check_alarms();
 }
@@ -1297,7 +1304,7 @@ int devintr() {
         // timer interrupt,
 
         if (cpuid() == 0) {
-            counter(CLOCK_IRQ);
+            clock_counter++;
             clockintr();
         }
 

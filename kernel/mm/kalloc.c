@@ -813,6 +813,25 @@ void *kalloc_nz(void) {
     return r;
 }
 
+/* Fast path for single-page anonymous faults: pcache hit without the
+ * refill/slow-path stack frame of kalloc().  Falls back to kalloc() on miss. */
+void *kalloc_fault(void) {
+    void *r = 0;
+    int _sl = fastspin_enter(&pcache_lock);
+    if (__builtin_expect(pcache_n > 0, 1)) {
+        r = pcache[--pcache_n];
+        pcache_mark_locked(r);
+    }
+    fastspin_exit(&pcache_lock, _sl);
+    if (__builtin_expect(r == 0, 0))
+        return kalloc();
+    int _sl2 = fastspin_enter(&page_ref_lock);
+    page_ref[pref_idx((uint64)r)] = 1;
+    fastspin_exit(&page_ref_lock, _sl2);
+    page_zero(r);
+    return r;
+}
+
 // Allocate cleared memory
 void *kcalloc(uint n, uint64 size) {
     if (n == 0 || size == 0) return 0;

@@ -323,6 +323,8 @@ uvm_2m_pt_cached(pagetable_t pagetable, uint64 va) {
  * original vm.c implementation. */
 extern uint64 zero_page_phys;
 extern uint64 gt_now_last;
+void *kalloc_fault(void);
+int sched_other_runnable(void);
 static inline __attribute__((always_inline)) void *
 uvm_quick_userptr(pagetable_t pagetable, uint64 va, uint64 len, int write) {
     if (len == 0 || len > PGSIZE || va >= MAXVA) return 0;

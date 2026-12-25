@@ -241,10 +241,12 @@ static void wq_remove(struct proc *p) {
  * other task is runnable, yielding every spin only burns scheduler cycles.
  * Only a hint; races can at worst cause one extra or one missed yield. */
 int sched_other_runnable(void) {
-    if (rt_count > 1 || fresh_count > 0) return 1;
+    if (fresh_count > 0) return 1;
     for (int w = 0; w < NPROC / 64; w++)
         if (cfs_mask[w] != 0) return 1;
-    return 0;
+    struct proc *me = myproc();
+    int base = (me && me->sched_policy != 0) ? 1 : 0;
+    return rt_count > base;
 }
 
 void proc_set_running(struct proc *p) {

@@ -45,6 +45,14 @@ struct uvm_str64_cache_entry {
     uint64 pad[3];
 };
 extern struct uvm_str64_cache_entry uvm_str64_cache[4];
+struct uvm_str64_page_entry {
+    pagetable_t pt;
+    uint64 va;
+    pte_t *slot;
+    pte_t pte;
+    const char *kp;
+};
+extern struct uvm_str64_page_entry uvm_str64_last_page;
 
 static inline __attribute__((always_inline)) const char *
 uvm_user_str64_quick_slow(pagetable_t pt, uint64 va) {
@@ -100,11 +108,25 @@ uvm_user_str64_quick_slow(pagetable_t pt, uint64 va) {
     ce->slot = &leaf[PX(0, va)];
     ce->pte = lp;
     ce->kp = kp;
+    uint64 pg = va & ~(uint64)(PGSIZE - 1);
+    struct uvm_str64_page_entry *pe = &uvm_str64_last_page;
+    pe->pt = pt;
+    pe->va = pg;
+    pe->slot = &leaf[PX(0, pg)];
+    pe->pte = lp;
+    pe->kp = kp - (va - pg);
     return kp;
 }
 
 static inline __attribute__((always_inline)) const char *
 uvm_user_str64_quick(pagetable_t pt, uint64 va) {
+    uint64 off = va & (uint64)(PGSIZE - 1);
+    if (__builtin_expect(off <= PGSIZE - 64, 1)) {
+        uint64 pg = va - off;
+        struct uvm_str64_page_entry *pe = &uvm_str64_last_page;
+        if (pe->pt == pt && pe->va == pg && *pe->slot == pe->pte)
+            return pe->kp + off;
+    }
     struct uvm_str64_cache_entry *ce =
         &uvm_str64_cache[((va >> 12) ^ ((uint64)pt >> 12)) & 3];
     if (__builtin_expect(ce->pt == pt && ce->va == va &&
