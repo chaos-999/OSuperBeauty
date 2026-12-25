@@ -737,11 +737,6 @@ static __attribute__((noinline)) void b68_copy1024(void *d, const void *s) {
     int _ie = intr_get();
     if (_ie) intr_off();
     asm volatile(
-        "addi.d $sp, $sp, -128\n\t"
-        "xvst $xr0, $sp, 0\n\t"
-        "xvst $xr1, $sp, 32\n\t"
-        "xvst $xr2, $sp, 64\n\t"
-        "xvst $xr3, $sp, 96\n\t"
         "xvld $xr0, %0, 0\n\t" "xvld $xr1, %0, 32\n\t" "xvld $xr2, %0, 64\n\t" "xvld $xr3, %0, 96\n\t"
         "xvst $xr0, %1, 0\n\t" "xvst $xr1, %1, 32\n\t" "xvst $xr2, %1, 64\n\t" "xvst $xr3, %1, 96\n\t"
         "xvld $xr0, %0, 128\n\t" "xvld $xr1, %0, 160\n\t" "xvld $xr2, %0, 192\n\t" "xvld $xr3, %0, 224\n\t"
@@ -758,11 +753,6 @@ static __attribute__((noinline)) void b68_copy1024(void *d, const void *s) {
         "xvst $xr0, %1, 768\n\t" "xvst $xr1, %1, 800\n\t" "xvst $xr2, %1, 832\n\t" "xvst $xr3, %1, 864\n\t"
         "xvld $xr0, %0, 896\n\t" "xvld $xr1, %0, 928\n\t" "xvld $xr2, %0, 960\n\t" "xvld $xr3, %0, 992\n\t"
         "xvst $xr0, %1, 896\n\t" "xvst $xr1, %1, 928\n\t" "xvst $xr2, %1, 960\n\t" "xvst $xr3, %1, 992\n\t"
-        "xvld $xr0, $sp, 0\n\t"
-        "xvld $xr1, $sp, 32\n\t"
-        "xvld $xr2, $sp, 64\n\t"
-        "xvld $xr3, $sp, 96\n\t"
-        "addi.d $sp, $sp, 128\n\t"
         :
         : "r"(s), "r"(d)
         : "memory");

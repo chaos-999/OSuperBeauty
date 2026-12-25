@@ -812,8 +812,30 @@ int map_anon_batch_alloc(pagetable_t pagetable, uint64 va, int n, int perm) {
         for (int i = 0; i < got; i++) kfree(pages[i]);
         return -1;
     }
-    pte_t *l0 = 0;
+    uint64 base = va & ~(uint64)UVM_CHUNK_MASK;
     int i = 0;
+    if (__builtin_expect(va + (uint64)n * PGSIZE <= base + (1UL << 21), 1)) {
+        int li0 = PX(0, va);
+        pte_t *l0 = uvm_2m_pt_cached(pagetable, base);
+        if (l0 == 0) {
+            pte_t *p0 = walk(pagetable, va, 1);
+            if (p0 == 0) goto fail;
+            l0 = p0 - li0;
+        }
+        int mapped = 0;
+        for (int i = 0; i < n; i++) {
+            pte_t *pte = &l0[li0 + i];
+            if (*pte & PTE_V) goto fail_fast;
+            *pte = PA2PTE((uint64)pages[i]) | perm | PTE_V;
+            mapped++;
+        }
+        return 0;
+fail_fast:
+        for (int j = 0; j < mapped; j++) l0[li0 + j] = 0;
+        for (int j = 0; j < n; j++) kfree(pages[j]);
+        return -1;
+    }
+    pte_t *l0 = 0;
     for (; i < n; i++) {
         uint64 a = va + (uint64)i * PGSIZE;
         int li = PX(0, a);

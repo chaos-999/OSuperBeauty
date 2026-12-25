@@ -976,7 +976,17 @@ __attribute__((noinline)) uint64 rv_user_pf_fast(struct trapframe *tf) {
             if (!pa) return 1;
             *fpt = PA2PTE((uint64)pa) | perm | PTE_V;
         }
-        vma_note_mapped_fast(pv, va_al, (uint64)batch * PGSIZE);
+        {
+            uint64 _hi = va_al + (uint64)batch * PGSIZE;
+            if (!pv->mapped) {
+                pv->mapped = 1;
+                pv->mapped_lo = va_al;
+                pv->mapped_hi = _hi;
+            } else {
+                if (va_al < pv->mapped_lo) pv->mapped_lo = va_al;
+                if (_hi > pv->mapped_hi) pv->mapped_hi = _hi;
+            }
+        }
         p->fault_cnt = 0;
         return 0;
     }

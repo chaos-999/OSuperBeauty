@@ -1075,7 +1075,17 @@ __attribute__((noinline)) uint64 la_user_pf_fast(struct trapframe *tf) {
             if (!pa) return 1;
             *fpt = PA2PTE((uint64)pa) | perm | PTE_V;
         }
-        vma_note_mapped_fast(pv, va_al, (uint64)batch * PGSIZE);
+        {
+            uint64 _hi = va_al + (uint64)batch * PGSIZE;
+            if (!pv->mapped) {
+                pv->mapped = 1;
+                pv->mapped_lo = va_al;
+                pv->mapped_hi = _hi;
+            } else {
+                if (va_al < pv->mapped_lo) pv->mapped_lo = va_al;
+                if (_hi > pv->mapped_hi) pv->mapped_hi = _hi;
+            }
+        }
         p->fault_cnt = 0;
         uint64 pair = va & ~0x1fffull;
         pte_t *tb = fpt - PX(0, va_al);

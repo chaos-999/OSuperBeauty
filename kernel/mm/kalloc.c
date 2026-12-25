@@ -152,8 +152,6 @@ static inline __attribute__((always_inline)) void page_zero(void *dst) {
     if (_ie) intr_off();
     char *d2 = (char *)dst + 2048;
     asm volatile(
-        "addi.d $sp, $sp, -32\n\t"
-        "xvst $xr0, $sp, 0\n\t"
         "xvxor.v $xr0, $xr0, $xr0\n\t"
         ::: "memory");
     asm volatile(
@@ -288,18 +286,12 @@ static inline __attribute__((always_inline)) void page_zero(void *dst) {
         :
         : "r"(dst), "r"(d2)
         : "memory");
-    asm volatile(
-        "xvld $xr0, $sp, 0\n\t"
-        "addi.d $sp, $sp, 32\n\t"
-        ::: "memory");
     if (_ie) intr_on();
 }
 static inline void page_zero_batch(void **out, int got) {
     int _ie = intr_get();
     if (_ie) intr_off();
     asm volatile(
-        "addi.d $sp, $sp, -32\n\t"
-        "xvst $xr0, $sp, 0\n\t"
         "xvxor.v $xr0, $xr0, $xr0\n\t"
         ::: "memory");
     for (int i = 0; i < got; i++) {
@@ -438,10 +430,6 @@ static inline void page_zero_batch(void **out, int got) {
             : "r"(dst), "r"(d2)
             : "memory");
     }
-    asm volatile(
-        "xvld $xr0, $sp, 0\n\t"
-        "addi.d $sp, $sp, 32\n\t"
-        ::: "memory");
     if (_ie) intr_on();
 }
 #endif

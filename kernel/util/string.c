@@ -222,8 +222,6 @@ void *memset(void *dst, int c, uint n) {
         int _ie = intr_get();
         if (_ie) intr_off();
         asm volatile(
-            "addi.d $sp, $sp, -32\n\t"
-            "xvst $xr0, $sp, 0\n\t"
             "xvxor.v $xr0, $xr0, $xr0\n\t"
             ::: "memory");
         asm volatile(
@@ -248,10 +246,6 @@ void *memset(void *dst, int c, uint n) {
             :
             : "r"(cdst)
             : "memory");
-        asm volatile(
-            "xvld $xr0, $sp, 0\n\t"
-            "addi.d $sp, $sp, 32\n\t"
-            ::: "memory");
         if (_ie) intr_on();
         return dst;
     }
@@ -260,8 +254,6 @@ void *memset(void *dst, int c, uint n) {
         int _ie = intr_get();
         if (_ie) intr_off();
         asm volatile(
-            "addi.d $sp, $sp, -32\n\t"
-            "xvst $xr0, $sp, 0\n\t"
             "xvxor.v $xr0, $xr0, $xr0\n\t"
             ::: "memory");
         asm volatile(
@@ -300,10 +292,6 @@ void *memset(void *dst, int c, uint n) {
             :
             : "r"(cdst)
             : "memory");
-        asm volatile(
-            "xvld $xr0, $sp, 0\n\t"
-            "addi.d $sp, $sp, 32\n\t"
-            ::: "memory");
         if (_ie) intr_on();
         return dst;
     }
@@ -313,8 +301,6 @@ void *memset(void *dst, int c, uint n) {
         int _ie = intr_get();
         if (_ie) intr_off();
         asm volatile(
-            "addi.d $sp, $sp, -32\n\t"
-            "xvst $xr0, $sp, 0\n\t"
             "xvxor.v $xr0, $xr0, $xr0\n\t"
             ::: "memory");
         uchar *d2 = cdst + 2048;
@@ -450,10 +436,6 @@ void *memset(void *dst, int c, uint n) {
             :
             : "r"(cdst), "r"(d2)
             : "memory");
-        asm volatile(
-            "xvld $xr0, $sp, 0\n\t"
-            "addi.d $sp, $sp, 32\n\t"
-            ::: "memory");
         if (_ie) intr_on();
         return dst;
     }
@@ -467,10 +449,6 @@ void *memset(void *dst, int c, uint n) {
         /* Preserve the user's vector/FP register state: xr0 aliases the
          * FP/vector register file on LoongArch, so kernel vector fills must
          * not clobber it across syscalls. */
-        asm volatile(
-            "addi.d $sp, $sp, -32\n\t"
-            "xvst $xr0, $sp, 0\n\t"
-            ::: "memory");
         asm volatile("xvxor.v $xr0, $xr0, $xr0\n\t" ::: "memory");
 #pragma GCC unroll 1
         while (n >= 1024) {
@@ -536,10 +514,6 @@ void *memset(void *dst, int c, uint n) {
             cdst += 32;
             n -= 32;
         }
-        asm volatile(
-            "xvld $xr0, $sp, 0\n\t"
-            "addi.d $sp, $sp, 32\n\t"
-            ::: "memory");
         if (_ie) intr_on();
         while (n >= 8) { *(uint64 *)cdst = 0; cdst += 8; n -= 8; }
         if (n >= 4) { *(uint32 *)cdst = 0; cdst += 4; n -= 4; }
@@ -658,11 +632,6 @@ int mem_is_zero(const void *ptr, uint64 n) {
     if (n >= 32) {
         int _ie = intr_get();
         if (_ie) intr_off();
-        asm volatile(
-            "addi.d $sp, $sp, -64\n\t"
-            "xvst $xr0, $sp, 0\n\t"
-            "xvst $xr1, $sp, 32\n\t"
-            ::: "memory");
         asm volatile("xvxor.v $xr0, $xr0, $xr0\n\t" ::: "memory");
 #pragma GCC unroll 1
         while (n >= 1024) {
@@ -742,11 +711,6 @@ int mem_is_zero(const void *ptr, uint64 n) {
             : "=r"(w0), "=r"(w1), "=r"(w2), "=r"(w3)
             :
             : "memory");
-        asm volatile(
-            "xvld $xr0, $sp, 0\n\t"
-            "xvld $xr1, $sp, 32\n\t"
-            "addi.d $sp, $sp, 64\n\t"
-            ::: "memory");
         if (_ie) intr_on();
         acc = w0 | w1 | w2 | w3;
     }
@@ -833,10 +797,6 @@ void *memmove(void *dst, const void *src, uint n) {
             int _ie = intr_get();
             if (_ie) intr_off();
             asm volatile(
-                "addi.d $sp, $sp, -32\n\t"
-                "xvst $xr0, $sp, 0\n\t"
-                ::: "memory");
-            asm volatile(
                     "xvld $xr0, %0, 0\n\t" "xvst $xr0, %1, 0\n\t"
                     "xvld $xr0, %0, 32\n\t" "xvst $xr0, %1, 32\n\t"
                     "xvld $xr0, %0, 64\n\t" "xvst $xr0, %1, 64\n\t"
@@ -872,27 +832,12 @@ void *memmove(void *dst, const void *src, uint n) {
                 : "r"(s), "r"(d)
                 : "memory");
             ((uint64 *)d)[124] = ((const uint64 *)s)[124];
-            asm volatile(
-                "xvld $xr0, $sp, 0\n\t"
-                "addi.d $sp, $sp, 32\n\t"
-                ::: "memory");
             if (_ie) intr_on();
             return dst;
         }
         if (n >= 1024) {
             int _ie = intr_get();
             if (_ie) intr_off();
-            asm volatile(
-                "addi.d $sp, $sp, -256\n\t"
-                "xvst $xr0, $sp, 0\n\t"
-                "xvst $xr1, $sp, 32\n\t"
-                "xvst $xr2, $sp, 64\n\t"
-                "xvst $xr3, $sp, 96\n\t"
-                "xvst $xr4, $sp, 128\n\t"
-                "xvst $xr5, $sp, 160\n\t"
-                "xvst $xr6, $sp, 192\n\t"
-                "xvst $xr7, $sp, 224\n\t"
-                ::: "memory");
 #pragma GCC unroll 1
             while (n >= 1024) {
                 asm volatile(
@@ -959,28 +904,10 @@ void *memmove(void *dst, const void *src, uint n) {
                     : "memory");
                 d += 32; s += 32; n -= 32;
             }
-            asm volatile(
-                "xvld $xr0, $sp, 0\n\t"
-                "xvld $xr1, $sp, 32\n\t"
-                "xvld $xr2, $sp, 64\n\t"
-                "xvld $xr3, $sp, 96\n\t"
-                "xvld $xr4, $sp, 128\n\t"
-                "xvld $xr5, $sp, 160\n\t"
-                "xvld $xr6, $sp, 192\n\t"
-                "xvld $xr7, $sp, 224\n\t"
-                "addi.d $sp, $sp, 256\n\t"
-                ::: "memory");
             if (_ie) intr_on();
         } else if (n >= 256) {
             int _ie = intr_get();
             if (_ie) intr_off();
-            asm volatile(
-                "addi.d $sp, $sp, -128\n\t"
-                "xvst $xr0, $sp, 0\n\t"
-                "xvst $xr1, $sp, 32\n\t"
-                "xvst $xr2, $sp, 64\n\t"
-                "xvst $xr3, $sp, 96\n\t"
-                ::: "memory");
 #pragma GCC unroll 1
             while (n >= 128) {
                 asm volatile(
@@ -1003,21 +930,10 @@ void *memmove(void *dst, const void *src, uint n) {
                     : "memory");
                 d += 32; s += 32; n -= 32;
             }
-            asm volatile(
-                "xvld $xr0, $sp, 0\n\t"
-                "xvld $xr1, $sp, 32\n\t"
-                "xvld $xr2, $sp, 64\n\t"
-                "xvld $xr3, $sp, 96\n\t"
-                "addi.d $sp, $sp, 128\n\t"
-                ::: "memory");
             if (_ie) intr_on();
         } else if (n >= 32) {
             int _ie = intr_get();
             if (_ie) intr_off();
-            asm volatile(
-                "addi.d $sp, $sp, -32\n\t"
-                "xvst $xr0, $sp, 0\n\t"
-                ::: "memory");
 #pragma GCC unroll 1
             while (n >= 32) {
                 asm volatile(
@@ -1028,10 +944,6 @@ void *memmove(void *dst, const void *src, uint n) {
                     : "memory");
                 d += 32; s += 32; n -= 32;
             }
-            asm volatile(
-                "xvld $xr0, $sp, 0\n\t"
-                "addi.d $sp, $sp, 32\n\t"
-                ::: "memory");
             if (_ie) intr_on();
         }
 #else

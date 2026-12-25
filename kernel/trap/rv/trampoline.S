@@ -98,90 +98,6 @@ uservec_syscall_entry:
         li t0, 169
         beq a7, t0, uservec_gettimeofday_fast
         j uservec_syscall_fast
-uservec_clock_gettime_fast:
-        sd t1, 80(a0)
-        sd t2, 88(a0)
-        sd t3, 256(a0)
-        sd t4, 264(a0)
-        sd t5, 272(a0)
-        sd t6, 280(a0)
-        mv t1, a0
-        csrr t2, sscratch
-        li t0, 2
-        bgeu t2, t0, ct_fallback
-        mv t2, a1
-        beqz t2, ct_fallback
-        srli t0, t2, 38
-        bnez t0, ct_fallback
-        slli t0, t2, 52
-        srli t0, t0, 52
-        li t3, 0xff0
-        bgtu t0, t3, ct_fallback
-        ld t3, 344(t1)
-        ld t3, 0(t3)
-        srli t0, t2, 30
-        andi t0, t0, 0x1ff
-        slli t0, t0, 3
-        add t0, t3, t0
-        ld t3, 0(t0)
-        andi t0, t3, 0x3ff
-        li t4, 1
-        bne t0, t4, ct_fallback
-        srli t3, t3, 10
-        slli t3, t3, 12
-        srli t0, t2, 21
-        andi t0, t0, 0x1ff
-        slli t0, t0, 3
-        add t0, t3, t0
-        ld t3, 0(t0)
-        andi t0, t3, 0x3ff
-        li t4, 1
-        bne t0, t4, ct_fallback
-        srli t3, t3, 10
-        slli t3, t3, 12
-        srli t0, t2, 12
-        andi t0, t0, 0x1ff
-        slli t0, t0, 3
-        add t0, t3, t0
-        ld t3, 0(t0)
-        li t4, 0x115
-        and t0, t3, t4
-        li t4, 0x15
-        bne t0, t4, ct_fallback
-        srli t5, t3, 10
-        slli t5, t5, 12
-        slli t0, t2, 52
-        srli t0, t0, 52
-        add t5, t5, t0
-        rdtime t0
-        li t3, 10000000
-        divu t4, t0, t3
-        remu t0, t0, t3
-        li t3, 100
-        mul t0, t0, t3
-        sd t4, 0(t5)
-        sd t0, 8(t5)
-        csrr t2, sepc
-        addi t2, t2, 4
-        csrw sepc, t2
-        csrw sscratch, t1
-        ld t0, 72(t1)
-        ld t2, 88(t1)
-        ld t3, 256(t1)
-        ld t4, 264(t1)
-        ld t5, 272(t1)
-        ld t6, 280(t1)
-        ld t1, 80(t1)
-        li a0, 0
-        sret
-ct_fallback:
-        ld t1, 80(a0)
-        ld t2, 88(a0)
-        ld t3, 256(a0)
-        ld t4, 264(a0)
-        ld t5, 272(a0)
-        ld t6, 280(a0)
-        j uservec_syscall_fast
 uservec_gettimeofday_fast:
         # save user t1..t6 (t0 was saved by uservec entry); a0 is trapframe
         sd t1, 80(a0)
@@ -280,8 +196,6 @@ gtod_fallback:
         ld t6, 280(a0)
         j uservec_syscall_fast
 uservec_low_nr:
-        li t0, 113
-        beq a7, t0, uservec_clock_gettime_fast
         li t0, 62
         bne a7, t0, uservec_syscall_fast
         # lseek(fd, off, SEEK_SET) on an FD_REG file.  Arguments are still
