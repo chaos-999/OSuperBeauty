@@ -905,6 +905,90 @@ struct trapfast_ret usertrap_fast(struct trapframe *tf) {
  * Return next == 0 so trampoline jumps userret_fast: the C ABI guarantees
  * the hardware callee-saved registers still hold the user values that
  * sig_handler_entry() leaves untouched in the trapframe. */
+/*
+ * Lean anonymous page-fault handler for the trampoline fast path (page
+ * faults only).  The trampoline saves the same caller-saved register set as
+ * a fast syscall (C preserves s0-s11/gp/tp), so we avoid the full 31-register
+ * trapframe round trip here.  Returns 0 when the fault was resolved and the
+ * instruction can be retried; returns 1 when the normal slow trap is needed.
+ */
+__attribute__((noinline)) uint64 rv_user_pf_fast(struct trapframe *tf) {
+    struct proc *p = (struct proc *)tf->cached_proc;
+    if (p->fast_flags || need_resched) return 1;
+    uint64 scause = r_scause();
+    if (scause != 13 && scause != 15) return 1;
+    uint64 va = r_stval();
+    if (va >= MAXVA) return 1;
+    uint64 va_al = PGROUNDDOWN(va);
+    struct proc *vo = proc_vma_owner(p);
+    struct vma *pv = 0;
+    {
+        int vh = p->vma_my_hint;
+        if ((uint)vh < (uint)vo->vma_n) {
+            struct vma *h = &vo->vmas[vh];
+            if (h->valid == 1 && va >= h->addr && va < h->addr + h->length)
+                pv = h;
+        }
+    }
+    if (!pv) pv = findvma(p, va);
+    pte_t *cpte = walk(p->pagetable, va_al, 0);
+    if (pv) {
+        if (pv->f != NULL || !(pv->prot & PROT_WRITE)) return 1;
+        if (scause == 15 && cpte && (*cpte & PTE_V) && (*cpte & PTE_COW)) {
+            if (cow_break(p->pagetable, va) == 0) return 0;
+            return 1;
+        }
+        pte_t *fpt = cpte ? cpte : walk(p->pagetable, va_al, 1);
+        if (!fpt || (*fpt & PTE_V)) return 1;
+        int perm = PTE_U;
+        if (pv->prot & PROT_READ) perm |= PTE_R;
+        if (pv->prot & PROT_WRITE) perm |= PTE_W | PTE_R;
+        if (pv->prot & PROT_EXEC) perm |= PTE_X | PTE_R;
+        int batch = 1;
+        uint64 lim = pv->addr + pv->length;
+        uint64 seq = (va_al == p->last_fault_va + PGSIZE)
+                         ? p->anon_batch + 1 : 1;
+        p->anon_batch = seq;
+        if (seq >= 4 && va_al == p->last_fault_va + PGSIZE && lim > va_al) {
+            uint64 rem = (lim - va_al) >> PGSHIFT;
+            if (rem > 64) rem = 64;
+            if (rem > 1) batch = (int)rem;
+        }
+        p->last_fault_va = va_al + (uint64)(batch - 1) * PGSIZE;
+        void *pa = kalloc();
+        if (!pa) return 1;
+        *fpt = PA2PTE((uint64)pa) | perm | PTE_V;
+        if (batch > 1)
+            map_anon_batch(p->pagetable, va_al + PGSIZE, batch - 1, perm);
+        vma_note_mapped_fast(pv, va_al, (uint64)batch * PGSIZE);
+        p->fault_cnt = 0;
+        return 0;
+    }
+    if (!(scause != 12 && vo->heap_start != 0 &&
+          va >= vo->heap_start && va < vo->sz))
+        return 1;
+    pte_t *hpt = cpte ? cpte : walk(p->pagetable, va_al, 1);
+    if (!hpt || (*hpt & PTE_V)) return 1;
+    int hb = 1;
+    uint64 seq = (va_al == p->last_fault_va + PGSIZE)
+                     ? p->anon_batch + 1 : 1;
+    p->anon_batch = seq;
+    if (seq >= 4 && va_al == p->last_fault_va + PGSIZE && vo->sz > va_al) {
+        uint64 rem = (vo->sz - va_al) >> PGSHIFT;
+        if (rem > 64) rem = 64;
+        if (rem > 1) hb = (int)rem;
+    }
+    p->last_fault_va = va_al + (uint64)(hb - 1) * PGSIZE;
+    void *hpa = kalloc();
+    if (!hpa) return 1;
+    *hpt = PA2PTE((uint64)hpa) | PTE_U | PTE_R | PTE_W | PTE_V;
+    if (hb > 1)
+        map_anon_batch(p->pagetable, va_al + PGSIZE, hb - 1,
+                       PTE_U | PTE_R | PTE_W);
+    p->fault_cnt = 0;
+    return 0;
+}
+
 struct trapfast_ret usertrap_fast_finish(struct trapframe *tf) {
     struct proc *p = myproc();
     struct trapfast_ret r;

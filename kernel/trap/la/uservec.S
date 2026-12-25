@@ -29,8 +29,48 @@ uservec:
         csrrd  $t0, LOONGARCH_CSR_ESTAT
         bstrpick.d $t0, $t0, 0x15, 0x10
         addi.w $t0, $t0, -11
-        bnez   $t0, uservec_full
-
+        beqz   $t0, uservec_syscall_entry
+        addi.w $t0, $t0, 10
+        li.w   $t1, 4
+        bgeu   $t0, $t1, uservec_full
+        // page fault ecode 1/2/3/4: lean handler
+uservec_pf:
+        csrrd  $t0, LOONGARCH_CSR_SAVE0
+        st.d   $t0, $a0, 24
+        st.d   $ra, $a0, 0
+        st.d   $sp, $a0, 16
+        st.d   $a1, $a0, 32
+        st.d   $a2, $a0, 40
+        st.d   $a3, $a0, 48
+        st.d   $a4, $a0, 56
+        st.d   $a5, $a0, 64
+        st.d   $a6, $a0, 72
+        st.d   $a7, $a0, 80
+        st.d   $t1, $a0, 96
+        st.d   $t2, $a0, 104
+        st.d   $t3, $a0, 112
+        st.d   $t4, $a0, 120
+        st.d   $t5, $a0, 128
+        st.d   $t6, $a0, 136
+        st.d   $t7, $a0, 144
+        st.d   $t8, $a0, 152
+        st.d   $s0, $a0, 176
+        move   $s0, $a0
+        ld.d   $sp, $a0, 248
+        ld.d   $t0, $a0, 336
+        jirl   $ra, $t0, 0
+        bnez   $a0, uservec_pf_slow
+        move   $t1, $s0
+        ld.d   $s0, $t1, 176
+        move   $a0, $t1
+        b      userret_fast
+uservec_pf_slow:
+        move   $t1, $s0
+        ld.d   $s0, $t1, 176
+        ld.d   $a1, $t1, 256
+        move   $a0, $t1
+        b      fast_slow
+uservec_syscall_entry:
         # Direct asm fast path for getpid(172)/getppid(110)/gettid(178).
         li.w   $t0, 172
         blt    $a7, $t0, uservec_low_nr

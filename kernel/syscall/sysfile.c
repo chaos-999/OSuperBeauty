@@ -382,6 +382,11 @@ HOT_O3 uint64 sys_read(void) {
         if (f->f_extfile && ext4_is_dir_handle(f->f_extfile)) return -EISDIR;
         return socket_read(f->f_socket, addr, n);
     }
+    if (f->f_type == FD_RAMFS) {
+        if (f->f_flags & O_WRONLY) return -EBADF;
+        if (f->f_extfile && ext4_is_dir_handle(f->f_extfile)) return -EISDIR;
+        return ramfs_read_file(f, 1, addr, n);
+    }
     return sys_read_other(p, f, addr, n);
 }
 
@@ -497,6 +502,11 @@ HOT_O3 uint64 sys_write(void) {
         if (f->f_extfile && ext4_is_dir_handle(f->f_extfile)) return -EISDIR;
         return socket_write(f->f_socket, addr, n);
     }
+    if (f->f_type == FD_RAMFS) {
+        if (!(f->f_flags & (O_WRONLY | O_RDWR))) return -EBADF;
+        if (f->f_extfile && ext4_is_dir_handle(f->f_extfile)) return -EISDIR;
+        return ramfs_write_file(f, 1, addr, n);
+    }
     return sys_write_other(p, f, addr, n);
 }
 
@@ -531,7 +541,8 @@ HOT_O3 uint64 sys_close(void) {
             f->f_pipe = 0;
             f->f_socket = 0;
             f->private_data = 0;
-            ramfs_close_private(pd);
+            if (!ramfs_close_fast(pd))
+                ramfs_close_private(pd);
             return 0;
         }
         fileclose(f);

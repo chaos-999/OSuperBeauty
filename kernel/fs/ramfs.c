@@ -31,35 +31,12 @@
 #include "proc/proc.h"
 #include "fs/ramfs.h"
 
-#define RAMFS_NAMELEN 48
 #define RAMFS_MAX_NODES 131072
 #define RAMFS_BUCKETS 16384
 #define RAMFS_DEV 0x5246
 #define RAMFS_PREFIX "/var/tmp/"
 #define RAMFS_PREFIX_LEN 9
 
-struct ramfs_node {
-    char *data; /* NULL: content is all zero up to size */
-    struct ramfs_node *next;
-    uint64 size;
-    uint64 cap;
-    uint64 ino;
-    uint64 nhash;   /* 64-bit name fingerprint, avoids strcmp on misses */
-    uint64 atime;
-    uint64 mtime;
-    uint64 ctime;
-    uint32 uid;
-    uint32 gid;
-    uint16 mode;
-    uint8 used;
-    uint8 isdir;
-    uint8 unlinked;
-    uint8 pad;
-    int refs;
-    uint8 nlen;
-    uint8 nshift;   /* (7 - ((len-1)&7)) * 8, mask shift for last word */
-    char name[RAMFS_NAMELEN] __attribute__((aligned(8)));
-};
 
 static struct ramfs_node ramfs_nodes[RAMFS_MAX_NODES];
 static struct ramfs_node *ramfs_free;
@@ -587,9 +564,7 @@ ramfs_alloc_node_h(const char *name, int len, int isdir,
     n->data = 0;
     n->size = 0;
     n->cap = 0;
-    ramfs_copy_name(n->name, name, len);
     n->nlen = (uint8)len;
-    n->nshift = (uint8)((7 - ((len - 1) & 7)) * 8);
     n->nhash = nhash;
     n->isdir = (uint8)(isdir != 0);
     n->unlinked = 0;
@@ -1416,9 +1391,7 @@ int ramfs_rename_path(const char *oldpath, const char *newpath) {
     }
     ramfs_detach(od);
     od->unlinked = 0;
-    ramfs_copy_name(od->name, nname, nlen);
     od->nlen = (uint8)nlen;
-    od->nshift = (uint8)((7 - ((nlen - 1) & 7)) * 8);
     od->nhash = nh;
     uint32 h = ramfs_bucket(nh);
     od->next = ramfs_buckets[h];

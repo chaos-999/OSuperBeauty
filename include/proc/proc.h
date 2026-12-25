@@ -188,6 +188,7 @@ struct trapframe {
     /* 312 */ uint64 fast_kernel_ie;
     /* 320 */ uint64 fast_need_resched;
     /* 328 */ uint64 fast_post_slow;
+    /* 336 */ uint64 fast_pf_fast;   // lean user page-fault handler (RV)
 };
 #elif defined(LOONGARCH)
 struct trapframe {
@@ -233,6 +234,7 @@ struct trapframe {
     /* 312 */ uint64 fast_kernel_ie;
     /* 320 */ uint64 fast_need_resched;
     /* 328 */ uint64 fast_post_slow;
+    /* 336 */ uint64 fast_pf_fast;   // lean user page-fault handler (RV)
 };
 #endif
 

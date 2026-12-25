@@ -979,6 +979,118 @@ void trapframedump(void) {
 //
 // return to user space
 //
+/*
+ * Lean LoongArch anonymous page-fault handler for the trampoline fast path.
+ * Mirrors rv_user_pf_fast(): returns 0 when handled (instruction retried),
+ * 1 to fall back to the full trap path.
+ */
+__attribute__((noinline)) uint64 la_user_pf_fast(struct trapframe *tf) {
+    struct proc *p = (struct proc *)tf->cached_proc;
+    if (p->fast_flags || need_resched) return 1;
+    uint32 ecode = (r_csr_estat() & CSR_ESTAT_ECODE) >> 16;
+    if (ecode != 0x1 && ecode != 0x2 && ecode != 0x4) return 1;
+    uint64 va = r_csr_badv();
+    if (va >= MAXVA) return 1;
+    uint64 va_al = PGROUNDDOWN(va);
+    struct proc *vo = proc_vma_owner(p);
+    struct vma *pv = 0;
+    {
+        int vh = p->vma_my_hint;
+        if ((uint)vh < (uint)vo->vma_n) {
+            struct vma *h = &vo->vmas[vh];
+            if (h->valid == 1 && va >= h->addr && va < h->addr + h->length)
+                pv = h;
+        }
+    }
+    if (!pv) pv = findvma(p, va);
+    pte_t *cpte = walk(p->pagetable, va_al, 0);
+    if (ecode == 0x2 || ecode == 0x4) {
+        if (pv && !(pv->prot & PROT_WRITE)) return 1;
+        if (cpte && (*cpte & PTE_V) && (*cpte & PTE_COW)) {
+            if (cow_break(p->pagetable, va) == 0) return 0;
+            return 1;
+        }
+        if (ecode == 0x4 && cpte && (*cpte & PTE_V) && (*cpte & PTE_W))
+            return 1;
+    }
+    int perm;
+    int in_dblk = 0;
+#ifdef LOONGARCH
+    if (!pv && p->lamm && !p->lamm->dheap_disabled && p->lamm->dheap_va &&
+        va_al >= p->lamm->dheap_va &&
+        va_al < p->lamm->dheap_va + LA_DBLOCK_SIZE)
+        in_dblk = 1;
+#endif
+    if (pv) {
+        if (pv->f != NULL || !(pv->prot & PROT_WRITE)) return 1;
+        pte_t *fpt = cpte ? cpte : walk(p->pagetable, va_al, 1);
+        if (!fpt || (*fpt & PTE_V)) return 1;
+#if defined(LOONGARCH) && defined(LA2K1000)
+        perm = PTE_P | PTE_PLV | PTE_MAT;
+        if (!(pv->prot & PROT_READ)) perm |= PTE_NR;
+        if (pv->prot & PROT_WRITE) perm |= PTE_W | PTE_D;
+        if (!(pv->prot & PROT_EXEC)) perm |= PTE_NX;
+#else
+        perm = PTE_U | PTE_MAT | PTE_P;
+        if (!(pv->prot & PROT_READ)) perm |= PTE_NR;
+        if (pv->prot & PROT_WRITE) perm |= PTE_W | PTE_D;
+        if (!(pv->prot & PROT_EXEC)) perm |= PTE_NX;
+#endif
+        int batch = 1;
+        uint64 lim = pv->addr + pv->length;
+        uint64 seq = (va_al == p->last_fault_va + PGSIZE)
+                         ? p->anon_batch + 1 : 1;
+        p->anon_batch = seq;
+        if (seq >= 4 && va_al == p->last_fault_va + PGSIZE && lim > va_al) {
+            uint64 rem = (lim - va_al) >> PGSHIFT;
+            if (rem > 64) rem = 64;
+            if (rem > 1) batch = (int)rem;
+        }
+        p->last_fault_va = va_al + (uint64)(batch - 1) * PGSIZE;
+        void *pa = kalloc();
+        if (!pa) return 1;
+        *fpt = PA2PTE((uint64)pa) | perm | PTE_V;
+        if (batch > 1)
+            map_anon_batch(p->pagetable, va_al + PGSIZE, batch - 1, perm);
+        vma_note_mapped_fast(pv, va_al, (uint64)batch * PGSIZE);
+        p->fault_cnt = 0;
+        uint64 pair = va & ~0x1fffull;
+        pte_t *tb = fpt - PX(0, va_al);
+        la_tlb_update_pair(pair, tb[PX(0, pair)], tb[PX(0, pair) + 1]);
+        return 0;
+    }
+    if (in_dblk || !(ecode != 0x3 && vo->heap_start != 0 &&
+          va >= vo->heap_start && va < vo->sz))
+        return 1;
+    pte_t *hpt = cpte ? cpte : walk(p->pagetable, va_al, 1);
+    if (!hpt || (*hpt & PTE_V)) return 1;
+#if defined(LOONGARCH) && defined(LA2K1000)
+    perm = PTE_P | PTE_PLV | PTE_W | PTE_MAT | PTE_D;
+#else
+    perm = PTE_U | PTE_MAT | PTE_P | PTE_D | PTE_W;
+#endif
+    int hb = 1;
+    uint64 seq = (va_al == p->last_fault_va + PGSIZE)
+                     ? p->anon_batch + 1 : 1;
+    p->anon_batch = seq;
+    if (seq >= 4 && va_al == p->last_fault_va + PGSIZE && vo->sz > va_al) {
+        uint64 rem = (vo->sz - va_al) >> PGSHIFT;
+        if (rem > 64) rem = 64;
+        if (rem > 1) hb = (int)rem;
+    }
+    p->last_fault_va = va_al + (uint64)(hb - 1) * PGSIZE;
+    void *hpa = kalloc();
+    if (!hpa) return 1;
+    *hpt = PA2PTE((uint64)hpa) | perm | PTE_V;
+    if (hb > 1)
+        map_anon_batch(p->pagetable, va_al + PGSIZE, hb - 1, perm);
+    p->fault_cnt = 0;
+    uint64 pair = va & ~0x1fffull;
+    pte_t *tb = hpt - PX(0, va_al);
+    la_tlb_update_pair(pair, tb[PX(0, pair)], tb[PX(0, pair) + 1]);
+    return 0;
+}
+
 void usertrapret(struct proc *p) {
 
     /* a45: CRMD.IE is already 0 here (usertrap clears the mirror, forkret

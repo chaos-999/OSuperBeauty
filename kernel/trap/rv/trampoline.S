@@ -39,8 +39,48 @@ uservec:
         sd t0, 72(a0)
         csrr t0, scause
         addi t0, t0, -8
-        bnez t0, uservec_full
-
+        beqz t0, uservec_syscall_entry
+        addi t0, t0, -5
+        beqz t0, uservec_pf
+        addi t0, t0, -2
+        beqz t0, uservec_pf
+        j uservec_full
+uservec_pf:
+        csrr t0, sscratch
+        sd t0, 112(a0)
+        sd ra, 40(a0)
+        sd sp, 48(a0)
+        sd t1, 80(a0)
+        sd t2, 88(a0)
+        sd a1, 120(a0)
+        sd a2, 128(a0)
+        sd a3, 136(a0)
+        sd a4, 144(a0)
+        sd a5, 152(a0)
+        sd a6, 160(a0)
+        sd a7, 168(a0)
+        sd t3, 256(a0)
+        sd t4, 264(a0)
+        sd t5, 272(a0)
+        sd t6, 280(a0)
+        sd s0, 96(a0)
+        mv s0, a0
+        ld sp, 8(a0)
+        ld t0, 336(a0)
+        jalr ra, t0, 0
+        bnez a0, uservec_pf_slow
+        mv t1, s0
+        ld s0, 96(t1)
+        csrw sscratch, t1
+        mv a0, t1
+        j userret_fast
+uservec_pf_slow:
+        mv t1, s0
+        ld s0, 96(t1)
+        ld a1, 16(t1)
+        mv a0, t1
+        j fast_slow
+uservec_syscall_entry:
         # Direct asm fast path for getpid(172)/getppid(110)/gettid(178).
         # Only t0/t1 are used (both saved here); if anything unusual is
         # pending (killed/ptraced/signal) fall back to the generic C fast

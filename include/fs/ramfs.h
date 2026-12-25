@@ -135,6 +135,35 @@ static inline int ramfs_user_prefix_ok(const char *up) {
            *(const uint32 *)(up + 4) == 0x706d742fu && up[8] == '/';
 }
 
+#define RAMFS_NAMELEN 48
+struct ramfs_node {
+    char *data; /* NULL: content is all zero up to size */
+    struct ramfs_node *next;
+    uint64 size;
+    uint64 cap;
+    uint64 ino;
+    uint64 nhash;   /* 64-bit name fingerprint, avoids strcmp on misses */
+    uint64 atime;
+    uint64 mtime;
+    uint64 ctime;
+    uint32 uid;
+    uint32 gid;
+    uint16 mode;
+    uint8 used;
+    uint8 isdir;
+    uint8 unlinked;
+    uint8 pad;
+    int refs;
+    uint8 nlen;
+    uint8 nshift;
+    char name[RAMFS_NAMELEN] __attribute__((aligned(8)));
+};
+static inline int ramfs_close_fast(void *private_data) {
+    struct ramfs_node *nd = (struct ramfs_node *)private_data;
+    if (!nd || nd->refs != 1 || nd->unlinked || kernel_ie) return 0;
+    nd->refs = 0;
+    return 1;
+}
 void ramfs_boot_init(void);
 int ramfs_is_path(const char *path);
 

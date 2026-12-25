@@ -49,10 +49,12 @@ static inline void a80_strcpy4(char *d, const char *s, int max_words) {
  * and kernel_hartid on both). */
 #ifdef RISCV
 extern uint64 rv_uservec;
+extern uint64 rv_user_pf_fast(struct trapframe *tf);
 extern int need_resched;
 extern uint64 (*syscalls[])(void);
 #else
 extern void uservec(void);
+extern uint64 la_user_pf_fast(struct trapframe *tf);
 extern int need_resched;
 extern uint64 (*syscalls[])(void);
 #endif
@@ -72,6 +74,11 @@ static inline void tf_set_fast_entries(struct proc *p) {
     tf->fast_syscalls = (uint64)syscalls;
     tf->fast_kernel_ie = (uint64)&kernel_ie;
     tf->fast_post_slow = (uint64)usertrap_fast_post_slow;
+#ifdef RISCV
+    tf->fast_pf_fast = (uint64)rv_user_pf_fast;
+#else
+    tf->fast_pf_fast = (uint64)la_user_pf_fast;
+#endif
 }
 
 /* RT-policy process bitmap: only processes whose sched_policy is not

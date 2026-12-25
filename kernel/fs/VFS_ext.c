@@ -1467,9 +1467,9 @@ b68_write_slow(struct ext4_file *file, int user_addr, uint64_t addr,
 static inline __attribute__((always_inline)) int
 b68_try_warm_write(struct ext4_file *file, const char *src, int n,
                    uint64_t pos, struct proc *wp, uint64_t *written,
-                   int advance) {
-    if (!src || n <= 0 || n > PGSIZE ||
-        ((pos & 1023) != 0) || (((uint64_t)n & 1023) != 0))
+                   int advance, int prechecked) {
+    if (!prechecked && (!src || n <= 0 || n > PGSIZE ||
+        ((pos & 1023) != 0) || (((uint64_t)n & 1023) != 0)))
         return 0;
     int _ie = fastspin_enter(&b68_lock);
     struct b68_cache *w = b68_hint_get(wp, file->inode, file->mp);
@@ -1658,7 +1658,7 @@ b68_write(struct ext4_file *file, int user_addr, uint64_t addr,
         }
     }
     const char *src = usrc ? (const char *)usrc : (user_addr ? 0 : kbuf);
-    if (src && b68_try_warm_write(file, src, n, file->fpos, wp, written, 1))
+    if (src && b68_try_warm_write(file, src, n, file->fpos, wp, written, 1, 0))
         return 1;
     if (segok && b68_try_warm_write_segs(file, us, uns, n, file->fpos, wp, written, 1))
         return 1;
@@ -2797,7 +2797,7 @@ __attribute__((always_inline)) inline int vfs_ext_write_fast(struct file *f, uin
     if (!usrc) return VFS_FAST_MISS;
     uint64 bw = 0;
     if (!b68_try_warm_write(file, (const char *)usrc, n, file->fpos,
-                            wp, &bw, 1))
+                            wp, &bw, 1, 1))
         return VFS_FAST_MISS;
     f->f_pos = file->fpos;
     return (int)bw;
@@ -3120,7 +3120,7 @@ int vfs_ext_write(struct file *f, int user_addr, const uint64 addr, int n) {
         if (usrc) {
             uint64 bw = 0;
             if (b68_try_warm_write(file, (const char *)usrc, n, file->fpos,
-                                   wp, &bw, 1)) {
+                                   wp, &bw, 1, 1)) {
                 f->f_pos = file->fpos;
                 return (int)bw;
             }
@@ -3254,7 +3254,7 @@ __attribute__((always_inline)) inline int vfs_ext_writeat_fast(struct file *f, u
     if (!usrc) return VFS_FAST_MISS;
     uint64 bw = 0;
     if (!b68_try_warm_write(file, (const char *)usrc, n, (uint64)offset,
-                            wp, &bw, 0))
+                            wp, &bw, 0, 1))
         return VFS_FAST_MISS;
     return (int)bw;
 }
@@ -3275,7 +3275,7 @@ int vfs_ext_writeat(struct file *f, int user_addr, const uint64 addr, int n, int
         if (usrc) {
             uint64_t bw = 0;
             if (b68_try_warm_write(file, (const char *)usrc, n,
-                                   (uint64_t)offset, wp, &bw, 0))
+                                   (uint64_t)offset, wp, &bw, 0, 1))
                 return (int)bw;
         }
     }
