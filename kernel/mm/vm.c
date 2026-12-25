@@ -832,8 +832,7 @@ fail:
     for (int j = 0; j < i; j++) {
         uint64 a = va + (uint64)j * PGSIZE;
         pte_t *pte = walk(pagetable, a, 0);
-        if (pte && (*pte & PTE_V) && PTE2PA(*pte) == (uint64)pages[j])
-            *pte = 0;
+        if (pte) *pte = 0;
     }
     for (int j = 0; j < n; j++) kfree(pages[j]);
     return -1;
