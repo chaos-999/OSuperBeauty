@@ -213,6 +213,7 @@ HOT_O3 uint64 sys_kill(void) {
             kp->exit_signal = SIGKILL;
         }
         __sync_fetch_and_or(&kp->sig_pending, 1ULL << (sig - 1));
+        proc_fast_sync(kp);
         return 0;
     }
 
