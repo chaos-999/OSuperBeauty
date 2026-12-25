@@ -103,24 +103,30 @@ static inline struct proc *myproc(void) {
  * callers and for holding().
  */
 static inline void fastlock_acquire(struct spinlock *lk) {
+    /* Single-hart kernel: once interrupts are off nobody else can execute,
+     * so the atomic test-and-set is unnecessary.  lk->locked records whether
+     * this acquisition disabled interrupts (0 = nothing to restore). */
+    if (__builtin_expect(kernel_ie == 0, 1)) {
+        lk->locked = 0;
+        return;
+    }
     struct cpu *c = mycpu();
     int old = kernel_ie;
-    if (old) {
 #ifdef RISCV
-        asm volatile("csrci sstatus, 2" ::: "memory");
+    asm volatile("csrci sstatus, 2" ::: "memory");
 #else
-        w_csr_crmd(r_csr_crmd() & ~CSR_CRMD_IE);
+    w_csr_crmd(r_csr_crmd() & ~CSR_CRMD_IE);
 #endif
-        kernel_ie = 0;
-    }
+    kernel_ie = 0;
     if (c->noff == 0) c->intena = old;
     c->noff += 1;
-    while (__sync_lock_test_and_set(&lk->locked, 1) != 0) {}
+    lk->locked = 1;
     lk->cpu = c;
 }
 
 static inline void fastlock_release(struct spinlock *lk) {
-    __sync_lock_release(&lk->locked);
+    if (__builtin_expect(lk->locked == 0, 1)) return;
+    lk->locked = 0;
     struct cpu *c = mycpu();
     c->noff -= 1;
     if (c->noff == 0 && c->intena) intr_on();

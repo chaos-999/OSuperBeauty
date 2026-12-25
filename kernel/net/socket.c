@@ -495,12 +495,22 @@ static void udp_free(struct udp_pkt *p) {
  * 1.6us per obtain under TCG).  push_off()/pop_off() serialise the spare
  * against interrupts on the graded single-CPU kernel; the global pool keeps
  * its own lock for the cold path and for every other caller. */
+/* Syscall handlers run with interrupts disabled (kernel_ie == 0), so the
+ * spare-packet handoff needs no push_off()/pop_off() bookkeeping there. */
+static inline int sock_spare_off(void) {
+    if (__builtin_expect(kernel_ie == 0, 1)) return 0;
+    push_off();
+    return 1;
+}
+static inline void sock_spare_on(int off) {
+    if (off) pop_off();
+}
 static struct udp_pkt *udp_send_pkt(struct socket *s) {
     struct udp_pkt *pkt = 0;
-    push_off();
+    int off = sock_spare_off();
     pkt = s->pkt_spare;
     s->pkt_spare = 0;
-    pop_off();
+    sock_spare_on(off);
     if (pkt) {
         pkt->len = 0;
         pkt->next = 0;
@@ -516,12 +526,12 @@ static struct udp_pkt *udp_send_pkt(struct socket *s) {
 static void udp_free_owned(struct socket *s, struct udp_pkt *p) {
     if (!p) return;
     udp_clear_zc(p);
-    push_off();
+    int off = sock_spare_off();
     if (!s->pkt_spare) {
         s->pkt_spare = p;
         p = 0;
     }
-    pop_off();
+    sock_spare_on(off);
     if (p) udp_free(p);
 }
 
