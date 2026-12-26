@@ -152,9 +152,9 @@ static inline int uvm_user_byte0_quick(pagetable_t pt, uint64 va) {
     return (int)*(const unsigned char *)(pa + (va & (PGSIZE - 1)));
 }
 
+extern const uint64 ramfs_var_tmp_magic;
 static inline int ramfs_user_prefix_ok(const char *up) {
-    return *(const uint32 *)up == 0x7261762fu &&
-           *(const uint32 *)(up + 4) == 0x706d742fu && up[8] == '/';
+    return *(const uint64 *)up == ramfs_var_tmp_magic && up[8] == '/';
 }
 
 #define RAMFS_NAMELEN 48

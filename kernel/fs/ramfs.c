@@ -134,15 +134,17 @@ static void ramfs_free_node(struct ramfs_node *n);
 #define RAMFS_HASH_PRIME 16777619u
 
 struct ramfs_prefix_cache {
-    uint32 plen;
+    uint64 plen;
     uint32 ph;
     uint32 pad;
+    uint64 phhi;
     uint64 m0;
     uint64 m1;
     uint64 m2;
     char bytes[RAMFS_NAMELEN] __attribute__((aligned(8)));
 } __attribute__((aligned(8)));
 static struct ramfs_prefix_cache ramfs_pc;
+const uint64 ramfs_var_tmp_magic = 0x706d742f7261762fULL;
 
 static __attribute__((always_inline)) inline uint32
 ramfs_hash_chunk(uint32 h, uint64 w, int n) {
@@ -302,8 +304,9 @@ ramfs_hash_slow(const char *n, const char **name, int *len, uint64 *hash) {
     if (last_slash > 0) {
         ph = ramfs_hash_part(n, last_slash);
         struct ramfs_prefix_cache *pc = &ramfs_pc;
-        pc->plen = (uint32)last_slash;
+        pc->plen = (uint64)last_slash;
         pc->ph = ph;
+        pc->phhi = (uint64)ph << 32;
         pc->m0 = last_slash >= 8 ? ~0ULL
                 : ((~0ULL) >> ((8 - last_slash) * 8));
         pc->m1 = last_slash <= 8 ? 0ULL
@@ -359,33 +362,53 @@ ramfs_try_parse_fast(const char *n, const char **name, int *len, uint64 *hash) {
         } else if (plen > 0 && plen < RAMFS_NAMELEN) {
             const char *cb = (const char *)pc->bytes;
             uint64 diff;
-            diff = ((*(const uint64 *)n ^ *(const uint64 *)cb) & pc->m0);
-            diff |= ((*(const uint64 *)(n + 8) ^
-                      *(const uint64 *)(cb + 8)) & pc->m1);
-            diff |= ((*(const uint64 *)(n + 16) ^
-                      *(const uint64 *)(cb + 16)) & pc->m2);
             if (plen > 24) {
-                uint32 i = 24;
-#pragma GCC unroll 1
-                while (i + 8 <= plen) {
-                    diff |= *(const uint64 *)(n + i) ^ *(const uint64 *)(cb + i);
-                    i += 8;
+                diff = *(const uint64 *)n ^ *(const uint64 *)cb;
+                diff |= *(const uint64 *)(n + 8) ^ *(const uint64 *)(cb + 8);
+                diff |= *(const uint64 *)(n + 16) ^ *(const uint64 *)(cb + 16);
+                if (plen >= 32) {
+                    diff |= *(const uint64 *)(n + 24) ^
+                            *(const uint64 *)(cb + 24);
+                    if (plen > 32) {
+                        if (plen >= 40) {
+                            diff |= *(const uint64 *)(n + 32) ^
+                                    *(const uint64 *)(cb + 32);
+                            if (plen > 40) {
+                                uint32 rem = plen - 40;
+                                uint64 m = (~0ULL) >> ((8 - rem) * 8);
+                                diff |= (*(const uint64 *)(n + 40) ^
+                                         *(const uint64 *)(cb + 40)) & m;
+                            }
+                        } else {
+                            uint32 rem = plen - 32;
+                            uint64 m = (~0ULL) >> ((8 - rem) * 8);
+                            diff |= (*(const uint64 *)(n + 32) ^
+                                     *(const uint64 *)(cb + 32)) & m;
+                        }
+                    }
+                } else {
+                    uint32 rem = plen - 24;
+                    uint64 m = (~0ULL) >> ((8 - rem) * 8);
+                    diff |= (*(const uint64 *)(n + 24) ^
+                             *(const uint64 *)(cb + 24)) & m;
                 }
-                if (i < plen) {
-                    uint64 m = (~0ULL) >> ((8 - (plen - i)) * 8);
-                    diff |= (*(const uint64 *)(n + i) ^
-                             *(const uint64 *)(cb + i)) & m;
-                }
+            } else {
+                diff = ((*(const uint64 *)n ^ *(const uint64 *)cb) & pc->m0);
+                diff |= ((*(const uint64 *)(n + 8) ^
+                          *(const uint64 *)(cb + 8)) & pc->m1);
+                diff |= ((*(const uint64 *)(n + 16) ^
+                          *(const uint64 *)(cb + 16)) & pc->m2);
             }
             if (diff == 0) {
                 uint32 ph = pc->ph;
+                uint64 phhi = pc->phhi;
                 uint64 tw;
                 int tl;
                 int r = ramfs_small_word(n + plen, &tw, &tl);
                 if (r == 0) {
                     int total = (int)plen + tl;
                     if (total < RAMFS_NAMELEN) {
-                        *hash = ramfs_hash_finish(ph, (uint32)tw, total);
+                        *hash = phhi | (uint64)(ph ^ (uint32)tw);
                         *name = n;
                         *len = total;
                         return 0;
@@ -553,7 +576,7 @@ uint64 ramfs_unlink_user(const char *up, int want_dir) {
                 if (__builtin_expect(total < RAMFS_NAMELEN, 1)) {
                     uint32 ph = pc->ph;
                     len = total;
-                    hash = ((uint64)ph << 32) | (uint64)(ph ^ (uint32)tw);
+                    hash = pc->phhi | (uint64)(ph ^ (uint32)tw);
                     goto have_hash;
                 }
             }
