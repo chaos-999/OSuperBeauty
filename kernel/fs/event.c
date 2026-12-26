@@ -23,6 +23,8 @@
 #include "fs/event.h"
 #include "eventfd.h"
 #include "fs/vfs/inotify.h"
+#define acquire(lk) fastlock_acquire(lk)
+#define release(lk) fastlock_release(lk)
 
 #define TFD_TIMER_ABSTIME 1
 #define TFD_TIMER_CANCEL_ON_SET 2
@@ -531,6 +533,7 @@ int event_signalfd_read(struct file *f, uint64 addr, int n) {
                 if (pend & (1ULL << (sig - 1))) {
                     signo = sig;
                     p->sig_pending &= ~(1ULL << (sig - 1));
+                    proc_fast_sync(p);
                     break;
                 }
             }

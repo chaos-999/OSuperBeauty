@@ -92,6 +92,7 @@ struct sig_context {
 struct sig_handlers {
     int refcount;         // 引用计数，支持共享
     struct spinlock lock;  // 添加锁保护
+    uint64 changed_mask;  // bit (signum-1) set if handlers[signum] may differ from zero
     struct sigaction handlers[MAX_SIGNALS + 1];
 };
 

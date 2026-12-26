@@ -159,6 +159,7 @@ uint64 sys_rt_sigaction(void) {
                     *slot = *uact;
                     slot->sa_mask.__val[0] &=
                         ~((1ULL << (SIGKILL - 1)) | (1ULL << (SIGSTOP - 1)));
+                    sh->changed_mask |= 1ULL << (signum - 1);
                     return 0;
                 }
                 if (sig_register(p, signum, (struct sigaction *)(
@@ -354,6 +355,7 @@ uint64 sys_rt_sigsuspend(void) {
      * can run the handler; it will restore `old` on sigreturn. */
     p->sig_suspend_mask = old;
     p->sig_suspend_restore = 1;
+    proc_fast_sync(p);
     return -EINTR;
 }
 
@@ -417,6 +419,7 @@ uint64 sys_rt_sigtimedwait(void) {
             if ((p->sig_pending & (1ULL << (sig - 1)))
                 && sig_ismember(&set, sig)) {
                 p->sig_pending &= ~(1ULL << (sig - 1));
+                proc_fast_sync(p);
                 sig_fill_info(p, info_ptr, sig, 0 /* SI_USER */);
                 return sig;
             }

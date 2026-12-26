@@ -84,6 +84,9 @@ typedef struct ext4_file {
     uint64_t ino_lb;
     uint32_t ino_off;
     uint32_t ino_loc_valid;
+    /* Fast liveness tag for hot VFS read/write validation.  Set when the
+     * slot is allocated (file or dir table) and cleared when freed. */
+    uint64_t live_magic;
 } ext4_file;
 
 /*****************************DIRECTORY DESCRIPTOR***************************/

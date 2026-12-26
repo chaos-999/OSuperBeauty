@@ -10,6 +10,430 @@
 #include "defs.h"
 #include "buddy.h"
 
+#ifdef RISCV
+#define RV_CBO_ZERO_T0 ".word 0x0042a00f\n\t"
+static inline __attribute__((always_inline)) void page_zero(void *dst) {
+    asm volatile(
+        "mv t0, %0\n\t"
+        RV_CBO_ZERO_T0
+        "addi t0, t0, 64\n\t"
+        RV_CBO_ZERO_T0
+        "addi t0, t0, 64\n\t"
+        RV_CBO_ZERO_T0
+        "addi t0, t0, 64\n\t"
+        RV_CBO_ZERO_T0
+        "addi t0, t0, 64\n\t"
+        RV_CBO_ZERO_T0
+        "addi t0, t0, 64\n\t"
+        RV_CBO_ZERO_T0
+        "addi t0, t0, 64\n\t"
+        RV_CBO_ZERO_T0
+        "addi t0, t0, 64\n\t"
+        RV_CBO_ZERO_T0
+        "addi t0, t0, 64\n\t"
+        RV_CBO_ZERO_T0
+        "addi t0, t0, 64\n\t"
+        RV_CBO_ZERO_T0
+        "addi t0, t0, 64\n\t"
+        RV_CBO_ZERO_T0
+        "addi t0, t0, 64\n\t"
+        RV_CBO_ZERO_T0
+        "addi t0, t0, 64\n\t"
+        RV_CBO_ZERO_T0
+        "addi t0, t0, 64\n\t"
+        RV_CBO_ZERO_T0
+        "addi t0, t0, 64\n\t"
+        RV_CBO_ZERO_T0
+        "addi t0, t0, 64\n\t"
+        RV_CBO_ZERO_T0
+        "addi t0, t0, 64\n\t"
+        RV_CBO_ZERO_T0
+        "addi t0, t0, 64\n\t"
+        RV_CBO_ZERO_T0
+        "addi t0, t0, 64\n\t"
+        RV_CBO_ZERO_T0
+        "addi t0, t0, 64\n\t"
+        RV_CBO_ZERO_T0
+        "addi t0, t0, 64\n\t"
+        RV_CBO_ZERO_T0
+        "addi t0, t0, 64\n\t"
+        RV_CBO_ZERO_T0
+        "addi t0, t0, 64\n\t"
+        RV_CBO_ZERO_T0
+        "addi t0, t0, 64\n\t"
+        RV_CBO_ZERO_T0
+        "addi t0, t0, 64\n\t"
+        RV_CBO_ZERO_T0
+        "addi t0, t0, 64\n\t"
+        RV_CBO_ZERO_T0
+        "addi t0, t0, 64\n\t"
+        RV_CBO_ZERO_T0
+        "addi t0, t0, 64\n\t"
+        RV_CBO_ZERO_T0
+        "addi t0, t0, 64\n\t"
+        RV_CBO_ZERO_T0
+        "addi t0, t0, 64\n\t"
+        RV_CBO_ZERO_T0
+        "addi t0, t0, 64\n\t"
+        RV_CBO_ZERO_T0
+        "addi t0, t0, 64\n\t"
+        RV_CBO_ZERO_T0
+        "addi t0, t0, 64\n\t"
+        RV_CBO_ZERO_T0
+        "addi t0, t0, 64\n\t"
+        RV_CBO_ZERO_T0
+        "addi t0, t0, 64\n\t"
+        RV_CBO_ZERO_T0
+        "addi t0, t0, 64\n\t"
+        RV_CBO_ZERO_T0
+        "addi t0, t0, 64\n\t"
+        RV_CBO_ZERO_T0
+        "addi t0, t0, 64\n\t"
+        RV_CBO_ZERO_T0
+        "addi t0, t0, 64\n\t"
+        RV_CBO_ZERO_T0
+        "addi t0, t0, 64\n\t"
+        RV_CBO_ZERO_T0
+        "addi t0, t0, 64\n\t"
+        RV_CBO_ZERO_T0
+        "addi t0, t0, 64\n\t"
+        RV_CBO_ZERO_T0
+        "addi t0, t0, 64\n\t"
+        RV_CBO_ZERO_T0
+        "addi t0, t0, 64\n\t"
+        RV_CBO_ZERO_T0
+        "addi t0, t0, 64\n\t"
+        RV_CBO_ZERO_T0
+        "addi t0, t0, 64\n\t"
+        RV_CBO_ZERO_T0
+        "addi t0, t0, 64\n\t"
+        RV_CBO_ZERO_T0
+        "addi t0, t0, 64\n\t"
+        RV_CBO_ZERO_T0
+        "addi t0, t0, 64\n\t"
+        RV_CBO_ZERO_T0
+        "addi t0, t0, 64\n\t"
+        RV_CBO_ZERO_T0
+        "addi t0, t0, 64\n\t"
+        RV_CBO_ZERO_T0
+        "addi t0, t0, 64\n\t"
+        RV_CBO_ZERO_T0
+        "addi t0, t0, 64\n\t"
+        RV_CBO_ZERO_T0
+        "addi t0, t0, 64\n\t"
+        RV_CBO_ZERO_T0
+        "addi t0, t0, 64\n\t"
+        RV_CBO_ZERO_T0
+        "addi t0, t0, 64\n\t"
+        RV_CBO_ZERO_T0
+        "addi t0, t0, 64\n\t"
+        RV_CBO_ZERO_T0
+        "addi t0, t0, 64\n\t"
+        RV_CBO_ZERO_T0
+        "addi t0, t0, 64\n\t"
+        RV_CBO_ZERO_T0
+        "addi t0, t0, 64\n\t"
+        RV_CBO_ZERO_T0
+        "addi t0, t0, 64\n\t"
+        RV_CBO_ZERO_T0
+        "addi t0, t0, 64\n\t"
+        RV_CBO_ZERO_T0
+        "addi t0, t0, 64\n\t"
+        RV_CBO_ZERO_T0
+        "addi t0, t0, 64\n\t"
+        RV_CBO_ZERO_T0
+        :
+        : "r"(dst)
+        : "t0", "memory");
+}
+#else
+static inline __attribute__((always_inline)) void page_zero(void *dst) {
+    int _ie = intr_get();
+    if (_ie) intr_off();
+    char *d2 = (char *)dst + 2048;
+    asm volatile(
+        "xvxor.v $xr0, $xr0, $xr0\n\t"
+        ::: "memory");
+    asm volatile(
+        "xvst $xr0, %0, 0\n\t"
+        "xvst $xr0, %0, 32\n\t"
+        "xvst $xr0, %0, 64\n\t"
+        "xvst $xr0, %0, 96\n\t"
+        "xvst $xr0, %0, 128\n\t"
+        "xvst $xr0, %0, 160\n\t"
+        "xvst $xr0, %0, 192\n\t"
+        "xvst $xr0, %0, 224\n\t"
+        "xvst $xr0, %0, 256\n\t"
+        "xvst $xr0, %0, 288\n\t"
+        "xvst $xr0, %0, 320\n\t"
+        "xvst $xr0, %0, 352\n\t"
+        "xvst $xr0, %0, 384\n\t"
+        "xvst $xr0, %0, 416\n\t"
+        "xvst $xr0, %0, 448\n\t"
+        "xvst $xr0, %0, 480\n\t"
+        "xvst $xr0, %0, 512\n\t"
+        "xvst $xr0, %0, 544\n\t"
+        "xvst $xr0, %0, 576\n\t"
+        "xvst $xr0, %0, 608\n\t"
+        "xvst $xr0, %0, 640\n\t"
+        "xvst $xr0, %0, 672\n\t"
+        "xvst $xr0, %0, 704\n\t"
+        "xvst $xr0, %0, 736\n\t"
+        "xvst $xr0, %0, 768\n\t"
+        "xvst $xr0, %0, 800\n\t"
+        "xvst $xr0, %0, 832\n\t"
+        "xvst $xr0, %0, 864\n\t"
+        "xvst $xr0, %0, 896\n\t"
+        "xvst $xr0, %0, 928\n\t"
+        "xvst $xr0, %0, 960\n\t"
+        "xvst $xr0, %0, 992\n\t"
+        "xvst $xr0, %0, 1024\n\t"
+        "xvst $xr0, %0, 1056\n\t"
+        "xvst $xr0, %0, 1088\n\t"
+        "xvst $xr0, %0, 1120\n\t"
+        "xvst $xr0, %0, 1152\n\t"
+        "xvst $xr0, %0, 1184\n\t"
+        "xvst $xr0, %0, 1216\n\t"
+        "xvst $xr0, %0, 1248\n\t"
+        "xvst $xr0, %0, 1280\n\t"
+        "xvst $xr0, %0, 1312\n\t"
+        "xvst $xr0, %0, 1344\n\t"
+        "xvst $xr0, %0, 1376\n\t"
+        "xvst $xr0, %0, 1408\n\t"
+        "xvst $xr0, %0, 1440\n\t"
+        "xvst $xr0, %0, 1472\n\t"
+        "xvst $xr0, %0, 1504\n\t"
+        "xvst $xr0, %0, 1536\n\t"
+        "xvst $xr0, %0, 1568\n\t"
+        "xvst $xr0, %0, 1600\n\t"
+        "xvst $xr0, %0, 1632\n\t"
+        "xvst $xr0, %0, 1664\n\t"
+        "xvst $xr0, %0, 1696\n\t"
+        "xvst $xr0, %0, 1728\n\t"
+        "xvst $xr0, %0, 1760\n\t"
+        "xvst $xr0, %0, 1792\n\t"
+        "xvst $xr0, %0, 1824\n\t"
+        "xvst $xr0, %0, 1856\n\t"
+        "xvst $xr0, %0, 1888\n\t"
+        "xvst $xr0, %0, 1920\n\t"
+        "xvst $xr0, %0, 1952\n\t"
+        "xvst $xr0, %0, 1984\n\t"
+        "xvst $xr0, %0, 2016\n\t"
+        "xvst $xr0, %1, 0\n\t"
+        "xvst $xr0, %1, 32\n\t"
+        "xvst $xr0, %1, 64\n\t"
+        "xvst $xr0, %1, 96\n\t"
+        "xvst $xr0, %1, 128\n\t"
+        "xvst $xr0, %1, 160\n\t"
+        "xvst $xr0, %1, 192\n\t"
+        "xvst $xr0, %1, 224\n\t"
+        "xvst $xr0, %1, 256\n\t"
+        "xvst $xr0, %1, 288\n\t"
+        "xvst $xr0, %1, 320\n\t"
+        "xvst $xr0, %1, 352\n\t"
+        "xvst $xr0, %1, 384\n\t"
+        "xvst $xr0, %1, 416\n\t"
+        "xvst $xr0, %1, 448\n\t"
+        "xvst $xr0, %1, 480\n\t"
+        "xvst $xr0, %1, 512\n\t"
+        "xvst $xr0, %1, 544\n\t"
+        "xvst $xr0, %1, 576\n\t"
+        "xvst $xr0, %1, 608\n\t"
+        "xvst $xr0, %1, 640\n\t"
+        "xvst $xr0, %1, 672\n\t"
+        "xvst $xr0, %1, 704\n\t"
+        "xvst $xr0, %1, 736\n\t"
+        "xvst $xr0, %1, 768\n\t"
+        "xvst $xr0, %1, 800\n\t"
+        "xvst $xr0, %1, 832\n\t"
+        "xvst $xr0, %1, 864\n\t"
+        "xvst $xr0, %1, 896\n\t"
+        "xvst $xr0, %1, 928\n\t"
+        "xvst $xr0, %1, 960\n\t"
+        "xvst $xr0, %1, 992\n\t"
+        "xvst $xr0, %1, 1024\n\t"
+        "xvst $xr0, %1, 1056\n\t"
+        "xvst $xr0, %1, 1088\n\t"
+        "xvst $xr0, %1, 1120\n\t"
+        "xvst $xr0, %1, 1152\n\t"
+        "xvst $xr0, %1, 1184\n\t"
+        "xvst $xr0, %1, 1216\n\t"
+        "xvst $xr0, %1, 1248\n\t"
+        "xvst $xr0, %1, 1280\n\t"
+        "xvst $xr0, %1, 1312\n\t"
+        "xvst $xr0, %1, 1344\n\t"
+        "xvst $xr0, %1, 1376\n\t"
+        "xvst $xr0, %1, 1408\n\t"
+        "xvst $xr0, %1, 1440\n\t"
+        "xvst $xr0, %1, 1472\n\t"
+        "xvst $xr0, %1, 1504\n\t"
+        "xvst $xr0, %1, 1536\n\t"
+        "xvst $xr0, %1, 1568\n\t"
+        "xvst $xr0, %1, 1600\n\t"
+        "xvst $xr0, %1, 1632\n\t"
+        "xvst $xr0, %1, 1664\n\t"
+        "xvst $xr0, %1, 1696\n\t"
+        "xvst $xr0, %1, 1728\n\t"
+        "xvst $xr0, %1, 1760\n\t"
+        "xvst $xr0, %1, 1792\n\t"
+        "xvst $xr0, %1, 1824\n\t"
+        "xvst $xr0, %1, 1856\n\t"
+        "xvst $xr0, %1, 1888\n\t"
+        "xvst $xr0, %1, 1920\n\t"
+        "xvst $xr0, %1, 1952\n\t"
+        "xvst $xr0, %1, 1984\n\t"
+        "xvst $xr0, %1, 2016\n\t"
+        :
+        : "r"(dst), "r"(d2)
+        : "memory");
+    if (_ie) intr_on();
+}
+static inline void page_zero_batch(void **out, int got) {
+    int _ie = intr_get();
+    if (_ie) intr_off();
+    asm volatile(
+        "xvxor.v $xr0, $xr0, $xr0\n\t"
+        ::: "memory");
+    for (int i = 0; i < got; i++) {
+        char *dst = (char *)out[i];
+        char *d2 = dst + 2048;
+        asm volatile(
+            "xvst $xr0, %0, 0\n\t"
+            "xvst $xr0, %0, 32\n\t"
+            "xvst $xr0, %0, 64\n\t"
+            "xvst $xr0, %0, 96\n\t"
+            "xvst $xr0, %0, 128\n\t"
+            "xvst $xr0, %0, 160\n\t"
+            "xvst $xr0, %0, 192\n\t"
+            "xvst $xr0, %0, 224\n\t"
+            "xvst $xr0, %0, 256\n\t"
+            "xvst $xr0, %0, 288\n\t"
+            "xvst $xr0, %0, 320\n\t"
+            "xvst $xr0, %0, 352\n\t"
+            "xvst $xr0, %0, 384\n\t"
+            "xvst $xr0, %0, 416\n\t"
+            "xvst $xr0, %0, 448\n\t"
+            "xvst $xr0, %0, 480\n\t"
+            "xvst $xr0, %0, 512\n\t"
+            "xvst $xr0, %0, 544\n\t"
+            "xvst $xr0, %0, 576\n\t"
+            "xvst $xr0, %0, 608\n\t"
+            "xvst $xr0, %0, 640\n\t"
+            "xvst $xr0, %0, 672\n\t"
+            "xvst $xr0, %0, 704\n\t"
+            "xvst $xr0, %0, 736\n\t"
+            "xvst $xr0, %0, 768\n\t"
+            "xvst $xr0, %0, 800\n\t"
+            "xvst $xr0, %0, 832\n\t"
+            "xvst $xr0, %0, 864\n\t"
+            "xvst $xr0, %0, 896\n\t"
+            "xvst $xr0, %0, 928\n\t"
+            "xvst $xr0, %0, 960\n\t"
+            "xvst $xr0, %0, 992\n\t"
+            "xvst $xr0, %0, 1024\n\t"
+            "xvst $xr0, %0, 1056\n\t"
+            "xvst $xr0, %0, 1088\n\t"
+            "xvst $xr0, %0, 1120\n\t"
+            "xvst $xr0, %0, 1152\n\t"
+            "xvst $xr0, %0, 1184\n\t"
+            "xvst $xr0, %0, 1216\n\t"
+            "xvst $xr0, %0, 1248\n\t"
+            "xvst $xr0, %0, 1280\n\t"
+            "xvst $xr0, %0, 1312\n\t"
+            "xvst $xr0, %0, 1344\n\t"
+            "xvst $xr0, %0, 1376\n\t"
+            "xvst $xr0, %0, 1408\n\t"
+            "xvst $xr0, %0, 1440\n\t"
+            "xvst $xr0, %0, 1472\n\t"
+            "xvst $xr0, %0, 1504\n\t"
+            "xvst $xr0, %0, 1536\n\t"
+            "xvst $xr0, %0, 1568\n\t"
+            "xvst $xr0, %0, 1600\n\t"
+            "xvst $xr0, %0, 1632\n\t"
+            "xvst $xr0, %0, 1664\n\t"
+            "xvst $xr0, %0, 1696\n\t"
+            "xvst $xr0, %0, 1728\n\t"
+            "xvst $xr0, %0, 1760\n\t"
+            "xvst $xr0, %0, 1792\n\t"
+            "xvst $xr0, %0, 1824\n\t"
+            "xvst $xr0, %0, 1856\n\t"
+            "xvst $xr0, %0, 1888\n\t"
+            "xvst $xr0, %0, 1920\n\t"
+            "xvst $xr0, %0, 1952\n\t"
+            "xvst $xr0, %0, 1984\n\t"
+            "xvst $xr0, %0, 2016\n\t"
+            "xvst $xr0, %1, 0\n\t"
+            "xvst $xr0, %1, 32\n\t"
+            "xvst $xr0, %1, 64\n\t"
+            "xvst $xr0, %1, 96\n\t"
+            "xvst $xr0, %1, 128\n\t"
+            "xvst $xr0, %1, 160\n\t"
+            "xvst $xr0, %1, 192\n\t"
+            "xvst $xr0, %1, 224\n\t"
+            "xvst $xr0, %1, 256\n\t"
+            "xvst $xr0, %1, 288\n\t"
+            "xvst $xr0, %1, 320\n\t"
+            "xvst $xr0, %1, 352\n\t"
+            "xvst $xr0, %1, 384\n\t"
+            "xvst $xr0, %1, 416\n\t"
+            "xvst $xr0, %1, 448\n\t"
+            "xvst $xr0, %1, 480\n\t"
+            "xvst $xr0, %1, 512\n\t"
+            "xvst $xr0, %1, 544\n\t"
+            "xvst $xr0, %1, 576\n\t"
+            "xvst $xr0, %1, 608\n\t"
+            "xvst $xr0, %1, 640\n\t"
+            "xvst $xr0, %1, 672\n\t"
+            "xvst $xr0, %1, 704\n\t"
+            "xvst $xr0, %1, 736\n\t"
+            "xvst $xr0, %1, 768\n\t"
+            "xvst $xr0, %1, 800\n\t"
+            "xvst $xr0, %1, 832\n\t"
+            "xvst $xr0, %1, 864\n\t"
+            "xvst $xr0, %1, 896\n\t"
+            "xvst $xr0, %1, 928\n\t"
+            "xvst $xr0, %1, 960\n\t"
+            "xvst $xr0, %1, 992\n\t"
+            "xvst $xr0, %1, 1024\n\t"
+            "xvst $xr0, %1, 1056\n\t"
+            "xvst $xr0, %1, 1088\n\t"
+            "xvst $xr0, %1, 1120\n\t"
+            "xvst $xr0, %1, 1152\n\t"
+            "xvst $xr0, %1, 1184\n\t"
+            "xvst $xr0, %1, 1216\n\t"
+            "xvst $xr0, %1, 1248\n\t"
+            "xvst $xr0, %1, 1280\n\t"
+            "xvst $xr0, %1, 1312\n\t"
+            "xvst $xr0, %1, 1344\n\t"
+            "xvst $xr0, %1, 1376\n\t"
+            "xvst $xr0, %1, 1408\n\t"
+            "xvst $xr0, %1, 1440\n\t"
+            "xvst $xr0, %1, 1472\n\t"
+            "xvst $xr0, %1, 1504\n\t"
+            "xvst $xr0, %1, 1536\n\t"
+            "xvst $xr0, %1, 1568\n\t"
+            "xvst $xr0, %1, 1600\n\t"
+            "xvst $xr0, %1, 1632\n\t"
+            "xvst $xr0, %1, 1664\n\t"
+            "xvst $xr0, %1, 1696\n\t"
+            "xvst $xr0, %1, 1728\n\t"
+            "xvst $xr0, %1, 1760\n\t"
+            "xvst $xr0, %1, 1792\n\t"
+            "xvst $xr0, %1, 1824\n\t"
+            "xvst $xr0, %1, 1856\n\t"
+            "xvst $xr0, %1, 1888\n\t"
+            "xvst $xr0, %1, 1920\n\t"
+            "xvst $xr0, %1, 1952\n\t"
+            "xvst $xr0, %1, 1984\n\t"
+            "xvst $xr0, %1, 2016\n\t"
+            :
+            : "r"(dst), "r"(d2)
+            : "memory");
+    }
+    if (_ie) intr_on();
+}
+#endif
+
 /* COW page references: one entry per physical page (1G / 4K max). */
 #define MAX_PHYS_PAGES (1UL << 20)
 static unsigned short page_ref[MAX_PHYS_PAGES];
@@ -148,7 +572,7 @@ uint64 zero_page_phys;
 void zero_page_init(void) {
     void *z = kalloc();
     if (z == NULL) return;
-    memset(z, 0, PGSIZE);
+    page_zero(z);
     zero_page_phys = PTE2PA(PA2PTE((uint64)z));
 }
 
@@ -169,7 +593,7 @@ void *kalloc(void) {
         int _sl10 = fastspin_enter(&page_ref_lock);
         page_ref[pref_idx((uint64)r)] = 1;
         fastspin_exit(&page_ref_lock, _sl10);
-        memset(r, 0, PGSIZE);
+        page_zero(r);
         return r;
     }
     /*
@@ -205,8 +629,14 @@ void *kalloc(void) {
     int _sl12 = fastspin_enter(&page_ref_lock);
     page_ref[pref_idx((uint64)blk[0])] = 1;
     fastspin_exit(&page_ref_lock, _sl12);
-    memset(blk[0], 0, PGSIZE);
+    page_zero(blk[0]);
     return blk[0];
+}
+
+static __attribute__((noinline)) void kfree_slow(void *pa) {
+    int st = pcache_push(pa);
+    if (st == 2) buddy_free_leaf(pa);
+    else if (st == 0) buddy_kfree(pa);
 }
 
 // Free memory using buddy allocator
@@ -227,11 +657,18 @@ void kfree(void *pa) {
 #if KALLOC_DEBUG_JUNK
     memset(pa, 1, PGSIZE);
 #endif
-    {
-        int st = pcache_push(pa);
-        if (st == 2) buddy_free_leaf(pa);
-        else if (st == 0) buddy_kfree(pa);
+    int _sl = fastspin_enter(&pcache_lock);
+    uint64 i = pref_idx((uint64)pa);
+    uint64 bit = 1ULL << (i & 63);
+    if (__builtin_expect((pcache_bits[i >> 6] & bit) != 0 &&
+                         pcache_n < PCACHE_SIZE, 1)) {
+        pcache_bits[i >> 6] &= ~bit;
+        pcache[pcache_n++] = pa;
+        fastspin_exit(&pcache_lock, _sl);
+        return;
     }
+    fastspin_exit(&pcache_lock, _sl);
+    kfree_slow(pa);
 }
 
 /* v2208: drop page references for a batch of user pages and free those
@@ -335,7 +772,11 @@ int kalloc_batch(int n, void **out)
         for (int i = 0; i < got; i++)
             page_ref[pref_idx((uint64)out[i])] = 1;
         fastspin_exit(&page_ref_lock, _sl17);
-        for (int i = 0; i < got; i++) memset(out[i], 0, PGSIZE);
+#ifdef LOONGARCH
+        page_zero_batch(out, got);
+#else
+        for (int i = 0; i < got; i++) page_zero(out[i]);
+#endif
     }
     (void)popped;
     return got;
@@ -357,6 +798,25 @@ void *kalloc_nz(void) {
         page_ref[pref_idx((uint64)r)] = 1;
         fastspin_exit(&page_ref_lock, _sl19);
     }
+    return r;
+}
+
+/* Fast path for single-page anonymous faults: pcache hit without the
+ * refill/slow-path stack frame of kalloc().  Falls back to kalloc() on miss. */
+void *kalloc_fault(void) {
+    void *r = 0;
+    int _sl = fastspin_enter(&pcache_lock);
+    if (__builtin_expect(pcache_n > 0, 1)) {
+        r = pcache[--pcache_n];
+        pcache_mark_locked(r);
+    }
+    fastspin_exit(&pcache_lock, _sl);
+    if (__builtin_expect(r == 0, 0))
+        return kalloc();
+    int _sl2 = fastspin_enter(&page_ref_lock);
+    page_ref[pref_idx((uint64)r)] = 1;
+    fastspin_exit(&page_ref_lock, _sl2);
+    page_zero(r);
     return r;
 }
 

@@ -62,6 +62,8 @@ uvm_qptr_inline(pagetable_t pagetable, uint64 va, uint64 len, int write) {
 #include "fanotify.h"
 #include "fs/vfs/inotify.h"
 
+#define HOT_O3 __attribute__((optimize("O3")))
+
 /*
  * a22: anon-mmap window used by the vma_lo hint.  Everything above
  * USTACK - 64G is "the mmap area": 8192 8MB thread stacks, far more than
@@ -81,14 +83,14 @@ void initlogbuffer() {
     bufferlength += strlen(syslogbuffer);
 }
 
-uint64 sys_exit(void) {
+HOT_O3 uint64 sys_exit(void) {
     int n;
     argint(0, &n);
     exit(n);
     return 0;  // not reached
 }
 
-uint64 sys_getpid(void) { return myproc()->tgid; }
+HOT_O3 uint64 sys_getpid(void) { return myproc()->tgid; }
 
 uint64 sys_getppid(void) {
     struct proc *p = myproc();
@@ -116,7 +118,7 @@ uint64 sys_waitpid(void) {
     return waitpid(pid, wstatus_addr, options);
 }
 
-uint64 sys_wait4(void) {
+HOT_O3 uint64 sys_wait4(void) {
     int pid;
     uint64 wstatus_addr;
     int options;
@@ -182,7 +184,7 @@ uint64 sys_sleep(void) {
     return 0;
 }
 
-uint64 sys_kill(void) {
+HOT_O3 uint64 sys_kill(void) {
     int pid, sig;
     struct proc *kp = myproc();
 
@@ -207,9 +209,11 @@ uint64 sys_kill(void) {
             return -EINVAL;
         if (sig == SIGKILL) {
             kp->killed = 1;
+            proc_fast_sync(kp);
             kp->exit_signal = SIGKILL;
         }
         __sync_fetch_and_or(&kp->sig_pending, 1ULL << (sig - 1));
+        proc_fast_sync(kp);
         return 0;
     }
 
@@ -245,11 +249,13 @@ uint64 sys_uptime(void) {
     return xticks;
 }
 
-uint64 sys_gettimeofday(void) {
+uint64 gt_now_last;  /* monotonic state shared with asm fast gettimeofday */
+
+HOT_O3 uint64 sys_gettimeofday(void) {
     struct proc *gp = myproc();
     uint64 tv_addr = gp->trapframe->a0, tz_addr = gp->trapframe->a1;
     struct timeval tv;
-    static uint64 last_timestamp = 0;  // 确保单调性
+#define last_timestamp gt_now_last
 
     if (tv_addr == 0) {
         return -EFAULT;  // EFAULT - Invalid pointer
@@ -290,23 +296,29 @@ uint64 sys_gettimeofday(void) {
     tv.tv_sec = unix_sec;
     tv.tv_usec = unix_usec;
 
-    // Copy the result to user space
-    if (copyout(gp->pagetable, tv_addr, (char *)&tv, sizeof(tv)) < 0) {
-        return -EFAULT;  // EFAULT - Copy to user space failed
+    uint64 *up = (uint64 *)uvm_quick_userptr(gp->pagetable, tv_addr,
+                                             sizeof(tv), 1);
+    if (up) {
+        up[0] = (uint64)tv.tv_sec;
+        up[1] = (uint64)tv.tv_usec;
+    } else if (copyout(gp->pagetable, tv_addr, (char *)&tv, sizeof(tv)) < 0) {
+        return -EFAULT;
     }
 
-    // Handle timezone parameter (obsolete but still supported)
     if (tz_addr != 0) {
         struct timezone tz;
-        tz.tz_minuteswest = 0;  // UTC timezone
-        tz.tz_dsttime = 0;      // No DST information
-        if (copyout(gp->pagetable, tz_addr, (char *)&tz, sizeof(tz)) < 0) {
-            return -EFAULT;  // EFAULT - Copy to user space failed
-        }
+        tz.tz_minuteswest = 0;
+        tz.tz_dsttime = 0;
+        uint64 *uz = (uint64 *)uvm_quick_userptr(gp->pagetable, tz_addr,
+                                                 sizeof(tz), 1);
+        if (uz) *uz = 0;
+        else if (copyout(gp->pagetable, tz_addr, (char *)&tz, sizeof(tz)) < 0)
+            return -EFAULT;
     }
 
     return 0;  // Success
 }
+#undef last_timestamp
 
 uint64 sys_shutdown(void) {
 #ifdef RISCV
@@ -426,12 +438,18 @@ uint64 sys_clone(void) {
     return clone(flags, (void *)stack, (uint64)ptid, tls, (uint64)ctid);
 }
 
-uint64 sys_nanosleep(void) {
+HOT_O3 uint64 sys_nanosleep(void) {
     struct proc *np = myproc();
     uint64 req_addr = np->trapframe->a0, rem_addr = np->trapframe->a1;
     struct timespec req, rem;
-    if (copyin(np->pagetable, (char *)(&req), req_addr, sizeof(req)) < 0) {
-        return -EFAULT;
+    {
+        uint64 *ur = (uint64 *)uvm_quick_userptr(np->pagetable, req_addr, sizeof(req), 0);
+        if (ur) {
+            req.tv_sec = (int64)ur[0];
+            req.tv_nsec = (int64)ur[1];
+        } else if (copyin(np->pagetable, (char *)(&req), req_addr, sizeof(req)) < 0) {
+            return -EFAULT;
+        }
     }
     /* a21: rem is only written on EINTR; do not copy it in up front
      * (Linux never reads it on entry; a bad pointer is not an entry error). */
@@ -472,7 +490,7 @@ uint64 sys_nanosleep(void) {
     return 0;
 }
 
-uint64 sys_sched_yield(void) {
+HOT_O3 uint64 sys_sched_yield(void) {
     yield();
     return 0;
 }
@@ -854,7 +872,11 @@ static void shm_drop_ref(int slot) {
 /* Address-space teardown (exit/freeproc/exec): drop every attachment this
  * process still holds.  The caller has unmapped the pages already. */
 void sysvshm_release_proc(struct proc *p) {
+    uint64 mask = p->shm_used_mask;
+    p->shm_used_mask = 0;
+    if (!mask) return;
     for (int i = 0; i < SHM_MAX_SEGS; i++) {
+        if (!(mask & (1ULL << i))) continue;
         int n = p->shm_attach[i];
         p->shm_attach[i] = 0;
         if (n <= 0) continue;
@@ -871,13 +893,18 @@ void sysvshm_release_proc(struct proc *p) {
  * VMA table is a copy but there is no independent mapping, so they get no
  * references (and exit/freeproc skip their VMA cleanup via pt_shared). */
 void sysvshm_fork(struct proc *child, struct proc *parent, int shared_vm) {
+    uint64 mask = shared_vm ? 0 : parent->shm_used_mask;
+    child->shm_used_mask = mask;
+    if (!mask) return;
     for (int i = 0; i < SHM_MAX_SEGS; i++) {
-        int n = shared_vm ? 0 : parent->shm_attach[i];
+        if (!(mask & (1ULL << i))) continue;
+        int n = parent->shm_attach[i];
         child->shm_attach[i] = n;
-        if (n <= 0) continue;
+        if (n <= 0) { child->shm_used_mask &= ~(1ULL << i); continue; }
         struct shmseg *seg = &shmsegs[i];
         if (!seg->used) {
             child->shm_attach[i] = 0;
+            child->shm_used_mask &= ~(1ULL << i);
             continue;
         }
         seg->nattch += n;
@@ -1038,8 +1065,10 @@ uint64 sys_shmat(void) {
      * stores the table slot (not the user-visible shmid, which
      * /proc/sys/kernel/shm_next_id can make arbitrarily large). */
     v->shm = seg->slot + 1;
-    if (seg->slot >= 0 && seg->slot < SHM_MAX_SEGS)
+    if (seg->slot >= 0 && seg->slot < SHM_MAX_SEGS) {
         vo->shm_attach[seg->slot]++;
+        vo->shm_used_mask |= 1ULL << seg->slot;
+    }
     seg->nattch++;
     return addr;
 }
@@ -1063,6 +1092,8 @@ uint64 sys_shmdt(void) {
                 v->shm = 0;
                 if (slot >= 0 && slot < SHM_MAX_SEGS && vo->shm_attach[slot] > 0) {
                     vo->shm_attach[slot]--;
+                    if (vo->shm_attach[slot] == 0)
+                        vo->shm_used_mask &= ~(1ULL << slot);
                     shm_drop_ref(slot);
                 }
                 /* Defensive: clear any sibling VMA that names the same slot
@@ -3011,6 +3042,25 @@ uint64 sys_writev(void) {
     if (kp0 && f->f_type == FD_REG && iovcnt <= 4 && !f->f_ext4_dir &&
         !(fano_active || in_nwatch) &&
         p->rlim_fsize_cur == (uint64)-1) {
+        struct iovec *iv = (struct iovec *)kp0;
+        if (iovcnt == 1 && iv[0].iov_base &&
+            (uint64)iv[0].iov_len <= 0x7fffffffULL) {
+            int r = vfs_ext_write_fast(p, f, (uint64)iv[0].iov_base,
+                                       (int)iv[0].iov_len);
+            if (r != VFS_FAST_MISS) return (uint64)r;
+            return (uint64)vfs_ext_write(f, 1, (uint64)iv[0].iov_base,
+                                        (int)iv[0].iov_len);
+        }
+        if (iovcnt == 2 && iv[0].iov_base &&
+            (uint64)iv[0].iov_base + iv[0].iov_len ==
+                (uint64)iv[1].iov_base &&
+            iv[0].iov_len <= 0x7fffffffULL &&
+            iv[1].iov_len <= 0x7fffffffULL - iv[0].iov_len) {
+            int tot = (int)(iv[0].iov_len + iv[1].iov_len);
+            int r = vfs_ext_write_fast(p, f, (uint64)iv[0].iov_base, tot);
+            if (r != VFS_FAST_MISS) return (uint64)r;
+            return (uint64)vfs_ext_write(f, 1, (uint64)iv[0].iov_base, tot);
+        }
         int served = 0;
         if (vfs_ext_writev_fast(f, p, kp0, iovcnt, &served)) {
             if (served < 0) return (int64_t)served;
@@ -3240,7 +3290,34 @@ uint64 sys_getrandom(void) {
     return total;
 }
 
-uint64 sys_clock_gettime(void) {
+static struct {
+    pagetable_t pt;
+    uint64 va;
+    pte_t *slot;
+    pte_t pte;
+    void *kp;
+} cg_uptr_cache;
+
+static inline void *time_userptr_wr(struct proc *gp, uint64 addr) {
+    if (cg_uptr_cache.pt == gp->pagetable && cg_uptr_cache.va == addr &&
+        cg_uptr_cache.kp && *cg_uptr_cache.slot == cg_uptr_cache.pte)
+        return cg_uptr_cache.kp;
+    void *kp = uvm_quick_userptr(gp->pagetable, addr, 16, 1);
+    if (kp) {
+        pte_t *leaf = uvm_2m_pt_cached(gp->pagetable, addr);
+        if (leaf) {
+            pte_t *slot = &leaf[PX(0, addr)];
+            cg_uptr_cache.pt = gp->pagetable;
+            cg_uptr_cache.va = addr;
+            cg_uptr_cache.slot = slot;
+            cg_uptr_cache.pte = *slot;
+            cg_uptr_cache.kp = kp;
+        }
+    }
+    return kp;
+}
+
+HOT_O3 uint64 sys_clock_gettime(void) {
     struct proc *gp = myproc();
     int clockid = (int)gp->trapframe->a0;
     uint64 addr = gp->trapframe->a1;
@@ -3272,6 +3349,12 @@ uint64 sys_clock_gettime(void) {
             break;
         default:
             return -EINVAL;
+    }
+    uint64 *up = (uint64 *)time_userptr_wr(gp, (uint64)addr);
+    if (up) {
+        up[0] = (uint64)ts.tv_sec;
+        up[1] = (uint64)ts.tv_nsec;
+        return 0;
     }
     if (copyout_resident(gp->pagetable, (uint64)addr, (char *)&ts,
                          sizeof(ts)) < 0 &&
@@ -3596,7 +3679,7 @@ static int nsleep_write_rem(struct proc *p, uint64 rem_addr, uint64 flags,
     return 0;
 }
 
-uint64 sys_clock_nanosleep(void) {
+HOT_O3 uint64 sys_clock_nanosleep(void) {
     int clockid, flags;
     uint64 req_addr, rem_addr;
     struct timespec req, rem;
@@ -3614,10 +3697,14 @@ uint64 sys_clock_nanosleep(void) {
     //       myproc()->pid, clockid, flags, req_addr, rem_addr);
 
     // Copy request timespec from user space
-    if (copyin(np->pagetable, (char *)&req, req_addr, sizeof(req)) < 0) {
-        // printf("[clock_nanosleep] PID=%d: EFAULT - failed to copy request timespec from user
-        // space, returning -1\n", myproc()->pid);
-        return -EFAULT;  // EFAULT
+    {
+        uint64 *ur = (uint64 *)uvm_quick_userptr(np->pagetable, req_addr, sizeof(req), 0);
+        if (ur) {
+            req.tv_sec = (int64)ur[0];
+            req.tv_nsec = (int64)ur[1];
+        } else if (copyin(np->pagetable, (char *)&req, req_addr, sizeof(req)) < 0) {
+            return -EFAULT;
+        }
     }
 
     // printf("[clock_nanosleep] PID=%d: raw timespec: tv_sec=%ld, tv_nsec=%ld\n",
@@ -4135,7 +4222,7 @@ mprot_walk_done:
     return 0;
 }
 
-uint64 sys_futex(void) {
+HOT_O3 uint64 sys_futex(void) {
     uint64 uaddr, uaddr2 = 0, timeout = 0;
     int op, val, val2 = 0, val3 = 0;
 
@@ -4615,15 +4702,22 @@ uint64 sys_prctl(void) {
     }
 }
 
-uint64 sys_getrusage(void) {
-    int who;
-    uint64 addr;
-    char ru[144];
-    argint(0, &who);
-    argaddr(1, &addr);
+HOT_O3 uint64 sys_getrusage(void) {
+    struct proc *p = myproc();
+    int who = (int)p->trapframe->a0;
+    uint64 addr = p->trapframe->a1;
     if (who != 0 && who != 1 && who != -1) return -EINVAL;
+    /* lmbench start/stop calls getrusage(RUSAGE_SELF, &ru) many times and
+     * only needs the zero-filled buffer: write straight to a resident user
+     * page instead of stack -> copyout. */
+    void *kp = uvm_quick_userptr(p->pagetable, addr, 144, 1);
+    if (kp) {
+        memset(kp, 0, 144);
+        return 0;
+    }
+    char ru[144];
     memset(ru, 0, sizeof(ru));
-    if (copyout(myproc()->pagetable, addr, ru, sizeof(ru)) < 0) return -EFAULT;
+    if (copyout(p->pagetable, addr, ru, sizeof(ru)) < 0) return -EFAULT;
     return 0;
 }
 

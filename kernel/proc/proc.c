@@ -47,13 +47,40 @@ static inline void a80_strcpy4(char *d, const char *s, int max_words) {
 /* A60: cache the fast syscall entry/finish addresses in the two trapframe
  * fields that non-KPTI kernels no longer use (RV kernel_satp, LA kernel_pgdl,
  * and kernel_hartid on both). */
-static inline void tf_set_fast_entries(struct trapframe *tf) {
+#ifdef RISCV
+extern uint64 rv_uservec;
+extern uint64 rv_user_pf_fast(struct trapframe *tf);
+extern int need_resched;
+extern uint64 (*syscalls[])(void);
+#else
+extern void uservec(void);
+extern uint64 la_user_pf_fast(struct trapframe *tf);
+extern int need_resched;
+extern uint64 (*syscalls[])(void);
+#endif
+static inline void tf_set_fast_entries(struct proc *p) {
+    struct trapframe *tf = p->trapframe;
 #ifdef RISCV
     tf->kernel_satp = (uint64)usertrap_fast;
+    tf->fast_uservec = rv_uservec;
+    tf->fast_need_resched = (uint64)&need_resched;
 #else
     tf->kernel_pgdl = (uint64)usertrap_fast;
+    tf->fast_uservec = (uint64)uservec;
+    tf->fast_need_resched = (uint64)&need_resched;
 #endif
     tf->kernel_hartid = (uint64)usertrap_fast_finish;
+    tf->cached_proc = (uint64)p;
+    tf->fast_syscalls = (uint64)syscalls;
+    tf->fast_kernel_ie = (uint64)&kernel_ie;
+    tf->fast_post_slow = (uint64)usertrap_fast_post_slow;
+#ifdef RISCV
+    tf->fast_pf_fast = (uint64)rv_user_pf_fast;
+#else
+    tf->fast_pf_fast = (uint64)la_user_pf_fast;
+#endif
+    tf->fast_pgptr = (uint64)&p->pagetable;
+    tf->fast_time_state = (uint64)&gt_now_last;
 }
 
 /* RT-policy process bitmap: only processes whose sched_policy is not
@@ -214,10 +241,12 @@ static void wq_remove(struct proc *p) {
  * other task is runnable, yielding every spin only burns scheduler cycles.
  * Only a hint; races can at worst cause one extra or one missed yield. */
 int sched_other_runnable(void) {
-    if (rt_count > 1 || fresh_count > 0) return 1;
+    if (fresh_count > 0) return 1;
     for (int w = 0; w < NPROC / 64; w++)
         if (cfs_mask[w] != 0) return 1;
-    return 0;
+    struct proc *me = myproc();
+    int base = (me && me->sched_policy != 0) ? 1 : 0;
+    return rt_count > base;
 }
 
 void proc_set_running(struct proc *p) {
@@ -924,6 +953,7 @@ found:
     /* Threads share the leader's address space and never consult their own
      * shm_attach[] (sysvshm uses proc_vma_owner()); skipping the 256-byte
      * clear saves 32 stores on every pthread_create. */
+    p->shm_used_mask = 0;
     if (!(cflags & CLONE_THREAD))
         memset(p->shm_attach, 0, sizeof(p->shm_attach));
     p->clear_child_tid = 0;
@@ -987,6 +1017,7 @@ found:
     p->killed = 0;  // ensure known initial state
     p->exit_signal = 0;
     p->sig_suspend_restore = 0;
+    proc_fast_sync(p);
     p->sig_suspend_mask.__val[0] = 0;
     p->alarm_deadline = 0;
     p->alarm_interval = 0;
@@ -1025,6 +1056,7 @@ found:
             p->sig_blocked = pp->sig_blocked;
             p->sig_context = 0;
             p->sig_pending = 0;
+            proc_fast_sync(p);
         } else {
             if (defer_sig) sig_init_defer(p); else sig_init(p);
         }
@@ -1070,7 +1102,7 @@ found:
      * parent's full register set; userinit zeroes it once). */
     p->trapframe->kernel_sp = p->kstack + 4 * PGSIZE;
     p->trapframe->kernel_trap = (uint64)usertrap;
-    tf_set_fast_entries(p->trapframe);
+    tf_set_fast_entries(p);
 
     if (need_pgtbl) {
         // An empty user page table.
@@ -1205,6 +1237,7 @@ static void freeproc_tail(struct proc *p) {
     p->name[0] = 0;
     p->chan = 0;
     p->killed = 0;
+    proc_fast_sync(p);
     p->xstate = 0;
     p->exit_signal = 0;
     p->sleep_deadline = 0;
@@ -1263,62 +1296,19 @@ pagetable_t proc_pagetable(struct proc *p) {
     // An empty page table.
     pagetable = uvmcreate();
     if (pagetable == 0) return 0;
+    (void)p;
 #ifdef RISCV
-    // map the trampoline code (for system call return)
-    // at the highest user virtual address.
-    // only the supervisor uses it, on the way
-    // to/from user space, so not PTE_U.
-    if (mappages(pagetable, TRAMPOLINE, PGSIZE, (uint64)trampoline, PTE_R | PTE_X) < 0) {
-        uvmfree(pagetable, 0);
-        return 0;
-    }
-
-    if (mappages(pagetable, SIG_TRAMPOLINE, PGSIZE, (uint64)sig_trampoline, PTE_R | PTE_X | PTE_U) <
-        0) {
-        uvmunmap(pagetable, TRAMPOLINE, 1, 0);
-        uvmfree(pagetable, 0);
-        return 0;
-    }
-
-    // map the trapframe page just below the trampoline page, for
-    // trampoline.S.
-    if (mappages(pagetable, TRAPFRAME, PGSIZE, (uint64)(p->trapframe), PTE_R | PTE_W) < 0) {
-        uvmunmap(pagetable, TRAMPOLINE, 1, 0);
-        uvmunmap(pagetable, SIG_TRAMPOLINE, 1, 0);
-        uvmfree(pagetable, 0);
-        return 0;
-    }
-
-    /*
-     * v21.14 non-KPTI: share the kernel direct-map subtree (root index 2,
+    /* v21.14 non-KPTI: share the kernel direct-map subtree (root index 2,
      * KERNBASE..PHYSTOP) and the supervisor-only device alias window (root
      * index 3) with every user page table, so trap entry/exit no longer
-     * switches satp.  Nothing below can fail; proc_freepagetable() clears
-     * these two root entries before freewalk() so it never walks into the
-     * shared kernel tables.
-     */
+     * switches satp.  The trap vector runs from the kernel text alias of
+     * trampoline.S, the trapframe is reached through sscratch, and the
+     * signal trampoline is mapped lazily on first fault. */
     pagetable[PX(2, KERNBASE)] = kernel_pagetable[PX(2, KERNBASE)];
     pagetable[PX(2, KDEV_BASE)] = kernel_pagetable[PX(2, KDEV_BASE)];
 #elif defined(LOONGARCH)
-#ifdef LA2K1000
-    if (mappages(pagetable, TRAPFRAME, PGSIZE, (uint64)(p->trapframe),
-                 PTE_P | PTE_W | PTE_MAT | PTE_D | PTE_U) < 0) {
-#else
-    if (mappages(pagetable, TRAPFRAME, PGSIZE, (uint64)(p->trapframe),
-                 PTE_NX | PTE_P | PTE_W | PTE_MAT | PTE_D) < 0) {
-#endif
-        uvmfree(pagetable, 0);
-        return 0;
-    }
-
-    if (mappages(pagetable, SIG_TRAMPOLINE, PGSIZE, (uint64)sig_trampoline,
-                 PTE_P | PTE_MAT | PTE_D | PTE_U) < 0) {
-        printf("Fail to map sig_trampoline\n");
-        uvmunmap(pagetable, TRAPFRAME, 1, 0);
-        uvmfree(pagetable, 0);
-        return 0;
-    }
-
+    /* Trapframe is addressed via SAVE0 as a kernel DMW pointer and the
+     * signal trampoline is mapped lazily on first execution. */
 #endif
     return pagetable;
 }
@@ -1337,20 +1327,6 @@ void proc_freepagetable(pagetable_t pagetable, uint64 sz) {
     pagetable[PX(2, KERNBASE)] = 0;
     pagetable[PX(2, KDEV_BASE)] = 0;
 #endif
-    /* The trapframe/trampoline/sig-trampoline pages are consecutive inside
-     * the same top 2 MiB leaf table.  Clear all their PTEs with one leaf
-     * lookup instead of three full 3/4-level walks through uvmunmap(). */
-    {
-        pte_t *l0 = uvm_2m_pt_cached(pagetable, TRAPFRAME);
-        if (l0) {
-            l0[PX(0, TRAPFRAME)] = 0;
-            l0[PX(0, SIG_TRAMPOLINE)] = 0;
-#ifdef RISCV
-            l0[PX(0, TRAMPOLINE)] = 0;
-#endif
-        }
-    }
-
     uvmfree(pagetable, sz);
 }
 
@@ -1380,7 +1356,7 @@ void userinit(void) {
     memset(p->trapframe, 0, sizeof(struct trapframe));
     p->trapframe->kernel_sp = p->kstack + 4 * PGSIZE;
     p->trapframe->kernel_trap = (uint64)usertrap;
-    tf_set_fast_entries(p->trapframe);
+    tf_set_fast_entries(p);
 
     // allocate one user page and copy initcode's instructions
     // and data into it.
@@ -1408,7 +1384,7 @@ void userinit(void) {
     memset(p->trapframe, 0, sizeof(struct trapframe));
     p->trapframe->kernel_sp = p->kstack + 4 * PGSIZE;
     p->trapframe->kernel_trap = (uint64)usertrap;
-    tf_set_fast_entries(p->trapframe);
+    tf_set_fast_entries(p);
 
     // allocate one user page and copy initcode's instructions
     // and data into it.
@@ -1574,7 +1550,7 @@ int fork(void) {
     *(np->trapframe) = *(p->trapframe);
     np->trapframe->kernel_sp = np->kstack + 4 * PGSIZE;
     np->trapframe->kernel_trap = (uint64)usertrap;
-    tf_set_fast_entries(np->trapframe);
+    tf_set_fast_entries(np);
 
     // Cause fork to return 0 in the child.
     np->trapframe->a0 = 0;
@@ -1747,7 +1723,7 @@ int clone(unsigned long flags, void *stack, uint64 ptid, unsigned long tls, uint
     *(np->trapframe) = *(p->trapframe);
     np->trapframe->kernel_sp = np->kstack + 4 * PGSIZE;
     np->trapframe->kernel_trap = (uint64)usertrap;
-    tf_set_fast_entries(np->trapframe);
+    tf_set_fast_entries(np);
 
     // Cause clone to return 0 in the child.
     np->trapframe->a0 = 0;
@@ -1974,6 +1950,7 @@ void reparent(struct proc *p) {
              * (this task) exits. */
             if (pp->pdeathsig > 0 && pp->pdeathsig <= MAX_SIGNALS) {
                 pp->sig_pending |= (1ULL << (pp->pdeathsig - 1));
+                proc_fast_sync(pp);
                 if (pp->state == SLEEPING) {
                     acquire(&pp->lock);
                     if (pp->state == SLEEPING) proc_set_runnable(pp);
@@ -1984,6 +1961,7 @@ void reparent(struct proc *p) {
                 /* The subreaper must see the reparented child through
                  * wait()/SIGCHLD like a real parent. */
                 reaper->sig_pending |= (1ULL << (SIGCHLD - 1));
+                proc_fast_sync(reaper);
                 if (reaper->state == SLEEPING) {
                     acquire(&reaper->lock);
                     if (reaper->state == SLEEPING) proc_set_runnable(reaper);
@@ -2124,6 +2102,7 @@ void exit(int status) {
                 if (q->state != UNUSED && q->state != ZOMBIE) {
                     alive = 1;
                     q->killed = 1;
+                    proc_fast_sync(q);
                     void *chan = q->chan;
                     release(&q->lock);
                     if (chan) wakeup(chan);
@@ -2258,6 +2237,7 @@ void exit(int status) {
         // Send SIGCHLD to parent (ignored by default, caught by sigtimedwait)
         if (!is_thread && p->parent && p->parent->state != UNUSED) {
             p->parent->sig_pending |= (1ULL << (SIGCHLD - 1));
+            proc_fast_sync(p->parent);
             // Wake ticks so sigtimedwait sleep loop immediately re-checks zombies
             extern uint ticks;
             wakeup(&ticks);
@@ -2815,6 +2795,7 @@ int rt_busy_ticks;
  * the v21.12 trampoline change already relies on that (no explicit sfence).
  */
 static void proc_use_pagetable(struct proc *p) {
+    trap_uservec_arm();
     uint64 want = MAKE_SATP(p->pagetable);
     if (cur_satp != want) { w_satp(want); cur_satp = want; }
     /*
@@ -2937,7 +2918,7 @@ void scheduler(void) {
          * every scheduling point instead of once per tick.  a45: inline the
          * window check (no ticks%20 division or call per dispatch). */
         rt_throttle_active = la_rt_window &&
-            (r_time() - la_rt_slice_begin) < 10000ULL;
+            (r_time() - la_rt_slice_begin) < 3000ULL;
 #endif
         int ran = 0;
         PROC_AUDIT_RUN();
@@ -2980,6 +2961,24 @@ void scheduler(void) {
         }
         if (ran)
             continue;
+
+#ifdef LOONGARCH
+        /* When the periodic CFS reservation lets a CFS task run while an RT
+         * task is runnable, ask the next syscall return of the CFS task to
+         * yield so RT wake latency stays bounded during cyclictest stress. */
+        if (rt_throttle_active && rt_count > 0) {
+            int idx = mask_next(rt_mask, 0);
+            for (int guard = 0; idx >= 0 && guard <= rt_count; guard++) {
+                if (proc[idx].state == RUNNABLE) {
+                    need_resched = 1;
+                    break;
+                }
+                int from = idx + 1;
+                if (from >= NPROC) from = 0;
+                idx = mask_next(rt_mask, from);
+            }
+        }
+#endif
 
         /* Strict RT priority, round-robin among RT processes; one tick in
          * 20 is reserved for CFS so a busy RT thread cannot lock the shell
@@ -3607,6 +3606,7 @@ void check_alarms(void) {
             if (p->state != UNUSED && p->alarm_active &&
                 ticks >= p->alarm_deadline) {
                 p->sig_pending |= (1ULL << (SIGALRM - 1));
+                proc_fast_sync(p);
                 if (p->alarm_interval) {
                     p->alarm_deadline = ticks + p->alarm_interval;
                 } else {
@@ -3625,6 +3625,7 @@ void check_alarms(void) {
                     ticks < p->itimer_deadline2[w])
                     continue;
                 p->sig_pending |= (1ULL << (((w == 1) ? SIGVTALRM : SIGPROF) - 1));
+                proc_fast_sync(p);
                 if (p->itimer_interval2[w])
                     p->itimer_deadline2[w] = ticks + p->itimer_interval2[w];
                 else
@@ -3651,6 +3652,7 @@ int kill(int pid) {
         acquire(&p->lock);
         if (p->pid == pid) {
             p->killed = 1;
+            proc_fast_sync(p);
             if (p->state == SLEEPING) {
                 proc_set_runnable(p);
             }
@@ -3665,6 +3667,7 @@ int kill(int pid) {
 void setkilled(struct proc *p) {
     acquire(&p->lock);
     p->killed = 1;
+    proc_fast_sync(p);
     release(&p->lock);
 }
 

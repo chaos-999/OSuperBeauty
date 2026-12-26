@@ -103,24 +103,30 @@ static inline struct proc *myproc(void) {
  * callers and for holding().
  */
 static inline void fastlock_acquire(struct spinlock *lk) {
+    /* Single-hart kernel: once interrupts are off nobody else can execute,
+     * so the atomic test-and-set is unnecessary.  lk->locked records whether
+     * this acquisition disabled interrupts (0 = nothing to restore). */
+    if (__builtin_expect(kernel_ie == 0, 1)) {
+        lk->locked = 0;
+        return;
+    }
     struct cpu *c = mycpu();
     int old = kernel_ie;
-    if (old) {
 #ifdef RISCV
-        asm volatile("csrci sstatus, 2" ::: "memory");
+    asm volatile("csrci sstatus, 2" ::: "memory");
 #else
-        w_csr_crmd(r_csr_crmd() & ~CSR_CRMD_IE);
+    w_csr_crmd(r_csr_crmd() & ~CSR_CRMD_IE);
 #endif
-        kernel_ie = 0;
-    }
+    kernel_ie = 0;
     if (c->noff == 0) c->intena = old;
     c->noff += 1;
-    while (__sync_lock_test_and_set(&lk->locked, 1) != 0) {}
+    lk->locked = 1;
     lk->cpu = c;
 }
 
 static inline void fastlock_release(struct spinlock *lk) {
-    __sync_lock_release(&lk->locked);
+    if (__builtin_expect(lk->locked == 0, 1)) return;
+    lk->locked = 0;
     struct cpu *c = mycpu();
     c->noff -= 1;
     if (c->noff == 0 && c->intena) intr_on();
@@ -176,6 +182,15 @@ struct trapframe {
     /* 264 */ uint64 t4;
     /* 272 */ uint64 t5;
     /* 280 */ uint64 t6;
+    /* 288 */ uint64 cached_proc;   // owner struct proc* for asm fast syscalls
+    /* 296 */ uint64 fast_syscalls;
+    /* 304 */ uint64 fast_uservec;
+    /* 312 */ uint64 fast_kernel_ie;
+    /* 320 */ uint64 fast_need_resched;
+    /* 328 */ uint64 fast_post_slow;
+    /* 336 */ uint64 fast_pf_fast;   // lean user page-fault handler (RV)
+    /* 344 */ uint64 fast_pgptr;     // &proc->pagetable for asm fast paths
+    /* 352 */ uint64 fast_time_state;// &gt_now_last (gettimeofday monotonic state)
 };
 #elif defined(LOONGARCH)
 struct trapframe {
@@ -215,6 +230,15 @@ struct trapframe {
     /* 264 */ uint64 era;            // saved user program counter
     /* 272 */ uint64 kernel_hartid;  // saved kernel tp
     /* 280 */ uint64 kernel_pgdl;    // saved kernel pagetable
+    /* 288 */ uint64 cached_proc;    // owner struct proc* for asm fast syscalls
+    /* 296 */ uint64 fast_syscalls;
+    /* 304 */ uint64 fast_uservec;
+    /* 312 */ uint64 fast_kernel_ie;
+    /* 320 */ uint64 fast_need_resched;
+    /* 328 */ uint64 fast_post_slow;
+    /* 336 */ uint64 fast_pf_fast;   // lean user page-fault handler (RV)
+    /* 344 */ uint64 fast_pgptr;     // &proc->pagetable for asm fast paths
+    /* 352 */ uint64 fast_time_state;// &gt_now_last (gettimeofday monotonic state)
 };
 #endif
 
@@ -293,6 +317,25 @@ struct vma {
     uint64 mapped_hi;
 };
 
+static inline void vma_note_mapped_fast(struct vma *v, uint64 va, uint64 len) {
+    if (!v || len == 0) return;
+    if (va + len < va) return;
+    uint64 lo = va, hi = va + len;
+    if (((lo | len) & (uint64)(PGSIZE - 1)) != 0) {
+        lo = PGROUNDDOWN(lo);
+        hi = PGROUNDUP(hi);
+    }
+    if (hi <= lo) return;
+    if (!v->mapped || v->mapped_lo >= v->mapped_hi) {
+        v->mapped = 1;
+        v->mapped_lo = lo;
+        v->mapped_hi = hi;
+        return;
+    }
+    if (lo < v->mapped_lo) v->mapped_lo = lo;
+    if (hi > v->mapped_hi) v->mapped_hi = hi;
+}
+
 // Per-process state
 #ifdef LOONGARCH
 #define LA_DBLOCK_SIZE (128UL * 1024UL)
@@ -365,13 +408,21 @@ struct proc {
     enum procstate state;  // Process state
     void *chan;            // If non-zero, sleeping on chan
     int killed;            // If non-zero, have been killed
-    int xstate;            // Exit status to be returned to parent's wait
-    int exit_signal;       // If non-zero, killed by this signal (wait4 reports WIFSIGNALED)
+    /* Hot trap-path flags kept in the first 2 KiB so the asm fast paths can
+     * address them with a single 12-bit load (no lui/add pair per syscall).
+     * The original low-offset fields were moved to these slots at the end;
+     * C code accesses everything by name. */
+    int ptraced;           // set by PTRACE_TRACEME (was near the end)
+    int sig_suspend_restore; // rt_sigsuspend restore pending (was near the end)
     /* Job control (waitpid WUNTRACED/WCONTINUED). */
     int stop_signal;       // Signal that stopped this task, 0 if not stopped
     int stop_reported;     // Parent already consumed the WUNTRACED event
     int cont_reported;     // A SIGCONT event is pending for WCONTINUED
     int vfork_done;        // CLONE_VFORK child reached execve() or exit()
+    /* Fast syscall guard bits: killed/ptraced/sig_suspend_restore/sig_pending
+     * folded into one word at the existing 4-byte padding slot (offset 68).
+     * Assembly checks this single word instead of loading all four fields. */
+    uint32_t fast_flags;
     /* CPU accounting (clock ticks), reported by times(). */
     uint64 utime;
     uint64 stime;
@@ -387,7 +438,7 @@ struct proc {
     int mb_private_reg;    // membarrier private expedited registration
     int mb_global_reg;     // membarrier global expedited registration
     int mb_sync_reg;       // membarrier private sync-core registration
-    uint64 alarm_deadline; // Absolute tick when ITIMER_REAL should fire SIGALRM
+    uint64 sig_pending;    // Pending signal bitmap (hot trap-path offset)
     uint64 alarm_interval; // ITIMER_REAL repeat interval in ticks (0 = one-shot)
     uint64 itimer_deadline2[3]; // ITIMER_VIRTUAL/PROF next expiry (ticks, 0=off)
     uint64 itimer_interval2[3]; // ITIMER_VIRTUAL/PROF repeat interval (ticks)
@@ -505,7 +556,6 @@ struct proc {
 
     // Signal related
     sigset_t sig_blocked;               // Signal mask
-    uint64 sig_pending;                 // Pending signal bitmap
     /* SI_MESGQ payload for the next delivery of sigq_signo (mqueue notify). */
     int sigq_signo;
     int sigq_code;
@@ -515,7 +565,6 @@ struct proc {
     struct sig_handlers *sig_handlers;  // Signal handler table
     struct sig_context *sig_context;    // Signal handling context stack
     sigset_t sig_suspend_mask;          // Mask to restore after rt_sigsuspend
-    int sig_suspend_restore;            // rt_sigsuspend restore pending
     /* Per-process keyrings (Linux key management).  Kept at the end so the
      * offsets of the fields used by assembly stay unchanged. */
     int kr_thread;
@@ -525,7 +574,9 @@ struct proc {
     /* ptrace(2): set by PTRACE_TRACEME, cleared by PTRACE_DETACH/exec failure.
      * A traced task stops before every signal delivery and after a successful
      * exec (ptrace_stopped), and only PTRACE_CONT/DETACH resumes those stops. */
-    int ptraced;
+    int xstate;            // Exit status for wait (moved here to keep layout)
+    int exit_signal;       // wait4 WIFSIGNALED status (moved here)
+    uint64 alarm_deadline; // ITIMER_REAL tick deadline (moved here)
     int ptrace_stopped;
     /* personality(2) state: per-task, inherited by fork/clone and kept
      * across execve (Linux only clears PER_CLEAR_ON_SETID on setuid). */
@@ -534,7 +585,20 @@ struct proc {
      * every hit is re-validated against the VMA slots). */
     int vma_my_hint;            /* per-thread last findvma() slot */
     int16_t vma_cache[768];     /* 256 buckets x 3 ways: addr -> VMA slot */
+    uint64 shm_used_mask;       /* SysV shm attachment bitmap (kept at end:
+                                 * asm hardcoded offsets must stay stable) */
 } __attribute__((aligned(4096)));
+
+#define PROC_FAST_KILLED   1u
+#define PROC_FAST_PTRACED  2u
+#define PROC_FAST_SIGSUSP  4u
+#define PROC_FAST_SIGPEND  8u
+static inline void proc_fast_sync(struct proc *p) {
+    p->fast_flags = (p->killed ? PROC_FAST_KILLED : 0) |
+                    (p->ptraced ? PROC_FAST_PTRACED : 0) |
+                    (p->sig_suspend_restore ? PROC_FAST_SIGSUSP : 0) |
+                    (p->sig_pending ? PROC_FAST_SIGPEND : 0);
+}
 
 /*
  * B84 trap hot path: the two usertrap() killed() checks and sig_deliver()

@@ -101,7 +101,7 @@ static int pipe_try_zc_write(struct pipe *pi, struct proc *pr, uint64 addr,
                              int n) {
 #ifdef LOONGARCH
     /* LASX ring copies are cheap enough that page pin/remap overhead does
-     * not pay off on the LoongArch half. */
+     * not pay off on the LoongArch half (measured regression). */
     (void)pi; (void)pr; (void)addr; (void)n;
     return 0;
 #else
@@ -229,6 +229,7 @@ try_fast_write:
             /* Linux: writing to a broken pipe returns EPIPE and raises
              * SIGPIPE on the calling thread. */
             pr->sig_pending |= (1ULL << (SIGPIPE - 1));
+            proc_fast_sync(pr);
             release(&pi->lock);
             return -EPIPE;
         }

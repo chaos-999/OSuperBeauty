@@ -5,6 +5,7 @@
 #include "platform.h"
 #include "defs.h"
 #include <fs/vfs/fs.h>
+#include "fs/ramfs.h"
 #include <mem.h>
 #ifdef LOONGARCH
 #include <dev/pci/pci.h>
@@ -15,6 +16,8 @@
  */
 pagetable_t kernel_pagetable;
 struct uvm_pt_cache_entry uvm_pt_cache[2];
+struct uvm_str64_cache_entry uvm_str64_cache[4];
+struct uvm_str64_page_entry uvm_str64_last_page;
 
 extern char etext[];  // kernel.ld sets this to end of kernel code.
 
@@ -544,6 +547,13 @@ pte_t *walk(pagetable_t pagetable, uint64 va, int alloc) {
      * produced by a bad stack pointer.  That must become SIGSEGV, never a
      * kernel panic (LTP clone04/fstatfs02 hit this). */
     if (va >= MAXVA) return 0;
+    pagetable_t cache_root = pagetable;
+    uint64 cache_base = va & ~(uint64)UVM_CHUNK_MASK;
+    struct uvm_pt_cache_entry *ce = uvm_pt_cache;
+    if (ce[0].pg == cache_root && ce[0].base == cache_base)
+        return &ce[0].pt[PX(0, va)];
+    if (ce[1].pg == cache_root && ce[1].base == cache_base)
+        return &ce[1].pt[PX(0, va)];
 #ifdef RISCV
     for (int level = 2; level > 0; level--) {
         pte_t *pte = &pagetable[PX(level, va)];
@@ -577,6 +587,10 @@ pte_t *walk(pagetable_t pagetable, uint64 va, int alloc) {
         }
     }
 #endif
+    ce[1] = ce[0];
+    ce[0].pg = cache_root;
+    ce[0].base = cache_base;
+    ce[0].pt = pagetable;
     return &pagetable[PX(0, va)];
 }
 
@@ -785,6 +799,66 @@ int map_anon_batch(pagetable_t pagetable, uint64 va, int n, int perm)
     for (int i = 0; i < cnt; i++)
         *pp[i] = PA2PTE((uint64)pb[i]) | perm | PTE_V;
     return 0;
+}
+
+/* Allocate and map n fresh anonymous pages with one batch allocation.  Used
+ * by the sequential-fault fast path so it does not pay a separate kalloc()
+ * refill plus kalloc_batch() drain for the same 64-page batch. */
+int map_anon_batch_alloc(pagetable_t pagetable, uint64 va, int n, int perm) {
+    if (n <= 0 || n > 64) return -2;
+    void *pages[64];
+    int got = kalloc_batch(n, pages);
+    if (got != n) {
+        for (int i = 0; i < got; i++) kfree(pages[i]);
+        return -1;
+    }
+    uint64 base = va & ~(uint64)UVM_CHUNK_MASK;
+    int i = 0;
+    if (__builtin_expect(va + (uint64)n * PGSIZE <= base + (1UL << 21), 1)) {
+        int li0 = PX(0, va);
+        pte_t *l0 = uvm_2m_pt_cached(pagetable, base);
+        if (l0 == 0) {
+            pte_t *p0 = walk(pagetable, va, 1);
+            if (p0 == 0) goto fail;
+            l0 = p0 - li0;
+        }
+        int mapped = 0;
+        for (int i = 0; i < n; i++) {
+            pte_t *pte = &l0[li0 + i];
+            if (*pte & PTE_V) goto fail_fast;
+            *pte = PA2PTE((uint64)pages[i]) | perm | PTE_V;
+            mapped++;
+        }
+        return 0;
+fail_fast:
+        for (int j = 0; j < mapped; j++) l0[li0 + j] = 0;
+        for (int j = 0; j < n; j++) kfree(pages[j]);
+        return -1;
+    }
+    pte_t *l0 = 0;
+    for (; i < n; i++) {
+        uint64 a = va + (uint64)i * PGSIZE;
+        int li = PX(0, a);
+        pte_t *pte;
+        if (l0 == 0 || li == 0) {
+            pte = walk(pagetable, a, 1);
+            if (pte == 0) goto fail;
+            l0 = (li == 0) ? pte : (pte - li);
+        } else {
+            pte = &l0[li];
+        }
+        if (*pte & PTE_V) goto fail;
+        *pte = PA2PTE((uint64)pages[i]) | perm | PTE_V;
+    }
+    return 0;
+fail:
+    for (int j = 0; j < i; j++) {
+        uint64 a = va + (uint64)j * PGSIZE;
+        pte_t *pte = walk(pagetable, a, 0);
+        if (pte) *pte = 0;
+    }
+    for (int j = 0; j < n; j++) kfree(pages[j]);
+    return -1;
 }
 
 int mappages_try(pagetable_t pagetable, uint64 va, uint64 size, uint64 pa, uint64 perm) {
@@ -1170,6 +1244,7 @@ void freewalk(pagetable_t pagetable) {
      * allocator so no lookup can observe a freed/reused page-table page. */
     uvm_pt_cache[0].pg = 0;
     uvm_pt_cache[1].pg = 0;
+    for (int _ci = 0; _ci < 4; _ci++) uvm_str64_cache[_ci].pt = 0;
     kfree((void *)pagetable);
 }
 
@@ -1932,7 +2007,7 @@ copyin_resident_slow(pagetable_t pagetable, char *dst, uint64 srcva, uint len) {
     /* Large resident copies: one SUM-enabled memmove over the user range
      * beats one memmove per 4K page plus a second leaf lookup per page.
      * Only legal when the address space is the current one. */
-    if (len > PGSIZE) {
+    if (len > 32) {
         struct proc *cur = myproc();
         if (cur && pagetable == cur->pagetable) {
             uint64 sv = r_sstatus();
@@ -2014,7 +2089,7 @@ copyout_resident_slow(pagetable_t pagetable, uint64 dstva, const char *src, uint
         return 0;
     }
 #ifdef RISCV
-    if (len > PGSIZE) {
+    if (len > 32) {
         struct proc *cur = myproc();
         if (cur && pagetable == cur->pagetable) {
             uint64 sv = r_sstatus();
@@ -2081,6 +2156,9 @@ int copyin_resident(pagetable_t pagetable, char *dst, uint64 srcva, uint len) {
             return 0;
         }
 #endif
+        if (len == 4) { *(uint32 *)dst = *(const uint32 *)sp; return 0; }
+        if (len == 8) { *(uint64 *)dst = *(const uint64 *)sp; return 0; }
+        if (len == 1) { *(uint8 *)dst = *(const uint8 *)sp; return 0; }
         /* Small resident copies (lat_ctx 4 B, lat_pipe 1 B, select
          * fd_set/timespec) used to unroll the byte tail into ~14
          * instructions per byte under -funroll-loops.  Split the length
@@ -2137,6 +2215,9 @@ int copyout_resident(pagetable_t pagetable, uint64 dstva, const char *src, uint 
             return 0;
         }
 #endif
+        if (len == 4) { *(uint32 *)dp = *(const uint32 *)src; return 0; }
+        if (len == 8) { *(uint64 *)dp = *(const uint64 *)src; return 0; }
+        if (len == 1) { *(uint8 *)dp = *(const uint8 *)src; return 0; }
         uint i = 0;
 #pragma GCC unroll 1
         while (len - i >= 8) {
@@ -2465,6 +2546,9 @@ int user_zc_do_replace_range(pagetable_t pt, uint64 va, int npages,
             flags |= PTE_P;
 #endif
             tbl[idx] = PA2PTE(npa) | flags;
+#ifdef LOONGARCH
+            invtlb_va(a + (uint64)((idx - ((a - base) >> PGSHIFT)) * PGSIZE));
+#endif
             uint64 oldpa = PTE2PA(old);
             if (!is_zero_page(oldpa)) {
                 dead[dn++] = oldpa;
@@ -2474,7 +2558,9 @@ int user_zc_do_replace_range(pagetable_t pt, uint64 va, int npages,
         a = seg_end;
     }
     if (dn) kfree_phys_many(dead, dn);
+#ifdef RISCV
     if (npages > 0) cow_flush_tlb();
+#endif
     return 0;
 }
 

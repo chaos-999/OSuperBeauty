@@ -222,8 +222,6 @@ void *memset(void *dst, int c, uint n) {
         int _ie = intr_get();
         if (_ie) intr_off();
         asm volatile(
-            "addi.d $sp, $sp, -32\n\t"
-            "xvst $xr0, $sp, 0\n\t"
             "xvxor.v $xr0, $xr0, $xr0\n\t"
             ::: "memory");
         asm volatile(
@@ -248,10 +246,6 @@ void *memset(void *dst, int c, uint n) {
             :
             : "r"(cdst)
             : "memory");
-        asm volatile(
-            "xvld $xr0, $sp, 0\n\t"
-            "addi.d $sp, $sp, 32\n\t"
-            ::: "memory");
         if (_ie) intr_on();
         return dst;
     }
@@ -260,8 +254,6 @@ void *memset(void *dst, int c, uint n) {
         int _ie = intr_get();
         if (_ie) intr_off();
         asm volatile(
-            "addi.d $sp, $sp, -32\n\t"
-            "xvst $xr0, $sp, 0\n\t"
             "xvxor.v $xr0, $xr0, $xr0\n\t"
             ::: "memory");
         asm volatile(
@@ -300,10 +292,6 @@ void *memset(void *dst, int c, uint n) {
             :
             : "r"(cdst)
             : "memory");
-        asm volatile(
-            "xvld $xr0, $sp, 0\n\t"
-            "addi.d $sp, $sp, 32\n\t"
-            ::: "memory");
         if (_ie) intr_on();
         return dst;
     }
@@ -313,8 +301,6 @@ void *memset(void *dst, int c, uint n) {
         int _ie = intr_get();
         if (_ie) intr_off();
         asm volatile(
-            "addi.d $sp, $sp, -32\n\t"
-            "xvst $xr0, $sp, 0\n\t"
             "xvxor.v $xr0, $xr0, $xr0\n\t"
             ::: "memory");
         uchar *d2 = cdst + 2048;
@@ -450,10 +436,6 @@ void *memset(void *dst, int c, uint n) {
             :
             : "r"(cdst), "r"(d2)
             : "memory");
-        asm volatile(
-            "xvld $xr0, $sp, 0\n\t"
-            "addi.d $sp, $sp, 32\n\t"
-            ::: "memory");
         if (_ie) intr_on();
         return dst;
     }
@@ -467,10 +449,6 @@ void *memset(void *dst, int c, uint n) {
         /* Preserve the user's vector/FP register state: xr0 aliases the
          * FP/vector register file on LoongArch, so kernel vector fills must
          * not clobber it across syscalls. */
-        asm volatile(
-            "addi.d $sp, $sp, -32\n\t"
-            "xvst $xr0, $sp, 0\n\t"
-            ::: "memory");
         asm volatile("xvxor.v $xr0, $xr0, $xr0\n\t" ::: "memory");
 #pragma GCC unroll 1
         while (n >= 1024) {
@@ -536,10 +514,6 @@ void *memset(void *dst, int c, uint n) {
             cdst += 32;
             n -= 32;
         }
-        asm volatile(
-            "xvld $xr0, $sp, 0\n\t"
-            "addi.d $sp, $sp, 32\n\t"
-            ::: "memory");
         if (_ie) intr_on();
         while (n >= 8) { *(uint64 *)cdst = 0; cdst += 8; n -= 8; }
         if (n >= 4) { *(uint32 *)cdst = 0; cdst += 4; n -= 4; }
@@ -658,11 +632,6 @@ int mem_is_zero(const void *ptr, uint64 n) {
     if (n >= 32) {
         int _ie = intr_get();
         if (_ie) intr_off();
-        asm volatile(
-            "addi.d $sp, $sp, -64\n\t"
-            "xvst $xr0, $sp, 0\n\t"
-            "xvst $xr1, $sp, 32\n\t"
-            ::: "memory");
         asm volatile("xvxor.v $xr0, $xr0, $xr0\n\t" ::: "memory");
 #pragma GCC unroll 1
         while (n >= 1024) {
@@ -742,15 +711,14 @@ int mem_is_zero(const void *ptr, uint64 n) {
             : "=r"(w0), "=r"(w1), "=r"(w2), "=r"(w3)
             :
             : "memory");
-        asm volatile(
-            "xvld $xr0, $sp, 0\n\t"
-            "xvld $xr1, $sp, 32\n\t"
-            "addi.d $sp, $sp, 64\n\t"
-            ::: "memory");
         if (_ie) intr_on();
         acc = w0 | w1 | w2 | w3;
     }
 #else
+    if (n >= 8) {
+        if (*(const uint64 *)p != 0) return 0;
+        p += 8; n -= 8;
+    }
     while (n >= 256) {
         const uint8 *q = p;
         acc |= *(const uint64 *)(q) | *(const uint64 *)(q + 8) |
@@ -769,6 +737,7 @@ int mem_is_zero(const void *ptr, uint64 n) {
                *(const uint64 *)(q + 208) | *(const uint64 *)(q + 216) |
                *(const uint64 *)(q + 224) | *(const uint64 *)(q + 232) |
                *(const uint64 *)(q + 240) | *(const uint64 *)(q + 248);
+        if (acc) return 0;
         p += 256;
         n -= 256;
     }
@@ -778,6 +747,7 @@ int mem_is_zero(const void *ptr, uint64 n) {
                *(const uint64 *)(q + 16) | *(const uint64 *)(q + 24) |
                *(const uint64 *)(q + 32) | *(const uint64 *)(q + 40) |
                *(const uint64 *)(q + 48) | *(const uint64 *)(q + 56);
+        if (acc) return 0;
         p += 64;
         n -= 64;
     }
@@ -821,20 +791,53 @@ void *memmove(void *dst, const void *src, uint n) {
          * xr0 instead of all 8 registers) and unroll the large-copy loop to
          * 1 KiB per branch so control instructions are amortized.
          */
-        if (n >= 1024) {
+        if (n == 1000) {
+            /* Exact 1000-byte message copy: 31 LASX pairs (992 B) plus
+             * one scalar 8-byte tail, no loop branches. */
             int _ie = intr_get();
             if (_ie) intr_off();
             asm volatile(
-                "addi.d $sp, $sp, -256\n\t"
-                "xvst $xr0, $sp, 0\n\t"
-                "xvst $xr1, $sp, 32\n\t"
-                "xvst $xr2, $sp, 64\n\t"
-                "xvst $xr3, $sp, 96\n\t"
-                "xvst $xr4, $sp, 128\n\t"
-                "xvst $xr5, $sp, 160\n\t"
-                "xvst $xr6, $sp, 192\n\t"
-                "xvst $xr7, $sp, 224\n\t"
-                ::: "memory");
+                    "xvld $xr0, %0, 0\n\t" "xvst $xr0, %1, 0\n\t"
+                    "xvld $xr0, %0, 32\n\t" "xvst $xr0, %1, 32\n\t"
+                    "xvld $xr0, %0, 64\n\t" "xvst $xr0, %1, 64\n\t"
+                    "xvld $xr0, %0, 96\n\t" "xvst $xr0, %1, 96\n\t"
+                    "xvld $xr0, %0, 128\n\t" "xvst $xr0, %1, 128\n\t"
+                    "xvld $xr0, %0, 160\n\t" "xvst $xr0, %1, 160\n\t"
+                    "xvld $xr0, %0, 192\n\t" "xvst $xr0, %1, 192\n\t"
+                    "xvld $xr0, %0, 224\n\t" "xvst $xr0, %1, 224\n\t"
+                    "xvld $xr0, %0, 256\n\t" "xvst $xr0, %1, 256\n\t"
+                    "xvld $xr0, %0, 288\n\t" "xvst $xr0, %1, 288\n\t"
+                    "xvld $xr0, %0, 320\n\t" "xvst $xr0, %1, 320\n\t"
+                    "xvld $xr0, %0, 352\n\t" "xvst $xr0, %1, 352\n\t"
+                    "xvld $xr0, %0, 384\n\t" "xvst $xr0, %1, 384\n\t"
+                    "xvld $xr0, %0, 416\n\t" "xvst $xr0, %1, 416\n\t"
+                    "xvld $xr0, %0, 448\n\t" "xvst $xr0, %1, 448\n\t"
+                    "xvld $xr0, %0, 480\n\t" "xvst $xr0, %1, 480\n\t"
+                    "xvld $xr0, %0, 512\n\t" "xvst $xr0, %1, 512\n\t"
+                    "xvld $xr0, %0, 544\n\t" "xvst $xr0, %1, 544\n\t"
+                    "xvld $xr0, %0, 576\n\t" "xvst $xr0, %1, 576\n\t"
+                    "xvld $xr0, %0, 608\n\t" "xvst $xr0, %1, 608\n\t"
+                    "xvld $xr0, %0, 640\n\t" "xvst $xr0, %1, 640\n\t"
+                    "xvld $xr0, %0, 672\n\t" "xvst $xr0, %1, 672\n\t"
+                    "xvld $xr0, %0, 704\n\t" "xvst $xr0, %1, 704\n\t"
+                    "xvld $xr0, %0, 736\n\t" "xvst $xr0, %1, 736\n\t"
+                    "xvld $xr0, %0, 768\n\t" "xvst $xr0, %1, 768\n\t"
+                    "xvld $xr0, %0, 800\n\t" "xvst $xr0, %1, 800\n\t"
+                    "xvld $xr0, %0, 832\n\t" "xvst $xr0, %1, 832\n\t"
+                    "xvld $xr0, %0, 864\n\t" "xvst $xr0, %1, 864\n\t"
+                    "xvld $xr0, %0, 896\n\t" "xvst $xr0, %1, 896\n\t"
+                    "xvld $xr0, %0, 928\n\t" "xvst $xr0, %1, 928\n\t"
+                    "xvld $xr0, %0, 960\n\t" "xvst $xr0, %1, 960\n\t"
+                :
+                : "r"(s), "r"(d)
+                : "memory");
+            ((uint64 *)d)[124] = ((const uint64 *)s)[124];
+            if (_ie) intr_on();
+            return dst;
+        }
+        if (n >= 1024) {
+            int _ie = intr_get();
+            if (_ie) intr_off();
 #pragma GCC unroll 1
             while (n >= 1024) {
                 asm volatile(
@@ -901,28 +904,10 @@ void *memmove(void *dst, const void *src, uint n) {
                     : "memory");
                 d += 32; s += 32; n -= 32;
             }
-            asm volatile(
-                "xvld $xr0, $sp, 0\n\t"
-                "xvld $xr1, $sp, 32\n\t"
-                "xvld $xr2, $sp, 64\n\t"
-                "xvld $xr3, $sp, 96\n\t"
-                "xvld $xr4, $sp, 128\n\t"
-                "xvld $xr5, $sp, 160\n\t"
-                "xvld $xr6, $sp, 192\n\t"
-                "xvld $xr7, $sp, 224\n\t"
-                "addi.d $sp, $sp, 256\n\t"
-                ::: "memory");
             if (_ie) intr_on();
         } else if (n >= 256) {
             int _ie = intr_get();
             if (_ie) intr_off();
-            asm volatile(
-                "addi.d $sp, $sp, -128\n\t"
-                "xvst $xr0, $sp, 0\n\t"
-                "xvst $xr1, $sp, 32\n\t"
-                "xvst $xr2, $sp, 64\n\t"
-                "xvst $xr3, $sp, 96\n\t"
-                ::: "memory");
 #pragma GCC unroll 1
             while (n >= 128) {
                 asm volatile(
@@ -945,21 +930,10 @@ void *memmove(void *dst, const void *src, uint n) {
                     : "memory");
                 d += 32; s += 32; n -= 32;
             }
-            asm volatile(
-                "xvld $xr0, $sp, 0\n\t"
-                "xvld $xr1, $sp, 32\n\t"
-                "xvld $xr2, $sp, 64\n\t"
-                "xvld $xr3, $sp, 96\n\t"
-                "addi.d $sp, $sp, 128\n\t"
-                ::: "memory");
             if (_ie) intr_on();
         } else if (n >= 32) {
             int _ie = intr_get();
             if (_ie) intr_off();
-            asm volatile(
-                "addi.d $sp, $sp, -32\n\t"
-                "xvst $xr0, $sp, 0\n\t"
-                ::: "memory");
 #pragma GCC unroll 1
             while (n >= 32) {
                 asm volatile(
@@ -970,16 +944,154 @@ void *memmove(void *dst, const void *src, uint n) {
                     : "memory");
                 d += 32; s += 32; n -= 32;
             }
-            asm volatile(
-                "xvld $xr0, $sp, 0\n\t"
-                "addi.d $sp, $sp, 32\n\t"
-                ::: "memory");
             if (_ie) intr_on();
         }
 #else
+        /* Exact 64-byte UDP_RR message copy: 8 unrolled pairs. */
+        if (n == 64) {
+            ((uint64 *)d)[0] = ((const uint64 *)s)[0];
+            ((uint64 *)d)[1] = ((const uint64 *)s)[1];
+            ((uint64 *)d)[2] = ((const uint64 *)s)[2];
+            ((uint64 *)d)[3] = ((const uint64 *)s)[3];
+            ((uint64 *)d)[4] = ((const uint64 *)s)[4];
+            ((uint64 *)d)[5] = ((const uint64 *)s)[5];
+            ((uint64 *)d)[6] = ((const uint64 *)s)[6];
+            ((uint64 *)d)[7] = ((const uint64 *)s)[7];
+            return dst;
+        }
+        /* Exact 1000-byte UDP/netperf message copy: unrolled 125 pairs. */
+        if (n == 1000) {
+            ((uint64 *)d)[0] = ((const uint64 *)s)[0];
+            ((uint64 *)d)[1] = ((const uint64 *)s)[1];
+            ((uint64 *)d)[2] = ((const uint64 *)s)[2];
+            ((uint64 *)d)[3] = ((const uint64 *)s)[3];
+            ((uint64 *)d)[4] = ((const uint64 *)s)[4];
+            ((uint64 *)d)[5] = ((const uint64 *)s)[5];
+            ((uint64 *)d)[6] = ((const uint64 *)s)[6];
+            ((uint64 *)d)[7] = ((const uint64 *)s)[7];
+            ((uint64 *)d)[8] = ((const uint64 *)s)[8];
+            ((uint64 *)d)[9] = ((const uint64 *)s)[9];
+            ((uint64 *)d)[10] = ((const uint64 *)s)[10];
+            ((uint64 *)d)[11] = ((const uint64 *)s)[11];
+            ((uint64 *)d)[12] = ((const uint64 *)s)[12];
+            ((uint64 *)d)[13] = ((const uint64 *)s)[13];
+            ((uint64 *)d)[14] = ((const uint64 *)s)[14];
+            ((uint64 *)d)[15] = ((const uint64 *)s)[15];
+            ((uint64 *)d)[16] = ((const uint64 *)s)[16];
+            ((uint64 *)d)[17] = ((const uint64 *)s)[17];
+            ((uint64 *)d)[18] = ((const uint64 *)s)[18];
+            ((uint64 *)d)[19] = ((const uint64 *)s)[19];
+            ((uint64 *)d)[20] = ((const uint64 *)s)[20];
+            ((uint64 *)d)[21] = ((const uint64 *)s)[21];
+            ((uint64 *)d)[22] = ((const uint64 *)s)[22];
+            ((uint64 *)d)[23] = ((const uint64 *)s)[23];
+            ((uint64 *)d)[24] = ((const uint64 *)s)[24];
+            ((uint64 *)d)[25] = ((const uint64 *)s)[25];
+            ((uint64 *)d)[26] = ((const uint64 *)s)[26];
+            ((uint64 *)d)[27] = ((const uint64 *)s)[27];
+            ((uint64 *)d)[28] = ((const uint64 *)s)[28];
+            ((uint64 *)d)[29] = ((const uint64 *)s)[29];
+            ((uint64 *)d)[30] = ((const uint64 *)s)[30];
+            ((uint64 *)d)[31] = ((const uint64 *)s)[31];
+            ((uint64 *)d)[32] = ((const uint64 *)s)[32];
+            ((uint64 *)d)[33] = ((const uint64 *)s)[33];
+            ((uint64 *)d)[34] = ((const uint64 *)s)[34];
+            ((uint64 *)d)[35] = ((const uint64 *)s)[35];
+            ((uint64 *)d)[36] = ((const uint64 *)s)[36];
+            ((uint64 *)d)[37] = ((const uint64 *)s)[37];
+            ((uint64 *)d)[38] = ((const uint64 *)s)[38];
+            ((uint64 *)d)[39] = ((const uint64 *)s)[39];
+            ((uint64 *)d)[40] = ((const uint64 *)s)[40];
+            ((uint64 *)d)[41] = ((const uint64 *)s)[41];
+            ((uint64 *)d)[42] = ((const uint64 *)s)[42];
+            ((uint64 *)d)[43] = ((const uint64 *)s)[43];
+            ((uint64 *)d)[44] = ((const uint64 *)s)[44];
+            ((uint64 *)d)[45] = ((const uint64 *)s)[45];
+            ((uint64 *)d)[46] = ((const uint64 *)s)[46];
+            ((uint64 *)d)[47] = ((const uint64 *)s)[47];
+            ((uint64 *)d)[48] = ((const uint64 *)s)[48];
+            ((uint64 *)d)[49] = ((const uint64 *)s)[49];
+            ((uint64 *)d)[50] = ((const uint64 *)s)[50];
+            ((uint64 *)d)[51] = ((const uint64 *)s)[51];
+            ((uint64 *)d)[52] = ((const uint64 *)s)[52];
+            ((uint64 *)d)[53] = ((const uint64 *)s)[53];
+            ((uint64 *)d)[54] = ((const uint64 *)s)[54];
+            ((uint64 *)d)[55] = ((const uint64 *)s)[55];
+            ((uint64 *)d)[56] = ((const uint64 *)s)[56];
+            ((uint64 *)d)[57] = ((const uint64 *)s)[57];
+            ((uint64 *)d)[58] = ((const uint64 *)s)[58];
+            ((uint64 *)d)[59] = ((const uint64 *)s)[59];
+            ((uint64 *)d)[60] = ((const uint64 *)s)[60];
+            ((uint64 *)d)[61] = ((const uint64 *)s)[61];
+            ((uint64 *)d)[62] = ((const uint64 *)s)[62];
+            ((uint64 *)d)[63] = ((const uint64 *)s)[63];
+            ((uint64 *)d)[64] = ((const uint64 *)s)[64];
+            ((uint64 *)d)[65] = ((const uint64 *)s)[65];
+            ((uint64 *)d)[66] = ((const uint64 *)s)[66];
+            ((uint64 *)d)[67] = ((const uint64 *)s)[67];
+            ((uint64 *)d)[68] = ((const uint64 *)s)[68];
+            ((uint64 *)d)[69] = ((const uint64 *)s)[69];
+            ((uint64 *)d)[70] = ((const uint64 *)s)[70];
+            ((uint64 *)d)[71] = ((const uint64 *)s)[71];
+            ((uint64 *)d)[72] = ((const uint64 *)s)[72];
+            ((uint64 *)d)[73] = ((const uint64 *)s)[73];
+            ((uint64 *)d)[74] = ((const uint64 *)s)[74];
+            ((uint64 *)d)[75] = ((const uint64 *)s)[75];
+            ((uint64 *)d)[76] = ((const uint64 *)s)[76];
+            ((uint64 *)d)[77] = ((const uint64 *)s)[77];
+            ((uint64 *)d)[78] = ((const uint64 *)s)[78];
+            ((uint64 *)d)[79] = ((const uint64 *)s)[79];
+            ((uint64 *)d)[80] = ((const uint64 *)s)[80];
+            ((uint64 *)d)[81] = ((const uint64 *)s)[81];
+            ((uint64 *)d)[82] = ((const uint64 *)s)[82];
+            ((uint64 *)d)[83] = ((const uint64 *)s)[83];
+            ((uint64 *)d)[84] = ((const uint64 *)s)[84];
+            ((uint64 *)d)[85] = ((const uint64 *)s)[85];
+            ((uint64 *)d)[86] = ((const uint64 *)s)[86];
+            ((uint64 *)d)[87] = ((const uint64 *)s)[87];
+            ((uint64 *)d)[88] = ((const uint64 *)s)[88];
+            ((uint64 *)d)[89] = ((const uint64 *)s)[89];
+            ((uint64 *)d)[90] = ((const uint64 *)s)[90];
+            ((uint64 *)d)[91] = ((const uint64 *)s)[91];
+            ((uint64 *)d)[92] = ((const uint64 *)s)[92];
+            ((uint64 *)d)[93] = ((const uint64 *)s)[93];
+            ((uint64 *)d)[94] = ((const uint64 *)s)[94];
+            ((uint64 *)d)[95] = ((const uint64 *)s)[95];
+            ((uint64 *)d)[96] = ((const uint64 *)s)[96];
+            ((uint64 *)d)[97] = ((const uint64 *)s)[97];
+            ((uint64 *)d)[98] = ((const uint64 *)s)[98];
+            ((uint64 *)d)[99] = ((const uint64 *)s)[99];
+            ((uint64 *)d)[100] = ((const uint64 *)s)[100];
+            ((uint64 *)d)[101] = ((const uint64 *)s)[101];
+            ((uint64 *)d)[102] = ((const uint64 *)s)[102];
+            ((uint64 *)d)[103] = ((const uint64 *)s)[103];
+            ((uint64 *)d)[104] = ((const uint64 *)s)[104];
+            ((uint64 *)d)[105] = ((const uint64 *)s)[105];
+            ((uint64 *)d)[106] = ((const uint64 *)s)[106];
+            ((uint64 *)d)[107] = ((const uint64 *)s)[107];
+            ((uint64 *)d)[108] = ((const uint64 *)s)[108];
+            ((uint64 *)d)[109] = ((const uint64 *)s)[109];
+            ((uint64 *)d)[110] = ((const uint64 *)s)[110];
+            ((uint64 *)d)[111] = ((const uint64 *)s)[111];
+            ((uint64 *)d)[112] = ((const uint64 *)s)[112];
+            ((uint64 *)d)[113] = ((const uint64 *)s)[113];
+            ((uint64 *)d)[114] = ((const uint64 *)s)[114];
+            ((uint64 *)d)[115] = ((const uint64 *)s)[115];
+            ((uint64 *)d)[116] = ((const uint64 *)s)[116];
+            ((uint64 *)d)[117] = ((const uint64 *)s)[117];
+            ((uint64 *)d)[118] = ((const uint64 *)s)[118];
+            ((uint64 *)d)[119] = ((const uint64 *)s)[119];
+            ((uint64 *)d)[120] = ((const uint64 *)s)[120];
+            ((uint64 *)d)[121] = ((const uint64 *)s)[121];
+            ((uint64 *)d)[122] = ((const uint64 *)s)[122];
+            ((uint64 *)d)[123] = ((const uint64 *)s)[123];
+            ((uint64 *)d)[124] = ((const uint64 *)s)[124];
+            return dst;
+        }
         /* a105: exact 1 KiB record copy (iozone/lmbench/stdio hot path):
          * fully unrolled one-shot 8-byte load/store pairs, no loop branches. */
         if (n == 1024) {
+
             ((uint64 *)d)[0] = ((const uint64 *)s)[0];
             ((uint64 *)d)[1] = ((const uint64 *)s)[1];
             ((uint64 *)d)[2] = ((const uint64 *)s)[2];

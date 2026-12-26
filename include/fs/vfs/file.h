@@ -167,8 +167,9 @@ static inline int ext4_file_live_fast(void *p) {
     }
     return 0;
 }
+#define EXT4_LIVE_MAGIC 0x45585434ULL
 static inline int ext4_handle_ok_fast(struct ext4_file *file) {
-    return ext4_ptr_ok_fast(file->mp) && ext4_file_live_fast(file);
+    return file->live_magic == EXT4_LIVE_MAGIC && file->mp != 0;
 }
 void ext4_ev_log(int type, int slot, const char *path);
 void ext4_ev_dump(void);

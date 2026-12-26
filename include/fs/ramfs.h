@@ -36,8 +36,26 @@ struct linux_dirent64;
  * 64, 0) but inlined: no function call, no generic len/write checks, and a
  * single two-level walk to the 4 KiB leaf PTE table.
  */
+struct uvm_str64_cache_entry {
+    pagetable_t pt;
+    uint64 va;
+    pte_t *slot;
+    pte_t pte;
+    const char *kp;
+    uint64 pad[3];
+};
+extern struct uvm_str64_cache_entry uvm_str64_cache[4];
+struct uvm_str64_page_entry {
+    pagetable_t pt;
+    uint64 va;
+    pte_t *slot;
+    pte_t pte;
+    const char *kp;
+};
+extern struct uvm_str64_page_entry uvm_str64_last_page;
+
 static inline __attribute__((always_inline)) const char *
-uvm_user_str64_quick(pagetable_t pt, uint64 va) {
+uvm_user_str64_quick_slow(pagetable_t pt, uint64 va) {
     if (va > MAXVA - 64) return 0;
     if ((va & (PGSIZE - 1)) > PGSIZE - 64) return 0;
 #ifdef RISCV
@@ -82,7 +100,39 @@ uvm_user_str64_quick(pagetable_t pt, uint64 va) {
 #ifdef LOONGARCH
     pa |= DMWIN_MASK;
 #endif
-    return (const char *)(pa + (va & (PGSIZE - 1)));
+    const char *kp = (const char *)(pa + (va & (PGSIZE - 1)));
+    struct uvm_str64_cache_entry *ce =
+        &uvm_str64_cache[((va >> 12) ^ ((uint64)pt >> 12)) & 3];
+    ce->pt = pt;
+    ce->va = va;
+    ce->slot = &leaf[PX(0, va)];
+    ce->pte = lp;
+    ce->kp = kp;
+    uint64 pg = va & ~(uint64)(PGSIZE - 1);
+    struct uvm_str64_page_entry *pe = &uvm_str64_last_page;
+    pe->pt = pt;
+    pe->va = pg;
+    pe->slot = &leaf[PX(0, pg)];
+    pe->pte = lp;
+    pe->kp = kp - (va - pg);
+    return kp;
+}
+
+static inline __attribute__((always_inline)) const char *
+uvm_user_str64_quick(pagetable_t pt, uint64 va) {
+    uint64 off = va & (uint64)(PGSIZE - 1);
+    if (__builtin_expect(off <= PGSIZE - 64, 1)) {
+        uint64 pg = va - off;
+        struct uvm_str64_page_entry *pe = &uvm_str64_last_page;
+        if (pe->pt == pt && pe->va == pg && *pe->slot == pe->pte)
+            return pe->kp + off;
+    }
+    struct uvm_str64_cache_entry *ce =
+        &uvm_str64_cache[((va >> 12) ^ ((uint64)pt >> 12)) & 3];
+    if (__builtin_expect(ce->pt == pt && ce->va == va &&
+                         *ce->slot == ce->pte, 1))
+        return ce->kp;
+    return uvm_user_str64_quick_slow(pt, va);
 }
 
 /* Single resident user byte for AT_EMPTY_PATH ("") checks: same leaf-cache
@@ -102,11 +152,40 @@ static inline int uvm_user_byte0_quick(pagetable_t pt, uint64 va) {
     return (int)*(const unsigned char *)(pa + (va & (PGSIZE - 1)));
 }
 
+extern const uint64 ramfs_var_tmp_magic;
 static inline int ramfs_user_prefix_ok(const char *up) {
-    return *(const uint32 *)up == 0x7261762fu &&
-           *(const uint32 *)(up + 4) == 0x706d742fu && up[8] == '/';
+    return *(const uint64 *)up == ramfs_var_tmp_magic && up[8] == '/';
 }
 
+#define RAMFS_NAMELEN 48
+struct ramfs_node {
+    char *data; /* NULL: content is all zero up to size */
+    struct ramfs_node *next;
+    uint64 size;
+    uint64 cap;
+    uint64 ino;
+    uint64 nhash;   /* 64-bit name fingerprint, avoids strcmp on misses */
+    uint64 atime;
+    uint64 mtime;
+    uint64 ctime;
+    uint32 uid;
+    uint32 gid;
+    uint16 mode;
+    uint8 used;
+    uint8 isdir;
+    uint8 unlinked;
+    uint8 pad;
+    int refs;
+    uint8 nlen;
+    uint8 nshift;
+    char name[RAMFS_NAMELEN] __attribute__((aligned(8)));
+};
+static inline int ramfs_close_fast(void *private_data) {
+    struct ramfs_node *nd = (struct ramfs_node *)private_data;
+    if (!nd || nd->refs != 1 || nd->unlinked || kernel_ie) return 0;
+    nd->refs = 0;
+    return 1;
+}
 void ramfs_boot_init(void);
 int ramfs_is_path(const char *path);
 
@@ -149,7 +228,7 @@ int ramfs_mkdir_path(const char *path, uint64 mode);
 int ramfs_unlink_path(const char *path);
 int ramfs_unlink_at(const char *path, int want_dir);
 int ramfs_unlink_fast(const char *path, int want_dir);
-int ramfs_unlink_user(const char *up, int want_dir);
+uint64 ramfs_unlink_user(const char *up, int want_dir);
 int ramfs_split_user(const char *up, const char **name, int *len,
                      uint64 *hash);
 /* A64/A88: parse a resident /var/tmp path and open/create the ramfs entry,
