@@ -141,6 +141,9 @@ struct ramfs_prefix_cache {
     uint64 m0;
     uint64 m1;
     uint64 m2;
+    uint64 m3;
+    uint64 m4;
+    uint64 m5;
     char bytes[RAMFS_NAMELEN] __attribute__((aligned(8)));
 } __attribute__((aligned(8)));
 static struct ramfs_prefix_cache ramfs_pc;
@@ -315,6 +318,14 @@ ramfs_hash_slow(const char *n, const char **name, int *len, uint64 *hash) {
         pc->m2 = last_slash <= 16 ? 0ULL
                 : (last_slash >= 24 ? ~0ULL
                    : ((~0ULL) >> ((24 - last_slash) * 8)));
+        pc->m3 = last_slash <= 24 ? 0ULL
+                : (last_slash >= 32 ? ~0ULL
+                   : ((~0ULL) >> ((32 - last_slash) * 8)));
+        pc->m4 = last_slash <= 32 ? 0ULL
+                : (last_slash >= 40 ? ~0ULL
+                   : ((~0ULL) >> ((40 - last_slash) * 8)));
+        pc->m5 = last_slash <= 40 ? 0ULL
+                : ((~0ULL) >> ((48 - last_slash) * 8));
         for (int i = 0; i < last_slash; i++) pc->bytes[i] = n[i];
         __asm__ volatile("" ::: "memory");
     }
@@ -366,31 +377,14 @@ ramfs_try_parse_fast(const char *n, const char **name, int *len, uint64 *hash) {
                 diff = *(const uint64 *)n ^ *(const uint64 *)cb;
                 diff |= *(const uint64 *)(n + 8) ^ *(const uint64 *)(cb + 8);
                 diff |= *(const uint64 *)(n + 16) ^ *(const uint64 *)(cb + 16);
-                if (plen >= 32) {
-                    diff |= *(const uint64 *)(n + 24) ^
-                            *(const uint64 *)(cb + 24);
-                    if (plen > 32) {
-                        if (plen >= 40) {
-                            diff |= *(const uint64 *)(n + 32) ^
-                                    *(const uint64 *)(cb + 32);
-                            if (plen > 40) {
-                                uint32 rem = plen - 40;
-                                uint64 m = (~0ULL) >> ((8 - rem) * 8);
-                                diff |= (*(const uint64 *)(n + 40) ^
-                                         *(const uint64 *)(cb + 40)) & m;
-                            }
-                        } else {
-                            uint32 rem = plen - 32;
-                            uint64 m = (~0ULL) >> ((8 - rem) * 8);
-                            diff |= (*(const uint64 *)(n + 32) ^
-                                     *(const uint64 *)(cb + 32)) & m;
-                        }
-                    }
-                } else {
-                    uint32 rem = plen - 24;
-                    uint64 m = (~0ULL) >> ((8 - rem) * 8);
-                    diff |= (*(const uint64 *)(n + 24) ^
-                             *(const uint64 *)(cb + 24)) & m;
+                diff |= (*(const uint64 *)(n + 24) ^
+                         *(const uint64 *)(cb + 24)) & pc->m3;
+                if (plen > 32) {
+                    diff |= (*(const uint64 *)(n + 32) ^
+                             *(const uint64 *)(cb + 32)) & pc->m4;
+                    if (plen > 40)
+                        diff |= (*(const uint64 *)(n + 40) ^
+                                 *(const uint64 *)(cb + 40)) & pc->m5;
                 }
             } else {
                 diff = ((*(const uint64 *)n ^ *(const uint64 *)cb) & pc->m0);
@@ -586,7 +580,6 @@ generic_parse:
     if (ramfs_try_parse_fast(n, &name, &len, &hash) != 0)
         return unlinkat_slow_tf();
 have_hash:;
-    int was_on = ramfs_lock_enter();
     uint32 b = (uint32)hash & (RAMFS_BUCKETS - 1);
     struct ramfs_node **pp = &ramfs_buckets[b];
     struct ramfs_node *nd = *pp;
@@ -596,17 +589,14 @@ have_hash:;
         nd = *pp;
     }
     if (nd == 0) {
-        ramfs_lock_exit(was_on);
         return (uint64)(int64)-ENOENT;
     }
     if (nd->isdir != (want_dir != 0)) {
         int err = nd->isdir ? -EISDIR : -ENOTDIR;
-        ramfs_lock_exit(was_on);
         return (uint64)(int64)err;
     }
     if (nd->refs != 0) {
         nd->unlinked = 1;
-        ramfs_lock_exit(was_on);
         return 0;
     }
     *pp = nd->next;
@@ -623,7 +613,6 @@ have_hash:;
     }
     nd->next = ramfs_free;
     ramfs_free = nd;
-    ramfs_lock_exit(was_on);
     if (d != 0)
         return ramfs_kfree_ret(d);
     return 0;
