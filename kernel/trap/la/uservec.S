@@ -219,8 +219,16 @@ gtod_fallback_la:
         ld.d   $t8, $a0, 152
         b      uservec_syscall_fast
 uservec_low_nr:
-        li.w   $t0, 62
-        bne    $a7, $t0, uservec_syscall_fast
+        addi.w $t0, $a7, -62
+        sltui  $t0, $t0, 3
+        beqz   $t0, uservec_syscall_fast
+        li.w   $t0, 1
+        bne    $a2, $t0, uservec_syscall_fast
+        li.w   $t0, 63
+        beq    $a7, $t0, uservec_read_dev_fast
+        li.w   $t0, 64
+        beq    $a7, $t0, uservec_write_dev_fast
+uservec_lseek_fast:
         st.d   $t1, $a0, 96
         st.d   $t2, $a0, 104
         move   $t1, $a0
@@ -261,6 +269,155 @@ lseek_fallback:
         ld.d   $t1, $a0, 96
         ld.d   $t2, $a0, 104
         b      uservec_syscall_fast
+uservec_read_dev_fast:
+        st.d   $t1, $a0, 96
+        st.d   $t2, $a0, 104
+        st.d   $t3, $a0, 112
+        st.d   $t4, $a0, 120
+        st.d   $t5, $a0, 128
+        csrrd  $t1, LOONGARCH_CSR_SAVE0
+        slli.w $t1, $t1, 0
+        li.w   $t2, 256
+        bgeu   $t1, $t2, la_rd_fail
+        ld.d   $t0, $a0, 288
+        ld.d   $t0, $t0, 832
+        slli.d $t1, $t1, 3
+        add.d  $t0, $t0, $t1
+        ld.d   $t1, $t0, 0
+        beqz   $t1, la_rd_fail
+        ld.w   $t0, $t1, 0
+        li.w   $t2, 8
+        bne    $t0, $t2, la_rd_fail
+        ld.w   $t0, $t1, 8
+        andi   $t0, $t0, 1
+        bnez   $t0, la_rd_fail
+        move   $t2, $a1
+#ifdef LA2K1000
+        srli.d $t0, $t2, 39
+#else
+        srli.d $t0, $t2, 46
+#endif
+        bnez   $t0, la_rd_fail
+        ld.d   $t3, $a0, 344
+        ld.d   $t3, $t3, 0
+        srli.d $t0, $t2, 39
+        andi   $t0, $t0, 0x1ff
+        slli.d $t0, $t0, 3
+        add.d  $t0, $t3, $t0
+        ld.d   $t3, $t0, 0
+        andi   $t4, $t3, 0x3ff
+        li.w   $t5, 1
+        bne    $t4, $t5, la_rd_fail
+        srli.d $t4, $t3, 61
+        bnez   $t4, la_rd_fail
+        srli.d $t3, $t3, 12
+        slli.d $t3, $t3, 12
+        li.d   $t4, 0x9000000000000000
+        or     $t3, $t3, $t4
+        srli.d $t0, $t2, 30
+        andi   $t0, $t0, 0x1ff
+        slli.d $t0, $t0, 3
+        add.d  $t0, $t3, $t0
+        ld.d   $t3, $t0, 0
+        andi   $t4, $t3, 0x3ff
+        li.w   $t5, 1
+        bne    $t4, $t5, la_rd_fail
+        srli.d $t4, $t3, 61
+        bnez   $t4, la_rd_fail
+        srli.d $t3, $t3, 12
+        slli.d $t3, $t3, 12
+        li.d   $t4, 0x9000000000000000
+        or     $t3, $t3, $t4
+        srli.d $t0, $t2, 21
+        andi   $t0, $t0, 0x1ff
+        slli.d $t0, $t0, 3
+        add.d  $t0, $t3, $t0
+        ld.d   $t3, $t0, 0
+        andi   $t4, $t3, 0x3ff
+        li.w   $t5, 1
+        bne    $t4, $t5, la_rd_fail
+        srli.d $t4, $t3, 61
+        bnez   $t4, la_rd_fail
+        srli.d $t3, $t3, 12
+        slli.d $t3, $t3, 12
+        li.d   $t4, 0x9000000000000000
+        or     $t3, $t3, $t4
+        srli.d $t0, $t2, 12
+        andi   $t0, $t0, 0x1ff
+        slli.d $t0, $t0, 3
+        add.d  $t0, $t3, $t0
+        ld.d   $t3, $t0, 0
+        li.w   $t4, 0x30d
+        and    $t4, $t3, $t4
+        li.w   $t5, 0x10d
+        bne    $t4, $t5, la_rd_fail
+        srli.d $t5, $t3, 12
+        slli.d $t5, $t5, 12
+        li.d   $t4, 0x9000000000000000
+        or     $t5, $t5, $t4
+        andi   $t0, $t2, 0xfff
+        add.d  $t5, $t5, $t0
+        st.b   $zero, $t5, 0
+        csrrd  $t0, 0x6
+        addi.d $t0, $t0, 4
+        csrwr  $t0, 0x6
+        csrwr  $a0, LOONGARCH_CSR_SAVE0
+        csrrd  $t0, LOONGARCH_CSR_SAVE0
+        ld.d   $t1, $t0, 96
+        ld.d   $t2, $t0, 104
+        ld.d   $t3, $t0, 112
+        ld.d   $t4, $t0, 120
+        ld.d   $t5, $t0, 128
+        ld.d   $t0, $t0, 88
+        li.w   $a0, 1
+        ertn
+la_rd_fail:
+        ld.d   $t1, $a0, 96
+        ld.d   $t2, $a0, 104
+        ld.d   $t3, $a0, 112
+        ld.d   $t4, $a0, 120
+        ld.d   $t5, $a0, 128
+        b      uservec_syscall_fast
+uservec_write_dev_fast:
+        st.d   $t1, $a0, 96
+        st.d   $t2, $a0, 104
+        st.d   $t3, $a0, 112
+        csrrd  $t1, LOONGARCH_CSR_SAVE0
+        slli.w $t1, $t1, 0
+        li.w   $t2, 256
+        bgeu   $t1, $t2, la_wr_fail
+        ld.d   $t0, $a0, 288
+        ld.d   $t0, $t0, 832
+        slli.d $t1, $t1, 3
+        add.d  $t0, $t0, $t1
+        ld.d   $t1, $t0, 0
+        beqz   $t1, la_wr_fail
+        ld.w   $t0, $t1, 0
+        li.w   $t2, 9
+        bne    $t0, $t2, la_wr_fail
+        ld.w   $t0, $t1, 8
+        andi   $t0, $t0, 3
+        beqz   $t0, la_wr_fail
+        ld.bu  $t0, $t1, 85
+        li.w   $t2, 110
+        bne    $t0, $t2, la_wr_fail
+        csrrd  $t0, 0x6
+        addi.d $t0, $t0, 4
+        csrwr  $t0, 0x6
+        csrwr  $a0, LOONGARCH_CSR_SAVE0
+        csrrd  $t0, LOONGARCH_CSR_SAVE0
+        ld.d   $t1, $t0, 96
+        ld.d   $t2, $t0, 104
+        ld.d   $t3, $t0, 112
+        ld.d   $t0, $t0, 88
+        li.w   $a0, 1
+        ertn
+la_wr_fail:
+        ld.d   $t1, $a0, 96
+        ld.d   $t2, $a0, 104
+        ld.d   $t3, $a0, 112
+        b      uservec_syscall_fast
+
 uservec_simple:
         st.d   $t1, $a0, 96
         st.d   $t2, $a0, 104

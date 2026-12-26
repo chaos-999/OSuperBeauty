@@ -196,8 +196,16 @@ gtod_fallback:
         ld t6, 280(a0)
         j uservec_syscall_fast
 uservec_low_nr:
-        li t0, 62
-        bne a7, t0, uservec_syscall_fast
+        addi t0, a7, -62
+        sltiu t0, t0, 3
+        beqz t0, uservec_syscall_fast
+        li t0, 1
+        bne a2, t0, uservec_syscall_fast
+        li t0, 63
+        beq a7, t0, uservec_read_dev_fast
+        li t0, 64
+        beq a7, t0, uservec_write_dev_fast
+uservec_lseek_fast:
         # lseek(fd, off, SEEK_SET) on an FD_REG file.  Arguments are still
         # live in a1/a2 (uservec has not saved them yet) and fd is in
         # sscratch; only scratch t0/t1/t2 are used (saved here).
@@ -240,6 +248,119 @@ lseek_fallback:
         ld t1, 80(a0)
         ld t2, 88(a0)
         j uservec_syscall_fast
+uservec_read_dev_fast:
+        sd t1, 80(a0)
+        sd t2, 88(a0)
+        sd t3, 256(a0)
+        csrr t1, sscratch
+        sext.w t1, t1
+        li t2, 256
+        bgeu t1, t2, rv_rd_fail
+        ld t0, 288(a0)
+        ld t0, 840(t0)
+        slli t1, t1, 3
+        add t0, t0, t1
+        ld t1, 0(t0)
+        beqz t1, rv_rd_fail
+        lw t0, 0(t1)
+        li t2, 8
+        bne t0, t2, rv_rd_fail
+        lw t0, 8(t1)
+        andi t0, t0, 1
+        bnez t0, rv_rd_fail
+        srli t0, a1, 38
+        bnez t0, rv_rd_fail
+        ld t0, 344(a0)
+        ld t0, 0(t0)
+        srli t2, a1, 30
+        andi t2, t2, 0x1ff
+        slli t2, t2, 3
+        add t2, t0, t2
+        ld t2, 0(t2)
+        andi t0, t2, 0x3ff
+        li t3, 1
+        bne t0, t3, rv_rd_fail
+        srli t2, t2, 10
+        slli t2, t2, 12
+        srli t0, a1, 21
+        andi t0, t0, 0x1ff
+        slli t0, t0, 3
+        add t0, t2, t0
+        ld t2, 0(t0)
+        andi t0, t2, 0x3ff
+        li t3, 1
+        bne t0, t3, rv_rd_fail
+        srli t2, t2, 10
+        slli t2, t2, 12
+        srli t0, a1, 12
+        andi t0, t0, 0x1ff
+        slli t0, t0, 3
+        add t0, t2, t0
+        ld t2, 0(t0)
+        li t3, 0x115
+        and t0, t2, t3
+        li t3, 0x15
+        bne t0, t3, rv_rd_fail
+        srli t2, t2, 10
+        slli t2, t2, 12
+        slli t0, a1, 52
+        srli t0, t0, 52
+        add t2, t2, t0
+        sb zero, 0(t2)
+        csrr t0, sepc
+        addi t0, t0, 4
+        csrw sepc, t0
+        csrw sscratch, a0
+        ld t1, 80(a0)
+        ld t2, 88(a0)
+        ld t3, 256(a0)
+        ld t0, 72(a0)
+        li a0, 1
+        sret
+rv_rd_fail:
+        ld t1, 80(a0)
+        ld t2, 88(a0)
+        ld t3, 256(a0)
+        j uservec_syscall_fast
+uservec_write_dev_fast:
+        sd t1, 80(a0)
+        sd t2, 88(a0)
+        sd t3, 256(a0)
+        csrr t1, sscratch
+        sext.w t1, t1
+        li t2, 256
+        bgeu t1, t2, rv_wr_fail
+        ld t0, 288(a0)
+        ld t0, 840(t0)
+        slli t1, t1, 3
+        add t0, t0, t1
+        ld t1, 0(t0)
+        beqz t1, rv_wr_fail
+        lw t0, 0(t1)
+        li t2, 9
+        bne t0, t2, rv_wr_fail
+        lw t0, 8(t1)
+        andi t0, t0, 3
+        beqz t0, rv_wr_fail
+        lbu t0, 85(t1)
+        li t2, 110
+        bne t0, t2, rv_wr_fail
+        csrr t0, sepc
+        addi t0, t0, 4
+        csrw sepc, t0
+        csrw sscratch, a0
+        ld t1, 80(a0)
+        ld t2, 88(a0)
+        ld t3, 256(a0)
+        ld t0, 72(a0)
+        li a0, 1
+        sret
+rv_wr_fail:
+        ld t1, 80(a0)
+        ld t2, 88(a0)
+        ld t3, 256(a0)
+        j uservec_syscall_fast
+
 uservec_simple:
         sd t1, 80(a0)
         sd t2, 88(a0)
