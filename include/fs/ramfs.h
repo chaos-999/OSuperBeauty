@@ -152,14 +152,25 @@ static inline int uvm_user_byte0_quick(pagetable_t pt, uint64 va) {
     return (int)*(const unsigned char *)(pa + (va & (PGSIZE - 1)));
 }
 
-extern const uint64 ramfs_var_tmp_magic;
+extern const volatile uint64 ramfs_var_tmp_magic;
 static inline int ramfs_user_prefix_ok(const char *up) {
-    return *(const uint64 *)up == ramfs_var_tmp_magic && up[8] == '/';
+    uint64 x = *(const uint64 *)up ^ (uint64)ramfs_var_tmp_magic;
+    uint64 y = (uint64)(uint8)up[8] ^ (uint64)'/';
+    return (x | y) == 0;
 }
 
 #define RAMFS_NAMELEN 48
+struct ramfs_retired {
+    char *data;
+    uint64 cap;
+    struct ramfs_retired *next;
+};
 struct ramfs_node {
     char *data; /* NULL: content is all zero up to size */
+    struct ramfs_retired *retired;
+    int direct_mapped;
+    int direct_shared;
+    int direct_snap;
     struct ramfs_node *next;
     uint64 size;
     uint64 cap;

@@ -81,11 +81,22 @@ struct vma *findvma(struct proc *p, uint64 va) {
             return h;
         }
     }
-    for (int i = 0; i < p->vma_n; i++) {
+    int vn = p->vma_n;
+    int start = 0;
+    int seed = mine ? me->vma_my_hint : p->vma_hint;
+    if ((uint)seed < (uint)vn) {
+        start = seed + 1;
+        if (start >= vn) start = 0;
+    }
+    for (int i = start; i < vn; i++) {
         struct vma *vv = &p->vmas[i];
-        // if (vv->valid == 1) {
-        //     printf("findvma: vma[%d] = %lx\n", i, vv->addr);
-        // }
+        if (vv->valid == 1 && va >= vv->addr && va < vv->addr + vv->length) {
+            if (mine) me->vma_my_hint = i;
+            return vv;
+        }
+    }
+    for (int i = 0; i < start; i++) {
+        struct vma *vv = &p->vmas[i];
         if (vv->valid == 1 && va >= vv->addr && va < vv->addr + vv->length) {
             if (mine) me->vma_my_hint = i;
             return vv;
@@ -265,6 +276,14 @@ static int vmatrylazytouch_ctx(uint64 va, struct vma *pre_v, int have_v,
      * PTE_R the read faults forever because the VMA still says PROT_EXEC.
      */
     if (v->prot & PROT_EXEC) perm |= PTE_X | PTE_R;
+
+    if (v->f != NULL && !(*pte & PTE_V)) {
+        int dp = PTE_U | PTE_R;
+        if (ramfs_try_map_file(p, v, va_aligned, dp)) {
+            if (pa != 0) kfree(pa);
+            return 1;
+        }
+    }
 
     /*
      * v21.48: an anonymous sequential run is mapped 16 pages at a time.
@@ -925,14 +944,39 @@ __attribute__((noinline)) uint64 rv_user_pf_fast(struct trapframe *tf) {
     struct proc *vo = proc_vma_owner(p);
     struct vma *pv = 0;
     {
-        int vh = p->vma_my_hint;
-        if ((uint)vh < (uint)vo->vma_n) {
-            struct vma *h = &vo->vmas[vh];
-            if (h->valid == 1 && va >= h->addr && va < h->addr + h->length)
-                pv = h;
+        int vn = vo->vma_n;
+        if (vn > 0) {
+            int vh = p->vma_my_hint;
+            if ((uint)vh < (uint)vn) {
+                struct vma *h = &vo->vmas[vh];
+                if (h->valid == 1 && va >= h->addr && va < h->addr + h->length)
+                    pv = h;
+            }
+            if (!pv) {
+                vh = vo->vma_hint;
+                if ((uint)vh < (uint)vn) {
+                    struct vma *h = &vo->vmas[vh];
+                    if (h->valid == 1 && va >= h->addr && va < h->addr + h->length) {
+                        pv = h;
+                        p->vma_my_hint = vh;
+                    }
+                }
+            }
+            if (!pv) {
+                vh = vo->vma_hint2;
+                if ((uint)vh < (uint)vn) {
+                    struct vma *h = &vo->vmas[vh];
+                    if (h->valid == 1 && va >= h->addr && va < h->addr + h->length) {
+                        pv = h;
+                        p->vma_my_hint = vh;
+                    }
+                }
+            }
+            if (!pv && (vo->vma_min == 0 ||
+                        (va >= vo->vma_min && (vo->vma_max == 0 || va < vo->vma_max))))
+                pv = findvma(p, va);
         }
     }
-    if (!pv) pv = findvma(p, va);
     pte_t *cpte = 0;
     {
         uint64 _b = va_al & ~(uint64)UVM_CHUNK_MASK;

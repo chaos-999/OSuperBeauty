@@ -429,6 +429,8 @@ HOT_O3 uint64 sys_read(void) {
     if (t == FD_REG) return sys_read_reg(p, f, addr, n);
     if (t == FD_PIPE) {
         if (f->f_flags & O_WRONLY) return -EBADF;
+        int pr = piperead_small(f->f_pipe, addr, n, (f->f_flags & O_NONBLOCK) != 0);
+        if (pr != PIPE_SMALL_MISS) return (uint64)(int64)pr;
         return piperead(f->f_pipe, addr, n, (f->f_flags & O_NONBLOCK) != 0);
     }
     if (t == FD_SOCKET) return sys_read_socket(f, addr, n);
@@ -522,7 +524,7 @@ sys_write_socket(struct file *f, uint64 addr, int n) {
     if (f->f_extfile && ext4_is_dir_handle(f->f_extfile)) return -EISDIR;
     return socket_write(f->f_socket, addr, n);
 }
-HOT_O3 static __attribute__((noinline)) uint64
+HOT_O3 static inline uint64
 sys_write_ramfs(struct file *f, uint64 addr, int n) {
     if (!(f->f_flags & (O_WRONLY | O_RDWR))) return -EBADF;
     if (f->f_extfile && ext4_is_dir_handle(f->f_extfile)) return -EISDIR;
@@ -570,6 +572,8 @@ HOT_O3 uint64 sys_write(void) {
     if (t == FD_REG) return sys_write_reg(p, f, addr, n);
     if (t == FD_PIPE) {
         if (!(f->f_flags & (O_WRONLY | O_RDWR))) return -EBADF;
+        int pw = pipewrite_small(f->f_pipe, addr, n, (f->f_flags & O_NONBLOCK) != 0);
+        if (pw != PIPE_SMALL_MISS) return (uint64)(int64)pw;
         return pipewrite(f->f_pipe, addr, n, (f->f_flags & O_NONBLOCK) != 0);
     }
     if (t == FD_SOCKET) return sys_write_socket(f, addr, n);
@@ -1112,15 +1116,15 @@ HOT_O3 uint64 sys_unlinkat(void) {
      * be spilled across the ramfs call on the fast path. */
     struct proc *p = myproc();
     uint64 upath = p->trapframe->a1;
-    int flags = (int)p->trapframe->a2;
+    uint flags = (uint)p->trapframe->a2;
     /* lat_fs remove path: parse/hash/unlink a resident "/var/tmp/..." name
      * straight from the mapped user page, skipping the copyinstr + stack
      * buffer + second walk.  Anything not resident/too close to a page
      * boundary falls through to the generic path below. */
-    if (upath != 0 && (flags & ~AT_REMOVEDIR) == 0) {
+    if (upath != 0 && (flags & ~(uint)AT_REMOVEDIR) == 0) {
         const char *up = (const char *)uvm_user_str64_quick(p->pagetable, upath);
         if (up != 0 && ramfs_user_prefix_ok(up))
-            return ramfs_unlink_user(up, (flags & AT_REMOVEDIR) != 0);
+            return ramfs_unlink_user(up, (flags & (uint)AT_REMOVEDIR) != 0);
     }
     return unlinkat_slow_tf();
 }

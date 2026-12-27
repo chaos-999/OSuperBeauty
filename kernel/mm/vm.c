@@ -2424,7 +2424,7 @@ int user_zc_check_replace(pagetable_t pt, uint64 va) {
     }
     if (!anon) return 0;
 #ifdef LOONGARCH
-    if (cp->lamm && cp->lamm->dblock) {
+    if (cp->lamm && cp->lamm->dblock && !cp->lamm->dheap_disabled) {
         struct la_dblock *db = cp->lamm->dblock;
         if (va < db->va + LA_DBLOCK_SIZE && va + PGSIZE > db->va)
             return 0;
@@ -2495,7 +2495,7 @@ int user_zc_check_replace_range(pagetable_t pt, uint64 va, uint64 npages) {
     }
     if (!anon) return 0;
 #ifdef LOONGARCH
-    if (cp->lamm && cp->lamm->dblock) {
+    if (cp->lamm && cp->lamm->dblock && !cp->lamm->dheap_disabled) {
         struct la_dblock *db = cp->lamm->dblock;
         if (va < db->va + LA_DBLOCK_SIZE && end > db->va) return 0;
     }
@@ -3146,6 +3146,41 @@ void vma_note_mapped(struct vma *v, uint64 va, uint64 len) {
     if (lo < v->mapped_lo) v->mapped_lo = lo;
     if (hi > v->mapped_hi) v->mapped_hi = hi;
 }
+
+/* Read-only MAP_SHARED ramfs mapping: map the file's linear data pages
+ * directly instead of allocating a private frame and copying.  Only full
+ * pages inside the file are eligible; partial last pages use the copy path. */
+int ramfs_try_map_file(struct proc *p, struct vma *v, uint64 va_aligned, int perm) {
+    if (p == 0 || v == 0 || v->f == 0 || v->f->f_type != FD_RAMFS) return 0;
+    if (!(v->flags & MAP_SHARED)) return 0;
+    if (v->prot & (PROT_WRITE | PROT_EXEC)) return 0;
+    if (!(v->prot & PROT_READ)) return 0;
+    uint64 w0 = va_aligned & ~((uint64)16 * PGSIZE - 1);
+    uint64 w1 = w0 + (uint64)16 * PGSIZE;
+    uint64 vs = v->addr, ve = v->addr + v->length;
+    if (w0 < vs) w0 = vs;
+    if (w1 > ve) w1 = ve;
+    int mapped = 0;
+    for (uint64 a = w0; a < w1; a += PGSIZE) {
+        pte_t *tp = walk(p->pagetable, a, 1);
+        if (tp == 0) break;
+        if (*tp & PTE_V) {
+            if (a == va_aligned) mapped = 1;
+            continue;
+        }
+        uint64 pa = 0;
+        if (!ramfs_file_direct_pa(v->f, v->offset + (a - v->addr), &pa)) {
+            if (a == va_aligned) break;
+            break;
+        }
+        *tp = PA2PTE(pa) | perm | PTE_V;
+        page_ref_pin_file(pa);
+        mapped = 1;
+    }
+    if (mapped) vma_note_mapped(v, w0, w1 - w0);
+    return mapped;
+}
+
 
 /* Re-clip the faulted hull after a VMA is trimmed or split. */
 void vma_mapped_clamp(struct vma *v) {

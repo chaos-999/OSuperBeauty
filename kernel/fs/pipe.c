@@ -158,6 +158,67 @@ void pipeclose(struct pipe *pi, int writable) {
         release(&pi->lock);
 }
 
+int pipewrite_small(struct pipe *pi, uint64 addr, int n, int nonblock) {
+    (void)nonblock;
+    if (n <= 0 || n > 64) return PIPE_SMALL_MISS;
+    struct proc *pr = myproc();
+    acquire(&pi->lock);
+    if (pi->readopen == 0 || killed_fast(pr) ||
+        (uint)(pi->nread + pi->cap - pi->nwrite) < (uint)n) {
+        release(&pi->lock);
+        return PIPE_SMALL_MISS;
+    }
+    uint off = pi->ring_w & (PIPESIZE - 1);
+    if (off + (uint)n > PIPESIZE) {
+        release(&pi->lock);
+        return PIPE_SMALL_MISS;
+    }
+    if (n == 1) {
+        char *kp = (char *)uvm_quick_userptr(pr->pagetable, addr, 1, 0);
+        if (!kp) { release(&pi->lock); return PIPE_SMALL_MISS; }
+        pi->data[off] = *kp;
+    } else if (copyin_resident(pr->pagetable, &pi->data[off], addr, (uint)n) != 0) {
+        release(&pi->lock);
+        return PIPE_SMALL_MISS;
+    }
+    pi->ring_w += (uint)n;
+    pi->nwrite += (uint)n;
+    if (pi->rwait) pipe_wake_readers(pi);
+    release(&pi->lock);
+    return n;
+}
+
+int piperead_small(struct pipe *pi, uint64 addr, int n, int nonblock) {
+    (void)nonblock;
+    if (n <= 0 || n > 64) return PIPE_SMALL_MISS;
+    struct proc *pr = myproc();
+    acquire(&pi->lock);
+    if (pi->nread == pi->nwrite || pi->zq_n > 0) {
+        release(&pi->lock);
+        return PIPE_SMALL_MISS;
+    }
+    uint off = pi->ring_r & (PIPESIZE - 1);
+    uint avail = pi->ring_w - pi->ring_r;
+    uint chunk = (uint)n < avail ? (uint)n : avail;
+    if (chunk == 0 || off + chunk > PIPESIZE) {
+        release(&pi->lock);
+        return PIPE_SMALL_MISS;
+    }
+    if (chunk == 1) {
+        char *kp = (char *)uvm_quick_userptr(pr->pagetable, addr, 1, 1);
+        if (!kp) { release(&pi->lock); return PIPE_SMALL_MISS; }
+        *kp = pi->data[off];
+    } else if (copyout_resident(pr->pagetable, addr, &pi->data[off], chunk) != 0) {
+        release(&pi->lock);
+        return PIPE_SMALL_MISS;
+    }
+    pi->ring_r += chunk;
+    pi->nread += chunk;
+    if (pi->wwait) pipe_wake_writers(pi);
+    release(&pi->lock);
+    return (int)chunk;
+}
+
 int pipewrite(struct pipe *pi, uint64 addr, int n, int nonblock) {
     int i = 0;
     struct proc *pr = myproc();
@@ -194,6 +255,17 @@ try_fast_write:
         (uint)(pi->nread + pi->cap - pi->nwrite) >= (uint)n) {
         uint off = pi->ring_w & (PIPESIZE - 1);
         if (off + (uint)n <= PIPESIZE) {
+            if (n == 1) {
+                char *kp = (char *)uvm_quick_userptr(pr->pagetable, addr, 1, 0);
+                if (kp) {
+                    pi->data[off] = *kp;
+                    pi->ring_w++;
+                    pi->nwrite++;
+                    if (pi->rwait) pipe_wake_readers(pi);
+                    release(&pi->lock);
+                    return 1;
+                }
+            }
             int cr = prefaulted
                 ? copyin_faulted(pr->pagetable, &pi->data[off], addr, (uint64)n)
                 : copyin_resident(pr->pagetable, (char *)&pi->data[off], addr, (uint)n);
@@ -427,6 +499,17 @@ int piperead(struct pipe *pi, uint64 addr, int n, int nonblock) {
                     uint avail = pi->ring_w - pi->ring_r;
                     uint chunk = (uint)n < avail ? (uint)n : avail;
                     if (off + chunk <= PIPESIZE) {
+                        if (chunk == 1) {
+                            char *kp = (char *)uvm_quick_userptr(pr->pagetable, addr, 1, 1);
+                            if (kp) {
+                                *kp = pi->data[off];
+                                pi->ring_r++;
+                                pi->nread++;
+                                if (pi->wwait) pipe_wake_writers(pi);
+                                release(&pi->lock);
+                                return 1;
+                            }
+                        }
                         int cr = copyout_resident(pr->pagetable, addr,
                                                   (const char *)&pi->data[off], chunk);
                         if (cr == 0) {

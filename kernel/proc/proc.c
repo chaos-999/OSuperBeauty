@@ -82,6 +82,19 @@ static inline void tf_set_fast_entries(struct proc *p) {
     tf->fast_pgptr = (uint64)&p->pagetable;
     tf->fast_time_state = (uint64)&gt_now_last;
 }
+/* Copy only the user-visible register half of a parent trapframe for a new
+ * clone child; kernel/fast-entry fields are installed by the caller. */
+static inline void tf_copy_user_regs(struct trapframe *d,
+                                     const struct trapframe *s) {
+    uint64 *dp = (uint64 *)d;
+    const uint64 *sp = (const uint64 *)s;
+#ifdef RISCV
+    for (int i = 3; i <= 35; i++) dp[i] = sp[i];
+#else
+    for (int i = 0; i <= 30; i++) dp[i] = sp[i];
+    dp[33] = sp[33];
+#endif
+}
 
 /* RT-policy process bitmap: only processes whose sched_policy is not
  * SCHED_OTHER.  The set is tiny (cyclictest uses 8 threads), so the
@@ -1720,7 +1733,7 @@ int clone(unsigned long flags, void *stack, uint64 ptid, unsigned long tls, uint
     }
 
     // Copy saved user registers.
-    *(np->trapframe) = *(p->trapframe);
+    tf_copy_user_regs(np->trapframe, p->trapframe);
     np->trapframe->kernel_sp = np->kstack + 4 * PGSIZE;
     np->trapframe->kernel_trap = (uint64)usertrap;
     tf_set_fast_entries(np);
@@ -2907,6 +2920,21 @@ volatile int kernel_ie = 0;
 #ifdef LOONGARCH
 extern int la_rt_window;
 extern volatile uint64 la_rt_slice_begin;
+static int rt_deadline_due_pick(void) {
+    if (rt_count <= 0) return -1;
+    uint64 now = r_time();
+    int from = rt_last + 1; if (from < 0 || from >= NPROC) from = 0;
+    int idx = mask_next(rt_mask, from);
+    for (int guard = 0; idx >= 0 && guard < rt_count; guard++) {
+        struct proc *p = &proc[idx];
+        if (p->state == RUNNABLE && p->sched_policy != 0 &&
+            p->sleep_deadline != 0 && p->sleep_deadline <= now + 10000ULL)
+            return idx;
+        from = idx + 1; if (from >= NPROC) from = 0;
+        idx = mask_next(rt_mask, from);
+    }
+    return -1;
+}
 #endif
 
 void scheduler(void) {
@@ -2919,6 +2947,10 @@ void scheduler(void) {
          * window check (no ticks%20 division or call per dispatch). */
         rt_throttle_active = la_rt_window &&
             (r_time() - la_rt_slice_begin) < 3000ULL;
+        if (rt_throttle_active) {
+            int due = rt_deadline_due_pick();
+            if (due >= 0) { rt_throttle_active = 0; rt_last = due - 1; }
+        }
 #endif
         int ran = 0;
         PROC_AUDIT_RUN();
@@ -3297,11 +3329,12 @@ void fp_restore(struct proc *p) {
 void fp_copy_current(struct proc *child) {
     struct proc *p = myproc();
     if (p && p->fp_live) {
-        /* Parent's live regs are in hardware; refresh its saved copy. */
-        fp_save_to(p);
-        p->fp_saved = 1;
-    }
-    if (p && p->fp_saved) {
+        /* Parent's live regs are in hardware.  Write them straight into the
+         * child's snapshot; the parent remains fp_live and will be saved on
+         * its next context switch.  Avoids the extra save+32-reg copy. */
+        fp_save_to(child);
+        child->fp_saved = 1;
+    } else if (p && p->fp_saved) {
         for (int i = 0; i < 32; i++) child->fprs[i] = p->fprs[i];
         child->fcsr = p->fcsr;
         child->fcc = p->fcc;

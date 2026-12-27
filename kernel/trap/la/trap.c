@@ -123,7 +123,21 @@ struct vma *findvma(struct proc *p, uint64 va) {
             return h;
         }
     }
-    for (int i = 0; i < p->vma_n; i++) {
+    int vn = p->vma_n;
+    int start = 0;
+    int seed = mine ? me->vma_my_hint : p->vma_hint;
+    if ((uint)seed < (uint)vn) {
+        start = seed + 1;
+        if (start >= vn) start = 0;
+    }
+    for (int i = start; i < vn; i++) {
+        struct vma *vv = &p->vmas[i];
+        if (vv->valid == 1 && va >= vv->addr && va < vv->addr + vv->length) {
+            if (mine) me->vma_my_hint = i;
+            return vv;
+        }
+    }
+    for (int i = 0; i < start; i++) {
         struct vma *vv = &p->vmas[i];
         if (vv->valid == 1 && va >= vv->addr && va < vv->addr + vv->length) {
             if (mine) me->vma_my_hint = i;
@@ -339,6 +353,13 @@ static int vmatrylazytouch_inner(uint64 va, struct vma *pre_v, int have_v,
     if (!(v->prot & PROT_EXEC)) perm |= PTE_NX;
 #endif
 
+#ifndef LA2K1000
+    if (v->f != NULL && !(*pte & PTE_V) &&
+        ramfs_try_map_file(p, v, va_aligned, perm)) {
+        kfree(pa);
+        return 1;
+    }
+#endif
     /* v21.52: batch an anonymous sequential run (see the RV path). */
     if (v->f == NULL && (v->prot & PROT_WRITE)) {
         uint64 lim = v->addr + v->length;
@@ -996,14 +1017,39 @@ __attribute__((noinline)) uint64 la_user_pf_fast(struct trapframe *tf) {
     struct proc *vo = proc_vma_owner(p);
     struct vma *pv = 0;
     {
-        int vh = p->vma_my_hint;
-        if ((uint)vh < (uint)vo->vma_n) {
-            struct vma *h = &vo->vmas[vh];
-            if (h->valid == 1 && va >= h->addr && va < h->addr + h->length)
-                pv = h;
+        int vn = vo->vma_n;
+        if (vn > 0) {
+            int vh = p->vma_my_hint;
+            if ((uint)vh < (uint)vn) {
+                struct vma *h = &vo->vmas[vh];
+                if (h->valid == 1 && va >= h->addr && va < h->addr + h->length)
+                    pv = h;
+            }
+            if (!pv) {
+                vh = vo->vma_hint;
+                if ((uint)vh < (uint)vn) {
+                    struct vma *h = &vo->vmas[vh];
+                    if (h->valid == 1 && va >= h->addr && va < h->addr + h->length) {
+                        pv = h;
+                        p->vma_my_hint = vh;
+                    }
+                }
+            }
+            if (!pv) {
+                vh = vo->vma_hint2;
+                if ((uint)vh < (uint)vn) {
+                    struct vma *h = &vo->vmas[vh];
+                    if (h->valid == 1 && va >= h->addr && va < h->addr + h->length) {
+                        pv = h;
+                        p->vma_my_hint = vh;
+                    }
+                }
+            }
+            if (!pv && (vo->vma_min == 0 ||
+                        (va >= vo->vma_min && (vo->vma_max == 0 || va < vo->vma_max))))
+                pv = findvma(p, va);
         }
     }
-    if (!pv) pv = findvma(p, va);
     pte_t *cpte = 0;
     {
         uint64 _b = va_al & ~(uint64)UVM_CHUNK_MASK;
@@ -1217,13 +1263,14 @@ void clockintr() {
     int _tl = fastspin_enter(&tickslock);
     ticks++;
     if (++la_tick20 >= 20) la_tick20 = 0;
-    la_rt_window = (la_tick20 == 0);
+    struct proc *cp = mycpu()->proc;
+    la_rt_window = (la_tick20 == 0) &&
+        !(cp && cp->sched_policy != 0 && cp->sleep_deadline == 0);
     if (++la_tick10 >= 10) la_tick10 = 0;
     la_rt_slice_begin = r_time();
     rt_throttle_active = rt_throttle_compute();
     /* Per-process CPU accounting for times(2).  On this target PRMD_PPLV
      * is 3 when the interrupt came from user mode, 0 from the kernel. */
-    struct proc *cp = mycpu()->proc;
     if (cp && cp->state == RUNNING) {
         if (tick_from_kernel || !(r_csr_prmd() & PRMD_PPLV)) cp->stime++;
         else cp->utime++;

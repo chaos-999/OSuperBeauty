@@ -19,7 +19,7 @@ extern struct proc proc[NPROC];
 /* Inline resident single-page user pointer lookup (same semantics as
  * uvm_quick_userptr) so rt_sigaction/rt_sigprocmask constant sizes fold and
  * no out-of-line walk prologue is paid on the signal syscall fast paths. */
-static inline void *sig_quick_userptr(pagetable_t pagetable, uint64 va,
+static inline __attribute__((always_inline)) void *sig_quick_userptr(pagetable_t pagetable, uint64 va,
                                       uint64 len, int write) {
     if (len == 0 || len > PGSIZE) return 0;
     uint64 end = va + len;
@@ -267,20 +267,27 @@ uint64 sys_rt_sigprocmask(void) {
     }
 
     /*
-     * a118 fast path: both aligned 8-byte masks share one resident writable
-     * page whose leaf table is cached, and how is one of the three valid
-     * operations.  Read the new mask first (so aliasing is still safe), then
-     * update sig_blocked and write the old mask through the same mapping.
+     * Resident aligned-mask fast path.  Covers set-only (glibc pthread_create
+     * mask toggles pass oldset=NULL), query-only, and separate-page set+old.
+     * Any unusual layout falls through to the unchanged slow helper.
      */
-    if (set_addr && oldset_addr && ((set_addr | oldset_addr) & 7) == 0 &&
-        (set_addr >> PGSHIFT) == (oldset_addr >> PGSHIFT) &&
-        (unsigned)how <= SIG_SETMASK) {
-        void *oldkp = sig_fast_userptr(p->pagetable, oldset_addr,
-                                       sizeof(sigset_t), 1);
-        if (oldkp) {
-            uint64 setv = *(volatile uint64 *)((char *)oldkp +
-                                               ((long)set_addr - (long)oldset_addr));
-            uint64 oldv = p->sig_blocked.__val[0];
+    if (((set_addr | oldset_addr) & 7) == 0) {
+        void *skp = 0, *okp = 0;
+        if (set_addr) {
+            if ((unsigned)how > SIG_SETMASK)
+                return (uint64)sig_procmask_slow(p, how, set_addr, oldset_addr);
+            skp = sig_quick_userptr(p->pagetable, set_addr, sizeof(sigset_t), 0);
+            if (!skp)
+                return (uint64)sig_procmask_slow(p, how, set_addr, oldset_addr);
+        }
+        if (oldset_addr) {
+            okp = sig_quick_userptr(p->pagetable, oldset_addr, sizeof(sigset_t), 1);
+            if (!okp)
+                return (uint64)sig_procmask_slow(p, how, set_addr, oldset_addr);
+        }
+        uint64 oldv = p->sig_blocked.__val[0];
+        if (set_addr) {
+            uint64 setv = *(volatile uint64 *)skp;
             uint64 nv;
             if (how == SIG_BLOCK)
                 nv = oldv | setv;
@@ -290,9 +297,10 @@ uint64 sys_rt_sigprocmask(void) {
                 nv = setv;
             nv &= ~((1ULL << (SIGKILL - 1)) | (1ULL << (SIGSTOP - 1)));
             p->sig_blocked.__val[0] = nv;
-            *(volatile uint64 *)oldkp = oldv;
-            return 0;
         }
+        if (oldset_addr)
+            *(volatile uint64 *)okp = oldv;
+        return 0;
     }
 
     return (uint64)sig_procmask_slow(p, how, set_addr, oldset_addr);

@@ -507,6 +507,9 @@ int zero_page_break_writable(pagetable_t pagetable, uint64 va);
 int zero_map_anon_read(pagetable_t pagetable, uint64 addr, uint64 len);
 int ramfs_file_is_zero(struct file *f);
 int page_ref_dec(uint64);
+void page_ref_pin_file(uint64);
+int ramfs_file_direct_pa(struct file *f, uint64 off, uint64 *pa_out);
+int ramfs_try_map_file(struct proc *p, struct vma *v, uint64 va, int perm);
 int page_ref_get(uint64);
 
 /* kernel/syscall/sysmq.c: POSIX message queues */

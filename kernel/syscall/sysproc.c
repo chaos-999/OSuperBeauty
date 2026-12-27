@@ -3929,20 +3929,22 @@ HOT_O3 uint64 sys_clock_nanosleep(void) {
             int busy_loop_count = 0;
             struct proc *bp = myproc();
             int short_wait = remaining_time <= (FREQUENCY / 500); /* <= 2ms */
+            bp->sleep_deadline = target_time;
             while (rdtime() < target_time) {
                 busy_loop_count++;
                 if (bp->killed || signal_pending_interruptible(bp)) {
+                    bp->sleep_deadline = 0;
                     int rv = nsleep_write_rem(bp, rem_addr, flags,
                                               start_time, sleep_duration);
                     return rv < 0 ? rv : -EINTR;
                 }
-                /* LA has no sub-tick sleep_deadline: yield so other runnable
-                 * RT/CFS tasks get a turn.  If this is an isolated short sleep
-                 * (<=2ms) and nothing else is runnable, spin instead: each
-                 * yield round-trips scheduler + swtch and only adds latency. */
-                if (!short_wait || sched_other_runnable())
+                uint64 nnow = rdtime();
+                uint64 left = nnow < target_time ? target_time - nnow : 0;
+                int tail_spin = left <= (uint64)(TIMEBASE_FREQ / 10000);
+                if (!tail_spin && (!short_wait || sched_other_runnable()))
                     yield();
             }
+            bp->sleep_deadline = 0;
 #endif
             break;
         }

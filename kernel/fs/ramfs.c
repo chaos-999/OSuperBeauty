@@ -147,7 +147,7 @@ struct ramfs_prefix_cache {
     char bytes[RAMFS_NAMELEN] __attribute__((aligned(8)));
 } __attribute__((aligned(8)));
 static struct ramfs_prefix_cache ramfs_pc;
-const uint64 ramfs_var_tmp_magic = 0x706d742f7261762fULL;
+const volatile uint64 ramfs_var_tmp_magic = 0x706d742f7261762fULL;
 
 static __attribute__((always_inline)) inline uint32
 ramfs_hash_chunk(uint32 h, uint64 w, int n) {
@@ -602,7 +602,6 @@ have_hash:;
     *pp = nd->next;
     char *d = nd->data;
     if (d != 0) {
-        nd->data = 0;
         uint64 cap = nd->cap;
         if (ramfs_data_bytes >= cap) ramfs_data_bytes -= cap;
         else ramfs_data_bytes = 0;
@@ -668,6 +667,15 @@ static __attribute__((always_inline)) inline void ramfs_free_node(struct ramfs_n
         if (ramfs_data_bytes >= n->cap) ramfs_data_bytes -= n->cap;
         else ramfs_data_bytes = 0;
     }
+    while (n->retired != 0) {
+        struct ramfs_retired *r = n->retired;
+        n->retired = r->next;
+        if (r->data != 0) kfree(r->data);
+        kfree(r);
+    }
+    n->direct_mapped = 0;
+    n->direct_shared = 0;
+    n->direct_snap = 0;
     /* Only `used' and the free-list link matter: ramfs_alloc_node_h()
      * initialises every other field before the node becomes visible. */
     n->next = ramfs_free;
@@ -698,6 +706,10 @@ ramfs_alloc_node_h(const char *name, int len, int isdir,
     if (n == 0) return 0;
     ramfs_free = n->next;
     n->data = 0;
+    n->retired = 0;
+    n->direct_mapped = 0;
+    n->direct_shared = 0;
+    n->direct_snap = 0;
     n->size = 0;
     n->cap = 0;
     n->nlen = (uint8)len;
@@ -737,7 +749,14 @@ static int ramfs_ensure(struct ramfs_node *n, uint64 end) {
         uint64 keep = n->size < n->cap ? n->size : n->cap;
         if (keep > ncap) keep = ncap;
         memmove(nb, n->data, keep);
-        ramfs_pg_free(n->data, n->cap);
+        if (n->direct_mapped) {
+            struct ramfs_retired *rr = (struct ramfs_retired *)kmalloc(sizeof(*rr));
+            if (rr == 0) { ramfs_pg_free(nb, ncap); ramfs_data_bytes -= ncap; return -ENOSPC; }
+            rr->data = n->data; rr->cap = n->cap; rr->next = n->retired;
+            n->retired = rr;
+        } else {
+            ramfs_pg_free(n->data, n->cap);
+        }
         ramfs_data_bytes -= n->cap;
     } else if (n->size > 0) {
         uint64 keep = n->size < ncap ? n->size : ncap;
@@ -780,6 +799,68 @@ static void ramfs_fill_stat(struct ramfs_node *n, struct kstat *st) {
     st->st_ctime_nsec = 0;
 }
 
+static int ramfs_node_direct_pa(struct ramfs_node *nd, uint64 off,
+                                uint64 *pa_out, int snap) {
+    if (nd == 0 || nd->isdir || nd->data == 0) return 0;
+    if (snap) {
+        if (nd->direct_shared) return 0;
+    } else {
+        if (nd->direct_snap) return 0;
+    }
+    if ((off & (PGSIZE - 1)) != 0) return 0;
+    if (off >= nd->size || off + PGSIZE > nd->size) return 0;
+    char *kva = nd->data + off;
+    if (((uint64)kva & (PGSIZE - 1)) != 0) return 0;
+#ifdef LOONGARCH
+    *pa_out = VIRT2PHY((uint64)kva);
+#else
+    *pa_out = (uint64)kva;
+#endif
+    nd->direct_mapped = 1;
+    if (snap) nd->direct_snap = 1; else nd->direct_shared = 1;
+    return 1;
+}
+
+static int ramfs_detach_write_locked(struct ramfs_node *n) {
+    if (!n->direct_snap || n->data == 0) return 0;
+    char *nb = ramfs_pg_alloc(n->cap);
+    if (nb == 0) return -ENOSPC;
+    uint64 keep = n->size < n->cap ? n->size : n->cap;
+    memmove(nb, n->data, keep);
+    struct ramfs_retired *rr = (struct ramfs_retired *)kmalloc(sizeof(*rr));
+    if (rr == 0) { ramfs_pg_free(nb, n->cap); return -ENOSPC; }
+    rr->data = n->data;
+    rr->cap = n->cap;
+    rr->next = n->retired;
+    n->retired = rr;
+    n->data = nb;
+    return 0;
+}
+
+static int ramfs_read_direct(struct ramfs_node *nd, uint64 addr, int n,
+                             uint64 off) {
+    if (n < PGSIZE || n > 16 * PGSIZE) return 0;
+    if (((addr | (uint64)n | off) & (PGSIZE - 1)) != 0) return 0;
+    if (off + (uint64)n > nd->size) return 0;
+    int np = n >> PGSHIFT;
+    struct proc *p = myproc();
+    if (p == 0) return 0;
+#ifdef LOONGARCH
+    if (p->lamm && p->lamm->dblock)
+        la_dblock_zero_range(p, addr, addr + (uint64)n);
+#endif
+    if (!user_zc_check_replace_range(p->pagetable, addr, (uint64)np))
+        return 0;
+    uint64 pas[16];
+    for (int i = 0; i < np; i++) {
+        if (!ramfs_node_direct_pa(nd, off + (uint64)i * PGSIZE, &pas[i], 1))
+            return 0;
+    }
+    for (int i = 0; i < np; i++) page_ref_pin_file(pas[i]);
+    user_zc_do_replace_range(p->pagetable, addr, np, pas);
+    return 1;
+}
+
 static int ramfs_do_read(struct file *f, int is_user, uint64 addr, int n,
                          uint64 off) {
     struct ramfs_node *nd = (struct ramfs_node *)f->private_data;
@@ -792,6 +873,12 @@ static int ramfs_do_read(struct file *f, int is_user, uint64 addr, int n,
     int prefaulted = 0;
 retry_read:;
     int was_on = ramfs_lock_enter();
+    if (is_user && nd->data != 0 &&
+        ramfs_read_direct(nd, addr, n, off)) {
+        nd->atime = (uint64)ticks;
+        ramfs_lock_exit(was_on);
+        return n;
+    }
     if (nd->data == 0) {
         if (is_user) {
             if (zero_map_anon_read(myproc()->pagetable, addr, (uint64)n) != 0 &&
@@ -889,6 +976,10 @@ static int ramfs_do_write_slow(struct file *f, int is_user, uint64 addr, int n,
         }
     }
     int was_on = ramfs_lock_enter();
+    if (nd->direct_snap && nd->data != 0) {
+        int dr = ramfs_detach_write_locked(nd);
+        if (dr != 0) { ramfs_lock_exit(was_on); return dr; }
+    }
     uint64 end = off + (uint64)n;
     if (allzero == 1 && nd->data == 0) {
         if (end > nd->size) nd->size = end;
@@ -931,33 +1022,27 @@ static int ramfs_zero_range_fast(pagetable_t pt, uint64 addr, int n) {
     if (end > base + (1UL << 21)) return -1;
     pte_t *lpt = uvm_2m_pt_cached(pt, base);
     if (!lpt) return -1;
-    uint64 a = PGROUNDDOWN(addr);
-    int allzp = 1;
-    for (; a < end; a += PGSIZE) {
-        pte_t pte = lpt[(a - base) >> PGSHIFT];
-        if ((pte & (PTE_V | PTE_U)) != (PTE_V | PTE_U)) return -1;
-        if (!is_zero_page(PTE2PA(pte))) allzp = 0;
-    }
-    if (allzp) return 1;
+    int nz = 0;
     uint64 cur = addr;
     while (cur < end) {
         uint64 va0 = PGROUNDDOWN(cur);
         pte_t pte = lpt[(va0 - base) >> PGSHIFT];
-        uint64 off = cur - va0;
-        uint64 chunk = PGSIZE - off;
-        if (chunk > end - cur) chunk = end - cur;
-        if (!is_zero_page(PTE2PA(pte))) {
+        if ((pte & (PTE_V | PTE_U)) != (PTE_V | PTE_U)) return -1;
+        if (!nz) {
             uint64 pa = PTE2PA(pte);
+            if (!is_zero_page(pa)) {
+                uint64 off = cur - va0;
+                uint64 chunk = PGSIZE - off;
+                if (chunk > end - cur) chunk = end - cur;
 #ifdef LOONGARCH
-            pa |= DMWIN_MASK;
+                pa |= DMWIN_MASK;
 #endif
-            /* Return 0 (not -1) for a resident non-zero range so the slow
-             * writer can skip repeating all-zero/residency validation. */
-            if (!mem_is_zero((const void *)(pa + off), chunk)) return 0;
+                if (!mem_is_zero((const void *)(pa + off), chunk)) nz = 1;
+            }
         }
-        cur += chunk;
+        cur = va0 + PGSIZE;
     }
-    return 1;
+    return nz ? 0 : 1;
 }
 
 static int ramfs_do_write(struct file *f, int is_user, uint64 addr, int n,
@@ -1009,7 +1094,16 @@ ramfs_open_existing(struct proc *p, struct file *f, struct ramfs_node *nd,
         return -EACCES;
     } else if (flags & O_TRUNC) {
         if (nd->data != 0) {
-            ramfs_pg_free(nd->data, nd->cap);
+            if (nd->direct_mapped) {
+                struct ramfs_retired *rr = (struct ramfs_retired *)kmalloc(sizeof(*rr));
+                if (rr == 0) { ramfs_lock_exit(was_on); return -ENOSPC; }
+                rr->data = nd->data; rr->cap = nd->cap; rr->next = nd->retired;
+                nd->retired = rr;
+            } else {
+                ramfs_pg_free(nd->data, nd->cap);
+            }
+            if (ramfs_data_bytes >= nd->cap) ramfs_data_bytes -= nd->cap;
+            else ramfs_data_bytes = 0;
             nd->data = 0;
             nd->cap = 0;
         }
@@ -1184,6 +1278,12 @@ int ramfs_readat_file(struct file *f, int is_user, uint64 addr, int n,
 /* Kernel-buffer page read for the mmap fault-around loop: the caller already
  * knows this is an FD_RAMFS file, so skip the fops/readable/dir dispatch
  * chain on every page of a 64 KiB window. */
+int ramfs_file_direct_pa(struct file *f, uint64 off, uint64 *pa_out) {
+    if (f == 0 || pa_out == 0) return 0;
+    return ramfs_node_direct_pa((struct ramfs_node *)f->private_data,
+                                off, pa_out, 0);
+}
+
 int ramfs_read_kernel_page(struct file *f, uint64 dst, int n, uint64 off) {
     struct ramfs_node *nd = (struct ramfs_node *)f->private_data;
     if (nd == 0) return -EBADF;
@@ -1318,6 +1418,10 @@ int ramfs_ftruncate_file(struct file *f, uint64 len) {
     if (nd == 0) return -EBADF;
     if (nd->isdir) return -EISDIR;
     int was_on = ramfs_lock_enter();
+    if (nd->direct_snap && nd->data != 0) {
+        int dr = ramfs_detach_write_locked(nd);
+        if (dr != 0) { ramfs_lock_exit(was_on); return dr; }
+    }
     if (len > nd->size && nd->data != 0) {
         int er = ramfs_ensure(nd, len);
         if (er != 0) {

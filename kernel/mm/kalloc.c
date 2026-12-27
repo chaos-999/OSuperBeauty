@@ -556,6 +556,11 @@ void page_ref_clear_block(void *base, int npages) {
     fastspin_exit(&page_ref_lock, _sl8);
 }
 #endif
+void page_ref_pin_file(uint64 pa) {
+    int _sl = fastspin_enter(&page_ref_lock);
+    page_ref[pref_idx(pa)] = 0x4000;
+    fastspin_exit(&page_ref_lock, _sl);
+}
 int page_ref_dec(uint64 pa) {
     /* The shared zero page is never released; report it as still referenced. */
     if (is_zero_page(pa)) return 1;

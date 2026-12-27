@@ -57,6 +57,9 @@ int pipealloc(struct file **, struct file **);
 void pipeclose(struct pipe *, int);
 int pipewrite(struct pipe *, uint64, int, int nonblock);
 int piperead(struct pipe *, uint64, int, int nonblock);
+#define PIPE_SMALL_MISS (-4097)
+int pipewrite_small(struct pipe *, uint64, int, int nonblock);
+int piperead_small(struct pipe *, uint64, int, int nonblock);
 int pipewrite_kernel(struct pipe *, uint64, int);
 int piperead_kernel(struct pipe *, uint64, int);
 
