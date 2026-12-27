@@ -70,7 +70,7 @@ TABLE: 表 2 重点文件注释行数（约）
 2. **编译选项治理**：全局基线为 `-Wall -Werror -O3 -funroll-loops -fno-strict-aliasing -fomit-frame-pointer -ggdb -gdwarf-2`，并启用 `-fipa-pta -falign-functions=1 -falign-loops=1 -falign-jumps=1`；两架构均使用 fat LTO（`-flto -ffat-lto-objects`），RISC-V 保留 `-mno-relax`，LoongArch 使用 `-flto=8` 且 `string-la.o` 固定 `-fno-lto`；`sysproc/syssig/sysvm/sysfile` 使用 `-O2`（`sys_statx` 固定 `-O1`），其余 syscall 文件保持 `-O1`；热点文件按架构白名单开启 `-O3`；LoongArch 检查内核代码无未保存向量指令（手写 LASX 路径除外）。
 3. **全量验证标准**：完整 21 个测试组 / 42 个架构分项、`panic=0`、`kerneltrap=0`、`deadline=0`、LTP 折算 1000、退出码 127 为 0、`rc=0`、墙钟在限制内，方允许将改动晋级 main 或提交平台。
 4. **证据留存**：每个候选版本记录源码 commit、编译镜像、全量串口/评分日志与结果路径；性能改动先隔离 A/B，再全量回归；异常噪声与代码退化分开记录；看门狗按串口文件 mtime 判活。
-5. **可追溯性**：`AGENTS.md` 与 `mydocs/` 记录每次实验的日期、版本、改动、结果、证据路径与否决原因；提交信息第一行包含核心改动与关键结果（如历史 `7ae8b5e` 注明平台 2794.1261、组内Intel i5-12400 `shift=1` 2793.9607；当前 `be2d1c1` 注明 v2309 移植已学优化到 37c9d1e+opt6 基线、局部热路径优化与官方评测 2795.2799）。
+5. **可追溯性**：`AGENTS.md` 与 `mydocs/` 记录每次实验的日期、版本、改动、结果、证据路径与否决原因；提交信息第一行包含核心改动与关键结果（如历史 `7ae8b5e` 注明平台 2794.1261、组内Intel i5-12400 `shift=1` 2793.9607；当前 `be2d1c1` 注明 合并已验证的内核性能优化、局部热路径优化与官方评测 2795.2799）。
 6. **区域赛交付与复现**：根目录 `Dockerfile` 基于官方评测镜像复现构建；`docs/` 集中存放设计文档、软件工程规范说明、AI 工具使用说明和评测记录；`README.md` 提供构建/运行/文档索引/演示视频入口；`NOTICE.md`、`LICENSE-GPL-2.0` 与 `LICENSE` 明确第三方组件、许可证与源码头声明。
 
 ## 7. 文档规范与版本对应

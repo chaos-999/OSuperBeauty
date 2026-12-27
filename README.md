@@ -7,7 +7,7 @@
 
 OSuperBeauty 是一个面向 **RISC-V 64** 与 **LoongArch 64** 双架构的宏内核操作系统，参加 2026 年全国大学生计算机系统能力大赛操作系统设计赛（中西部与华南区域赛-内核实现赛道）。项目以 xv6 / SpringOS 生态的开源工作为基础，针对真实 Linux 用户态程序（glibc、musl、busybox、LTP、lmbench、iozone、iperf、netperf、cyclictest、libc-bench）完成了系统调用兼容、内存管理、进程/线程、文件系统、回环网络与 QEMU TCG 性能优化。
 
-当前版本内核：[`be2d1c1b94ad`](https://gitlab.eduxiji.net/T2026900029912667/OSuperBeauty/-/commit/be2d1c1b94ad0a1af5e8bbc54a129ebec97dd2e0)（2026-12-27，截至该提交共 403 次提交）。v2309 将已学优化移植到 37c9d1e+opt6 基线，包含 RAMFS 对象池/前缀缓存与 SWAR 名称比较、只读文件页共享、COW 零拷贝读、1 字节管道快路径和 LoongArch RT 截止提前唤醒。
+当前版本内核：[`be2d1c1b94ad`](https://gitlab.eduxiji.net/T2026900029912667/OSuperBeauty/-/commit/be2d1c1b94ad0a1af5e8bbc54a129ebec97dd2e0)（2026-12-27，截至该提交共 403 次提交）。合并已验证的内核性能优化，包含 RAMFS 对象池/前缀缓存与 名称快速比较、只读文件页共享、COW 零拷贝读、1 字节管道快路径和 LoongArch RT 截止提前唤醒。
 
 ## 正式交付材料
 
@@ -46,7 +46,7 @@ OSuperBeauty 是一个面向 **RISC-V 64** 与 **LoongArch 64** 双架构的宏�
   - 固定通过型：**2094**（basic 408、busybox 216、libctest 434、lua 36、LTP 1000）
   - 六族性能分：lmbench **273.4493**、libcbench **149.8651**、iozone **159.0362**、iperf **47.4767**、netperf **39.5984**、cyclictest **31.8542**，合计 **701.2799**
   - 四列总分（glibc-la / glibc-rv / musl-la / musl-rv）：5402.136091691116 / 5440.0023943224005 / 5534.256070295961 / 5608.88538833415
-  - 提交前本地门禁（opt7full，非官网）：2795.5711，LTP raw 20207，wall 2074 s，panic/kerneltrap/deadline=0
+  - 提交前本地门禁（非官网）：2795.5711，LTP raw 20207，wall 2074 s，panic/kerneltrap/deadline=0
   - 排名（动态快照）：2026-12-27 11:04:35 快照为官方 rank 26 / 有效 rank 25
   - 证据：[`docs/figures/fig-score-detail.png`](docs/figures/fig-score-detail.png)、[`docs/评测记录.md`](docs/评测记录.md)
 - **历史平台成绩（`7ae8b5e`）**（2026-12-24）
