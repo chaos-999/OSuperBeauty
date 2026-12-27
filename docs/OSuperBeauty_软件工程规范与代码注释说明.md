@@ -1,6 +1,6 @@
 ## 1. 文档目的与适用范围
 
-本说明配合《OSuperBeauty 设计文档》（最终内核 Git 提交 `7ae8b5e`，v22-c5p1，GitLab main）提交，说明本队在“OS 内核实现”赛道中对文档撰写、代码组织、命名、注释、构建、测试与变更追溯所遵循的软件工程规范及自查结果。适用于 `kernel/`、`include/`、`boot/`、`user/`、`Makefile`、`tools/` 与 `mydocs/` 全部交付源码与文档。设计文档的概述与总结章节引用了本文档，本文件给出完整规范、示例、统计与合规检查。
+本说明配合《OSuperBeauty 设计文档》（当前内核 Git 提交 `be2d1c1`，GitLab main，2026-12-27；历史平台版本 `7ae8b5e` 另行标注）提交，说明本队在“OS 内核实现”赛道中对文档撰写、代码组织、命名、注释、构建、测试与变更追溯所遵循的软件工程规范及自查结果。适用于 `kernel/`、`include/`、`boot/`、`user/`、`Makefile`、`tools/` 与 `mydocs/` 全部交付源码与文档。设计文档的概述与总结章节引用了本文档，本文件给出完整规范、示例、统计与合规检查。
 
 ## 2. 代码组织与模块边界
 
@@ -41,16 +41,16 @@ TABLE: 表 1 代码目录与职责
 
 ### 4.2 自查统计（当前工作树）
 
-当前 `kernel/`、`include/`、`boot/` 共 183 个 C/头文件/汇编文件，约 92,408 行源码；其中注释行（文本行或块注释内）约 15,068 行，约占总行数 16.3%（统计口径：`kernel/`、`include/`、`boot/` 下 `.c/.h/.S`，2026-12-24 `7ae8b5e` 工作树）。重点模块注释量示例：
+当前 `kernel/`、`include/`、`boot/` 共 184 个 C/头文件/汇编文件，约 96,526 行源码；其中注释行（文本行或块注释内）约 15,149 行，约占总行数 15.7%（统计口径：`kernel/`、`include/`、`boot/` 下 `.c/.h/.S`，2026-12-27 `be2d1c1` 工作树）。重点模块注释量示例：
 
 TABLE: 表 2 重点文件注释行数（约）
 | 文件 | 注释行数 | 重点说明 |
 |---|---:|---|
-| `kernel/proc/proc.c` | 890 | 调度、FP/FCC、fresh、锁序、进程槽位保留 |
-| `kernel/fs/VFS_ext.c` | 800 | b68 缓存、orphan 丢弃、锁边界、c5p1 编译修复与读写热路径 |
-| `kernel/mm/vm.c` | 531 | 零页共享、resident copy、COW、batch pin、LA huge-TLB 边界 |
-| `kernel/net/socket.c` | 378 | 环缓冲区、poll 唤醒、listener close 语义、接收侧零拷贝 |
-| `include/proc/proc.h` | 220 | 进程字段、VMA 动态扩容、FP/ASID 元数据、cached_proc |
+| `kernel/proc/proc.c` | 871 | 调度、FP/FCC、fresh、锁序、进程槽位保留 |
+| `kernel/fs/VFS_ext.c` | 778 | b68 缓存、orphan 丢弃、锁边界、读写热路径与编译修复 |
+| `kernel/mm/vm.c` | 493 | 零页共享、resident copy、COW、batch pin、LA huge-TLB 边界 |
+| `kernel/net/socket.c` | 359 | 环缓冲区、poll 唤醒、listener close 语义、接收侧零拷贝 |
+| `include/proc/proc.h` | 245 | 进程字段、VMA 动态扩容、FP/ASID 元数据、cached_proc |
 | `kernel/trap/la/tlbrefill.S` | 9（长注释块） | QEMU TLB 行为、huge-TLB 与 fresh-PTE 直填 |
 
 注释原则：注释解释“为什么这样做/不变量是什么”，不重复代码字面含义；热路径只保留必要的不变量说明，性能数据与长推导放在 `mydocs/` 与设计文档中。设计文档中的问题案例（P1 至 P10）大部分在源码对应位置有注释或提交记录可查。
@@ -66,11 +66,11 @@ TABLE: 表 2 重点文件注释行数（约）
 
 ## 6. 构建、测试与验证流程
 
-1. **官方镜像构建**：统一使用 `zhouzhouyi/os-contest:20260510` 中的交叉工具链（RISC-V gcc 13.3.0、LoongArch gcc 13.2.0、QEMU 10.0.2）；提交前在容器内执行 `make all -j12`，要求 RC=0 且生成 `kernel-rv`、`kernel-la`。平台编译错误 `-Werror=maybe-uninitialized`（`5a0e3b8` 的 `VFS_ext.c` 局部数组）说明平台 GCC 与本地镜像诊断不完全一致，最终 `7ae8b5e` 通过显式零初始化 `b68_useg us[2]/ds[2]` 修复；新增局部数组必须显式初始化。
+1. **官方镜像构建**：统一使用 `zhouzhouyi/os-contest:20260510` 中的交叉工具链（RISC-V gcc 13.3.0、LoongArch gcc 13.2.0、QEMU 10.0.2）；提交前在容器内执行 `make all -j12`，要求 RC=0 且生成 `kernel-rv`、`kernel-la`。平台编译错误 `-Werror=maybe-uninitialized`（`5a0e3b8` 的 `VFS_ext.c` 局部数组）说明平台 GCC 与本地镜像诊断不完全一致，历史 `7ae8b5e` 通过显式零初始化 `b68_useg us[2]/ds[2]` 修复；当前 `be2d1c1` 已在官方镜像重新编译通过（RV/LA 内核生成，LA 内核无未保存向量指令）；新增局部数组必须显式初始化。
 2. **编译选项治理**：全局基线为 `-Wall -Werror -O3 -funroll-loops -fno-strict-aliasing -fomit-frame-pointer -ggdb -gdwarf-2`，并启用 `-fipa-pta -falign-functions=1 -falign-loops=1 -falign-jumps=1`；两架构均使用 fat LTO（`-flto -ffat-lto-objects`），RISC-V 保留 `-mno-relax`，LoongArch 使用 `-flto=8` 且 `string-la.o` 固定 `-fno-lto`；`sysproc/syssig/sysvm/sysfile` 使用 `-O2`（`sys_statx` 固定 `-O1`），其余 syscall 文件保持 `-O1`；热点文件按架构白名单开启 `-O3`；LoongArch 检查内核代码无未保存向量指令（手写 LASX 路径除外）。
-3. **全量验证标准**：完整 23 个测试组、`panic=0`、`kerneltrap=0`、`deadline=0`、LTP 折算 1000、退出码 127 为 0、`rc=0`、墙钟在限制内，方允许将改动晋级 main 或提交平台。
+3. **全量验证标准**：完整 21 个测试组 / 42 个架构分项、`panic=0`、`kerneltrap=0`、`deadline=0`、LTP 折算 1000、退出码 127 为 0、`rc=0`、墙钟在限制内，方允许将改动晋级 main 或提交平台。
 4. **证据留存**：每个候选版本记录源码 commit、编译镜像、全量串口/评分日志与结果路径；性能改动先隔离 A/B，再全量回归；异常噪声与代码退化分开记录；看门狗按串口文件 mtime 判活。
-5. **可追溯性**：`AGENTS.md` 与 `mydocs/` 记录每次实验的日期、版本、改动、结果、证据路径与否决原因；提交信息第一行包含核心改动与关键结果（如最终 `7ae8b5e` 注明平台 2794.1261、组内Intel i5-12400 `shift=1` 2793.9607、23/23、LTP raw 20193、0 panic）。
+5. **可追溯性**：`AGENTS.md` 与 `mydocs/` 记录每次实验的日期、版本、改动、结果、证据路径与否决原因；提交信息第一行包含核心改动与关键结果（如历史 `7ae8b5e` 注明平台 2794.1261、组内Intel i5-12400 `shift=1` 2793.9607；当前 `be2d1c1` 注明 v2309 移植已学优化到 37c9d1e+opt6 基线、局部热路径优化与官方评测 2795.2799）。
 6. **区域赛交付与复现**：根目录 `Dockerfile` 基于官方评测镜像复现构建；`docs/` 集中存放设计文档、软件工程规范说明、AI 工具使用说明和评测记录；`README.md` 提供构建/运行/文档索引/演示视频入口；`NOTICE.md`、`LICENSE-GPL-2.0` 与 `LICENSE` 明确第三方组件、许可证与源码头声明。
 
 ## 7. 文档规范与版本对应
@@ -88,16 +88,16 @@ TABLE: 表 3 区域赛要求与交付物核对
 |---|---|---|
 | 完整工程文件、全部源代码（含注释）、辅助编译文件 | 仓库 `boot/`、`kernel/`、`include/`、`user/`、`Makefile` 等；注释统计见 4.2 | 已完成 |
 | 可正确编译 OS Kernel 的 Docker 文件 | 根目录 `Dockerfile`、`.dockerignore`，基于官方镜像构建 `make all` | 已完成 |
-| 自动测试平台完整通过记录与有效成绩 | `docs/评测记录.md`：平台最终 Accpted 2794.12609742246（`7ae8b5e`，LTP raw 20193）；组内Intel i5-12400 with shift=1 2793.9607；历史 v2318 开发工作站 2771.08、历史组内Intel i5-12400 without shift 2806.76 等 | 已完成 |
+| 自动测试平台完整通过记录与有效成绩 | `docs/评测记录.md`：当前版本 `be2d1c1` 平台 Accpted 2795.2799446436284（LTP raw 20190）；历史 `7ae8b5e` 平台 Accpted 2794.12609742246（LTP raw 20193）另行标注；历史组内Intel i5-12400 with shift=1 2793.9607 等 | 已完成 |
 | 设计与分析文档（设计思路、实现重点、问题与解决方法、AI 工具说明） | `docs/OSuperBeauty_设计文档.pdf`：第 1 至 7 章（第 4 章关键问题定位与解决、第 6.4 节 AI 工具使用说明） | 已完成 |
 | 软件工程规范与代码注释说明 | 本文件 `OSuperBeauty_软件工程规范与代码注释说明.*`，并在设计文档 §1.6、§7.2 呼应 | 已完成 |
 | AI 工具名称与版本、使用目的和环节、主要提示词或交互方式 | `OSuperBeauty_AI工具使用说明.*` 及设计文档 §6.4 | 已完成 |
-| 演示视频百度网盘链接写入仓库 README | `README.md`“演示视频”章节（等待用户提供分享链接后填入） | 待填入链接 |
+| 演示视频写入仓库 README | `README.md`“演示视频”章节（含百度网盘链接与提取码） | 已完成 |
 | 第三方组件/借鉴源码在文档与源码头明确说明 | 设计文档 §1.6、`NOTICE.md`、`LICENSE-GPL-2.0`、`LICENSE` 及关键源文件头注释 | 已完成 |
 
 ## 9. 自查结论
 
 - 目录分层清晰，架构差异隔离在 boot/trap/mm 位定义/drive 边界，通用子系统无重复实现。
 - 关键路径（进程/调度/内存/文件/网络/锁）具备模块、不变量与并发注释，注释总量与重点文件覆盖良好；新增的问题案例与底层规则在源码/提交记录中可追溯。
-- 构建、测试、锁红线与证据留存均形成可复用流程，并有完整平台最终（2794.1261）与组内Intel i5-12400 预验证记录；文档体系（设计文档、软件工程规范、AI 工具说明、评测记录）已更新到 `7ae8b5e` 与最终成绩口径。
+- 构建、测试、锁红线与证据留存均形成可复用流程；当前版本 `be2d1c1` 已完成官方镜像编译、提交前本地全量门禁与官方平台评测（Accpted 2795.2799）；历史 `7ae8b5e` 平台 2794.1261 与组内Intel i5-12400 预验证记录按历史版本标注。文档体系（设计文档、软件工程规范、AI 工具说明、评测记录）已同步到 `be2d1c1` 最终口径。
 - 仍需持续改进项：清理早期 bring-up 调试打印、继续补齐新增 fast path 的边界注释、统一 `mydocs/` 中个别旧数字口径、扩充可复现隔离测试脚本。

@@ -7,7 +7,7 @@
 
 OSuperBeauty 是一个面向 **RISC-V 64** 与 **LoongArch 64** 双架构的宏内核操作系统，参加 2026 年全国大学生计算机系统能力大赛操作系统设计赛（中西部与华南区域赛-内核实现赛道）。项目以 xv6 / SpringOS 生态的开源工作为基础，针对真实 Linux 用户态程序（glibc、musl、busybox、LTP、lmbench、iozone、iperf、netperf、cyclictest、libc-bench）完成了系统调用兼容、内存管理、进程/线程、文件系统、回环网络与 QEMU TCG 性能优化。
 
-当前最终提交代码版本：**v22-c5p1**（GitLab main `7ae8b5e`，2026-12-24；本地 `main` 分支指针 `ee94160` 为旧指针，不要误用）。本地仓库当前检出分支为 `v2306-217-2715`（HEAD=`7ae8b5e`）；交付文档的 md/docx/pdf 为本地工作树版本，文档更新不改变平台提交的代码版本。
+当前版本内核：[`be2d1c1b94ad`](https://gitlab.eduxiji.net/T2026900029912667/OSuperBeauty/-/commit/be2d1c1b94ad0a1af5e8bbc54a129ebec97dd2e0)（2026-12-27，截至该提交共 403 次提交）。v2309 将已学优化移植到 37c9d1e+opt6 基线，包含 RAMFS 对象池/前缀缓存与 SWAR 名称比较、只读文件页共享、COW 零拷贝读、1 字节管道快路径和 LoongArch RT 截止提前唤醒。
 
 ## 正式交付材料
 
@@ -20,7 +20,8 @@ OSuperBeauty 是一个面向 **RISC-V 64** 与 **LoongArch 64** 双架构的宏�
 
 ## 演示视频
 
-> 演示视频：待上传并补充百度网盘分享链接（当前未提供链接）。
+> 演示视频：[百度网盘](https://pan.baidu.com/s/1yf2eweiABlU__KDi_KBqyw?pwd=e91n)（提取码：e91n）  
+> 文件名：`OSuperBeauty_演示视频_正式版_be2d1c1.mp4`
 
 历史材料（初赛与旧版交付留档）：统一归档于 [`mydocs/archive/`](mydocs/archive/)，其中 `mydocs/archive/prelim/` 保存初赛 PPT 与开发总结报告，`mydocs/archive/legacy-delivery-2026-12-21/` 保存旧版交付文档；`mydocs/references/` 保存参考资料。历史材料不作为最终交付口径。
 
@@ -36,14 +37,25 @@ OSuperBeauty 是一个面向 **RISC-V 64** 与 **LoongArch 64** 双架构的宏�
 
 ## 评测结果
 
-- **官方自动评测平台最终成绩**（2026-12-24 12:39:00 提交，12:40:29 至 13:20:15 评测）：
+- **当前平台成绩（`be2d1c1`，2026-12-27）**
+  - 提交时间：2026-12-27 09:33:00
+  - 评测时间：2026-12-27 09:40:29 至 10:46:20
+  - 结果：**评测完成（Accpted）**
+  - 总分：**2795.2799446436284**
+  - nonLTP：**1795.2799**；LTP raw：**20190**（glibc 10158，musl 10032），LTP 折算 **1000**
+  - 固定通过型：**2094**（basic 408、busybox 216、libctest 434、lua 36、LTP 1000）
+  - 六族性能分：lmbench **273.4493**、libcbench **149.8651**、iozone **159.0362**、iperf **47.4767**、netperf **39.5984**、cyclictest **31.8542**，合计 **701.2799**
+  - 四列总分（glibc-la / glibc-rv / musl-la / musl-rv）：5402.136091691116 / 5440.0023943224005 / 5534.256070295961 / 5608.88538833415
+  - 提交前本地门禁（opt7full，非官网）：2795.5711，LTP raw 20207，wall 2074 s，panic/kerneltrap/deadline=0
+  - 排名（动态快照）：2026-12-27 11:04:35 快照为官方 rank 26 / 有效 rank 25
+  - 证据：[`docs/figures/fig-score-detail.png`](docs/figures/fig-score-detail.png)、[`docs/评测记录.md`](docs/评测记录.md)
+- **历史平台成绩（`7ae8b5e`）**（2026-12-24）
   - 结果：**Accpted**
   - 总分：**2794.12609742246**
   - nonLTP：**1794.1261**；LTP raw：**20193**（glibc 10151，musl 10042），LTP 折算 **1000**
   - 固定通过型：**2094**（basic 408、busybox 216、libctest 434、lua 36、LTP 1000）
   - 六族性能分：lmbench **272.6536**、libcbench **149.8807**、iozone **158.8901**、iperf **47.4396**、netperf **39.5528**、cyclictest **31.7094**
-  - 排名（动态快照）：2026-12-24 14:10:46 快照曾为真实 rank 2 / 官方 rank 3（有效第一“做啥都队”2794.8373，差距 0.7112）；2026-12-24 21:33:11 快照为真实 rank 6 / 官方 rank 7（有效第一“我的内核青春恋爱物语果然有问题”2798.7906，差距 4.6645）；榜单持续更新，以平台最新快照为准，本文成绩以 2794.12609742246 为准。
-- **组内Intel i5-12400 with shift=1 预验证（7ae8b5e）**：总分 **2793.9607**（性能 699.9607 + 固定 2094），23/23 组通过，panic/kerneltrap/deadline=0，LTP raw 20193，busybox 54×4，wall 1314 s。
+- **组内Intel i5-12400 with shift=1 预验证（7ae8b5e）**：总分 **2793.9607**（性能 699.9607 + 固定 2094），全量回归通过，panic/kerneltrap/deadline=0，LTP raw 20193，busybox 54×4，wall 1314 s。
 - 历史记录（非平台最终成绩）：v2318/`1508012` 本地开发工作站 2771.08；N62 `3d0d780` 平台 2768.2949；更早平台 2740.0622、2689.x 等仅作为历史版本记录，详见 [`docs/评测记录.md`](docs/评测记录.md)。
 
 ## 构建与运行

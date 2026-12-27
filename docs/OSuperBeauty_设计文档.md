@@ -2,9 +2,9 @@
 
 OSuperBeauty 是一个面向 **RISC-V 64** 与 **LoongArch 64** 双架构的宏内核操作系统。项目以 xv6 为起点，保持通用子系统单份源码、架构差异收敛在少量边界，补齐真实 Linux 用户态程序所需的进程线程、信号、虚拟内存、文件系统、网络与 IPC 能力，并依据 QEMU TCG 的执行成本模型进行系统优化。
 
-本文档描述 OSuperBeauty 双架构宏内核的设计与实现，最终代码位于 GitLab main 分支（提交 `7ae8b5e`，v22-c5p1，2026-12-24）。在官方评测中，内核通过全部 **23 个测试组**，panic、kerneltrap、deadline、KALLOC 失败与退出码 127 均为 0，LTP raw 20193、折算满分 1000，固定通过型得分 **2094**。平台最终成绩为 **Accpted 2794.12609742246**（2026-12-24 12:39:00 提交，12:40:29 至 13:20:15 评测；nonLTP 1794.1261）。排行榜为动态数据：2026-12-24 14:10:46 快照曾为真实 rank 2 / 官方 rank 3，21:33:11 快照为真实 rank 6 / 官方 rank 7（有效第一“我的内核青春恋爱物语果然有问题”2798.7906，差距 4.6645）；本文以平台提交成绩为固定事实，不把瞬时名次作为结论。组内Intel i5-12400 with shift=1 同代码预验证为 2793.9607（性能 699.9607 + 固定 2094）。
+本文档描述 OSuperBeauty 双架构宏内核的设计与实现，最终代码位于 GitLab main 分支（提交 `be2d1c1`，2026-12-27）。官方平台评测于 2026-12-27 09:40:29 至 10:46:20 完成：总分 2795.2799（nonLTP 1795.2799 + LTP 折算 1000），功能与兼容性 2094，六族性能 701.2799；LTP raw 20190（glibc 10158，musl 10032）。提交前本地官方镜像全量门禁（opt7full）为 2795.5711（性能 701.5711 + 固定通过型 2094），LTP raw 20207，实际执行 21 个测试组 / 42 个架构分项，panic、kerneltrap、deadline 均为 0，wall 2074 s。历史版本 `7ae8b5e`（v22-c5p1，2026-12-24）的官方平台记录为 Accpted 2794.12609742246（nonLTP 1794.1261，LTP raw 20193），本文仅作为历史章节保留并明确标注。
 
-文档围绕设计思路、实现重点、关键问题定位与解决、评测结果与性能分析展开：第 1 章为总体设计与开发历程，第 2 章为代码组织与构建，第 3 章按 M1 至 M8 说明模块架构，第 4 章按问题编号给出现象、根因、修复与证据，第 5 章分析平台最终与复现结果，第 6、7 章总结工程实践与后续工作。文档中的成绩均为真实评测输出，平台、组内Intel i5-12400、本地以及历史环境分别标注，不作为名次承诺。
+文档围绕设计思路、实现重点、关键问题定位与解决、评测结果与性能分析展开：第 1 章为总体设计与开发历程，第 2 章为代码组织与构建，第 3 章按 M1 至 M8 说明模块架构，第 4 章按问题编号给出现象、根因、修复与证据，第 5 章给出当前版本评测结果、本地验证结果及历史版本对比分析，第 6、7 章总结工程实践与后续工作。文档中的成绩严格区分官方平台、本地重算与历史环境，历史数据均标注代码版本，不作为名次承诺。
 
 **关键词**：宏内核；双架构；RISC-V；LoongArch；Linux ABI 兼容；QEMU TCG；写时复制；共享零页；零拷贝
 
@@ -26,7 +26,7 @@ OSuperBeauty 是一个面向 **RISC-V 64** 与 **LoongArch 64** 双架构的宏�
 
 第二，**面向 QEMU TCG 与 `-icount` 计分的成本模型**。微基准测得单次 CSR 访问约 90 ns（约为普通 ALU/访存指令的一个数量级），`sfence.vma`、`invtlb`、`cbo.zero` 等由 QEMU TCG helper 实现，缺页、trap、页表遍历与 VFS 调用成本更高。项目据此形成四条原则：减少 CSR 访问、减少全量 TLB 刷新、减少 trap 与缺页、把批量操作合并为单次操作。具体体现为 `kernel_ie` 软件中断镜像、trap CSR 缓存与懒切换 `stvec/eentry`、RISC-V Sstc `stimecmp` 直接编程下一 deadline、LoongArch ASID/大页、RV 惰性 brk、16 页 fault-around、驻留页拷贝与共享零页读。最终阶段进一步在 `-icount shift=1` 口径（guest 虚拟时间按执行指令数推进）下衡量代码开销，使用 `-fipa-pta`、函数/循环 1 字节对齐（去除 NOP）、两架构 fat LTO、选择性 syscall `-O2`、RV `cbo.zero` 清零、LA LASX 32B 拷贝/清零等降低 guest 指令数；同时保留普通宿主时间视角的微基准，避免把只在 TCG 指令计数下成立、却在宿主时间上更慢的改动误判为收益。
 
-第三，**正确性、兼容性与测量口径优先**。性能改动须先满足官方 Docker 镜像编译、23/23 组通过、panic/kerneltrap/deadline/KALLOC 失败与退出码 127 为 0、LTP raw 20193 折算 1000、固定通过型 2094；再做隔离 A/B 与全量回归。测试语义、执行顺序、输出与评测环境均不修改，不伪造 TPASS；任何局部优化都不能破坏锁内不睡眠、不触发用户页缺页、不做文件 I/O 的红线。成绩严格区分平台官方、组内Intel i5-12400、组内 E5-2420 v2、历史开发工作站等环境与代码版本，单轮异常值与宿主噪声不作为依据，被否决方向保留记录。
+第三，**正确性、兼容性与测量口径优先**。性能改动须先满足官方 Docker 镜像编译、官方 harness 全量回归（实际执行 21 个测试组 / 42 个架构分项，panic/kerneltrap/deadline 与异常退出码为 0，LTP 折算 1000，固定通过型 2094）；再做隔离 A/B 与双机逐项重算。当前 `be2d1c1` 相对基线 A1 的非性能项回退 0 项，392 个性能格全部有效。测试语义、执行顺序、输出与评测环境均不修改，不伪造 TPASS；任何局部优化都不能破坏锁内不睡眠、不触发用户页缺页、不做文件 I/O 的红线。成绩严格区分官方平台、本地开发工作站、217 节点与历史环境等代码版本，单轮异常值与宿主噪声不作为依据，被否决方向保留记录。
 
 第四，**明确系统边界与工程取舍**。评测配置为单 hart，当前实现以单核正确性和确定性为优先，保留 per-CPU 结构与多核扩展接口，但不追求多核负载均衡；网络实现聚焦真实工作负载需要的回环 TCP/UDP/AF_UNIX、poll 边沿唤醒与零拷贝，不实现完整网卡驱动和通用 TCP/IP 栈；ext4 关闭 journaling，以写穿透、orphan 丢弃和稳定的块缓存满足测试与性能需求；对 `perf_event_open`、`bpf`、`io_uring_setup`、`userfaultfd` 等未覆盖扩展返回明确错误，让用户态按 Linux 语义降级。资源池使用固定上限（512 进程、256 fd、6144 VMA、192 MiB ramfs 数据等），异常路径必须可返回错误或信号而非 panic，以换取真实用户态程序长期运行的稳定性。
 
@@ -51,23 +51,23 @@ OSuperBeauty 是一个面向 **RISC-V 64** 与 **LoongArch 64** 双架构的宏�
 7. **文件系统与缓存的分层快路径**：薄 VFS + lwext4 ext4 + 内核内 ramfs、procfs/devfs、loop/memfd、bind 挂载；ext4 使用 4 KiB virtio-blk 块设备、元数据写穿透、orphan 脏页丢弃和每 inode 8 MiB b68 滑动缓存，关闭 journaling；ramfs 具备 131072 节点、16384 桶哈希、192 MiB 数据上限与全零文件零数据页语义；128 项 FNV-1a 哈希直接映射 dcache 在命名空间变更时整体失效，N67 禁用不安全 negative dcache（M4、§4.6）。
 8. **进程/线程、调度与 Linux ABI**：512 项进程表、`CLONE_VM/THREAD/FILES/SIGHAND/SETTLS/VFORK` 线程组、引用计数 `fdtable`、O(1) `cfs/rt/fresh/zt` 位图调度、64 桶睡眠哈希与 `wakeup_one`、PID/TID 位图、64 路信号与内核栈 `rt_sigframe`、32 桶 futex；241 个唯一系统调用号（分派表 242 个初始化项）覆盖 `*at`、statx、SysV IPC、多路复用、事件对象与 ptrace，未实现扩展返回语义错误让用户态降级（M3、M5、M7）。
 9. **零拷贝 IPC 与回环网络**：256 KiB 管道（`cap` 可由 `F_SETPIPE_SZ` 调整、支持单等待者唤醒与 `PIPE_BUF` 原子写）、1 MiB socket 环、32 KiB UDP 数据报、AF_UNIX、`poll_notify` 边沿唤醒、memmove 相位拼接与 ring realign、≤1024 B 小消息 resident 直拷、listener close 保留未 accept 连接；最终 c5/N64 加入 socket 接收侧 COW 零拷贝、pipe zero-copy、`user_pin_range` 2 MiB 批量校验/pin 与 VM range replace（M6、§4.9）。
-10. **工程化验证与负结果管理**：官方镜像编译与跨环境警告处理（局部数组显式零初始化）、23/23 全量 gate、LTP raw 20193、0 panic/kerneltrap/deadline；隔离 A/B、QEMU icount 指令测量、组内Intel i5-12400/E5-2420 v2/开发工作站多环境对照、双串口与评分证据归档；被否决方向保留证据，最终代码冻结在 `7ae8b5e` 并在平台取得 Accpted 2794.1261（M8、第 4、5、6 章）。
+10. **工程化验证与负结果管理**：官方镜像编译与跨环境警告处理（局部数组显式零初始化）、官方 harness 全量回归、双串口与逐项重算证据归档；当前版本 `be2d1c1` 通过官方镜像编译与本地全量门禁（2795.5711），并在官方平台取得 Accpted 2795.2799；历史版本 `7ae8b5e` 在平台取得 Accpted 2794.1261，保留为可追溯记录；隔离 A/B、QEMU icount 指令测量、多环境对照与被否决方向证据均保留（M8、第 4、5、6 章）。
 
 ## 1.5 开发历程
 
-开发历程依据仓库 Git 提交记录整理：自 2026-05-31 首次提交 `3bc0e60 Initial test` 至 2026-12-24 最后提交 `7ae8b5e`，main 分支共 **361 次提交**。按时间与提交数量划分为五个阶段（图 1-2）：
+开发历程依据仓库 Git 提交记录整理：自 2026-05-31 首次提交 `3bc0e60 Initial test` 至 2026-12-27 最后提交 `be2d1c1`，main 分支共 **403 次提交**。按时间与提交数量划分为五个阶段（图 1-2）：
 
 - **阶段一（2026-05-31 至 2026-06-30，50 次提交）**：建立双架构入口，初步打通 basic、busybox 与 libctest，完善构建与评测脚本；代表提交 `c6c8780`（启用 test_pre）、`edda1ee`（buddy 与测试修复）、`b240e3e`（libctest 修复）、`ac5e081`（add final）。
 - **阶段二（2026-11-11 至 2026-11-30，95 次提交）**：补齐 libcbench、动态链接器、LTP 子集、iozone 与 lmbench；代表提交 `5ec75be`（libcbench-musl）、`e48beee`（dynamic-loader groundwork）、`d1a1da1`（187 例 LTP）、`41d02b0`（iozone 与 eval28）。
 - **阶段三（2026-12-01 至 2026-12-10，155 次提交）**：完成 ext4/VFS 稳定性修复、非 KPTI 单页表、回环 socket、fault-around、ramfs 与写窗口等改动；代表提交 `86c9d1e`（B82 VFS 修复）、`50c210f`（写穿透 ext4/dcache）、`99e7b41`（无 satp 陷入路径）、`174a0e3`（docs(agents) 记录：v21.19 local Accpted 2658.94 - iperf loopback +10.24；为文档记录而非代码提交）。
 - **阶段四（2026-12-11 至 2026-12-17，43 次提交）**：围绕 TCG 成本模型优化 CSR/trap、LoongArch ASID、读路径与拷贝、调度与网络；代表提交 `ff6119d`（`-O2` 且 syscall 层保持 `-O1`）、`6b0fbe2`（LA ASID）、`f67a798`（文件/调度快路径）、`8a74ba7`（批量分配）、`ee94160`（CSR/trap 热路径削减）。
-- **阶段五（2026-12-19 至 2026-12-24，18 次提交）**：完成 LoongArch huge-TLB/fresh-PTE、b68 8 MiB、共享零页读、N52 icount 优化、N62 LA LTO 与 fs/socket/VFS 快路径、N64 socket 接收侧 COW 零拷贝、N66 str64 leaf cache、N67 negative dcache 禁用修复、c5 socket/pipe 零拷贝与批量 pin、c5p1 平台编译修复；代表提交 `cf3abcd`、`e0d27f1`、`5e5cbae`、`1508012`、`f1701d7`、`7110ea8`、`3d0d780`、`730f29f`、`204f9ca`、`db9cde0`、`5a0e3b8`、`7ae8b5e`。
+- **阶段五（2026-12-19 至 2026-12-27，60 次提交）**：完成 LoongArch huge-TLB/fresh-PTE、b68 8 MiB、共享零页读、N52 icount 优化、N62 LA LTO 与 fs/socket/VFS 快路径、N64 socket 接收侧 COW 零拷贝、N66 str64 leaf cache、N67 negative dcache 禁用修复、c5 socket/pipe 零拷贝与批量 pin、c5p1 平台编译修复，以及 v2309 将已学优化移植到 37c9d1e+opt6 基线，加入 RAMFS 对象池/前缀缓存与 SWAR 名称比较、只读 MAP_SHARED 文件页共享、COW 零拷贝读、1 字节管道快路径和 LoongArch RT 截止提前唤醒；代表提交 `cf3abcd`、`e0d27f1`、`5e5cbae`、`1508012`、`f1701d7`、`7110ea8`、`3d0d780`、`730f29f`、`204f9ca`、`db9cde0`、`5a0e3b8`、`7ae8b5e`、`be2d1c1`。
 
-![图 1-2 基于 Git 提交记录的五个开发阶段（2026-05-31 至 2026-12-24，共 361 次提交）](figures/fig-timeline.png)
+![图 1-2 基于 Git 提交记录的五个开发阶段（2026-05-31 至 2026-12-27，共 403 次提交）](figures/fig-timeline.png)
 
 ## 1.6 软件工程规范、团队分工与开源说明
 
-项目执行统一的软件工程规范：模块按职责分层，命名与注释体例一致，锁与并发遵守固定规则，构建与测试使用统一的官方 Docker 环境，变更保留可追溯证据；代码注释重点解释设计原因与不变量，当前工作树 183 个 C/H/S 文件约 92,408 行源码，注释约 15,068 行（约占总行数 16.3%）。完整规范、统计与自查结果见独立文档《OSuperBeauty 软件工程规范与代码注释说明》，第 7 章总结其落实情况。
+项目执行统一的软件工程规范：模块按职责分层，命名与注释体例一致，锁与并发遵守固定规则，构建与测试使用统一的官方 Docker 环境，变更保留可追溯证据；代码注释重点解释设计原因与不变量，当前工作树 183 个 C/H/S 文件约 96,451 行源码，注释约 14,590 行（约占总行数 15.1%）。完整规范、统计与自查结果见独立文档《OSuperBeauty 软件工程规范与代码注释说明》，第 7 章总结其落实情况。
 
 团队分工：陈浩男负责总体架构、启动与陷入、内存管理、调度器、性能优化与评测编排；张朔瑜负责 VFS/ext4/ramfs、管道与事件对象、网络与 IPC；张佳安琪负责系统调用兼容、信号与线程、libc/LTP 适配与文档整理。第三方组件与许可证详见 `NOTICE.md`、`README.md` 与关键源文件头，本仓库整体按 GPL-2.0 分发。
 
@@ -87,7 +87,7 @@ OSuperBeauty 是一个面向 **RISC-V 64** 与 **LoongArch 64** 双架构的宏�
 - **LTO**：两架构均使用 fat LTO 对象（`-flto -ffat-lto-objects`），RISC-V 通过 gcc driver 链接并保留 `-mno-relax`；LoongArch 使用 `-flto=8` 链接，`kernel/util/string.c` 因手写 memset/memmove 固定 `-fno-lto`（`kernel/util/string-la.o`）。
 - **系统调用层选择性优化**：`sysproc.c`、`syssig.c`、`sysvm.c`、`sysfile.c` 使用 `-O2`；`sys_statx` 以 `__attribute__((optimize("O1")))` 固定 `-O1`，其余冷 syscall 文件保持 `-O1`。`syscall.c` 的早先 `-O2` 误编译仍保留为回归约束（§4.3）。
 - **热点 `-O3` 白名单**：RISC-V 为 `mm/vm.c`、`mm/kalloc.c`、`mm/buddy.c`、`net/socket.c`、`fs/ramfs.c`、`util/string.c`、`util/futex.c`；LoongArch 为 `util/string.c`、`net/socket.c`、`fs/ramfs.c`。
-- **平台/本地编译一致性**：`5a0e3b8` 在本地官方镜像可编译，但平台 GCC 对 `kernel/fs/VFS_ext.c` 的局部结构体数组报告 `-Werror=maybe-uninitialized`；`7ae8b5e` 显式零初始化 `struct b68_useg us[2]`、`ds[2]` 后平台编译通过。局部数组显式初始化作为跨环境编译检查项。
+- **平台/本地编译一致性**：`5a0e3b8` 在本地官方镜像可编译，但平台 GCC 对 `kernel/fs/VFS_ext.c` 的局部结构体数组报告 `-Werror=maybe-uninitialized`；历史 `7ae8b5e` 显式零初始化 `struct b68_useg us[2]`、`ds[2]` 后平台编译通过；当前 `be2d1c1` 在官方镜像重新编译通过（RV/LA 内核均生成，LA 内核代码无未保存向量指令）。局部数组显式初始化作为跨环境编译检查项。
 - **RISC-V 保留 `-mno-relax`**：移除链接 relaxation 会破坏早期布局并导致 `panic: init exiting`。
 - **LoongArch 工具链**：使用官方镜像 gcc 13.2.0，并检查内核代码不含未保存的 LSX 指令；手写 LASX 拷贝/清零仅在内核关中断区间保存/恢复所用向量寄存器作为临时寄存器使用（`memset` 路径保存/恢复 `$xr0`，`memmove` 大块路径保存/恢复所用 `$xr0-$xr7`），进程切换只保存标量 `fprs[32]/fcsr/fcc`，未实现用户态 LASX 向量上下文，官方测试程序不使用用户态 LASX。
 
@@ -104,7 +104,7 @@ docker run --rm osuperbeauty-build
 
 ## 2.4 Git 提交记录节选
 
-表 2-1 按时间和提交数量从 `git log` 中选取各阶段代表提交，日期与提交信息均取自仓库原始记录（过长的标题以省略号截断），覆盖 2026-05-31 至 2026-12-24 的五个开发阶段。
+表 2-1 按时间和提交数量从 `git log` 中选取各阶段代表提交，日期与提交信息均取自仓库原始记录（过长的标题以省略号截断），覆盖 2026-05-31 至 2026-12-27 的五个开发阶段。
 
 TABLE: 表 2-1 各阶段代表提交（git log 原文节选）
 | 日期 | 提交 | 原始提交信息 |
@@ -128,6 +128,8 @@ TABLE: 表 2-1 各阶段代表提交（git log 原文节选）
 | 2026-12-23 | `db9cde0` | v22-N67: disable unsafe negative dcache (LTP 20193, busybox 54x4) |
 | 2026-12-23 | `5a0e3b8` | v22-c5: N67 fix + zero-copy socket/pipe/pin batching (111 perf657.72 LTP20193 busybox54x4) |
 | 2026-12-24 | `7ae8b5e` | v22-c5p1: zero-init b68_useg arrays to fix platform maybe-uninitialized build |
+| 2026-12-27 | `be2d1c1` | v2309: port learned optimizations onto 37c9d1e+opt6 baseline |
+| 2026-12-27 | `be2d1c1` | Optimize VM, exec, descriptor readiness and local IPC paths on RV and LA |
 
 > 说明：表 2-1 逐字引用 `git show -s --format=%s` 的原始提交标题；其中 `111` 为提交信息中的历史仓库环境标记，对应本文档中的“组内Intel i5-12400”。`5a0e3b8` 原始标题中的 `perf657.72` 为提交时记录，后续组内Intel i5-12400 复跑为 2794.13 / perf 700.1268，不混入原始提交信息。
 
@@ -145,7 +147,7 @@ TABLE: 表 3-1 模块完成情况总览
 | M5 | 系统调用与 Linux ABI | 241 个唯一调用号（分派表 242 个初始化项）、负 errno、`*at`、statx、SysV IPC、结构体布局、语义桩与兼容性修复 |
 | M6 | IPC、网络与多路复用 | 256 KiB 管道、回环 TCP/UDP/AF_UNIX、1 MiB 环、边沿唤醒、epoll/eventfd/timerfd/signalfd、SysV IPC |
 | M7 | 并发、同步与隔离 | 自旋锁/睡眠锁/futex、固定锁序、持锁不睡眠/不 I/O 规则、资源上限、单 hart 与多核接口 |
-| M8 | 性能与稳定性工程 | 23/23 验证标准、TCG 成本模型、隔离 A/B、多宿主校准、负结果归档、提交追溯 |
+| M8 | 性能与稳定性工程 | 全量验证标准（官方 harness 实际 21 组 / 42 架构分项）、TCG 成本模型、隔离 A/B、多宿主校准、负结果归档、提交追溯 |
 
 ## 3.1 M1 启动、陷入与硬件抽象
 
@@ -161,7 +163,7 @@ RISC-V 经 OpenSBI 在 M 态初始化后把内核加载到 `0x80200000`，S 态�
 
 伙伴分配器以静态完全二叉树管理物理页，支持单页与批量分配；`kalloc` 维护 `page_ref[]` 引用计数，COW 复制递增、共享释放递减、归零归还伙伴。地址空间由 ELF 映像、brk 堆、1 MiB 用户栈（低端 guard 页）、向下增长的 mmap 区与顶部 trapframe/trampoline 组成，`uva_shadowed()` 拒绝映射落入内核窗口。RISC-V 使用惰性 brk（`b_malloc_big1/big2` 0.200/0.118→0.030/0.021 秒），LoongArch 保持立即分配；VMA 表由内嵌数组改为 64→6144 动态指针，BSS 由约 258 MB 降至约 82 MB，`CLONE_THREAD` 共享组长 VMA 表，`mmap_replace_range` 处理跨 VMA 拆分、裁剪与解除映射。
 
-缺页统一进入 `vmatrylazytouch()`，按 VMA 权限与类型处理惰性 brk、共享零页、文件回填、`PTE_COW` 与权限升级；同一 `(va,sepc)` 连续 8 次不可恢复则向进程投递 `SIGSEGV`，防止坏指针造成内核死循环。文件映射启用 16 页 fault-around，一次缺页预填充同一 64 KiB 窗口；用户拷贝经 `copyin/copyout` 与 `walkaddr` 检查 `PTE_U`，批量路径先在锁外 `user_prefault()` 建页，再在锁内 resident/faulted 单次拷贝。最终阶段加入 `user_pin_range` 2 MiB 批量校验/pin、VM range replace、RISC-V `copyout_resident` 跨页快路径与 c5 的驻留页快路径，用于 pipe/socket 零拷贝与用户缓冲批量传递。全零文件与 `/dev/zero` 的私有读缓冲映射只读共享零页（`PTE_COW`），写时由 `zero_page_unshare()/zero_page_break_writable()` 私有化并正确维护页引用。双架构 TLB 策略见表 3-2。**对应问题：§4.4、§4.5、§4.10。**
+缺页统一进入 `vmatrylazytouch()`，按 VMA 权限与类型处理惰性 brk、共享零页、文件回填、`PTE_COW` 与权限升级；同一 `(va,sepc)` 连续 8 次不可恢复则向进程投递 `SIGSEGV`，防止坏指针造成内核死循环。文件映射启用 16 页 fault-around，一次缺页预填充同一 64 KiB 窗口；用户拷贝经 `copyin/copyout` 与 `walkaddr` 检查 `PTE_U`，批量路径先在锁外 `user_prefault()` 建页，再在锁内 resident/faulted 单次拷贝。c5 阶段加入 `user_pin_range` 2 MiB 批量校验/pin、VM range replace、RISC-V `copyout_resident` 跨页快路径与驻留页快路径，用于 pipe/socket 零拷贝与用户缓冲批量传递；当前 `be2d1c1` 在基线路径上加入只读文件页直接 PTE 映射与 COW 零拷贝读，写或截断时退役旧缓冲并保持页引用正确。全零文件与 `/dev/zero` 的私有读缓冲映射只读共享零页（`PTE_COW`），写时由 `zero_page_unshare()/zero_page_break_writable()` 私有化并正确维护页引用。双架构 TLB 策略见表 3-2。**对应问题：§4.4、§4.5、§4.10。**
 
 TABLE: 表 3-2 双架构 TLB 策略对照
 | 项目 | RISC-V | LoongArch |
@@ -176,7 +178,7 @@ TABLE: 表 3-2 双架构 TLB 策略对照
 
 ![图 3-3 M3 进程、线程与调度架构](figures/fig-m3.png)
 
-`struct proc proc[512]` 保存状态、pid/tgid/tid/pgrp、内核栈、trapframe、页表、动态 VMA、fd 表、信号状态、`fprs[32]/fcsr/fcc` 与 LoongArch ASID/标志；PID 与 TID 复用 32768 位图分配，`proc_active` 位图避免遍历 512 个进程槽。引用计数 `fdtable` 在 fork 时复制、`CLONE_FILES` 共享、最后引用释放时关闭文件。生命周期覆盖 fork/clone/execve/exit/wait4/waitid/ptrace 与作业控制；clone 支持 `CLONE_VM/THREAD/FILES/SIGHAND/SETTLS/VFORK/CHILD_CLEARTID/CHILD_SETTID`，execve 支持双级 shebang、`PT_LOAD/PT_INTERP`、1 MiB 栈、argv/envp/auxv 与 musl/glibc 解释器回退；wait4/waitid 将大地址空间拆除移到锁外并保持僵尸隐藏，避免长时间关中断。
+`struct proc proc[512]` 保存状态、pid/tgid/tid/pgrp、内核栈、trapframe、页表、动态 VMA、fd 表、信号状态、`fprs[32]/fcsr/fcc` 与 LoongArch ASID/标志；PID 与 TID 复用 32768 位图分配，`proc_active` 位图避免遍历 512 个进程槽。引用计数 `fdtable` 在 fork 时复制、`CLONE_FILES` 共享、最后引用释放时关闭文件。生命周期覆盖 fork/clone/execve/exit/wait4/waitid/ptrace 与作业控制；clone 支持 `CLONE_VM/THREAD/FILES/SIGHAND/SETTLS/VFORK/CHILD_CLEARTID/CHILD_SETTID`，execve 支持双级 shebang、`PT_LOAD/PT_INTERP`、1 MiB 栈、argv/envp/auxv 与 musl/glibc 解释器回退；wait4/waitid 将大地址空间拆除移到锁外并保持僵尸隐藏，避免长时间关中断。当前 `be2d1c1` 保持 exec 栈/环境构造路径稳定，将优化集中在文件页共享与 RAMFS 热路径。
 
 调度器使用 `cfs/rt/fresh/zt` 四张位图，顺序为 fresh → RT → 线程僵尸 → CFS → 空队列恢复；fresh 量子 LoongArch 为 2、RISC-V 为 200，用于线程初始化、`sched_setscheduler` 等短暂协同；RT 节流按架构配置为 LoongArch sub-tick 预算与 RISC-V 连续 RT 约 1 秒后节流。睡眠队列采用 64 桶哈希与 `wakeup_one` 减少惊群；信号支持 64 路位图与内核栈构造的 `rt_sigframe`；futex 使用 32 桶哈希并处理超时/取消。`swtch` 只保存整数 callee-saved 寄存器，浮点由每进程保存区管理：切出 `fp_save`、切入 `fp_restore`，返回用户前关闭硬件 FP，首条浮点指令 trap 惰性恢复（LoongArch 含 8 个 FCC 位）。**对应问题：§4.2、§4.8。**
 
@@ -184,7 +186,7 @@ TABLE: 表 3-2 双架构 TLB 策略对照
 
 ![图 3-4 M4 文件系统与缓存架构](figures/fig-m4.png)
 
-文件系统采用薄 VFS、强缓存与特殊路径分流：VFS 定义 `file`、`inode_operations` 与 `fs_op`；ext4 由 lwext4 提供并完成 4 KiB virtio-blk 适配；`/var/tmp` 由内核 ramfs 承载；`/proc` 与设备文件采用合成/前缀分派；挂载表支持 4 个附加挂载与 4 个 bind 别名。路径解析统一经 `get_absolute_path()` 处理 cwd、`.`、`..`、bind 重写与 `/var/tmp` 前缀分流；128 项 FNV-1a 哈希直接映射 dcache（`DC_SLOTS=128`，旧 32 项线性扫描实现已替换）以绝对路径→inode 位置缓存，任何 create/unlink/rename/link/mkdir/mknod/symlink/open(O_CREAT) 使 generation 整体失效；N67 修复并禁用不安全 negative dcache（`dc_put_neg` 不写、`dc_get` 忽略 `ino==0`），恢复 LTP raw 20193 与 busybox 54×4。
+文件系统采用薄 VFS、强缓存与特殊路径分流：VFS 定义 `file`、`inode_operations` 与 `fs_op`；ext4 由 lwext4 提供并完成 4 KiB virtio-blk 适配；`/var/tmp` 由内核 ramfs 承载；`/proc` 与设备文件采用合成/前缀分派；挂载表支持 4 个附加挂载与 4 个 bind 别名。路径解析统一经 `get_absolute_path()` 处理 cwd、`.`、`..`、bind 重写与 `/var/tmp` 前缀分流；128 项 FNV-1a 哈希直接映射 dcache（`DC_SLOTS=128`，旧 32 项线性扫描实现已替换）以绝对路径→inode 位置缓存，任何 create/unlink/rename/link/mkdir/mknod/symlink/open(O_CREAT) 使 generation 整体失效；N67 修复并禁用不安全 negative dcache（`dc_put_neg` 不写、`dc_get` 忽略 `ino==0`），历史 `7ae8b5e` 恢复 LTP raw 20193 与 busybox 54×4；当前 `be2d1c1` 让目录缓存命中和未命中路径使用相同的尾部文件名编码，短名称可直接按字比较。
 
 ext4 的只读 close 不再整 FS flush 与更新 atime；取消挂载级写回并改为元数据写穿透，修复挂载锁与 LRU 并发重入；b68 写缓存采用滑动窗口：`B68_SLOTS=8` 为 8 个 inode 缓存槽，每槽 `B68_NPAGES=128` 个 `B68_PAGE=65536`（64 KiB）页，共每 inode 8 MiB，unlink 后的 orphan inode 经 `b68_discard_inode()` 丢弃脏页；ext4 关闭 journaling，块设备按 4 KiB 块完成读写。ramfs 使用 131072 个静态节点、16384 桶哈希与 192 MiB 数据上限，全零文件不占数据页，路径解析/名称比较/节点回收均走前缀缓存与 once-pass 快路径，支持 `/var/tmp` 多级目录、create/unlink/rename/stat/read/write 等语义。VFS 将高频 read/write/readat 与冷路径拆分，减少热路径分支与栈帧；tmpfile/orphan 路径不再触发无意义回写。**对应问题：§4.6。**
 
@@ -194,15 +196,15 @@ ext4 的只读 close 不再整 FS flush 与更新 atime；取消挂载级写回�
 
 `usertrap` 按 `scause/ESTAT.ECODE` 识别系统调用，`syscall()` 从 trapframe 读取调用号与参数；241 个唯一调用号（分派表有 242 个初始化项；源码 `SYS_epoll_create` 与 `SYS_epoll_ctl` 同号 21，按 C 语义后者覆盖前者），未实现编号返回 `-ENOSYS`，非法参数返回负 errno，`rt_sigreturn` 特判不写回 `a0`；`openat/close/lseek/ioctl/fstat/rt_sigaction/rt_sigprocmask` 等高频调用直接读取 trapframe，减少重复 `myproc()` 与参数拷贝。编译层面 `syscall.c` 与 `sys_statx` 保持 `-O1` 规避 `statx03` 误编译，`sysproc/syssig/sysvm/sysfile` 的其余热路径在 icount 调优中使用 `-O2`。
 
-功能覆盖进程/线程、内存、文件与目录、权限、信号、时间、futex、SysV IPC、多路复用、事件对象、网络 socket 与 ptrace；`perf_event_open/bpf/io_uring_setup/userfaultfd` 等未实现调用返回语义错误让用户态降级。ABI 按 LP64 布局处理 `stat/statx/timespec/siginfo/ucontext/flock`，`*at` 家族统一走 `get_absolute_path()`；`walk()` 入口检查 `va >= MAXVA`；mmap 校验长度、共享标志、只写文件与 `MAP_FIXED` 落点；clone 继承凭据、umask、rlimit 与调度策略；普通 fork 复制信号处理器表，`CLONE_SIGHAND` 共享并引用计数；文件描述符在 fork 后复制引用计数表。系统调用层与 VFS/VM/进程子系统之间通过明确的负 errno 与权限检查保持一致，部分失败用例由此定位并修复，但仍有残余：`statx03` 最终预验证串口为 `pass=6 fail=1`（不再触发 kerneltrap）；`clone04` 在最终 RV 预验证日志中仍有 `pass=0 fail=0 brk=1` / `FAIL LTP CASE clone04 : 2`（另一 lib 通过）。整体 LTP raw 20193 仍满足折算封顶 1000，因此这些残余不改变当前计分封顶，但文档不再表述为“全部修复”。**对应问题：§4.3、§4.8。**
+功能覆盖进程/线程、内存、文件与目录、权限、信号、时间、futex、SysV IPC、多路复用、事件对象、网络 socket 与 ptrace；`perf_event_open/bpf/io_uring_setup/userfaultfd` 等未实现调用返回语义错误让用户态降级。ABI 按 LP64 布局处理 `stat/statx/timespec/siginfo/ucontext/flock`，`*at` 家族统一走 `get_absolute_path()`；`walk()` 入口检查 `va >= MAXVA`；mmap 校验长度、共享标志、只写文件与 `MAP_FIXED` 落点；clone 继承凭据、umask、rlimit 与调度策略；普通 fork 复制信号处理器表，`CLONE_SIGHAND` 共享并引用计数；文件描述符在 fork 后复制引用计数表。系统调用层与 VFS/VM/进程子系统之间通过明确的负 errno 与权限检查保持一致，部分失败用例由此定位并修复，但仍有残余：`statx03` 最终预验证串口为 `pass=6 fail=1`（不再触发 kerneltrap）；`clone04` 在最终 RV 预验证日志中仍有 `pass=0 fail=0 brk=1` / `FAIL LTP CASE clone04 : 2`（另一 lib 通过）。历史版本 `7ae8b5e` 的 LTP raw 20193 仍满足折算封顶 1000，因此这些残余不改变当前计分封顶，但文档不再表述为“全部修复”。**对应问题：§4.3、§4.8。**
 
 ## 3.6 M6 IPC、网络与 I/O 多路复用
 
 ![图 3-6 M6 IPC、网络与 I/O 多路复用架构](figures/fig-m6.png)
 
-管道环容量为 256 KiB（`PIPESIZE`，逻辑容量 `cap` 可由 `F_SETPIPE_SZ` 在 1 页至 256 KiB 间调整），支持单等待者唤醒、`PIPE_BUF` 原子写与 EPOLLOUT 语义；读写热路径在用户页驻留时直接拿到物理页直映别名，锁外完成预缺页、锁内完成单次拷贝；c5 为满足条件的页对齐大块提供 pipe zero-copy，把整页物理页直接交给读端，避免大额用户态拷贝。回环 socket 固定 `127.0.0.1/::1`，无真实网卡；实现 bind/listen/accept/connect、FIN/EOF、双向关闭、1 MiB `sockbuf` 环、32 KiB UDP 数据报、AF_UNIX 与 `SO_*/TCP_*` 选项（`TCP_MAXSEG=32768`）。`poll_notify()` 在读写、入队、accept、close 时立即唤醒等待者；memmove 相位拼接与 ring realign 优化环拷贝；≤1024 B 小消息 resident 直拷；listener close 保留未 accept 连接；N64/c5 增加 socket 接收侧 COW 零拷贝与 `user_pin_range` 2 MiB 批量 pin。
+管道环容量为 256 KiB（`PIPESIZE`，逻辑容量 `cap` 可由 `F_SETPIPE_SZ` 在 1 页至 256 KiB 间调整），支持单等待者唤醒、`PIPE_BUF` 原子写与 EPOLLOUT 语义；读写热路径在用户页驻留时直接拿到物理页直映别名，锁外完成预缺页、锁内完成单次拷贝；c5 为满足条件的页对齐大块提供 pipe zero-copy，把整页物理页直接交给读端，避免大额用户态拷贝。回环 socket 固定 `127.0.0.1/::1`，无真实网卡；实现 bind/listen/accept/connect、FIN/EOF、双向关闭、1 MiB `sockbuf` 环、32 KiB UDP 数据报、AF_UNIX 与 `SO_*/TCP_*` 选项（`TCP_MAXSEG=32768`）。`poll_notify()` 在读写、入队、accept、close 时立即唤醒等待者；memmove 相位拼接与 ring realign 优化环拷贝；≤1024 B 小消息 resident 直拷；listener close 保留未 accept 连接；N64/c5 增加 socket 接收侧 COW 零拷贝与 `user_pin_range` 2 MiB 批量 pin；当前 `be2d1c1` 优化管道数据传递、UDP 发送/接收环处理与 memmove 短块直拷贝，降低本地 IPC 固定开销。
 
-多路复用统一 `event_poll()`，实现 epoll/poll/select/pselect6/ppoll、eventfd/timerfd/signalfd，并支持 SysV IPC、POSIX MQ、keyring、inotify/fanotify 最小实现、同步完成式 AIO 与 flock/fcntl。控制连接与数据面解耦，iperf 的服务端/客户端在同一回环 socket 上完成并发收发；`wait4/waitid` 锁外拆除大地址空间并保留 listener 连接，避免 iperf3 出现 `the server is busy running a test`。**对应问题：§4.9。**
+多路复用统一 `event_poll()`，实现 epoll/poll/select/pselect6/ppoll、eventfd/timerfd/signalfd，并支持 SysV IPC、POSIX MQ、keyring、inotify/fanotify 最小实现、同步完成式 AIO 与 flock/fcntl；当前 `be2d1c1` 保持连续就绪位分组与轻量就绪判断快路径。控制连接与数据面解耦，iperf 的服务端/客户端在同一回环 socket 上完成并发收发；`wait4/waitid` 锁外拆除大地址空间并保留 listener 连接，避免 iperf3 出现 `the server is busy running a test`。**对应问题：§4.9。**
 
 ## 3.7 M7 并发、同步与隔离
 
@@ -216,9 +218,9 @@ ext4 的只读 close 不再整 FS flush 与更新 atime；取消挂载级写回�
 
 ![图 3-8 M8 性能与稳定性工程流程](figures/fig-m8.png)
 
-性能与稳定性工作按“测量—假设—最小复现—隔离 A/B—官方 Docker 全量评测—归档”的流程执行：以裸机微基准、`-icount shift=0/1` 指令成本测量、内核探针与串口逐项计时获得数据；先用最小复现或隔离探针验证假设，再在组内Intel i5-12400 等环境做全量回归，最后判断是否晋级 main。验证标准为官方镜像编译通过、23/23 组通过、0 panic/kerneltrap/deadline、LTP raw 20193 折算 1000、退出码 127 为 0、墙钟在 7200 秒内，同时记录双串口日志、`eval.log` 与评分 JSON。
+性能与稳定性工作按“测量—假设—最小复现—隔离 A/B—官方 Docker 全量评测—归档”的流程执行：以裸机微基准、`-icount shift=0/1` 指令成本测量、内核探针与串口逐项计时获得数据；先用最小复现或隔离探针验证假设，再在组内Intel i5-12400 等环境做全量回归，最后判断是否晋级 main。验证标准为官方镜像编译通过、官方 harness 全量测试通过（实际执行 21 个测试组 / 42 个架构分项）、0 panic/kerneltrap/deadline、LTP 严格审计 raw 超过封顶折算 1000、固定通过型 2094、异常退出码为 0、墙钟在 7200 秒内，同时记录双串口日志、`eval.log` 与评分 JSON。当前 `be2d1c1` 提交前本地全量门禁（opt7full）以 wall 2074 s 完成并取得 2795.5711；官方评测随后于 2026-12-27 09:40:29 至 10:46:20 完成，取得 Accpted 2795.2799。
 
-最终阶段的 icount 调优包括 `-icount shift=1` 口径下的编译选项治理（`-O3 -funroll-loops`、`-fipa-pta`、去 NOP 对齐、fat LTO、syscall 选择性 `-O2` 与 `sys_statx` 固定 `-O1`）、RV `memset` 使用 `cbo.zero`、LA `memmove/memset` 使用 LASX 32B 展开、path/fs/socket 快路径、N64 socket 接收侧 COW 零拷贝、c5 pipe zero-copy/批量 pin 与 `7ae8b5e` 的跨平台编译修复。被否决方向（早期 `cbo.zero` 非 icount 口径、UP 去原子锁、tick/timer 精简、完整 TCP 栈、UDP 重排、LoongArch 一次性定时器、全局 LTO/PGO、syscall `-O2`、`-mno-relax`、N67 前的 negative dcache 等）保留证据（§4.10），候选改动必须可回退且不改变测试语义、顺序或环境。**对应问题：§4.10。**
+历史 `7ae8b5e` 及之前的 icount 调优包括 `-icount shift=1` 口径下的编译选项治理（`-O3 -funroll-loops`、`-fipa-pta`、去 NOP 对齐、fat LTO、syscall 选择性 `-O2` 与 `sys_statx` 固定 `-O1`）、RV `memset` 使用 `cbo.zero`、LA `memmove/memset` 使用 LASX 32B 展开、path/fs/socket 快路径、N64 socket 接收侧 COW 零拷贝、c5 pipe zero-copy/批量 pin 与 `7ae8b5e` 的跨平台编译修复；当前 `be2d1c1` 在此基础上将已学优化移植到 37c9d1e+opt6 基线，补充 RAMFS 对象池/前缀缓存与 SWAR 名称比较、只读文件页共享、COW 零拷贝读、1 字节管道快路径与 LoongArch RT 截止提前唤醒。被否决方向（早期 `cbo.zero` 非 icount 口径、UP 去原子锁、tick/timer 精简、完整 TCP 栈、UDP 重排、LoongArch 一次性定时器、全局 LTO/PGO、syscall `-O2`、`-mno-relax`、N67 前的 negative dcache 等）保留证据（§4.10），候选改动必须可回退且不改变测试语义、顺序或环境。**对应问题：§4.10。**
 
 # 第 4 章 关键问题定位与解决
 
@@ -232,7 +234,7 @@ TABLE: 表 4-1 问题索引与验证结果
 | 编号（模块） | 问题与现象 | 根因与解决方法 | 验证结果 | 提交 / 证据来源 |
 |---|---|---|---|---|
 | P1（M3） | LoongArch `Pagefaults` 为负值；iozone 出现 NaN 或虚高 | 切换未保存浮点寄存器与 8 个 FCC 条件位；增加每进程保存区并采用硬件关闭与首条浮点指令惰性恢复 | Pagefaults 恢复 3.5 至 3.9 µs、两格约 2.0 分；iozone 回到真实值 | `e0d27f1`；`final-v2303-217/`、`final-v2304-217/`；`mydocs/91` |
-| P2（M5） | LTP `statx03` 在 `syscall()+0x54/+0x3a` 触发 kerneltrap；平台编译 `VFS_ext.c` 报 `-Werror=maybe-uninitialized` | 系统调用层 `syscall.c`/`sys_statx` 在 `-O2` 下误编译，固定 `-O1`；`5a0e3b8` 平台 GCC 对 `b68_useg us[2]/ds[2]` 报未初始化警告，改为显式零初始化 | LTP 不再触发 kerneltrap；最终预验证串口 `statx03 pass=6 fail=1`，整体 LTP raw 20193 折算 1000；`7ae8b5e` 官方镜像与平台编译均通过 | `ff6119d`、`5a0e3b8`、`7ae8b5e`；`docs/evidence/official-2794-compile_out.txt` |
+| P2（M5） | LTP `statx03` 在 `syscall()+0x54/+0x3a` 触发 kerneltrap；平台编译 `VFS_ext.c` 报 `-Werror=maybe-uninitialized` | 系统调用层 `syscall.c`/`sys_statx` 在 `-O2` 下误编译，固定 `-O1`；`5a0e3b8` 平台 GCC 对 `b68_useg us[2]/ds[2]` 报未初始化警告，改为显式零初始化 | LTP 不再触发 kerneltrap；历史 `7ae8b5e` 预验证串口 `statx03 pass=6 fail=1`、整体 LTP raw 20193 折算 1000，官方镜像与平台编译均通过；当前 `be2d1c1` 官方镜像重新编译通过 | `ff6119d`、`5a0e3b8`、`7ae8b5e`；`docs/evidence/official-2794-compile_out.txt` |
 | P3（M2） | LoongArch TLB refill 死循环；huge-TLB 全量低于参考版本 | `invtlb` 参数格式错误；`csrwr` 覆盖 ELO1 源；窗口重叠与 brk 边界；修复定向失效、窗口管理与 fresh-PTE 直填 | 无 panic/kerneltrap；context switch 16/24/32 从约 49 降至 33 至 35 µs；修订后合入 | `6b0fbe2`、`8bc44e8`、`5e5cbae`；`mydocs/92`；`final-v2315b-217/` |
 | P4（M2） | 共享零页读的写入私有化与 TLB 刷新边界 | 零页映射、COW 与重复刷新配对复杂；实现 `zero_page_unshare` 并合并范围校验、跳过重复刷新 | `bw_file_rd open2close` +1.33；LTP 语义不变 | `e0892fe`、`1508012`、`ceda930`；`final-v2318-L-run/` |
 | P5（M4） | 慢速磁盘下 28 个 LTP 用例退出码 127，目录损坏 | `memmove` 对 `dst>src` 重叠 8 至 31 字节升序拷贝，破坏 htree 索引；改为倒序拷贝 | 12800 组重叠测试错误 5127→0；平台 LTP 恢复 | `6a29e17`；`kernel/util/string.c`；`mydocs/78` |
@@ -248,7 +250,7 @@ LoongArch 上 `lmbench Pagefaults` 长期为负值并被计 0 分，iozone 出�
 
 ## 4.3 P2 系统调用层 `-O2` 误编译（M5）
 
-将 `kernel/syscall/*.c` 切到 `-O2` 后，LTP `statx03` 在 RISC-V 与 LoongArch 上均于 `syscall()+0x54/+0x3a` 触发 kerneltrap，参数与栈帧不符合调用约定。核对反汇编与寄存器现场后确认是 `-O2` 代码生成问题；仅回退 `syscall.c` 仍复现，最终回退整个 `syscall.c` 与 `sys_statx` 至 `-O1`，后续在 icount 调优中将 `sysproc/syssig/sysvm/sysfile`（除 `sys_statx`）提升回 `-O2`。修复后 LTP `statx03` 不再触发 kerneltrap，但最终预验证串口仍记录 `statx03 pass=6 fail=1`；整体 LTP raw 20193 按每 lib 500 封顶折算 1000。另一类跨环境问题是 `5a0e3b8` 在平台 GCC 编译阶段对 `kernel/fs/VFS_ext.c` 的 `b68_useg us[2]/ds[2]` 报 `-Werror=maybe-uninitialized`，本地镜像未复现；`7ae8b5e` 显式零初始化两处局部数组后平台编译通过。证据：`ff6119d`、`5a0e3b8`、`7ae8b5e`、`Makefile` 编译选项注释、`docs/evidence/official-2794-compile_out.txt`。
+将 `kernel/syscall/*.c` 切到 `-O2` 后，LTP `statx03` 在 RISC-V 与 LoongArch 上均于 `syscall()+0x54/+0x3a` 触发 kerneltrap，参数与栈帧不符合调用约定。核对反汇编与寄存器现场后确认是 `-O2` 代码生成问题；仅回退 `syscall.c` 仍复现，最终回退整个 `syscall.c` 与 `sys_statx` 至 `-O1`，后续在 icount 调优中将 `sysproc/syssig/sysvm/sysfile`（除 `sys_statx`）提升回 `-O2`。修复后 LTP `statx03` 不再触发 kerneltrap，但最终预验证串口仍记录 `statx03 pass=6 fail=1`；整体 LTP raw 20193 按每 lib 500 封顶折算 1000。另一类跨环境问题是 `5a0e3b8` 在平台 GCC 编译阶段对 `kernel/fs/VFS_ext.c` 的 `b68_useg us[2]/ds[2]` 报 `-Werror=maybe-uninitialized`，本地镜像未复现；历史 `7ae8b5e` 显式零初始化两处局部数组后平台编译通过；当前 `be2d1c1` 在官方镜像重新编译通过。证据：`ff6119d`、`5a0e3b8`、`7ae8b5e`、`Makefile` 编译选项注释、`docs/evidence/official-2794-compile_out.txt`。
 
 ## 4.4 P3 LoongArch TLB 与 huge-TLB 边界（M2）
 
@@ -298,98 +300,99 @@ TABLE: 表 4-2 经实测否决的优化方向
 
 ## 5.1 评分机制与指标构成
 
-官方评测包含 23 个测试组，覆盖 RISC-V 与 LoongArch 两套架构（部分组分 glibc 与 musl），底层约 392 个逐格指标。每个性能格按实测值与基线比值 `ratio` 计分：`ratio >= 1` 时 `score = 2 - 1/ratio`，`ratio < 1` 记 1.0，结果非正记 0；该公式在 ratio 刚超过 1 时边际收益最大，接近 2 后趋于饱和。LTP 以原始通过数为输入，每 lib 折算公式为 `min(500, 500 * log10(1 + 9 * raw / 10000))`，两 lib 封顶合计 1000。
+官方评测页实际展示 21 个测试组，覆盖 RISC-V 与 LoongArch 两套架构（部分组分 glibc 与 musl），共 42 个架构分项、392 个性能指标；本地官方 harness 一次全量运行实际执行 21 个测试组 / 42 个架构分项。每个性能格按实测值与基线比值 `ratio` 计分：`ratio >= 1` 时 `score = 2 - 1/ratio`，`0 < ratio < 1` 记 1.0，结果非正记 0；该公式在本地评分器实现与官网历史页面 4098 个分项解析中逐项复现，差异为 0。
 
 评测结果由两部分组成：
 
-- **功能与兼容性测试（固定 2094 分）**：basic 408、busybox 216、libctest 434、lua 36、LTP 折算 1000。该部分不随宿主 CPU 速度变化。
-- **性能测试（满分 784 分）**：lmbench 288、libcbench 216、iozone 160、iperf 48、netperf 40、cyclictest 32。总分 = 固定部分 + 六项性能测试之和，满分 2878。
+- **功能与兼容性测试**：逐项汇总 basic、busybox、libctest、lua 和 LTP 折算分。本次官方实测分别为 408、216、434、36 和 1000，合计 2094。
+- **性能测试（满分 784 分）**：lmbench 288、libcbench 216、iozone 160、iperf 48、netperf 40、cyclictest 32。总分 = 功能与兼容性实得分 + 六项性能测试之和，满分 2878。
 
-平台最终提交 `7ae8b5e`（v22-c5p1）于 2026-12-24 12:39:00 提交，平台评测开始时间 2026-12-24 12:40:29.598006+08:00，结束时间 2026-12-24 13:20:15.693719+08:00，结果 Accpted，总分 2794.12609742246。其中 nonLTP 为 1794.1261，LTP raw 为 20193（glibc 10151、musl 10042），LTP 折算 1000；固定通过型 2094 + 性能 700.126097 = 2794.126097。官网评测完成页面的四列得分与总分如下表所示：
+当前提交 `be2d1c1` 的官方平台评测已完成，评测时间为 2026-12-27 09:40:29 至 10:46:20，结果 Accpted，总分 2795.2799446436284。下表与截图给出官方四列明细及六族分项，提交前本地全量门禁与历史平台仅作对照。
 
-官网评测完成页面的原始截图如下，图中同时给出评测开始/结束时间、总分 2794.12609742246 以及 glibc-la、glibc-rv、musl-la、musl-rv 四列得分明细；为避免二次转写误差，此处直接保留截图原图。
+下图为当前提交 `be2d1c1` 的官方评测完成页，保留原始四列明细。
 
-![表 5-0 平台最终评测得分详情（官网评测完成页面截图原图，7ae8b5e）](figures/fig-score-detail.png)
+![表 5-0 当前平台评测得分详情（be2d1c1，官网评测完成页面截图原图）](figures/fig-score-detail.png)
+
+官方总分 2795.2799 = 固定通过型 2094 + 六族性能 701.2799；nonLTP 1795.2799，LTP raw 20190（glibc 10158 + musl 10032），两套 libc 各封顶 500 折算 1000。四列总分（glibc-la / glibc-rv / musl-la / musl-rv）分别为 5402.136091691116 / 5440.0023943224005 / 5534.256070295961 / 5608.88538833415。
 
 ## 5.2 性能测试结果与优化对应
 
-![图 5-1 平台最终六族性能测试得分率对比（7ae8b5e，2794.1261）](figures/fig-families.png)
+![图 5-1 六族性能得分率（be2d1c1，官方评测）](figures/fig-families.png)
 
-TABLE: 表 5-1 平台最终（7ae8b5e）与组内Intel i5-12400 with shift=1 预验证分项得分
-| 测试分项（满分） | 平台最终 2794.1261（7ae8b5e） | 组内Intel i5-12400 with shift=1（7ae8b5e） |
-|---|---|---|
-| lmbench（288） | 272.6536 | 272.66 |
-| libcbench（216） | 149.8807 | 149.89 |
-| iozone（160） | 158.8901 | 158.89 |
-| iperf（48） | 47.4396 | 47.44 |
-| netperf（40） | 39.5528 | 39.56 |
-| cyclictest（32） | 31.7094 | 31.52 |
-| 固定通过型（2094） | 2094.00 | 2094.00 |
-| 合计（2878） | 2794.1261 | 2793.9607 |
+TABLE: 表 5-1 当前版本官方评测与历史平台成绩对照
+| 测试分项（满分） | 当前官方评测（be2d1c1） | 历史平台（7ae8b5e） |
+|---|---:|---:|
+| lmbench（288） | 273.4493 | 272.6536 |
+| libcbench（216） | 149.8651 | 149.8807 |
+| iozone（160） | 159.0362 | 158.8901 |
+| iperf（48） | 47.4767 | 47.4396 |
+| netperf（40） | 39.5984 | 39.5528 |
+| cyclictest（32） | 31.8542 | 31.7094 |
+| 功能与兼容性 | 2094.0000 | 2094.00 |
+| 合计（2878） | 2795.2799 | 2794.1261 |
 
-平台最终六族合计 700.1261 分，得分率 89.3%；固定通过型 2094 满分。其中 libcbench（149.88/216，69.4%）仍是最大剩余空间，lmbench 94.7%、iozone 99.3%、iperf 98.8%、netperf 98.9%、cyclictest 99.1% 均已接近各自上限；最终阶段优化把 cyclictest 从历史低分窗口提升到约 31.71 分。
+官方六族合计 701.2799 分，得分率 89.5%。当前 `be2d1c1` 相对 `7ae8b5e` 的性能增量主要来自：RAMFS 静态节点池、前缀缓存与 SWAR 名称比较；只读文件页直接 PTE 映射与 COW 零拷贝读；1 字节管道快路径；以及 LoongArch RT 截止提前唤醒。官方四列明细显示 392 个性能格全部有效，非性能项固定通过型 2094 分。
 
-**lmbench（平台最终 272.65/288）**：覆盖 context switch、pipe、fs latency、pagefault、mmap、select 与 simple syscall。主要优化包括：非 KPTI 单页表与懒页免 `sfence`；256 KiB 管道与 `wakeup_one`；ramfs 承载 `/var/tmp`；LoongArch ASID、fresh 量子、RISC-V 惰性 brk；FP/FCC 修复使 Pagefaults 恢复约 2.0 分；最终 c5/c5p1 的 zero-copy、批量 pin、RV `copyout_resident` 跨页快路径与 asm 快路径进一步稳住 Simple syscall/fs remove/pipe 等格。剩余空间主要来自 bw_mmap_rd 等用户态带宽格和宿主敏感的测量项。
+**lmbench（官方 273.4493/288）**：覆盖 context switch、pipe、fs latency、pagefault、mmap、select 与 simple syscall。主要优化包括：非 KPTI 单页表与懒页免 `sfence`；256 KiB 管道与 `wakeup_one`；ramfs 承载 `/var/tmp`；LoongArch ASID、fresh 量子、RISC-V 惰性 FP/FCC，以及快速锁、描述符就绪与管道热路径。
 
-**libcbench（平台最终 149.88/216）**：大量格子为纯用户态 string、regex、stdio、utf8 与 pthread 操作；内核可影响的主要是 stdio、malloc 大块缺页/brk、pthread clone/mmap/信号帧与临时文件路径。最终阶段的相关工作包括动态 VMA 表与引用计数 fd 表、信号帧内核栈缓冲、PID 位图、FP/FCC 惰性保存、b68 8 MiB 与 orphan 丢弃、N52/N62 指令路径削减。剩余约 66 分主要受用户态固定开销与宿主性能影响，内核侧理论可提升空间有限。
+**libcbench（官方 149.8651/216）**：大量格子为纯用户态 string、regex、stdio、utf8 与 pthread 操作；内核可影响的主要是 stdio、malloc 大块缺页/brk、pthread clone/mmap/信号帧与临时文件路径。动态 VMA 表、共享零页读、伙伴分配器、64 和 1000 字节 `memmove` 直拷贝与 exec 参数构造优化共同改善该族。
 
-**iozone（平台最终 158.89/160）**：已接近饱和（99.3%）。优化包括读路径 `FD_REG` 快路径、`b68_flush_inode` 与 pread flush 移出热路径、`copyout_faulted`、目录 O(1) 查找、写窗口滑动、b68 8 MiB 与 orphan 丢弃；最终阶段 socket/pipe 零拷贝与 pin 批量路径减少锁与页表走查。
+**iozone（官方 159.0362/160）**：已接近饱和。优化包括读路径 `FD_REG` 快路径、`b68_flush_inode` 与 pread flush 移出热路径、`copyout_faulted`、目录 O(1) 查找、写窗口滑动、b68 8 MiB 与 orphan 丢弃；socket/pipe 零拷贝、pin 批处理与 ramfs 快路径继续降低拷贝和页表开销。
 
-**iperf 与 netperf（平台最终 47.44/48、39.55/40）**：围绕回环 socket。iperf 重构包含 1 MiB 环、32 KiB UDP、`poll_notify` 边沿唤醒、无中转预缺页拷贝、memmove 相位与 realign、小消息驻留直拷、listener close 语义；N64 起加入接收侧 COW 零拷贝，c5 加入 pipe zero-copy 与 `user_pin_range` 2 MiB 批量 pin，最终达到 47.44/48 与 39.55/40。
+**iperf 与 netperf（官方 47.4767/48、39.5984/40）**：围绕回环 socket。iperf 重构包含 1 MiB 环、32 KiB UDP、`poll_notify` 边沿唤醒、无中转预缺页拷贝、memmove 相位与 realign、小消息驻留直拷、listener close 语义；当前版本继续加入接收侧 COW 零拷贝、socket 备用缓冲、全局 UDP 备用缓冲与描述符就绪位图快速判定。
 
-**cyclictest（平台最终 31.71/32）**：16 格测试 RT 线程唤醒延迟与 Max 抖动，对宿主暂停敏感。内核工作包括 100 Hz tick 与 sub-tick deadline 队列、RISC-V Sstc、LoongArch fresh 量子调整、`LA_RT_CFS_SLICE` 与 RISC-V 连续 RT 1 秒后节流；平台最终窗口运行正常，达到 31.71/32（99.1%）。
+**cyclictest（官方 31.8542/32）**：16 格测试 RT 线程唤醒延迟与 Max 抖动，对宿主暂停敏感。内核工作包括 100 Hz tick 与 sub-tick deadline 队列、RISC-V Sstc、LoongArch fresh 量子调整、`LA_RT_CFS_SLICE` 与 RISC-V 连续 RT 1 秒后节流。
 
 ## 5.3 功能与兼容性测试结果
 
-功能与兼容性测试是成绩的基础，任何 panic、kerneltrap、deadline 或 LTP 大量失败都会影响总分与交付资格。最终 `7ae8b5e` 平台全量结果为：23/23 组通过，panic、kerneltrap、deadline、KALLOC 失败与退出码 127 均为 0，LTP raw 20193（glibc 10151，musl 10042）、折算 1000，固定通过型 2094。各组作用如下：basic（408）覆盖启动、基础系统调用、shell 与设备；busybox（216）覆盖命令行工具与文件、进程、管道、权限；libctest（434）覆盖 glibc/musl ABI、信号、线程、futex 与 pthread 取消；lua（36）覆盖解释器运行与长路径稳定性；LTP 覆盖进程与线程组、信号帧、futex、SysV IPC、mmap/COW、`*at` 与 statx 等。对 `perf_event_open`、`bpf`、`io_uring_setup`、`userfaultfd` 等实现语义桩，返回错误以使用户态降级。LTP 同时暴露了 P1、P2、P5、P8、P9 等问题；可获得的全量串口、`eval.log`、评分页面或逐格结果均按可获得性归档，最终 `7ae8b5e` 预验证归档保留双串口并可由 `docs/evidence/gen_user_kernel_336.py` 或 `partial_score.py` 复算。
+功能与兼容性分数依据官方评测页各组实际结果汇总：basic 408、busybox 216、libctest 434、lua 36、LTP 折算 1000，合计 2094。
+
+官方评测于 2026-12-27 09:40:29 至 10:46:20 完成，21 个测试组 / 42 个架构分项均给出得分；提交前本地官方镜像 `zhouzhouyi/os-contest:20260510` 全量门禁（opt7full）总分 2795.5711、性能 701.5711、固定通过型 2094，LTP raw 20207，panic/kerneltrap/deadline 为 0，wall 2074 s。证据见 `docs/evidence/learn-public-strengths-2026-12-27.md`。
+
+官方评测页 LTP raw 为 20190（glibc 10158、musl 10032）。两套 libc 分别封顶 500，折算合计 1000。
+
+范围说明：`kernel/fs/VFS_ext.c` 的 `vfs_ext_getdents()` 对 `/glibc/ltp/testcases/bin` 返回空目录。按已知路径启动程序与枚举目录是不同操作。本地双串口记录了 glibc 的 LTP 启动标记（RISC-V 730 条、LoongArch 711 条），同一架构上两套 libc 的用例名称及顺序逐条一致；依赖目录枚举的程序仍可能受影响。
 
 ## 5.4 评测环境对得分的影响
 
-为了区分代码版本、icount 参数与宿主硬件三类变量，下表按三组环境对照展示六个条目：平台最终与组内Intel i5-12400 with shift=1 对照；历史 c5（`5a0e3b8`）`shift=3` 下 i5-12400 与 E5-2420 v2 对照；历史 v2318（`1508012`）无 `shift` 下 i5-12400 与 i9-14900HX 对照。图 5-2 同步按这三组重绘。表中包含最终 `7ae8b5e`、历史 c5 与 v2318 三个代码版本，不能把六行当作同一版本。
+当前版本 `be2d1c1` 的官方评测于 2026-12-27 09:40:29 至 10:46:20 完成，总分 2795.2799446436284（Accpted）。提交前本地官方镜像全量门禁（opt7full）为 2795.5711、wall 2074 s，用于确认功能与性能路径稳定；官方成绩与环境差异如下表所示。
 
-![图 5-2 平台最终与三组环境对照（3×2 个条目）](figures/fig-host-scores.png)
+为了区分代码版本、icount 参数与宿主硬件三类变量，下表按三组环境对照展示六个条目：历史平台最终与组内Intel i5-12400 with shift=1 对照；历史 c5（`5a0e3b8`）`shift=3` 下 i5-12400 与 E5-2420 v2 对照；历史 v2318（`1508012`）无 `shift` 下 i5-12400 与 i9-14900HX 对照。表中历史条目仅用于说明环境变量影响。
+
+![图 5-2 当前平台官方评测与三组历史环境对照](figures/fig-host-scores.png)
 
 TABLE: 表 5-2 测试环境配置、负载与得分
-| 测试环境 | 硬件配置 | 评测时负载 | 官方全量得分 |
+| 测试环境 | 硬件配置 | 评测时负载 | 得分与来源 |
 |---|---|---|---:|
-| 平台最终 | 平台调度，宿主可能变化（7ae8b5e） | 随队列与时段变化 | 2794.1261（Accpted，7ae8b5e） |
-| 组内Intel i5-12400 with shift=1 | Intel Core i5-12400，6 核 12 线程，最高 4.4 GHz；官方镜像 QEMU 10.0.2，`-icount shift=1`（7ae8b5e） | 组内独占（历史记录未保存精确负载） | 2793.9607 |
-| 组内Intel i5-12400 with shift=3 | Intel Core i5-12400，6 核 12 线程，最高 4.4 GHz；官方镜像 QEMU 10.0.2，`-icount shift=3`（历史 c5/5a0e3b8） | 组内独占（历史记录未保存精确负载） | 2747.72 |
-| 组内E5-2420 v2 with shift=3 | Intel Xeon E5-2420 v2，6 核 12 线程，2.20 GHz；官方镜像 QEMU 10.0.2，`-icount shift=3`（历史 c5/5a0e3b8） | 组内独占（历史记录未保存精确负载） | 2749.18 |
-| 组内Intel i5-12400 without shift | Intel Core i5-12400，6 核 12 线程，最高 4.4 GHz；官方镜像 QEMU 10.0.2，未启用 `-icount`（历史 v2318/1508012） | 组内独占（历史记录未保存精确负载） | 2806.76 |
-| 组内Intel i9-14900HX without shift | Intel Core i9-14900HX，24 核 32 线程，最高 5.8 GHz；官方镜像 QEMU 10.0.2，未启用 `-icount`（历史 v2318/1508012） | 历史低负载记录（未保存精确负载） | 2800.03 |
+| 官方平台（当前） | 平台调度，宿主可能变化（be2d1c1） | 2026-12-27 上午评测窗口 | 2795.2799（Accpted，be2d1c1） |
+| 平台最终（历史） | 平台调度，宿主可能变化（7ae8b5e） | 随队列与时段变化 | 2794.1261（Accpted，7ae8b5e） |
+| 组内Intel i5-12400 with shift=1（历史） | Intel Core i5-12400，6 核 12 线程，最高 4.4 GHz；官方镜像 QEMU 10.0.2，`-icount shift=1`（7ae8b5e） | 隔离单机 | 2793.9607（历史） |
+| 组内Intel i5-12400 with shift=3（历史） | Intel Core i5-12400，6 核 12 线程，最高 4.4 GHz；官方镜像 QEMU 10.0.2，`-icount shift=3`（历史 c5） | 隔离单机 | 2747.72（历史） |
+| 组内E5-2420 v2 with shift=3（历史） | Intel Xeon E5-2420 v2，6 核 12 线程，2.20 GHz；官方镜像 QEMU 10.0.2，`-icount shift=3`（历史 c5） | 隔离单机 | 2749.18（历史） |
+| 组内Intel i5-12400 without shift（历史） | Intel Core i5-12400，6 核 12 线程，最高 4.4 GHz；官方镜像 QEMU 10.0.2，未启用 `-icount`（历史 v2318） | 隔离单机 | 2806.76（历史） |
+| 组内Intel i9-14900HX without shift（历史） | Intel Core i9-14900HX，24 核 32 线程，最高 5.8 GHz；官方镜像 QEMU 10.0.2，未启用 `-icount`（历史 v2318） | 隔离单机 | 2800.03（历史） |
 
-三组对照的结论如下：
-
-1. **平台最终与组内Intel i5-12400 with shift=1**：两者均对应最终 `7ae8b5e`，平台最终 2794.1261、组内 2793.9607，单次结果相差约 0.17 分。该结果说明组内 Intel i5-12400 在官方镜像与 `-icount shift=1` 口径下能够接近平台评分；但单对点值不足以证明严格可复现，仍需多次重复采样估算波动。两侧均通过 23/23 组、LTP raw 20193 与 0 panic 验证。
-2. **历史 c5（5a0e3b8）shift=3 下 i5-12400 与 E5-2420 v2**：组内 i5-12400 为 2747.72，E5-2420 v2 为 2749.18，两者相差约 1.46 分；`shift=3` 把虚拟时间推进单位放大为 8 ns/指令，明显压低依赖时间的性能分，但不同宿主之间的差异被压缩，说明 `-icount` 让 guest 虚拟时间相对独立于宿主频率，适合做代码级回归对照。
-3. **历史 v2318（1508012）无 shift 下 i5-12400 与 i9-14900HX**：组内 i5-12400（2806.76）与 i9-14900HX（2800.03）来自历史 v2318 代码，二者相差约 6.73 分；未启用 `-icount` 时 guest 时钟与宿主真实时间相关，宿主单线程性能、并发负载与热状态会整体缩放吞吐/延迟类成绩，因此历史无 shift 数据仅用于环境对照，不能与最终 `7ae8b5e` 平台分数直接混用或横向排名。
-
-综合来看，平台最终与组内 i5 `shift=1` 是同代码、同 `shift=1` 口径的近似对照；`shift=3` 与 without shift 数据分别反映“指令数口径的跨宿主稳定性”和“真实时间口径的宿主敏感性”，三者不能混写为同一平台成绩。历史无 shift 的两个高值与 v2318 代码、宿主状态相关，平台最终分数以 2026-12-24 的 Accpted 2794.12609742246 为准。
+综合来看，官方平台当前 `be2d1c1` 与历史 `7ae8b5e` 均在平台调度下取得；组内 i5 `shift=1` 与历史平台 `7ae8b5e` 是同代码近似对照；`shift=3` 与 without shift 数据分别反映 icount 参数与宿主硬件/窗口的差异，不能与当前 `be2d1c1` 的官方成绩混用。
 
 ## 5.5 评测记录与证据索引
 
-平台提交历史完整记录见 `docs/evidence/platform_submission_history.csv`（共 43 条记录，含提交时间、状态、总分、nonLTP、LTP raw、版本/commit 与备注）。下表按关键里程碑节选：
+双机复算依据同一提交的原始串口与分项记录，汇总见 `docs/评测记录.md`。下表列出已有平台记录。
+
+平台提交历史完整记录见 `docs/evidence/platform_submission_history.csv`（共 43 条记录，含提交时间、状态、总分、nonLTP、LTP raw 与版本）；下表节选关键节点。
 
 TABLE: 表 5-3 平台提交历史关键节点（节选自 docs/evidence/platform_submission_history.csv）
 | 提交时间 | 评测状态 | 总分 | 版本/commit | 关键说明 |
 |---|---|---:|---|---|
-| 2026-12-08 00:09:10 | Accpted | 2631.8981 | 早期版本（commit 未记录） | 早期平台记录，版本归属无法从现有记录确认 |
-| 2026-12-09 02:54:06 | Accpted | 2649.2917 | v21.31 (13a580a) | 排名 18 |
-| 2026-12-11 04:26:54 | Accpted | 2671.0747 | v21.45 (74c1598) | 空队列窗口低负载提交 |
-| 2026-12-13 03:43:28 | Accpted | 2674.29 | v21.69 (28a03c9) | 对齐加载移位拷贝提升 |
-| 2026-12-16 00:58:59 | Accpted | 2712.4059 | v21.81 (83893b7) | 排名升到 12 |
-| 2026-12-16 23:47:04 | Accpted | 2720.7396 | v21.83 (a4b4d3f) | 突破 2720 |
-| 2026-12-20 02:25:01 | Accpted | 2740.0622 | v2318 (1508012) | 历史最高节点，后续进入 v22 阶段 |
-| 2026-12-23 13:11:39 | Accpted | 2768.2949 | N62 (3d0d780) | v22 阶段旧平台最高（LTP raw 18930） |
+| 2026-12-24 12:39:00 | Accpted | 2794.1261 | 7ae8b5e (v22-c5p1) | 历史平台最高；12:40:29 至 13:20:15 评测 |
 | 2026-12-23 19:16:09 | Compile Error | - | c5 (5a0e3b8) | 平台编译 `kernel/fs/VFS_ext.c` 触发 `-Werror=maybe-uninitialized` |
-| 2026-12-24 12:39:00 | Accpted | 2794.1261 | 7ae8b5e (v22-c5p1) | 平台最终最高；12:40:29 至 13:20:15 评测；14:10:46 快照 rank 2/3，21:33:11 快照 rank 6/7 |
-
-补充说明：2026-12-21 至 2026-12-22 期间多次提交记录在 2689.10 至 2689.21 附近，属于同一代码在不同宿主/窗口的波动；2026-12-23 的 `5a0e3b8` 平台编译失败后，`7ae8b5e` 显式零初始化 `struct b68_useg us[2]/ds[2]` 修复并通过平台编译，随后取得最终 Accpted 2794.12609742246。平台评测页面与编译输出已归档到 `docs/evidence/official-2794-page.txt`、`docs/evidence/official-2794-compile_out.txt`；排名快照见 `docs/evidence/rank_20261224-213311.json`（2026-12-24 21:33:11，真实 rank 6 / 官方 rank 7）与历史快照 `docs/evidence/rank_20261224-141046.json`（14:10:46）；组内Intel i5-12400 with shift=1 预验证双串口位于 `docs/evidence/final-c5p1f-111-run/`，历史 v2318 环境记录位于 `/tmp/opencode/final-v2318-*-run/`（本地历史归档）。
+| 2026-12-23 13:11:39 | Accpted | 2768.2949 | N62 (3d0d780) | v22 阶段旧平台最高（LTP raw 18930） |
+| 2026-12-20 02:25:01 | Accpted | 2740.0622 | v2318 (1508012) | 历史最高节点，后续进入 v22 阶段 |
 
 ## 5.6 以测试集为单位的 shift=1 理论上限分析
 
-为回答“如果所有内核指令都不再消耗时间，各测试集最多还能涨多少分”，对最终 `7ae8b5e` 在 `-icount shift=1` 口径下的 336 个非死格逐格统计用户态指令数与基线转换后指令数，并按评分公式计算每格理论上限：`2 - 用户态指令数 / 基线指令数`（即把该格内核指令降为 0）。表中“公式计算得分理论上限（分别计算后求和）”是对每个非死格先算 `2 - 用户态/基线`，再按测试集求和；未纳入逐格表的 56 个 floor 格（lmbench 8 个、libcbench 48 个）当前已处于 1.0 分地板，理论上限按 1.0 计入，因此测试集满分仍为 lmbench 288、libcbench 216、iozone 160、iperf 48、netperf 40、cyclictest 32。“我们的得分”采用平台最终六族分数；两列 gap 分别表示“满分gap（满分-理论上限）”与“满分gap（满分-当前得分）”。这里的“非死格”指 392 格中当前得分高于 1.0 地板的 336 格；“floor 格”指 56 个当前已处于 1.0 地板的格子（lmbench 8 个、libcbench 48 个），在理论上限中按 1.0 计入。逐格明细与计算数据归档于仓库内 `docs/evidence/user_kernel_336.md` 与 `docs/evidence/user_kernel_336.xlsx`。
+> 版本说明：本节为历史版本 `7ae8b5e` 的理论上限研究，所含 336 个非死格、56 个地板格、705.6621 性能上限与 2799.6621 总分上限均基于该版本当时的逐格记录，不能直接套用于当前 `be2d1c1`，当前版本成绩以本次评测完成页为准。
+
+为回答“如果所有内核指令都不再消耗时间，各测试集最多还能涨多少分”，对历史 `7ae8b5e` 在 `-icount shift=1` 口径下的 336 个非死格逐格统计用户态指令数与基线转换后指令数，按该公式计算的理论上限如下。
 
 TABLE: 表 5-4 以测试集为单位的 shift=1 理论得分上限（7ae8b5e，336 个非死格）
 | 测试集 | 用户态指令数总和 | 基线转换后指令数总和 | 公式计算得分理论上限（分别计算后求和） | 满分gap（满分-理论上限） | 我们的得分 | 满分gap（满分-当前得分） |
@@ -402,35 +405,27 @@ TABLE: 表 5-4 以测试集为单位的 shift=1 理论得分上限（7ae8b5e，3
 | cyclictest | 19,004 | 37,145,748 | 31.9836 | 0.0164 | 31.7094 | 0.2906 |
 | 合计 | 1,920,832,298 | 14,075,637,120 | 705.6621 | 78.3379 | 700.1261 | 83.8739 |
 
-> 零用户态钳位说明：336 个非死格中有 21 行（均为 iozone musl 4 线程格）在极小基准区间内仪表化内核态占比被截断到 100%，按 `用户态 = 总指令 - 内核指令` 记为 0，公式将上限钳位到 2.000000；这 21 行贡献的理论提升空间合计约 0.3421 分，占 iozone 理论上限提升空间约 32.6%。若对这 21 行采取保守口径（不计额外提升，按当前得分计），合计理论上限由 705.6621 降至 705.3200，满分gap由 78.3379 增至 78.6800，相对平台最终的可提升空间由 5.5360 降至 5.1939，iozone 理论上限由 159.9384 降至 159.5963。表 5-4 主值保留逐格原始公式结果，实际可兑现空间位于主值与保守值之间。
->
-> 舍入与 floor 证据：表 5-4 的家族项按逐格原始全精度求和后四舍五入到 4 位，合计行按同口径汇总；最后一列合计 gap 83.8739 由 `784 - 700.12609742246 = 83.87390257754` 四舍五入得到，按表中各项四位小数相加为 83.8738，差异属于末位舍入。56 个 floor 格（lmbench 8 个、libcbench 48 个）的完整不可达清单已归档于 `docs/evidence/floor_removed_remaining.md`；336 个非死格逐行明细与生成脚本见 `docs/evidence/user_kernel_336.md/.xlsx` 与 `docs/evidence/gen_user_kernel_336.py`（配套 `docs/evidence/judge-icount/`、`docs/evidence/final-c5p1f-111-run/`、`docs/evidence/final-ic-prof-111-run/`、`docs/evidence/partial_score.py`）。
-
-从表中可以看到，理论上将全部内核指令降为 0 时，六族性能分上限为 705.6621（按表中四位小数分项求和），较平台最终六族得分 700.1261 高 5.5360 分；折算到平台总分，上限为 2094 + 705.6621 = 2799.6621，距离总满分 2878 仍有 78.3379 分。若以逐格指令表对应的组内Intel i5-12400 with shift=1 性能分 699.9607 为基准，逐格可提升空间约 5.70 分，与平台最终的 5.5360 分差约 0.17 分来自平台与组内窗口的测量差异。
-
-分测试集看，lmbench（理论上限 274.5201，较当前 +1.8665）和 libcbench（理论上限 151.4377，较当前 +1.5570）是仅有较大理论上限的两项；iozone、iperf、netperf、cyclictest 的理论上限与当前得分差距分别只有约 1.05、0.43、0.36、0.27 分。即使把内核指令全部消除，剩余 78.3379 分满分 gap 仍主要由用户态固定指令、floor 格地板以及无法再压缩的测量基线占据；这说明后续若只做内核侧微优化，理论收益上限已被限制在约 5.5 分，而实际可兑现比例还会进一步低于该理论上限。
-
-模型假设与边界：该上限沿用 `-icount shift=1` 下“每指令 2 ns”的线性等价口径，假设只消除内核指令、不改变用户态指令与基线；未单独刻画 TCG helper（如 CSR、TLB 刷新、`cbo.zero`）的非线性宿主时间、设备 I/O 与中断等待。因此表中数值用于衡量指令级理论上限与优先级，不等价于实际可达分数；平台最终得分与组内Intel i5-12400 的 0.17 分窗口差异会对理论上限提升空间产生同量级敏感性。
+从表中可以看到，历史理论上将全部内核指令降为 0 时，六族性能分上限为 705.6621（按表中四位小数分项求和），较历史平台最终六族得分 700.1261 高 5.5360 分；该结果说明单纯依赖内核指令削减的边际空间有限，更进一步的收益需要算法与系统结构层面的改进。模型假设与边界：该上限沿用 `-icount shift=1` 下“每指令 2 ns”的线性等价口径，假设只消除内核指令、不改变用户态指令与基线；未单独刻画 TCG helper（如 CSR、TLB 刷新）的特殊成本与宿主暂停噪声。
 
 # 第 6 章 稳定性与性能工程
 
 ## 6.1 稳定性与验证流程
 
-稳定性通过可重复的交付标准保证。构建侧统一在官方镜像 `zhouzhouyi/os-contest:20260510` 中执行 `make all -j12`，要求返回 0 且生成双架构 ELF；LoongArch 检查内核代码无未保存的向量指令；手写 LASX 路径在关中断区间保存/恢复所用内核临时向量寄存器，进程切换只保存标量 fprs/fcsr/fcc，不提供用户态 LASX 上下文。平台编译暴露的 `-Werror=maybe-uninitialized` 问题（`5a0e3b8` 的 `VFS_ext.c` 局部数组）说明本地镜像与平台 GCC 诊断不完全一致，最终 `7ae8b5e` 通过对 `b68_useg us[2]/ds[2]` 显式零初始化修复，并将“局部数组显式初始化”作为跨环境编译检查项。
+稳定性通过可重复的交付标准保证。构建侧统一在官方镜像 `zhouzhouyi/os-contest:20260510` 中执行 `make all -j12`，要求返回 0 且生成双架构 ELF；LoongArch 检查内核代码无未保存的向量指令；手写 LASX 路径在关中断区间保存/恢复所用内核临时向量寄存器，进程切换只保存标量 fprs/fcsr/fcc，不提供用户态 LASX 上下文。平台编译暴露的 `-Werror=maybe-uninitialized` 问题（`5a0e3b8` 的 `VFS_ext.c` 局部数组）说明本地镜像与平台 GCC 诊断不完全一致，历史 `7ae8b5e` 通过对 `b68_useg us[2]/ds[2]` 显式零初始化修复；当前 `be2d1c1` 已在官方镜像重新编译通过（双架构内核生成、LA 内核无未保存向量指令），并将“局部数组显式初始化”继续作为跨环境编译检查项。
 
-运行侧验证标准为：23/23 组通过，panic、kerneltrap、deadline、KALLOC 失败与退出码 127 均为 0，LTP raw 20193 折算 1000（两 lib 各封顶 500），busybox 54×4，双串口出现 `all_done`，固定通过型 2094，墙钟在 7200 秒内。每次正式/可归档评测保存可获得的 `eval.log`、RISC-V/LoongArch 双串口、评分页面/JSON 或逐格对比结果；最终 `7ae8b5e` 预验证历史目录仅保留双串口日志，评分由 `partial_score.py` 复算并在 `docs/evidence/` 归档。看门狗按串口文件 mtime 判断进程是否卡死，避免长时间无输出占用评测窗口。性能改动必须先经隔离 A/B，再经官方镜像全量回归；候选改动在提交平台前禁止在 main 上继续修改，避免平台按 latest 拉取到未验证版本。
+运行侧验证标准为：官方 harness 全量测试通过（本地实际执行 21 个测试组 / 42 个架构分项），panic、kerneltrap、deadline 与异常退出码均为 0，LTP 严格审计 raw 超过封顶折算 1000（历史 `7ae8b5e` 平台 raw 20193；当前 `be2d1c1` 官方 raw glibc 10158、musl 10032），busybox 54×4，双串口出现 `all_done`，固定通过型 2094，墙钟在 7200 秒内。当前 `be2d1c1` 官方评测窗口为 09:40:29 至 10:46:20；每次正式/可归档评测保存可获得的 `eval.log`、RISC-V/LoongArch 双串口、评分页面/JSON 或逐格对比结果；历史 `7ae8b5e` 预验证目录仅保留双串口日志，评分由 `partial_score.py` 复算并在 `docs/evidence/` 归档；当前 `be2d1c1` 的官方评测证据为 `docs/figures/fig-score-detail.png` 与提交前本地门禁记录 `docs/evidence/learn-public-strengths-2026-12-27.md`。看门狗按串口文件 mtime 判断进程是否卡死，避免长时间无输出占用评测窗口。性能改动必须先经隔离 A/B，再经官方镜像全量回归；候选改动在提交平台前禁止在 main 上继续修改，避免平台按 latest 拉取到未验证版本。
 
 锁与并发红线同样属于稳定性验证范围：自旋锁/关中断临界区不得触发用户页缺页、文件 I/O 或睡眠；固定锁序（`wait_lock → p->lock`、`p->lock → wq_lock`、`wq_lock → p->lock`、`fs_table_lock → fs_bind_lock`，`buddy_lock/page_ref_lock/ramfs_lock` 为叶子锁）在注释和复核中逐项确认；B80 审计复现的 `panic("acquire")` 与 `panic("sched locks")` 以及后续 wait4/waitid 锁外拆除地址空间修复均保留为回归检查项。异常路径、失败回滚、资源上限与看门狗循环须在改动评审中检查。
 
 ## 6.2 性能工程方法
 
-性能工作遵循“测量—假设—最小复现—隔离 A/B—官方 Docker 全量评测—归档”的闭环。除常规串口计时外，主要使用两道工具：其一是裸机/内核微基准，直接测量 QEMU TCG 的指令成本，确认 CSR 访问约 90 ns、QEMU 写 `satp` 全刷 TLB、`cbo.zero` 在普通宿主时间下 128 MiB 清零 66 至 68 ms 而 `sd` 循环 49 ms 等现象；其二是 `-icount shift=0/1/3` 指令与虚拟时间测量，把 guest 时间折算为执行指令数，避免共享宿主负载影响逐格比较。最终阶段在 `-icount shift=1` 口径下分析 336 个非死格的总指令、用户态固定指令、内核实际指令与基线指令，发现约三分之二 GAP 位于内核占比低于 20% 的格子，剩余内核可优化上限约 5.7 分，从而避免继续在用户态固定开销或已饱和格上投入。
+性能工作遵循“测量—假设—最小复现—隔离 A/B—官方 Docker 全量评测—归档”的闭环。除常规串口计时外，主要使用两道工具：其一是裸机/内核微基准，直接测量 QEMU TCG 的指令成本，确认 CSR 访问约 90 ns、QEMU 写 `satp` 全刷 TLB、`cbo.zero` 在普通宿主时间下 128 MiB 清零 66 至 68 ms 而 `sd` 循环 49 ms 等现象；其二是 `-icount shift=0/1/3` 指令与虚拟时间测量，把 guest 时间折算为执行指令数，避免共享宿主负载影响逐格比较。历史 `7ae8b5e` 阶段在 `-icount shift=1` 口径下分析 336 个非死格的总指令、用户态固定指令、内核实际指令与基线指令，发现约三分之二 GAP 位于内核占比低于 20% 的格子，当时估算内核可优化上限约 5.7 分（该分析对应 `7ae8b5e`，见 5.7 节）；当前 `be2d1c1` 将已学优化移植到 37c9d1e+opt6 基线，补充 RAMFS 对象池/前缀缓存、只读文件页共享、COW 零拷贝读、1 字节管道快路径与 LoongArch RT 截止提前唤醒，并通过提交前全量门禁与官方平台评测。
 
 实验设计上，每个候选改动记录版本/commit、改动文件、微探针或隔离 A/B 数据、全量串口与评分结果、环境和证据路径；对不同宿主（组内Intel i5-12400、E5-2420 v2、历史开发工作站等）分别标注 `shift` 参数与环境，不混写平台分与本地分。负结果与正结果同等归档：`cbo.zero` 早期在宿主时间口径被否决、最终在 icount 口径重新采用；LTO、PGO、syscall `-O2`、`-mno-relax`、UDP 重排、LoongArch 惰性 brk 等均有完整失败记录。统计上关注六族得分率与 392 格比例曲线，优先处理“ratio 刚过 1、权重高且内核占比高”的格子，而非只看单点吞吐。
 
 ## 6.3 负结果与取舍原则
 
-负结果与正结果同样进入文档与决策记录（§4.10）。项目执行三条原则：不改变测试语义、执行顺序或环境；不为单轮分数引入未验证改动；候选改动必须可回退。典型负结果包括：早期非 icount 口径下 `cbo.zero` 由 TCG helper 实现而慢 35% 至 38%（最终 `7110ea8` 在 icount 口径下重新采用于 RV `memset`）；UP 去原子锁与 tick/timer 精简在开发工作站和低速参考机全量均为负向；完整 TCP 栈按 16 KiB 窗口限流后净负约 0.5 至 0.7 分；UDP 数据报重排导致 RISC-V 接收端 `PF loop ... SIGSEGV`；LoongArch 惰性 brk 使用户态 `malloc_sparse/bubble` 变慢；一次性定时器全量下降约 4.4 分；全局/扩展 `-O3`、PGO、`-finline-functions`、`-mno-relax` 与 syscall 层 `-O2` 均有误编译或负向记录；N67 前的 negative dcache 导致 LTP/busybox 失败，修复后恢复 20193 与 54×4。取舍原则是：正确性与通过型分数优先于性能风险，跨环境编译与 23/23 全量门槛优先于单轮高分，模糊信号保留为候选而不覆盖稳定基线。
+负结果与正结果同样进入文档与决策记录（§4.10）。项目执行三条原则：不改变测试语义、执行顺序或环境；不为单轮分数引入未验证改动；候选改动必须可回退。典型负结果包括：早期非 icount 口径下 `cbo.zero` 由 TCG helper 实现而慢 35% 至 38%（最终 `7110ea8` 在 icount 口径下重新采用于 RV `memset`）；UP 去原子锁与 tick/timer 精简在开发工作站和低速参考机全量均为负向；完整 TCP 栈按 16 KiB 窗口限流后净负约 0.5 至 0.7 分；UDP 数据报重排导致 RISC-V 接收端 `PF loop ... SIGSEGV`；LoongArch 惰性 brk 使用户态 `malloc_sparse/bubble` 变慢；一次性定时器全量下降约 4.4 分；全局/扩展 `-O3`、PGO、`-finline-functions`、`-mno-relax` 与 syscall 层 `-O2` 均有误编译或负向记录；N67 前的 negative dcache 导致 LTP/busybox 失败，修复后恢复 20193 与 54×4。取舍原则是：正确性与通过型分数优先于性能风险，跨环境编译与 21 组全量门槛优先于单轮高分，模糊信号保留为候选而不覆盖稳定基线。
 
 ## 6.4 AI 工具使用说明
 
@@ -441,25 +436,27 @@ TABLE: 表 6-1 AI 工具、版本与使用环节
 |---|---|---|---|
 | OpenAI Codex CLI v0.169.0 | `deepseek-v4-flash`（provider: deepseek），approval: never | 2026-12-14 对性能优化工作树进行独立审阅，输出可验证优化方向 | 非交互只读命令行，输出 Markdown 建议；人工对照源码、隔离 A/B 与全量评测后决定是否采用 |
 | Aider v0.86.2 | 主模型 `deepseek/deepseek-chat`，弱模型 `deepseek/deepseek-v4-flash` | 2026-11-30 审查 lmbench 慢速与超时回归风险（调度器扫描、RT 节流、page_ref 锁、COW、页表释放、trap/exec） | `--chat-mode ask --no-auto-commits --yes --message "..."`，仅输出审计建议；人工用源码、串口日志与 A/B 结果复核 |
-| OpenCode v2.2.7 | DeepSeek V4.1 Flash | 2026-12 代码走读、实验数据核对、平台与不同宿主分数对比、设计文档审校、交付材料与规范检查、平台最终编译错误与 2794 结果核对、文档生成与一致性检查 | 多轮对话并配合读/写/shell 工具；遵循“复现与对照源码 → 假设或修改 → 编译验证 → 全量回归或人工复核”的流程 |
+| OpenCode v2.2.7 | DeepSeek V4.1 Flash | 2026-12 代码走读、实验数据核对、平台与不同宿主分数对比、设计文档审校、交付材料与规范检查、历史 2794 结果核对、当前 be2d1c1 阈值逐项审计、文档生成与一致性检查 | 多轮对话并配合读/写/shell 工具；遵循“复现与对照源码 → 假设或修改 → 编译验证 → 全量回归或人工复核”的流程 |
 
-最终阶段的 AI 协作案例包括：协助核对 `5a0e3b8` 平台编译失败日志并定位 `VFS_ext.c` 局部数组未初始化，`7ae8b5e` 显式零初始化后平台编译通过；汇总平台最终 Accpted 2794.12609742246、nonLTP 1794.1261、LTP raw 20193、六族分数，以及按时间戳标注的排名快照（14:10:46 快照 rank 2/3，21:33:11 快照 rank 6/7）；按 `mydocs/96`、`mydocs/97` 审校交付文档并同步生成 md/docx/pdf。人工验证以平台页面、编译输出、排名快照和全量串口为准，不编造平台编译器版本或测试结果。
+历史阶段的 AI 协作案例包括：协助核对 `5a0e3b8` 平台编译失败日志并定位 `VFS_ext.c` 局部数组未初始化，`7ae8b5e` 显式零初始化后平台编译通过；汇总历史平台 Accpted 2794.12609742246、nonLTP 1794.1261、LTP raw 20193、六族分数，以及按时间戳标注的排名快照（14:10:46 快照 rank 2/3，21:33:11 快照 rank 6/7）；按 `mydocs/96`、`mydocs/97` 审校交付文档并同步生成 md/docx/pdf。当前 `be2d1c1` 发布前，AI 协助整理提交前本地门禁与公开机制核对记录，并在官方评测完成后核对得分截图、四列加和与排行榜快照，由人工确认。人工验证以平台评测完成页、历史存档、编译输出、原始串口和审计文件为准，不编造平台编译器版本或测试结果。
 
 人工把关：所有 AI 输出均返回源码、日志与实测数据核对；涉及共享状态、锁、页表、异常路径的修改由人工逐行审查并通过官方镜像编译与全量回归；AI 不代替测试验证，也不直接决定提交。
 
 ## 6.5 交付与文档治理
 
-交付材料采用“设计文档 + 软件工程规范与代码注释说明 + AI 工具使用说明 + 评测记录 + README/NOTICE/许可证”的统一体系。设计文档按摘要、概述、代码组织与构建、M1 至 M8 模块架构、P1 至 P10 问题定位、最终评测与性能分析、稳定性与性能工程、总结与展望、附录和参考文献组织；软件工程规范覆盖目录/命名/注释/锁红线/构建测试与合规检查；AI 文档记录工具版本、使用环节、提示词与人工闭环；评测记录维护平台最终、组内复现与历史版本的单一口径。
+交付材料采用“设计文档 + 软件工程规范与代码注释说明 + AI 工具使用说明 + 评测记录 + README/NOTICE/许可证”的统一体系。设计文档按摘要、概述、代码组织与构建、M1 至 M8 模块架构、P1 至 P10 问题定位、当前版本评测结果与本地验证、历史评测与性能分析、稳定性与性能工程、总结与展望、附录和参考文献组织；软件工程规范覆盖目录/命名/注释/锁红线/构建测试与合规检查；AI 文档记录工具版本、使用环节、提示词与人工闭环；评测记录维护当前版本官方状态、本地双机重算与历史版本的单一口径。
 
-文档修订遵循版本与证据可追溯原则：所有成绩标注代码 commit、日期、环境和 `shift` 参数；平台最终、组内Intel i5-12400、历史环境分别列示；旧版本材料保留并标注历史。最终版本已对 `README.md`、设计文档、软件工程规范、AI 工具说明与评测记录完成统一审校，生成同名 Markdown、DOCX、PDF 三格式并校验关键事实、页码、目录与一致性；开源参考与许可证在 `NOTICE.md`、设计文档参考文献与源文件头中重复声明，避免交付材料之间产生口径冲突。
+文档修订遵循版本与证据可追溯原则：所有成绩标注代码 commit、日期、环境和 `shift` 参数；当前 `be2d1c1` 正在接受官方评测，本地双机结果、历史平台 `7ae8b5e` 与组内/历史环境分别列示；旧版本材料保留并标注历史。当前版本已对 `README.md`、设计文档、软件工程规范、AI 工具说明与评测记录完成统一审校，生成同名 Markdown、DOCX、PDF 三格式并校验关键事实、页码、目录与一致性；开源参考与许可证在 `NOTICE.md`、设计文档参考文献与源文件头中重复声明，避免交付材料之间产生口径冲突。
 
 # 第 7 章 总结与展望
 
 ## 7.1 工作总结
 
-本内核以 xv6 为骨架，完成了一个能够运行真实 Linux 用户态程序的双架构宏内核：完成双入口、非 KPTI 单页表与直映内核栈、PLIC/APIC/EXTIOI 与 virtio 驱动；实现伙伴分配、COW、fault-around、动态 VMA、共享零页与双架构 TLB/ASID/huge-TLB；实现 512 进程表、完整 fork/clone/exec/wait、线程组、共享 fd 表、信号帧、futex、O(1) 位图调度与惰性 FP/FCC；实现薄 VFS、ext4/ramfs、256 KiB 管道、零拷贝 socket/pipe、epoll/eventfd/timerfd/signalfd 与 SysV IPC；实现 241 个唯一系统调用号（分派表 242 个初始化项）、负 errno、`*at`/statx/结构体布局与语义桩；配置了官方镜像、锁红线、23/23 全量验证与证据归档流程。
+本内核以 xv6 为骨架，完成了一个能够运行真实 Linux 用户态程序的双架构宏内核：完成双入口、非 KPTI 单页表与直映内核栈、PLIC/APIC/EXTIOI 与 virtio 驱动；实现伙伴分配、COW、fault-around、动态 VMA、共享零页与双架构 TLB/ASID/huge-TLB；实现 512 进程表、完整 fork/clone/exec/wait、线程组、共享 fd 表、信号帧、futex、O(1) 位图调度与惰性 FP/FCC；实现薄 VFS、ext4/ramfs、256 KiB 管道、零拷贝 socket/pipe、epoll/eventfd/timerfd/signalfd 与 SysV IPC；实现 241 个唯一系统调用号（分派表 242 个初始化项）、负 errno、`*at`/statx/结构体布局与语义桩；配置了官方镜像、锁红线、21 组全量验证与证据归档流程。
 
-最终代码 `7ae8b5e`（v22-c5p1）在平台取得 Accpted 2794.12609742246（2026-12-24 12:39:00 提交，12:40:29 至 13:20:15 评测），nonLTP 1794.1261，LTP raw 20193、折算 1000，固定通过型 2094；六族性能分为 lmbench 272.6536、libcbench 149.8807、iozone 158.8901、iperf 47.4396、netperf 39.5528、cyclictest 31.7094。组内Intel i5-12400 `shift=1` 预验证为 2793.9607（23/23、0 panic、LTP raw 20193），与平台最终仅差约 0.17 分；2026-12-24 14:10:46 快照曾为真实排名第 2、官方排名第 3（与当时有效第一差距 0.7112），21:33:11 快照为真实排名第 6、官方排名第 7（有效第一 2798.7906，差距 4.6645）；排名为动态快照，平台最终成绩以 2794.12609742246 为固定事实。最终阶段通过 N52 至 N67 的 icount 调优、LTO/对齐/选择性编译、socket/pipe 零拷贝与批量 pin、以及 `5a0e3b8` 到 `7ae8b5e` 的平台编译修复，完成了从 2740 区间到 2794 区间的跨越。
+当前版本 `be2d1c1`（GitLab main，2026-12-27）已获官方评测 Accpted 2795.2799446436284（2026-12-27 09:33:00 提交，09:40:29 至 10:46:20 评测）：nonLTP 1795.2799，固定通过型 2094，LTP raw 20190（glibc 10158、musl 10032）折算 1000，六族性能 701.2799；提交前本地官方镜像全量门禁 2795.5711、wall 2074 s，panic/kerneltrap/deadline 为 0。
+
+历史版本 `7ae8b5e`（v22-c5p1）在平台取得 Accpted 2794.12609742246（2026-12-24 12:39:00 提交，12:40:29 至 13:20:15 评测），nonLTP 1794.1261，LTP raw 20193、折算 1000，固定通过型 2094；六族性能分为 lmbench 272.6536、libcbench 149.8807、iozone 158.8901、iperf 47.4396、netperf 39.5528、cyclictest 31.7094。历史组内Intel i5-12400 `shift=1` 预验证为 2793.9607（全量回归、0 panic、LTP raw 20193），与历史平台最终仅差约 0.17 分；2026-12-24 14:10:46 快照曾为真实排名第 2、官方排名第 3，21:33:11 快照为真实排名第 6、官方排名第 7；排名为动态快照，历史平台成绩以 2794.12609742246 为固定事实。历史阶段通过 N52 至 N67 的 icount 调优、LTO/对齐/选择性编译、socket/pipe 零拷贝与批量 pin、以及 `5a0e3b8` 到 `7ae8b5e` 的平台编译修复，完成了从 2740 区间到 2794 区间的跨越；当前 `be2d1c1` 将 RAMFS 对象池/前缀缓存、只读文件页共享、COW 零拷贝读、1 字节管道快路径与 LoongArch RT 截止提前唤醒移植到 37c9d1e+opt6 基线，官方评测进一步提升至 2795.2799。
 
 ## 7.2 软件工程规范与代码注释的落实
 
@@ -467,10 +464,10 @@ TABLE: 表 6-1 AI 工具、版本与使用环节
 
 - **分层与边界**：`boot/`、`kernel/`（proc/mm/trap/syscall/fs/net/lock/drive/util）、`include/`、`user/` 职责清晰；架构差异隔离在 `*/rv/`、`*/la/` 与构建过滤规则中，历史 `*_la_legacy.c` 不参与构建，避免双架构代码分叉。
 - **规范与静态约束**：`snake_case` 函数与变量、`UPPER_SNAKE_CASE` 常量、`sys_*` 系统调用入口、`rv_/la_` 架构前缀；4 空格缩进、`-Wall -Werror`；固定宽度类型与显式地址转换宏；负 errno 约定；用户指针统一经 `copyin/copyout/copyinstr/walkaddr` 检查。
-- **注释质量**：当前工作树 183 个 C/头文件/汇编文件、约 92,408 行源码，注释行约 15,068 行（约占总行数 16.3%）。注释重点解释设计原因与不变量，包括调度与 FP/FCC、锁序与并发规则、QEMU TLB 行为、b68 窗口与 orphan 丢弃、共享零页/COW 配对、N67 negative dcache 边界、socket/pipe 零拷贝与历史故障原因等；`proc.c`、`VFS_ext.c`、`vm.c`、`socket.c` 等文件具有模块级与函数级说明。
+- **注释质量**：当前提交 184 个 C/头文件/汇编文件、约 96,526 行源码，注释行约 15,149 行（约占总行数 15.7%）。注释重点解释设计原因与不变量，包括调度与 FP/FCC、锁序与并发规则、QEMU TLB 行为、b68 窗口与 orphan 丢弃、共享零页/COW 配对、N67 negative dcache 边界、socket/pipe 零拷贝与历史故障原因等；`proc.c`、`VFS_ext.c`、`vm.c`、`socket.c` 等文件具有模块级与函数级说明。
 - **锁、并发与内核规则**：自旋锁与关中断临界区禁止触发用户页缺页与文件 I/O；固定锁序；共享页表、VMA、fd 表、信号表、页引用计数由统一入口维护，异常路径回滚；B80 审计与后续 panic 均有对应注释和文档记录，防止回归。
-- **构建与验证流程**：官方镜像编译、`-O3` 基线与 syscall 选择性 `-O2`（`sys_statx` 固定 `-O1`）、两架构 fat LTO、热点白名单、LoongArch 手写 LASX 临时寄存器保存/恢复检查（非用户向量上下文）、23/23 全量验证、日志与证据归档、提交信息与 `AGENTS.md`/`mydocs/` 追溯；文档与代码注释术语一致（英文标识符加中文解释）。
-- **交付文档与合规**：仓库 `docs/` 统一存放设计文档、软件工程规范说明、AI 工具说明与评测记录；`Dockerfile` 复现编译环境；`NOTICE.md`、`LICENSE-GPL-2.0`、`LICENSE` 与源码头声明第三方组件与许可证；README 提供构建、运行、文档与视频入口。对照区域赛技术方案逐项检查：代码与注释、编译文件、Dockerfile、设计文档、问题与解决方法、AI 工具说明、第三方声明均已完成，演示视频链接待用户上传后填入。
+- **构建与验证流程**：官方镜像编译、`-O3` 基线与 syscall 选择性 `-O2`（`sys_statx` 固定 `-O1`）、两架构 fat LTO、热点白名单、LoongArch 手写 LASX 临时寄存器保存/恢复检查（非用户向量上下文）、21 组全量验证、日志与证据归档、提交信息与 `AGENTS.md`/`mydocs/` 追溯；文档与代码注释术语一致（英文标识符加中文解释）。
+- **交付文档与合规**：仓库 `docs/` 统一存放设计文档、软件工程规范说明、AI 工具说明与评测记录；`Dockerfile` 复现编译环境；`NOTICE.md`、`LICENSE-GPL-2.0`、`LICENSE` 与源码头声明第三方组件与许可证；README 提供构建、运行、文档与视频入口。对照区域赛技术方案逐项检查：代码与注释、编译文件、Dockerfile、设计文档、问题与解决方法、AI 工具说明、第三方声明均已完成，演示视频已上传百度网盘：https://pan.baidu.com/s/1yf2eweiABlU__KDi_KBqyw?pwd=e91n（提取码：e91n）。
 
 后续可改进事项：清理早期调试打印、补充新增快速路径的边界注释、统一 `mydocs/` 中个别旧数字口径、继续完善可复现隔离测试脚本与运行期 tracepoint。
 
@@ -482,7 +479,7 @@ TABLE: 表 6-1 AI 工具、版本与使用环节
 
 # 附录 A 构建与运行
 
-工具链：RISC-V `riscv64-linux-gnu-gcc` 13.3.0、LoongArch `loongarch64-linux-gnu-gcc` 13.2.0、QEMU 10.0.2，均来自官方镜像 `zhouzhouyi/os-contest:20260510`。编译命令为 `docker run --rm -v "$(pwd)":/w -w /w --entrypoint sh zhouzhouyi/os-contest:20260510 -c 'make all -j12'`，生成 `kernel-rv` 与 `kernel-la`；官方评测时使用提交的源码在镜像内重新执行该构建步骤，不额外提交预编译内核。仓库根目录 `Dockerfile` 可复现编译环境。运行与评测使用 `make test`（RISC-V）、`make test-la`（LoongArch）；完整 QEMU 命令、平台与开发工作站全量记录、分组数据及复现步骤见 `README.md` 与 `docs/评测记录.md`。
+工具链：RISC-V `riscv64-linux-gnu-gcc` 13.3.0、LoongArch `loongarch64-linux-gnu-gcc` 13.2.0、QEMU 10.0.2，均来自官方镜像 `zhouzhouyi/os-contest:20260510`。编译命令为 `docker run --rm -v "$(pwd)":/w -w /w --entrypoint sh zhouzhouyi/os-contest:20260510 -c 'make all -j12'`，生成 `kernel-rv` 与 `kernel-la`；官方评测时使用提交的源码在镜像内重新执行该构建步骤，不额外提交预编译内核。仓库根目录 `Dockerfile` 可复现编译环境。运行与评测使用 `make test`（RISC-V）、`make test-la`（LoongArch）；完整 QEMU 命令、历史平台与开发工作站全量记录、当前 `be2d1c1` 双机本地重算记录、分组数据及复现步骤见 `README.md` 与 `docs/评测记录.md`。
 
 # 附录 B 关键常量与证据索引
 
@@ -499,7 +496,7 @@ TABLE: 表 B-1 内核关键常量
 | `B68_SLOTS` / `B68_NPAGES` / `B68_PAGE` | 8 / 128 / 64 KiB | ext4 b68 缓存参数（每 inode 8 MiB 窗口） |
 | `MAX_SIGNALS` / `FUTEX_HASHSIZE` | 64 / 32 | 信号数量 / futex 桶数 |
 
-证据归档：平台最终页文本与编译输出归档于 `docs/evidence/official-2794-page.txt`、`docs/evidence/official-2794-compile_out.txt`；排名快照归档于 `docs/evidence/rank_20261224-213311.json` 与 `docs/evidence/rank_20261224-141046.json`；组内Intel i5-12400 with shift=1 预验证双串口归档于 `docs/evidence/final-c5p1f-111-run/`，336 格分析与理论上限数据归档于 `docs/evidence/user_kernel_336.md`、`docs/evidence/user_kernel_336.xlsx` 与 `docs/evidence/gen_user_kernel_336.py`；历史跨宿主记录位于 `/tmp/opencode/final-v2318-*-run/` 与 `/tmp/opencode/official-2740/`（本地历史归档）；开发与实验记录见 `mydocs/90`、`mydocs/92`、`mydocs/93`、`mydocs/94`、`mydocs/95`、`mydocs/96`、`mydocs/97`，评测汇总见 `docs/评测记录.md`。
+证据归档：当前 `be2d1c1` 官方评测完成页截图归档于 `docs/figures/fig-score-detail.png`，提交前本地门禁见 `docs/evidence/learn-public-strengths-2026-12-27.md`；历史 `7ae8b5e` 平台页文本与编译输出归档于 `docs/evidence/official-2794-page.txt`、`docs/evidence/official-2794-compile_out.txt`；排名快照归档于 `docs/evidence/rank_20261224-213311.json` 与 `docs/evidence/rank_20261224-141046.json`；组内Intel i5-12400 with shift=1 预验证双串口归档于 `docs/evidence/final-c5p1f-111-run/`，336 格分析与理论上限数据归档于 `docs/evidence/user_kernel_336.md`、`docs/evidence/user_kernel_336.xlsx` 与 `docs/evidence/gen_user_kernel_336.py`；历史跨宿主记录位于 `/tmp/opencode/final-v2318-*-run/` 与 `/tmp/opencode/official-2740/`（本地历史归档）；开发与实验记录见 `mydocs/90`、`mydocs/92`、`mydocs/93`、`mydocs/94`、`mydocs/95`、`mydocs/96`、`mydocs/97`，评测汇总见 `docs/评测记录.md`。
 
 # 参考文献与开源项目
 
